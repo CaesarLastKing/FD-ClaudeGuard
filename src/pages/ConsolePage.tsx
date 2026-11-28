@@ -1237,8 +1237,26 @@ export function ConsolePage() {
                   {selectedItem.status === "ok" ? (
                     <>
                       <div style={{ fontSize: 11.5, color: "var(--ok-fg)", lineHeight: 1.5 }}>
-                        该项已通过真实探针验收，无需额外操作。
+                        {selectedItem.id === "claude_ban" && selectedItem.fixLabel?.includes("节点流量")
+                          ? "本地封号与认证记录已清理通过（不阻断启动；可按需顺手更换节点）。"
+                          : "该项已通过真实探针验收，无需额外操作。"}
                       </div>
+                      {selectedItem.id === "claude_ban" &&
+                        selectedItem.fixLabel?.includes("节点流量") && (
+                          <button
+                            type="button"
+                            data-testid="btn-ban-advisory-switch-node"
+                            className="guard-btn guard-btn-flat"
+                            disabled={fixing || checking}
+                            style={{ width: "100%" }}
+                            onClick={() => {
+                              setActiveTab("nodes");
+                              setNodesSubTab("quality");
+                            }}
+                          >
+                            <span>前往「节点流量」更换节点 →（建议）</span>
+                          </button>
+                        )}
                       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                         <button
                           type="button"

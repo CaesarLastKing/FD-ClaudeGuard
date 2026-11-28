@@ -3285,13 +3285,14 @@ pub fn evaluate_local_ban_contamination(
             ev,
         )
     } else if node_still_contaminated {
+        // 换节点仅为建议项，绝不阻断 12/12 启动：清理干净本地封号/验证记录后即判定通过（Ok）
         (
-            CheckStatus::Warn,
-            "记录已清理，请前往「节点流量」更换节点".to_string(),
-            "本地账户记录已清理，但当前仍锁定触发验证时的旧节点。请前往「节点流量」更换其他干净节点，更换后自动通过。".to_string(),
+            CheckStatus::Ok,
+            "本地记录已清理通过（建议前往「节点流量」更换节点）".to_string(),
+            "本地封号与身份认证记录已清理干净，本项已放行通过。当前仍处于触发验证时的旧节点，更换节点为非强制建议项，可按需前往「节点流量」切换其他干净节点。".to_string(),
             Some("前往「节点流量」更换节点".to_string()),
             format!(
-                "日志扫描: {scanned_files} 份\n封号 / 禁区: 0 命中\n身份认证: 无\n当前节点: 仍为上次污染节点（请更换）"
+                "日志扫描: {scanned_files} 份\n封号 / 禁区: 0 命中\n身份认证: 无\n节点建议: 与上次一致（建议更换，不阻断）"
             ),
         )
     } else {
@@ -3548,8 +3549,10 @@ pub fn evaluate_single_account_lock(
         _ => false,
     };
 
-    let has_orphan_residue = !local_audit.desktop.session_dir_org_prefixes.is_empty()
-        || !topology.cli_stale_reasons.is_empty();
+    // 仅真正未清干净的 CLI 失效凭据/交叉残留判为 Warn；
+    // Claude-Data 下的历史工作会话目录默认受防误删保护不勾选清理，绝不能因此把默认清理死锁在 Warn！
+    let has_orphan_residue = !topology.cli_stale_reasons.is_empty();
+    let has_protected_session_dirs = !local_audit.desktop.session_dir_org_prefixes.is_empty();
     let cli_status_text = cli_short_label
         .as_deref()
         .unwrap_or("未登录");
@@ -3634,20 +3637,25 @@ pub fn evaluate_single_account_lock(
     } else if has_orphan_residue {
         (
             CheckStatus::Warn,
-            "存在旧凭据或历史会话目录残留，请清理后继续".to_string(),
-            "未检出活跃登录号，但本机仍有过期凭据或历史会话残留，建议先清理后再使用。".to_string(),
+            "存在旧 CLI 凭据或历史备份残留，请清理后继续".to_string(),
+            "未检出活跃登录号，但本机仍有失效 CLI 凭据或旧备份残留，建议先清理后再使用。".to_string(),
             Some("清理登录状态（先备份）".to_string()),
             vec![
-                "状态: 存在旧凭据或会话残留".to_string(),
+                "状态: 存在旧凭据残留".to_string(),
                 "桌面端: 未登录".to_string(),
                 format!("CLI: {cli_status_text}"),
             ],
         )
     } else {
+        let clean_guide = if has_protected_session_dirs {
+            "桌面端与终端登录态及旧凭据已清空通过。按防误删保护策略，Claude-Data 历史工作会话目录未默认删除（不阻断启动；换新号如需彻底洗白，可在清理弹窗中额外勾选「个人 MCP 配置与本地工作会话」）。".to_string()
+        } else {
+            "桌面端与终端均无登录态与旧号残留，可放心登录单个健康账号。".to_string()
+        };
         (
             CheckStatus::Ok,
             "本机暂无已登录账号，单号环境纯净".to_string(),
-            "桌面端与终端均无登录态与旧号残留，可放心登录单个健康账号。".to_string(),
+            clean_guide,
             None,
             vec![
                 "状态: 未登录（环境纯净）".to_string(),
@@ -8169,8 +8177,8 @@ rules:
         assert_eq!(fail_item.status, CheckStatus::Fail);
         assert_eq!(fail_item.fix_label.as_deref(), Some("清理账户记录（备份）"));
 
-        // 2) 已清记录但未换污染节点 -> Warn 提醒换节点
-        let (node_warn_item, node_warn_flag) = evaluate_local_ban_contamination(
+        // 2) 已清记录但未换旧节点 -> 直接通过 Ok，仅建议换节点（绝不阻断启动）
+        let (node_advisory_ok, node_advisory_flag) = evaluate_local_ban_contamination(
             0,
             &[],
             &[],
@@ -8178,9 +8186,10 @@ rules:
             "US-Node-01",
             Some("US-Node-01"),
         );
-        assert!(!node_warn_flag);
-        assert_eq!(node_warn_item.status, CheckStatus::Warn);
-        assert_eq!(node_warn_item.fix_label.as_deref(), Some("前往「节点流量」更换节点"));
+        assert!(!node_advisory_flag);
+        assert_eq!(node_advisory_ok.status, CheckStatus::Ok);
+        assert!(node_advisory_ok.summary.contains("已清理通过"));
+        assert!(node_advisory_ok.guide.contains("非强制建议项"));
 
         // 3) 换了不同节点 -> Ok
         let (switched_ok, _) = evaluate_local_ban_contamination(
@@ -8255,6 +8264,18 @@ rules:
         assert!(zero_org.is_none());
         assert_eq!(zero_item.status, CheckStatus::Ok);
         assert_no_org_or_primary(&zero_item);
+
+        // 1b) 默认清理完成后：桌面端与 CLI 均未登录，仅保留受防误删保护的 Claude-Data 历史会话目录 -> 必须直接返回 Ok（绝不死锁 Warn）
+        let mut protected_sessions_only = crate::account_audit::local_scan::LocalAccountAudit::default();
+        protected_sessions_only.desktop.session_dir_org_prefixes =
+            vec!["0ffb0302".into(), "a4722ea6".into()];
+        let (clean_ok, clean_conflict, clean_org) =
+            evaluate_single_account_lock(&empty_audit, &protected_sessions_only, &known, None);
+        assert!(!clean_conflict);
+        assert!(clean_org.is_none());
+        assert_eq!(clean_ok.status, CheckStatus::Ok);
+        assert!(clean_ok.guide.contains("不阻断启动"));
+        assert_no_org_or_primary(&clean_ok);
 
         // 2) 1 账号未确认 -> Warn，引导确认继续使用当前号
         let mut one_local = crate::account_audit::local_scan::LocalAccountAudit::default();
