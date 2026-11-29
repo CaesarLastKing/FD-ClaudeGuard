@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsModal } from "@/components/SettingsModal";
 import { DEFAULT_CONFIG, FALLBACK_PREFLIGHT, FALLBACK_SNAPSHOT, FALLBACK_STARTUP_AUDIT, ipc } from "@/lib/ipc";
@@ -54,25 +54,18 @@ describe("v0.3.5 Clash 分流深度加固与守卫配置开关回归", () => {
     });
     render(<SettingsModal />);
 
-    const toggle = screen.getByRole("switch", {
-      name: "同步锁定人机盾与 Stripe 支付至 Claude-Fixed",
-    });
-    expect(toggle).toHaveAttribute("aria-checked", "true");
-
-    fireEvent.click(toggle);
-
-    await waitFor(() => {
-      expect(updateSpy).toHaveBeenCalledWith({ lockCfAndStripeToClaude: false });
-      expect(syncSpy).toHaveBeenCalledTimes(1);
-      expect(preflightSpy).toHaveBeenCalledWith(true);
-    });
-
-    expect(useGuardStore.getState().config.lockCfAndStripeToClaude).toBe(false);
-    expect(
-      useGuardStore
-        .getState()
-        .toasts.some((t) => t.body.includes("CF 盾与 Stripe 同步锁定已取消"))
-    ).toBe(true);
+    // v0.4.5 起「同步锁定人机盾与 Stripe 支付至 Claude-Fixed」已升级为系统常驻开启（不可关闭）
+    const titleEl = screen.getByText("同步锁定人机盾与 Stripe 支付至 Claude-Fixed");
+    const rowEl = titleEl.closest(".s-row") as HTMLElement;
+    expect(rowEl).toBeTruthy();
+    expect(rowEl.textContent).toContain("常驻开启");
+    const lockedSwitch = rowEl.querySelector(".s-switch.is-locked") as HTMLButtonElement;
+    expect(lockedSwitch).toBeTruthy();
+    expect(lockedSwitch).toHaveAttribute("aria-checked", "true");
+    expect(lockedSwitch).toBeDisabled();
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(syncSpy).not.toHaveBeenCalled();
+    expect(preflightSpy).not.toHaveBeenCalled();
   });
 
   it("节点流量实时连接准确区分域名用途、已拦截遥测与未收录新域自动雷达筛选", async () => {

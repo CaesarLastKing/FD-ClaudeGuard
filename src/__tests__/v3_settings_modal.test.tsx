@@ -102,7 +102,7 @@ describe("UI v3.1 系统设置弹窗、联系作者 (X)、AI 工具箱与 5 项�
     expect(await screen.findByText("核心特色 · 4 层纵深防护与 2 秒热熔断闭环")).toBeInTheDocument();
     expect(screen.getByTestId("btn-settings-killswitch")).toHaveTextContent("手动触发熔断");
     const lockedSwitches = document.querySelectorAll(".s-switch.is-locked");
-    expect(lockedSwitches.length).toBe(6);
+    expect(lockedSwitches.length).toBe(12);
 
     // 3. 清理恢复：4 锚点快捷跳转与网络急救按钮（恒定蓝色主 CTA）
     fireEvent.click(screen.getByTestId("settings-tab-recovery"));

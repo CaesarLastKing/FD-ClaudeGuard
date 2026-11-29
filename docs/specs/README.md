@@ -25,4 +25,4 @@
 
 | Spec 文件 | 关联需求编号 | 当前阶段 | 一句话定位 |
 | :--- | :---: | :---: | :--- |
-| *（暂无活跃 Spec，开启下一个需求专题讨论时按模板创建）* | — | — | 模板见 [`_TEMPLATE-spec.md`](./_TEMPLATE-spec.md) |
+| [SPEC-F12-safe-quota-fusion.md](./SPEC-F12-safe-quota-fusion.md) | `F-12` | `待确认·方案评审` | Claude 5h/7d 额度「安全·准确·及时」三层零风控融合方案（多源时间戳择优 + `statusLine` 原生桥接 + 跨端防误归零） |

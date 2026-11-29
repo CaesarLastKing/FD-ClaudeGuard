@@ -6,6 +6,8 @@ dist-ssr/
 # Rust / Tauri
 src-tauri/target/
 src-tauri/gen/
+src-tauri/binaries/
+src-tauri/quota-bridge/target/
 
 # Logs & OS
 *.log

@@ -115,6 +115,14 @@ export interface GuardSnapshot {
   nextFullAuditEpochMs: number;
   triggeredPlaybookIds: string[];
   hudEvents: HudEventLine[];
+  /** F-12 零风控 5h/7d 实时额度透传（供悬浮窗与主窗即时同步） */
+  quotaFiveHourPct?: number | null;
+  quotaFiveHourResetsAt?: string | null;
+  quotaSevenDayPct?: number | null;
+  quotaSevenDayResetsAt?: string | null;
+  quotaSourceLabel?: string;
+  quotaStampShort?: string;
+  quotaStampTooltip?: string;
 }
 
 export interface NavigatePayload {
@@ -258,6 +266,10 @@ export interface ClaudeConn {
   purposeLabel?: string;
   purposeDetail?: string;
   isUnlistedDomain?: boolean;
+  /** 连接来源端类型：desktop（桌面客户端）/ cli（CLI 终端）/ web（浏览器网页端）/ unknown（未识别） */
+  clientSurface?: "desktop" | "cli" | "web" | "unknown";
+  /** 连接来源端紧凑中文标签：客户端 / CLI / 网页端 / 未识别 */
+  clientSurfaceLabel?: string;
 }
 
 export interface KillReport {
@@ -474,7 +486,12 @@ export type GeoConsistency =
   | "same_continent_diff_country"
   | "cross_continent_mismatch";
 
-export type AuditDataSource = "local_config" | "official_probe" | "offline_jsonl" | "unknown";
+export type AuditDataSource =
+  | "statusline_bridge"
+  | "local_config"
+  | "official_probe"
+  | "offline_jsonl"
+  | "unknown";
 
 export interface ScoreDeductionItem {
   id: string;
@@ -502,7 +519,10 @@ export interface ScoreResult {
 export interface QuotaDisplaySummary {
   fiveHourPct: number | null;
   sevenDayPct: number | null;
+  fiveHourResetsAt?: string | null;
+  sevenDayResetsAt?: string | null;
   stampShort: string;
+  sourceLabel?: string;
   stampTooltip: string;
   fiveHourOfflineNote?: string | null;
   sevenDayOfflineNote?: string | null;
@@ -578,6 +598,8 @@ export interface SettingsHygieneSummary {
   scheduledTasksDir?: string | null;
   backupFileCount: number;
   backupAccounts: BackupAccountRecord[];
+  statuslineBridgeEnabled?: boolean;
+  statuslineBridgePathStale?: boolean;
 }
 
 export interface WindowBehaviorStats {

@@ -386,7 +386,7 @@ describe("v0.3.2 节点悬浮解释、运行中 B 级警示、严防漏链与全
         }}
       />
     );
-    expect(screen.getByText("等待连接 Clash · 尚未锁定")).toBeInTheDocument();
+    expect(screen.getByText("代理离线")).toBeInTheDocument();
     expect(screen.queryByText(/稳定锁定/)).not.toBeInTheDocument();
     expect(screen.getByTestId("hud-tile-flow").className).toContain("is-warn");
   });

@@ -691,6 +691,13 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         next_full_audit_epoch_ms: now_epoch_ms() + FULL_AUDIT_INTERVAL_MS,
         triggered_playbook_ids,
         hud_events,
+        quota_five_hour_pct: None,
+        quota_five_hour_resets_at: None,
+        quota_seven_day_pct: None,
+        quota_seven_day_resets_at: None,
+        quota_source_label: String::new(),
+        quota_stamp_short: String::new(),
+        quota_stamp_tooltip: String::new(),
     };
 
     let report = PreflightReport {
@@ -842,7 +849,7 @@ async fn probe_proxy_and_ports(
         fix_label: if passed {
             None
         } else {
-            Some("启动 / 重启 Clash Verge 并探测端口状态".into())
+            Some("安装 / 启动 Clash Verge 并探测端口状态".into())
         },
         is_kill_item: false,
         is_failover: false,

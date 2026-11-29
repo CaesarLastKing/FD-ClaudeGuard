@@ -1,0 +1,511 @@
+//! Claude Code 原生 `statusLine` 零依赖被动额度桥接模块（F-12）。
+//!
+//! 核心原则：
+//! 1. **零额外外网请求、零封号风险**：仅被动接收 Claude Code（v2.1.80+）每次正常对话后通过 `stdin`
+//!    推送的官方 `rate_limits` JSON（含 `five_hour` / `seven_day` 百分比与精确 `resets_at`）；
+//! 2. **零外部脚本依赖、无黑窗闪烁**：由主程序入口在 GUI 初始化前拦截 `--statusline-bridge` 直接同步执行，
+//!    `<10ms` 原子落盘到 `%LOCALAPPDATA%\FDClaudeGuard\statusline-quota.json`；
+//! 3. **链式无损透传 + First-Write-Wins 可撤回**：若用户原本配置了自定义 `statusLine`，原样转发 `stdin`/`stdout`
+//!    不破坏原有状态栏，且开启前锁定首次基线，关闭或撤回时 100% 干净还原 `~/.claude/settings.json`。
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::atomic_write_text;
+
+/// 命令行拦截参数（在 `main.rs` 最顶部早于 Tauri 初始化拦截）
+pub const STATUSLINE_BRIDGE_ARG: &str = "--statusline-bridge";
+
+/// 最大读取 `stdin` 字节上限（256KB），防止异常超大流拖慢退出
+const MAX_STDIN_BYTES: u64 = 256 * 1024;
+
+/// 落盘的脱敏官方 `statusLine` 额度快照（绝不含聊天正文、本地路径与凭据）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusLineQuotaFile {
+    pub version: u32,
+    pub captured_at_ms: i64,
+    #[serde(default)]
+    pub org_prefix8: Option<String>,
+    pub five_hour_pct: Option<f64>,
+    pub five_hour_resets_at: Option<String>,
+    pub seven_day_pct: Option<f64>,
+    pub seven_day_resets_at: Option<String>,
+    #[serde(default)]
+    pub model_display_name: Option<String>,
+}
+
+/// 链式透传配置：保存用户原本的 `statusLine` 以便桥接执行后透明转发
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusLineChainConfig {
+    pub captured_at_ms: i64,
+    pub original_command: Option<String>,
+}
+
+/// 默认桥接额度快照路径：`%LOCALAPPDATA%\FDClaudeGuard\statusline-quota.json`
+pub fn default_statusline_quota_path() -> PathBuf {
+    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("FDClaudeGuard").join("statusline-quota.json")
+}
+
+/// 默认链式透传配置路径：`%LOCALAPPDATA%\FDClaudeGuard\statusline-chain.json`
+pub fn default_statusline_chain_path() -> PathBuf {
+    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("FDClaudeGuard").join("statusline-chain.json")
+}
+
+fn now_epoch_ms_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 将 Unix 秒/毫秒时间戳或 RFC3339 字符串统一规范化为 ISO-8601 UTC 字符串
+fn normalize_resets_at(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if DateTime::parse_from_rfc3339(trimmed).is_ok() {
+            return Some(trimmed.to_string());
+        }
+        if let Ok(num) = trimmed.parse::<i64>() {
+            return epoch_to_iso(num);
+        }
+        return None;
+    }
+    if let Some(n) = v.as_i64() {
+        return epoch_to_iso(n);
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f > 0.0 {
+            return epoch_to_iso(f.round() as i64);
+        }
+    }
+    None
+}
+
+fn epoch_to_iso(raw: i64) -> Option<String> {
+    if raw <= 0 {
+        return None;
+    }
+    // 大于 1e11 视为毫秒，否则视为秒
+    let dt = if raw > 100_000_000_000 {
+        DateTime::<Utc>::from_timestamp_millis(raw)
+    } else {
+        DateTime::<Utc>::from_timestamp(raw, 0)
+    }?;
+    Some(dt.to_rfc3339())
+}
+
+/// 从 `rate_limits` 子对象中提取百分比（0..=100）与规范化重置时间
+fn extract_rate_bucket(bucket: Option<&Value>) -> (Option<f64>, Option<String>) {
+    let Some(obj) = bucket.and_then(|v| v.as_object()) else {
+        return (None, None);
+    };
+    let pct = obj
+        .get("used_percentage")
+        .or_else(|| obj.get("usedPercentage"))
+        .or_else(|| obj.get("utilization"))
+        .or_else(|| obj.get("pct"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 100.0));
+    let resets = normalize_resets_at(obj.get("resets_at").or_else(|| obj.get("resetsAt")));
+    (pct, resets)
+}
+
+/// 从本机 `~/.claude.json` 快速读取当前 `oauthAccount.organizationUuid` 前 8 位（防跨号串账）
+fn read_current_cli_org_prefix8() -> Option<String> {
+    let path = dirs::home_dir()?.join(".claude.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let org = val
+        .get("oauthAccount")
+        .and_then(|o| o.get("organizationUuid"))
+        .and_then(|v| v.as_str())?;
+    let trimmed = org.trim();
+    if trimmed.len() >= 8 {
+        Some(trimmed[..8].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// 纯函数：解析 Claude Code 推入 `stdin` 的 `statusLine` JSON，仅提取脱敏白名单额度字段
+pub fn parse_statusline_stdin_payload(
+    raw: &str,
+    now_ms: i64,
+    org_prefix8: Option<String>,
+) -> Option<StatusLineQuotaFile> {
+    let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let rl = val.get("rate_limits").or_else(|| val.get("rateLimits"))?;
+    let (five_pct, five_resets) =
+        extract_rate_bucket(rl.get("five_hour").or_else(|| rl.get("fiveHour")));
+    let (seven_pct, seven_resets) =
+        extract_rate_bucket(rl.get("seven_day").or_else(|| rl.get("sevenDay")));
+    if five_pct.is_none() && seven_pct.is_none() {
+        return None;
+    }
+    let model_display_name = val
+        .get("model")
+        .and_then(|m| m.get("display_name").or_else(|| m.get("displayName")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(48).collect::<String>())
+        .filter(|s| !s.is_empty());
+
+    Some(StatusLineQuotaFile {
+        version: 1,
+        captured_at_ms: now_ms,
+        org_prefix8,
+        five_hour_pct: five_pct,
+        five_hour_resets_at: five_resets,
+        seven_day_pct: seven_pct,
+        seven_day_resets_at: seven_resets,
+        model_display_name,
+    })
+}
+
+/// 若用户原本配置了自定义 `statusLine` 命令，将其透明链式转发并回传 `stdout`
+fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
+    let Ok(raw_chain) = fs::read_to_string(chain_path) else {
+        return;
+    };
+    let Ok(cfg) = serde_json::from_str::<StatusLineChainConfig>(&raw_chain) else {
+        return;
+    };
+    let Some(orig_cmd) = cfg.original_command.as_deref().map(str::trim) else {
+        return;
+    };
+    if orig_cmd.is_empty() || orig_cmd.contains(STATUSLINE_BRIDGE_ARG) {
+        return;
+    }
+
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut c = Command::new("cmd.exe");
+        c.creation_flags(CREATE_NO_WINDOW).args(["/C", orig_cmd]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", orig_cmd]);
+        c
+    };
+
+    let Ok(mut child) = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+
+    if let Some(mut child_in) = child.stdin.take() {
+        let _ = child_in.write_all(raw_stdin.as_bytes());
+    }
+    if let Ok(output) = child.wait_with_output() {
+        if !output.stdout.is_empty() {
+            let _ = std::io::stdout().write_all(&output.stdout);
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
+/// 命令行无窗入口：由 `main.rs` 在 GUI 初始化前调用，`<10ms` 完成落盘并安全退出
+pub fn run_statusline_bridge_cli() {
+    let mut buf = String::new();
+    let stdin = std::io::stdin();
+    let _ = stdin.take(MAX_STDIN_BYTES).read_to_string(&mut buf);
+
+    if !buf.trim().is_empty() {
+        let now_ms = now_epoch_ms_i64();
+        let org_prefix8 = read_current_cli_org_prefix8();
+        if let Some(parsed) = parse_statusline_stdin_payload(&buf, now_ms, org_prefix8) {
+            if let Ok(text) = serde_json::to_string_pretty(&parsed) {
+                let target = default_statusline_quota_path();
+                let _ = atomic_write_text(&target, &text, "写入 statusline-quota.json 失败");
+            }
+        }
+        forward_chained_statusline(&buf, &default_statusline_chain_path());
+    }
+}
+
+/// 构造写入 `~/.claude/settings.json` 的 `statusLine.command` 字符串
+pub fn build_bridge_command_string(exe_path: &Path) -> String {
+    format!("\"{}\" {}", exe_path.display(), STATUSLINE_BRIDGE_ARG)
+}
+
+/// 从 `statusLine` JSON 值中提取命令行字符串（兼容 `{ type: "command", command: "..." }` 与字符串写法）
+fn extract_statusline_command(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.trim().to_string()).filter(|x| !x.is_empty());
+    }
+    val.get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|x| !x.is_empty())
+}
+
+/// 优先解析主程序同目录的独立无 UAC 桥接可执行文件（`fd-quota-bridge.exe`），
+/// 彻底规避非管理员 Claude Code 终端拉起带 `requireAdministrator` 清单的主程序时触发 Windows 740 权限拒绝；
+/// 开发态若同目录不存在则回退至主程序自身。
+pub fn resolve_bridge_executable_path(main_exe: &Path) -> PathBuf {
+    #[cfg(windows)]
+    const SIDECAR_NAME: &str = "fd-quota-bridge.exe";
+    #[cfg(not(windows))]
+    const SIDECAR_NAME: &str = "fd-quota-bridge";
+
+    if let Some(dir) = main_exe.parent() {
+        let sidecar = dir.join(SIDECAR_NAME);
+        if sidecar.exists() {
+            return sidecar;
+        }
+    }
+    main_exe.to_path_buf()
+}
+
+/// 检测当前 `~/.claude/settings.json` 是否已启用本工具的 `statusLine` 桥接，以及路径是否与当前可执行文件一致
+pub fn inspect_statusline_bridge_state(
+    settings_raw: Option<&str>,
+    current_exe: Option<&Path>,
+) -> (bool, bool) {
+    let Some(raw) = settings_raw else {
+        return (false, false);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return (false, false);
+    };
+    let Some(sl) = val.get("statusLine") else {
+        return (false, false);
+    };
+    let Some(cmd) = extract_statusline_command(sl) else {
+        return (false, false);
+    };
+    if !cmd.contains(STATUSLINE_BRIDGE_ARG) && !cmd.to_ascii_lowercase().contains("fd-quota-bridge") {
+        return (false, false);
+    }
+    let stale = current_exe
+        .map(|exe| {
+            let bridge_exe = resolve_bridge_executable_path(exe);
+            let expected = build_bridge_command_string(&bridge_exe);
+            !cmd.eq_ignore_ascii_case(&expected)
+        })
+        .unwrap_or(false);
+    (true, stale)
+}
+
+/// 纯函数：无损在 `settings.json` 中启用 `statusLine` 桥接，返回 `(新 JSON, 修改前原始 statusLine 值)`
+pub fn patch_settings_json_statusline_bridge(
+    existing_json: Option<&str>,
+    exe_path: &Path,
+) -> Result<(String, Option<Value>), String> {
+    let mut root: Value = match existing_json {
+        Some(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("解析现有 settings.json 失败: {e}"))?
+        }
+        _ => serde_json::json!({}),
+    };
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| "settings.json 根节点不是 JSON 对象".to_string())?;
+
+    let prev_sl = obj.get("statusLine").cloned();
+    // 若原先已经指向本工具桥接，则不覆盖原始用户配置（仅刷新可执行路径）
+    let orig_to_record = match &prev_sl {
+        Some(v)
+            if extract_statusline_command(v)
+                .map(|c| c.contains(STATUSLINE_BRIDGE_ARG))
+                .unwrap_or(false) =>
+        {
+            None
+        }
+        other => other.clone(),
+    };
+
+    let mut sl_obj = Map::new();
+    sl_obj.insert("type".into(), Value::String("command".into()));
+    sl_obj.insert(
+        "command".into(),
+        Value::String(build_bridge_command_string(exe_path)),
+    );
+    obj.insert("statusLine".into(), Value::Object(sl_obj));
+
+    let text = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("序列化 settings.json 失败: {e}"))?;
+    Ok((text, orig_to_record))
+}
+
+/// 纯函数：精准撤回 `settings.json` 中的 `statusLine` 桥接，恢复首次基线原值
+pub fn unpatch_settings_json_statusline_bridge(
+    existing_json: &str,
+    original_statusline: Option<&Value>,
+) -> Result<String, String> {
+    let mut root: Value = serde_json::from_str(existing_json.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("解析 settings.json 失败: {e}"))?;
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| "settings.json 根节点不是 JSON 对象".to_string())?;
+
+    match original_statusline {
+        Some(orig) => {
+            obj.insert("statusLine".into(), orig.clone());
+        }
+        None => {
+            obj.remove("statusLine");
+        }
+    }
+    serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 settings.json 失败: {e}"))
+}
+
+/// 应用层统一开关：开启或关闭 Claude Code `statusLine` 实时额度桥接（First-Write-Wins 可撤回）
+pub fn set_claude_statusline_quota_bridge(
+    cli_dir: &Path,
+    enabled: bool,
+) -> Result<String, String> {
+    let settings_path = cli_dir.join("settings.json");
+    let chain_path = default_statusline_chain_path();
+
+    if enabled {
+        fs::create_dir_all(cli_dir).map_err(|e| format!("创建 ~/.claude 目录失败: {e}"))?;
+        let main_exe =
+            std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+        let bridge_exe = resolve_bridge_executable_path(&main_exe);
+        let existed_before = settings_path.exists();
+        let existing = fs::read_to_string(&settings_path).ok();
+        let (patched, orig_opt) =
+            patch_settings_json_statusline_bridge(existing.as_deref(), &bridge_exe)?;
+
+        // 记录 First-Write-Wins 基线（含原 statusLine 值，供「清理恢复」一键还原）
+        crate::rollback::capture_claude_statusline_baseline_if_needed(
+            &settings_path,
+            existed_before,
+            orig_opt.as_ref(),
+        );
+
+        // 若用户原本配置了非本工具的 statusLine，则落盘链式透传配置，绝不破坏用户原有状态栏
+        if let Some(ref orig_val) = orig_opt {
+            if let Some(orig_cmd) = extract_statusline_command(orig_val) {
+                if !orig_cmd.contains(STATUSLINE_BRIDGE_ARG) {
+                    let chain = StatusLineChainConfig {
+                        captured_at_ms: now_epoch_ms_i64(),
+                        original_command: Some(orig_cmd),
+                    };
+                    if let Ok(chain_text) = serde_json::to_string_pretty(&chain) {
+                        let _ = atomic_write_text(
+                            &chain_path,
+                            &chain_text,
+                            "写入 statusline-chain.json 失败",
+                        );
+                    }
+                }
+            }
+        }
+
+        atomic_write_text(&settings_path, &patched, "写入 settings.json 失败")?;
+        Ok(
+            "已开启 Claude Code 实时额度桥接（零额外网络请求，下次对话即秒级同步，可随时一键关闭还原）。"
+                .into(),
+        )
+    } else {
+        let bl = crate::rollback::load_baseline();
+        let orig_val = bl
+            .original_claude_statusline
+            .as_ref()
+            .and_then(|s| s.original_statusline.as_ref());
+
+        if settings_path.exists() {
+            let raw = fs::read_to_string(&settings_path)
+                .map_err(|e| format!("读取 settings.json 失败: {e}"))?;
+            let restored = unpatch_settings_json_statusline_bridge(&raw, orig_val)?;
+            atomic_write_text(&settings_path, &restored, "写回 settings.json 失败")?;
+        }
+
+        let _ = fs::remove_file(&chain_path);
+        crate::rollback::clear_claude_statusline_baseline();
+        Ok("已关闭 Claude Code 实时额度桥接，并精准还原 ~/.claude/settings.json 原配置。".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn statusline_bridge_sanitizes_payload_and_supports_max_7d_only() {
+        // 含敏感字段 + 仅含 seven_day（Max 无 5h 限制）
+        let raw_max = r#"{
+            "sessionKey": "sk-ant-sid01-should-never-persist",
+            "oauthToken": "sk-ant-oat01-secret",
+            "model": { "display_name": "Claude Opus 4" },
+            "rate_limits": {
+                "seven_day": { "used_percentage": 34.4, "resets_at": 1796200000 }
+            }
+        }"#;
+        let parsed = parse_statusline_stdin_payload(raw_max, 1_795_900_000_000, Some("a1b2c3d4".into()))
+            .expect("Max 仅 7d payload 应成功解析");
+        assert_eq!(parsed.five_hour_pct, None);
+        assert_eq!(parsed.seven_day_pct, Some(34.4));
+        assert!(parsed.seven_day_resets_at.is_some());
+        assert_eq!(parsed.model_display_name.as_deref(), Some("Claude Opus 4"));
+
+        // 序列化落盘内容中严禁出现任何密钥/凭证文本
+        let json_out = serde_json::to_string(&parsed).unwrap();
+        assert!(!json_out.contains("sk-ant-"));
+        assert!(!json_out.contains("sessionKey"));
+        assert!(!json_out.contains("oauthToken"));
+    }
+
+    #[test]
+    fn statusline_bridge_patch_and_unpatch_preserves_user_statusline() {
+        let exe = PathBuf::from(r"C:\Program Files\FD Claude Guard\fd-claude-guard.exe");
+        let existing = r#"{
+            "theme": "dark",
+            "statusLine": { "type": "command", "command": "my-custom-bar --color" }
+        }"#;
+
+        // 首次开启：应记录用户原有 statusLine 并替换成本工具桥接命令
+        let (patched1, orig1) = patch_settings_json_statusline_bridge(Some(existing), &exe)
+            .expect("首次 patch 应成功");
+        let orig_val = orig1.expect("首次 patch 必须捕获原有 statusLine 供链式透传与撤回");
+        assert_eq!(
+            orig_val.get("command").and_then(|v| v.as_str()),
+            Some("my-custom-bar --color")
+        );
+        assert!(patched1.contains(STATUSLINE_BRIDGE_ARG));
+
+        // 重复开启（幂等）：不应覆盖原始基线（返回 None）
+        let (_patched2, orig2) = patch_settings_json_statusline_bridge(Some(&patched1), &exe)
+            .expect("幂等 patch 应成功");
+        assert!(orig2.is_none(), "重复 patch 不应把本工具命令误存为用户原始配置");
+
+        // 关闭撤回：100% 精准还原用户原 statusLine 且保留其它无关字段
+        let restored = unpatch_settings_json_statusline_bridge(&patched1, Some(&orig_val))
+            .expect("unpatch 应成功");
+        let restored_json: Value = serde_json::from_str(&restored).unwrap();
+        assert_eq!(restored_json.get("theme").and_then(|v| v.as_str()), Some("dark"));
+        assert_eq!(
+            restored_json
+                .get("statusLine")
+                .and_then(|s| s.get("command"))
+                .and_then(|v| v.as_str()),
+            Some("my-custom-bar --color")
+        );
+    }
+}

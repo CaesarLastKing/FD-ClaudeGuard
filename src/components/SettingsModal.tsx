@@ -212,7 +212,7 @@ export function SettingsModal() {
 
   const busy = busyKey !== null;
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.4";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.5";
 
   const showPopover = (el: HTMLElement, title: string, body: string) => {
     const rect = el.getBoundingClientRect();
@@ -246,6 +246,17 @@ export function SettingsModal() {
 
   const handleToggle = (key: BoolConfigKey, next: boolean, label: string) => {
     void updateConfig({ [key]: next }, label);
+  };
+
+  const handleSelectHudStyle = async (folded: boolean) => {
+    if (config.hudFolded === folded) return;
+    try {
+      const nextCfg = await ipc.setHudFolded(folded);
+      useGuardStore.setState({ config: nextCfg });
+      pushToast("桌面悬浮窗样式已切换", folded ? "已切换为圆形悬浮球" : "已切换为卡片悬浮窗", "ok");
+    } catch (err) {
+      pushToast("切换悬浮窗样式失败", String(err), "danger");
+    }
   };
 
   const renderSwitchRow = (opts: {
@@ -809,12 +820,49 @@ export function SettingsModal() {
                       {renderSwitchRow({
                         configKey: "showHud",
                         title: "显示桌面悬浮状态窗",
-                        desc: "桌面常驻小卡片看节点与流量，支持拖拽和靠右贴边",
+                        desc: "桌面常驻看节点、额度与守护状态，支持拖拽和靠右贴边",
                         fullDesc:
-                          "开启后在桌面显示轻量悬浮状态窗，实时查看出口节点、日志与流量异常；支持任意位置拖拽、靠右贴边隐藏和双击顶栏折叠，与主窗口顶栏及托盘开关实时同步。",
+                          "开启后在桌面显示轻量悬浮状态窗，实时查看实时额度、出口节点、日志与流量异常；支持卡片与圆形悬浮球自由切换、任意拖拽与靠右贴边隐藏。",
                         badge: config.showHud ? { text: "已开启", tone: "ok" } : { text: "建议开启", tone: "warn" },
                         checked: config.showHud,
                       })}
+                      <div className="s-row" data-testid="settings-hud-style-row">
+                        <div className="s-row-info">
+                          <div className="s-row-top">
+                            <span className="s-row-title">桌面悬浮窗样式</span>
+                            <span className="guard-chip guard-chip-neutral">
+                              {config.hudFolded ? "圆形悬浮球" : "卡片悬浮窗"}
+                            </span>
+                          </div>
+                          <div className="s-row-desc">
+                            支持「卡片」与「圆形」两种形态自由切换，两种形态均自动适配 5h/7D 双环与 Max 仅 7D 单环
+                          </div>
+                        </div>
+                        <div className="s-row-ctrl">
+                          <div className="in-seg" role="radiogroup" aria-label="桌面悬浮窗样式">
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={!config.hudFolded}
+                              data-testid="btn-hud-style-card"
+                              className={`in-seg-btn ${!config.hudFolded ? "active" : ""}`}
+                              onClick={() => void handleSelectHudStyle(false)}
+                            >
+                              卡片
+                            </button>
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={config.hudFolded}
+                              data-testid="btn-hud-style-orb"
+                              className={`in-seg-btn ${config.hudFolded ? "active" : ""}`}
+                              onClick={() => void handleSelectHudStyle(true)}
+                            >
+                              圆形
+                            </button>
+                          </div>
+                        </div>
+                      </div>
                       {renderSwitchRow({
                         configKey: "notifyEnabled",
                         title: "桌面预警消息提醒",
@@ -1167,24 +1215,16 @@ export function SettingsModal() {
                         "未通过代理、TUN、Fake-IP、IPv6、出口与卫生体检前锁定安全启动",
                         "系统内置强门禁（不可关闭）：涵盖代理端口、Claude-Fixed 策略组、TUN 虚拟网卡、Fake-IP 防 DNS 泄漏、IPv6 禁用、出口合规与封号污染排查，全部通过后才放行「安全启动 Claude」。"
                       )}
-                      {renderSwitchRow({
-                        configKey: "antiNakedGuard",
-                        title: "防裸奔自动接管",
-                        desc: "环境没全绿直接双击 Claude 时自动拦下并切回控制台",
-                        fullDesc:
-                          "检测到你在启动前必须项未全绿时直接双击桌面原生 Claude 图标，500ms 内自动写入防火墙出站拦截并唤起控制台提示修复，彻底杜绝误点导致真实 IP 暴露。",
-                        badge: { text: "推荐开启", tone: "ok" },
-                        checked: config.antiNakedGuard,
-                      })}
-                      {renderSwitchRow({
-                        configKey: "wakePreblockGuard",
-                        title: "休眠唤醒 / 切网 15 秒预阻断",
-                        desc: "电脑醒来或切换网络时先暂停联网，等代理稳了自动放行",
-                        fullDesc:
-                          "监听笔记本合盖唤醒或切换 Wi-Fi 瞬间，先挂上最长 15 秒临时出站保护；待 Clash 命名管道、TUN 虚拟网卡与白名单节点全部复测通过后毫秒级自动放行，超时未恢复自动转入熔断。",
-                        badge: { text: "推荐开启", tone: "ok" },
-                        checked: config.wakePreblockGuard,
-                      })}
+                      {renderBuiltinRow(
+                        "防裸奔自动接管",
+                        "环境没全绿直接双击 Claude 时自动拦下并切回控制台",
+                        "系统内置入口防护（不可关闭）：检测到你在启动前必须项未全绿时直接双击桌面原生 Claude 图标，500ms 内自动写入防火墙出站拦截并唤起控制台提示修复，彻底杜绝误点导致真实 IP 暴露。"
+                      )}
+                      {renderBuiltinRow(
+                        "休眠唤醒 / 切网 15 秒预阻断",
+                        "电脑醒来或切换网络时先暂停联网，等代理稳了自动放行",
+                        "系统内置切网防护（不可关闭）：监听笔记本合盖唤醒或切换 Wi-Fi 瞬间，先挂上最长 15 秒临时出站保护；待 Clash 命名管道、TUN 虚拟网卡与白名单节点全部复测通过后毫秒级自动放行，超时未恢复自动转入熔断。"
+                      )}
                     </div>
                   </div>
 
@@ -1203,15 +1243,11 @@ export function SettingsModal() {
                         "自动把 Claude 全家桶域名、KYC 域与桥接进程更新至 Fixed，并屏蔽 14 条遥测域",
                         "系统内置规则引擎（不可关闭）：无损增量更新 Clash 覆写脚本 Script.js（保留你自定义的 AGY/Google 规则），自动将 claude.ai、api.anthropic.com、anthropic.org、clau.de、withpersona.com 及 Claude/chrome-native-host 进程锁死在手动策略组 Claude-Fixed，并在规则层 REJECT 拦截 14 条第三方纯遥测域名。"
                       )}
-                      {renderSwitchRow({
-                        configKey: "lockCfAndStripeToClaude",
-                        title: "同步锁定人机盾与 Stripe 支付至 Claude-Fixed",
-                        desc: "网页弹盾或升级付费时也走同一个 Claude 节点，切换自动热同步",
-                        fullDesc:
-                          "将 challenges.cloudflare.com、stripe.com、stripe.network 同步写入 Claude-Fixed 规则并即时热生效，防止弹盾或绑卡付费发生双 IP 串线；若同时使用 ChatGPT 等其他 CF 站点，建议将主代理组与 Claude-Fixed 选同一节点，或按需关闭此项。",
-                        badge: { text: "推荐开启", tone: "ok" },
-                        checked: config.lockCfAndStripeToClaude ?? true,
-                      })}
+                      {renderBuiltinRow(
+                        "同步锁定人机盾与 Stripe 支付至 Claude-Fixed",
+                        "网页弹盾或升级付费时也走同一个 Claude 节点，切换自动热同步",
+                        "系统内置同源锁（不可关闭）：将 challenges.cloudflare.com、stripe.com、stripe.network 同步写入 Claude-Fixed 规则并即时热生效，防止弹盾或绑卡付费发生双 IP 串线。"
+                      )}
                       {renderBuiltinRow(
                         "实时连接脱组监测与落地 IP 漂移审计",
                         "持续盯防 Claude 实时连接流，抓出脱组直连、禁区落地与未收录新域",
@@ -1244,15 +1280,11 @@ export function SettingsModal() {
                         "断连/关 TUN/切网毫秒级响应，后台每 15 分钟自动复测外网与官方状态",
                         "系统内置双引擎调度（不可关闭）：代理断连、网卡切换、休眠唤醒与高危日志报错均毫秒级即时响应；后台每 15 分钟静默复测一次外网出口、DNS 与 Anthropic 官方服务状态页，第一时间区分官方宕机与本地风控。"
                       )}
-                      {renderSwitchRow({
-                        configKey: "autoKillSwitch",
-                        title: "异常自动紧急断流（4 层热熔断）",
-                        desc: "代理断开、关 TUN、脱组或切禁区时，2 秒内切断全部 Claude 出站",
-                        fullDesc:
-                          "Claude 运行中一旦检测到代理意外离线、TUN 关闭、节点切入禁区或流量脱组，2 秒内自动触发 4 层热熔断：立刻通过 Clash 掐断现有连接，同时写入 Windows Defender 规则 FDClaudeGuard_KillSwitch_* 封死出站，100% 止损。",
-                        badge: { text: "推荐开启", tone: "ok" },
-                        checked: config.autoKillSwitch,
-                      })}
+                      {renderBuiltinRow(
+                        "异常自动紧急断流（4 层热熔断）",
+                        "代理断开、关 TUN、脱组或切禁区时，2 秒内切断全部 Claude 出站",
+                        "系统内置核心熔断（不可关闭）：Claude 运行中一旦检测到代理意外离线、TUN 关闭、节点切入禁区或流量脱组，2 秒内自动触发 4 层热熔断，立刻通过 Clash 掐断现有连接，同时写入 Windows Defender 规则 FDClaudeGuard_KillSwitch_* 封死出站，100% 止损。"
+                      )}
                     </div>
                   </div>
 
@@ -1266,15 +1298,11 @@ export function SettingsModal() {
                       <span className="s-sec-note">清队列 → 防复活 → 事务押运 → 退出防呆 → 归因审计</span>
                     </div>
                     <div className="guard-card">
-                      {renderSwitchRow({
-                        configKey: "antiUploadFlush",
-                        title: "熔断恢复前强杀并清遥测缓存",
-                        desc: "恢复联网前先杀进程清空待发缓存，防止风险记录补发",
-                        fullDesc:
-                          "仅在触发熔断后生效：恢复网络前先直接强杀 Claude 进程（跳过客户端正常退出时的清理上报钩子），并清空 ~/.claude/telemetry/ 离线缓存，避免断网期间积攒的报错记录在重连瞬间集中补发给 Anthropic。",
-                        badge: { text: "仅熔断生效", tone: "neutral" },
-                        checked: config.antiUploadFlush,
-                      })}
+                      {renderBuiltinRow(
+                        "熔断恢复前强杀并清遥测缓存",
+                        "恢复联网前先杀进程清空待发缓存，防止风险记录补发",
+                        "系统内置防回传收口（不可关闭 · 仅熔断恢复时触发）：恢复网络前先直接强杀 Claude 进程并清空 ~/.claude/telemetry/ 离线缓存，避免断网期间积攒的报错记录在重连瞬间集中补发给 Anthropic。"
+                      )}
 
                       <div className="s-row">
                         <div className="s-row-info">
@@ -1310,15 +1338,11 @@ export function SettingsModal() {
                         "系统内置安全阀（不可关闭）：执行备份清理、快照还原或切节点期间自动锁死 Claude 进程防止文件占用或偷跑；正常退出确认或通过 Windows 卸载本软件时，自动清空所有 FDClaudeGuard_KillSwitch_* 防火墙规则与计划任务，绝不自锁电脑。"
                       )}
 
-                      {renderSwitchRow({
-                        configKey: "safeExitPrompt",
-                        title: "安全退出防呆提醒",
-                        desc: "关闭工具或代理前，如果 Claude 仍在后台会弹窗提醒",
-                        fullDesc:
-                          "准备关闭本启动器或停用代理前，若检测到 Claude 仍有后台残留进程，立即弹出防呆确认窗，支持一键先强杀再安全退出，避免工具退了但 Claude 还在后台裸连。",
-                        badge: { text: "推荐开启", tone: "ok" },
-                        checked: config.safeExitPrompt,
-                      })}
+                      {renderBuiltinRow(
+                        "安全退出防呆提醒",
+                        "关闭工具或代理前，如果 Claude 仍在后台会弹窗提醒",
+                        "系统内置防呆保护（不可关闭）：准备关闭本启动器或停用代理前，若检测到 Claude 仍有后台残留进程，立即弹出防呆确认窗，支持一键先强杀再安全退出，避免工具退了但 Claude 还在后台裸连。"
+                      )}
 
                       {renderBuiltinRow(
                         "72h 风控日志归因审计",
@@ -1734,7 +1758,7 @@ export function SettingsModal() {
                           <button
                             type="button"
                             data-testid="btn-settings-copy-x"
-                            className="guard-btn guard-btn-flat"
+                            className="guard-btn guard-btn-flat s-update-btn"
                             onClick={async () => {
                               const fallbackCopy = (): boolean => {
                                 try {
@@ -1775,7 +1799,7 @@ export function SettingsModal() {
                           <button
                             type="button"
                             data-testid="btn-settings-open-x"
-                            className="guard-btn guard-btn-flat"
+                            className="guard-btn guard-btn-flat s-update-btn"
                             style={{
                               color: "var(--primary)",
                               borderColor: "var(--primary-border)",
@@ -1839,7 +1863,7 @@ export function SettingsModal() {
                             <button
                               type="button"
                               data-testid="btn-settings-install-clash"
-                              className="guard-btn guard-btn-primary"
+                              className="guard-btn guard-btn-primary s-update-btn"
                               onClick={() => void handleOpenExternal(OFFICIAL_CLASH_VERGE_RELEASES_URL)}
                             >
                               <Download size={12.5} strokeWidth={1.65} />
@@ -1851,7 +1875,7 @@ export function SettingsModal() {
                               type="button"
                               data-testid="btn-settings-launch-clash"
                               disabled={busy}
-                              className="guard-btn guard-btn-primary"
+                              className="guard-btn guard-btn-primary s-update-btn"
                               onClick={async () => {
                                 setBusyKey("launch_clash");
                                 try {
@@ -1880,7 +1904,7 @@ export function SettingsModal() {
                           <button
                             type="button"
                             data-testid="btn-settings-clash-github"
-                            className="guard-btn guard-btn-flat"
+                            className="guard-btn guard-btn-flat s-update-btn"
                             onClick={() => void handleOpenExternal(OFFICIAL_CLASH_VERGE_REPO_URL)}
                           >
                             <ExternalLink size={12.5} strokeWidth={1.5} />
@@ -1959,12 +1983,12 @@ export function SettingsModal() {
                           </div>
                         </div>
 
-                        <div style={{ display: "flex", alignItems: "center", gap: 7, flexShrink: 0 }}>
+                        <div className="s-row-ctrl">
                           {updateInfo?.available ? (
                             <button
                               type="button"
                               disabled={updateInstalling}
-                              className="guard-btn guard-btn-primary"
+                              className="guard-btn guard-btn-primary s-update-btn"
                               onClick={() => void installAppUpdate()}
                             >
                               {updateInstalling ? (
@@ -1979,7 +2003,7 @@ export function SettingsModal() {
                               type="button"
                               data-testid="btn-settings-check-update"
                               disabled={updateChecking || updateInstalling}
-                              className="guard-btn guard-btn-flat"
+                              className="guard-btn guard-btn-flat s-update-btn"
                               onClick={() => void checkForAppUpdate(false)}
                             >
                               {updateChecking ? (
@@ -1992,7 +2016,7 @@ export function SettingsModal() {
                           )}
                           <button
                             type="button"
-                            className="guard-btn guard-btn-flat"
+                            className="guard-btn guard-btn-flat s-update-btn"
                             onClick={() => void handleOpenExternal(OFFICIAL_GITHUB_REPO_URL)}
                           >
                             <ExternalLink size={12.5} strokeWidth={1.5} />

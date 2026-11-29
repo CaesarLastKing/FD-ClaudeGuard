@@ -129,7 +129,7 @@ export const FALLBACK_PREFLIGHT: PreflightReport = {
       summary: "等待直连 Clash Verge Mihomo 命名管道与端口冲突检测",
       evidence: "Endpoint: Named Pipe \\\\.\\pipe\\verge-mihomo-*",
       guide: "请启动 Clash Verge Rev 并确保本地代理端口无多客户端冲突；若尚未安装请先安装 Clash Verge Rev。",
-      fixLabel: "启动 / 重启 Clash Verge 并探测端口状态",
+      fixLabel: "安装 / 启动 Clash Verge 并探测端口状态",
       isKillItem: false,
       isFailover: false,
     },
@@ -770,7 +770,7 @@ export const ipc = {
           {
             id: "qa-conn-kyc",
             anomaly: true,
-            process: "chrome.exe",
+            process: "chrome.exe (网页端)",
             host: "inquiry.withpersona.com:443",
             rule: "Match",
             chain: "DIRECT",
@@ -782,6 +782,26 @@ export const ipc = {
             purposeLabel: "KYC 身份核验",
             purposeDetail: "Anthropic 风控复审与 Persona 身份验证接口（需与主站同节点）",
             isUnlistedDomain: false,
+            clientSurface: "web",
+            clientSurfaceLabel: "网页端",
+          },
+          {
+            id: "qa-conn-web",
+            anomaly: false,
+            process: "chrome.exe (网页端)",
+            host: "claude.ai:443",
+            rule: "DomainSuffix",
+            chain: "Claude-Fixed → 🇺🇸美国1|流媒体AI",
+            action: "正常放行",
+            time: "18:35:04",
+            startedAtMs: Date.now() - 620_000,
+            bytesLabel: "418 KB",
+            domainCategory: "web_chat",
+            purposeLabel: "主站与会话",
+            purposeDetail: "Claude 网页端对话流、会话状态与账户页面",
+            isUnlistedDomain: false,
+            clientSurface: "web",
+            clientSurfaceLabel: "网页端",
           },
           {
             id: "qa-conn-api",
@@ -798,6 +818,26 @@ export const ipc = {
             purposeLabel: "核心 API",
             purposeDetail: "Anthropic 官方模型推理、桌面端与 Claude Code 核心接口",
             isUnlistedDomain: false,
+            clientSurface: "desktop",
+            clientSurfaceLabel: "客户端",
+          },
+          {
+            id: "qa-conn-cli",
+            anomaly: false,
+            process: "claude.exe",
+            host: "api.anthropic.com:443",
+            rule: "DomainSuffix",
+            chain: "Claude-Fixed → 🇺🇸美国1|流媒体AI",
+            action: "正常放行",
+            time: "18:35:05",
+            startedAtMs: Date.now() - 310_000,
+            bytesLabel: "620 KB",
+            domainCategory: "core_api",
+            purposeLabel: "核心 API",
+            purposeDetail: "Claude Code CLI 终端推理与工具调用接口",
+            isUnlistedDomain: false,
+            clientSurface: "cli",
+            clientSurfaceLabel: "CLI",
           },
           {
             id: "qa-conn-flag",
@@ -814,6 +854,8 @@ export const ipc = {
             purposeLabel: "功能开关",
             purposeDetail: "Claude 模型列表、Artifacts 与新特性灰度开关（刻意保留不拦截）",
             isUnlistedDomain: false,
+            clientSurface: "desktop",
+            clientSurfaceLabel: "客户端",
           },
           {
             id: "qa-conn-tel",
@@ -829,6 +871,8 @@ export const ipc = {
             purposeLabel: "遥测 · 行为监控",
             purposeDetail: "Datadog 客户端/网页指纹与性能事件上报（建议 REJECT 拦截）",
             isUnlistedDomain: false,
+            clientSurface: "desktop",
+            clientSurfaceLabel: "客户端",
           },
           {
             id: "qa-conn-new",
@@ -845,6 +889,8 @@ export const ipc = {
             purposeLabel: "未收录新域",
             purposeDetail: "Claude 进程访问的新外部域名，已由进程规则兜底走 Claude-Fixed",
             isUnlistedDomain: true,
+            clientSurface: "desktop",
+            clientSurfaceLabel: "客户端",
           },
         ];
       }
@@ -1450,6 +1496,13 @@ export const ipc = {
     return listen<KillSwitchState>("guard://killswitch", (e) => cb(e.payload));
   },
 
+  async listenQuotaUpdated(cb: (quota: import("@/types/guard").QuotaDisplaySummary) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<import("@/types/guard").QuotaDisplaySummary>("guard://quota-updated", (e) =>
+      cb(e.payload)
+    );
+  },
+
   async listenNavigate(cb: (nav: NavigatePayload) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen<NavigatePayload>("guard://navigate", (e) => cb(e.payload));
@@ -1715,6 +1768,28 @@ export const ipc = {
     });
   },
 
+  async setStatuslineQuotaBridge(
+    enabled: boolean,
+    profileId?: string
+  ): Promise<AccountAuditActionResult> {
+    if (!isTauriRuntime()) {
+      mockStatuslineBridgeEnabled = enabled;
+      const report = buildMockAccountAuditReport(profileId ?? "default");
+      return {
+        ok: true,
+        action: "set_statusline_quota_bridge",
+        message: enabled
+          ? "已开启 Claude Code 实时额度桥接（零额外网络请求，下次对话即秒级同步，可随时一键关闭还原）。"
+          : "已关闭 Claude Code 实时额度桥接，并精准还原 ~/.claude/settings.json 原配置。",
+        report,
+      };
+    }
+    return invoke<AccountAuditActionResult>("set_statusline_quota_bridge", {
+      enabled,
+      profileId: profileId ?? null,
+    });
+  },
+
   async fixClaudeTelemetryEnv(profileId?: string): Promise<AccountAuditActionResult> {
     if (!isTauriRuntime()) {
       mockTelemetryEnvFixed = true;
@@ -1821,6 +1896,7 @@ export const ipc = {
 
 let mockAccountCloudVerifiedCount = 0;
 let mockTelemetryEnvFixed = false;
+let mockStatuslineBridgeEnabled = false;
 let mockTelemetryDirBytes = 0;
 const mockDeletedHistoryOrgs = new Set<string>();
 
@@ -2087,13 +2163,28 @@ export function buildMockAccountAuditReport(profileId = "default"): AccountAudit
         }
       : null,
     quota: {
-      fiveHourPct: !verified ? 22 : secondVerify ? 18 : 34,
-      sevenDayPct: !verified ? 72 : secondVerify ? 42 : 64,
-      stampShort: verified ? "刚刚" : "9天前",
-      stampTooltip: verified ? "云端核验 · 刚刚同步" : "本地缓存 · 9 天前采样",
+      fiveHourPct: mockStatuslineBridgeEnabled ? 24 : !verified ? 22 : secondVerify ? 18 : 34,
+      sevenDayPct: mockStatuslineBridgeEnabled ? 12 : !verified ? 72 : secondVerify ? 42 : 64,
+      fiveHourResetsAt: new Date(Date.now() + (2 * 60 + 18) * 60_000).toISOString(),
+      sevenDayResetsAt: new Date(Date.now() + 4 * 86_400_000).toISOString(),
+      stampShort: mockStatuslineBridgeEnabled ? "刚刚" : verified ? "刚刚" : "9天前",
+      sourceLabel: mockStatuslineBridgeEnabled
+        ? "状态栏实时"
+        : verified
+        ? "手动核验"
+        : "桌面端缓存",
+      stampTooltip: mockStatuslineBridgeEnabled
+        ? "状态栏实时 · 刚刚同步"
+        : verified
+        ? "云端核验 · 刚刚同步"
+        : "桌面端缓存 · 9天前采样",
       fiveHourOfflineNote: null,
       softLocked: false,
-      source: verified ? "official_probe" : "local_config",
+      source: mockStatuslineBridgeEnabled
+        ? "statusline_bridge"
+        : verified
+        ? "official_probe"
+        : "local_config",
     },
     scoreResult: {
       score,
@@ -2233,6 +2324,8 @@ export function buildMockAccountAuditReport(profileId = "default"): AccountAudit
             backupCount: 5,
           },
         ],
+        statuslineBridgeEnabled: mockStatuslineBridgeEnabled,
+        statuslineBridgePathStale: false,
       },
       behavior: {
         projectsDirExists: true,

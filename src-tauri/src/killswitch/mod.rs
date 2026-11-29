@@ -42,6 +42,12 @@ pub struct ClaudeConn {
     /// 是否为仅靠 PROCESS-NAME 兜底发现的未收录新域名（方案 B 纯自动只读雷达，零用户配置）
     #[serde(default)]
     pub is_unlisted_domain: bool,
+    /// 连接来源端类型："desktop"（桌面客户端）| "cli"（CLI/终端）| "web"（浏览器网页端）| "unknown"（未识别）
+    #[serde(default)]
+    pub client_surface: String,
+    /// 连接来源端紧凑中文标签："客户端" | "CLI" | "网页端" | "未识别"
+    #[serde(default)]
+    pub client_surface_label: String,
 }
 
 fn host_matches_suffix(host: &str, suffix: &str) -> bool {
@@ -323,10 +329,94 @@ fn is_browser_process_name(proc_name: &str) -> bool {
             | "arc.exe"
             | "vivaldi.exe"
             | "chromium.exe"
+            | "zen.exe"
+            | "waterfox.exe"
+            | "floorp.exe"
+            | "thorium.exe"
+            | "centbrowser.exe"
+            | "360chrome.exe"
+            | "360se.exe"
+            | "qqbrowser.exe"
+            | "yandex.exe"
             | "chrome"
             | "msedge"
             | "firefox"
+            | "brave"
+            | "opera"
+            | "arc"
+            | "vivaldi"
+            | "chromium"
+            | "safari"
     )
+}
+
+fn is_cli_or_ide_process_name(proc_name: &str, lower_path: &str) -> bool {
+    let lower = proc_name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "node.exe"
+            | "node"
+            | "bun.exe"
+            | "bun"
+            | "deno.exe"
+            | "deno"
+            | "claude-code.exe"
+            | "claude-code"
+            | "pwsh.exe"
+            | "powershell.exe"
+            | "wt.exe"
+            | "cmd.exe"
+            | "code.exe"
+            | "cursor.exe"
+            | "windsurf.exe"
+    ) {
+        return true;
+    }
+    if matches!(lower.as_str(), "claude.exe" | "claude") && !lower_path.is_empty() {
+        return lower_path.contains("\\.local\\bin\\")
+            || lower_path.contains("/.local/bin/")
+            || lower_path.contains("\\npm\\")
+            || lower_path.contains("node_modules")
+            || lower_path.contains("claude-code")
+            || lower_path.contains("\\.volta\\")
+            || lower_path.contains("\\.fnm\\")
+            || lower_path.contains("\\.nvm\\")
+            || lower_path.contains("\\.bun\\");
+    }
+    false
+}
+
+/// 区分单条实时连接的来源端：浏览器网页端 / 桌面客户端 / CLI 终端 / 未识别
+pub fn classify_connection_client_surface(
+    raw_proc: &str,
+    resolved_proc: Option<&str>,
+    process_path: &str,
+) -> (&'static str, &'static str) {
+    let chosen = raw_proc
+        .trim()
+        .is_empty()
+        .then_some(resolved_proc.unwrap_or("").trim())
+        .unwrap_or(raw_proc.trim());
+    let lower_proc = chosen.to_ascii_lowercase();
+    let lower_path = process_path.trim().to_ascii_lowercase();
+
+    if lower_proc.is_empty() {
+        return ("unknown", "未识别");
+    }
+    if is_browser_process_name(&lower_proc) {
+        return ("web", "网页端");
+    }
+    if is_cli_or_ide_process_name(&lower_proc, &lower_path) {
+        return ("cli", "CLI");
+    }
+    if lower_proc.contains("claude")
+        || lower_proc == "chrome-native-host.exe"
+        || lower_path.contains("anthropicclaude")
+        || lower_path.contains("windowsapps\\claude")
+    {
+        return ("desktop", "客户端");
+    }
+    ("unknown", "未识别")
 }
 
 fn is_self_guard_process_name(proc_name: &str) -> bool {
@@ -523,6 +613,10 @@ pub fn parse_claude_connections_with_port_lookup(
             .get("process")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let raw_process_path = meta
+            .get("processPath")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let network = meta
             .get("network")
             .and_then(|v| v.as_str())
@@ -630,6 +724,8 @@ pub fn parse_claude_connections_with_port_lookup(
         let anomaly = blocked_chain || escaped_claude_group;
         let (domain_category, purpose_label, purpose_detail, is_unlisted_domain) =
             classify_claude_domain_purpose(host_raw, is_rejected, via_claude_fixed);
+        let (client_surface, client_surface_label) =
+            classify_connection_client_surface(raw_process, resolved_proc, raw_process_path);
 
         let upload = item.get("upload").and_then(|v| v.as_u64()).unwrap_or(0);
         let download = item.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -668,6 +764,8 @@ pub fn parse_claude_connections_with_port_lookup(
             purpose_label: purpose_label.into(),
             purpose_detail: purpose_detail.into(),
             is_unlisted_domain,
+            client_surface: client_surface.into(),
+            client_surface_label: client_surface_label.into(),
         });
     }
 
@@ -1451,5 +1549,103 @@ mod tests {
         let closed = conns.iter().find(|c| c.id == "c-closed").unwrap();
         assert_eq!(closed.process, "网页端 / 系统连接");
         assert_ne!(closed.process, "Claude");
+    }
+
+    #[test]
+    fn live_conn_classifies_desktop_web_cli_and_unknown_surfaces() {
+        let sample = r#"{
+            "connections": [
+                {
+                    "id": "c-desktop",
+                    "upload": 100,
+                    "download": 200,
+                    "start": "2026-11-28T10:00:00Z",
+                    "rule": "DomainSuffix",
+                    "chains": ["🇺🇸美国1|流媒体AI", "Claude-Fixed"],
+                    "metadata": {
+                        "process": "Claude.exe",
+                        "processPath": "C:\\Users\\demo\\AppData\\Local\\AnthropicClaude\\app-0.9\\Claude.exe",
+                        "host": "api.anthropic.com",
+                        "destinationPort": "443"
+                    }
+                },
+                {
+                    "id": "c-web-edge",
+                    "upload": 100,
+                    "download": 200,
+                    "start": "2026-11-28T10:00:01Z",
+                    "rule": "DomainSuffix",
+                    "chains": ["🇺🇸美国1|流媒体AI", "Claude-Fixed"],
+                    "metadata": {
+                        "process": "msedge.exe",
+                        "host": "claude.ai",
+                        "destinationPort": "443"
+                    }
+                },
+                {
+                    "id": "c-cli-bin",
+                    "upload": 100,
+                    "download": 200,
+                    "start": "2026-11-28T10:00:02Z",
+                    "rule": "DomainSuffix",
+                    "chains": ["🇺🇸美国1|流媒体AI", "Claude-Fixed"],
+                    "metadata": {
+                        "process": "claude.exe",
+                        "processPath": "C:\\Users\\demo\\.local\\bin\\claude.exe",
+                        "host": "api.anthropic.com",
+                        "destinationPort": "443"
+                    }
+                },
+                {
+                    "id": "c-cli-node",
+                    "upload": 100,
+                    "download": 200,
+                    "start": "2026-11-28T10:00:03Z",
+                    "rule": "DomainSuffix",
+                    "chains": ["🇺🇸美国1|流媒体AI", "Claude-Fixed"],
+                    "metadata": {
+                        "process": "node.exe",
+                        "host": "api.anthropic.com",
+                        "destinationPort": "443"
+                    }
+                },
+                {
+                    "id": "c-unknown",
+                    "upload": 100,
+                    "download": 200,
+                    "start": "2026-11-28T10:00:04Z",
+                    "rule": "DomainSuffix",
+                    "chains": ["🇺🇸美国1|流媒体AI", "Claude-Fixed"],
+                    "metadata": {
+                        "process": "",
+                        "host": "claude.ai",
+                        "destinationPort": "443"
+                    }
+                }
+            ]
+        }"#;
+
+        let conns = parse_claude_connections(sample);
+        assert_eq!(conns.len(), 5);
+
+        let desktop = conns.iter().find(|c| c.id == "c-desktop").unwrap();
+        assert_eq!(desktop.client_surface, "desktop");
+        assert_eq!(desktop.client_surface_label, "客户端");
+
+        let web = conns.iter().find(|c| c.id == "c-web-edge").unwrap();
+        assert_eq!(web.client_surface, "web");
+        assert_eq!(web.client_surface_label, "网页端");
+
+        let cli_bin = conns.iter().find(|c| c.id == "c-cli-bin").unwrap();
+        assert_eq!(cli_bin.client_surface, "cli");
+        assert_eq!(cli_bin.client_surface_label, "CLI");
+
+        let cli_node = conns.iter().find(|c| c.id == "c-cli-node").unwrap();
+        assert_eq!(cli_node.client_surface, "cli");
+        assert_eq!(cli_node.client_surface_label, "CLI");
+
+        let unknown = conns.iter().find(|c| c.id == "c-unknown").unwrap();
+        assert_eq!(unknown.client_surface, "unknown");
+        assert_eq!(unknown.client_surface_label, "未识别");
     }
 }

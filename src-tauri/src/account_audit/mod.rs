@@ -11,6 +11,7 @@ pub mod cloud_probe;
 pub mod disambiguate;
 pub mod local_scan;
 pub mod score;
+pub mod statusline_bridge;
 
 use chrono::{DateTime, Utc};
 use cloud_probe::{
@@ -1216,11 +1217,20 @@ pub fn is_cloud_cache_stale(verified_at_ms: i64, now_ms: i64) -> bool {
 pub struct QuotaDisplaySummary {
     pub five_hour_pct: Option<u32>,
     pub seven_day_pct: Option<u32>,
-    /// 紧凑时间标签（如 "刚刚" / "9天前" / "12天前" / "未知"）
+    /// 5h 滚动窗口重置时间（ISO-8601 UTC 字符串）
+    #[serde(default)]
+    pub five_hour_resets_at: Option<String>,
+    /// 7d 滚动窗口重置时间（ISO-8601 UTC 字符串）
+    #[serde(default)]
+    pub seven_day_resets_at: Option<String>,
+    /// 紧凑时间标签（如 "刚刚" / "2分钟前" / "9天前" / "暂无"）
     pub stamp_short: String,
-    /// 完整来源悬浮提示（如 "云端核验 · 刚刚同步" / "本地缓存 · 9 天前采样"）
+    /// 数据来源短标签（如 "状态栏实时" / "桌面端缓存" / "CLI 缓存" / "手动核验" / "离线校正"）
+    #[serde(default)]
+    pub source_label: String,
+    /// 完整来源悬浮提示（如 "状态栏实时 · 刚刚同步" / "桌面端缓存 · 2分钟前采样"）
     pub stamp_tooltip: String,
-    /// 若缓存已过期且近 5h 本地 .jsonl 为 0 轮，给出诚实校正提示
+    /// 若缓存已过期且双端无活动/有活动，给出诚实校正提示
     pub five_hour_offline_note: Option<String>,
     /// 若 7d 窗口缓存已过 resets_at，给出诚实校正/旧缓存提示
     #[serde(default)]
@@ -1829,6 +1839,7 @@ pub fn build_account_audit_report_with_known(
 
     // 3 层零风控额度计算（跨端不同号或桌面 Free 号绝不误借 CLI 旧号额度缓存）
     let allow_cli_usage_fallback = !primary_is_free && primary_matches_cli;
+    let active_org_prefix = org_id_prefix8.as_deref();
     let quota = build_quota_summary(
         &local,
         cloud_snap.as_ref(),
@@ -1836,6 +1847,7 @@ pub fn build_account_audit_report_with_known(
         cloud_stale,
         now_ms,
         allow_cli_usage_fallback,
+        active_org_prefix,
     );
 
     // 7 类 403 消歧日志流组装
@@ -2214,7 +2226,20 @@ pub fn build_account_audit_report_with_known(
     }
 }
 
-/// 3 层零风控额度提精汇总
+/// 统一候选额度快照（用于 4 路官方真值源按同号与时间戳择优）
+struct QuotaCandidate {
+    priority_rank: u8,
+    fetched_at_ms: i64,
+    five_hour_pct: Option<f64>,
+    five_hour_resets_at: Option<String>,
+    seven_day_pct: Option<f64>,
+    seven_day_resets_at: Option<String>,
+    source: DataSource,
+    source_label: &'static str,
+    action_verb: &'static str,
+}
+
+/// 4 路零风控官方真值源按「同账号过滤 + 最新时间戳」择优，叠加跨端活跃联判防误归零
 fn build_quota_summary(
     local: &LocalAccountAudit,
     cloud_snap: Option<&CloudProbeSnapshot>,
@@ -2222,6 +2247,7 @@ fn build_quota_summary(
     cloud_stale: bool,
     now_ms: i64,
     allow_cli_usage_fallback: bool,
+    active_org_prefix: Option<&str>,
 ) -> QuotaDisplaySummary {
     let soft_locked = local.desktop.five_hour_soft_lock_hits > 0
         || (allow_cli_usage_fallback
@@ -2232,131 +2258,217 @@ fn build_quota_summary(
                 .map(|u| u.five_hour_locked_reason.is_some() || u.seven_day_locked_reason.is_some())
                 .unwrap_or(false));
 
-    // 优先使用未过期云端核验快照
-    if let (Some(snap), Some(v_ms)) = (cloud_snap, last_verified_ms) {
-        if snap.five_hour_pct.is_some() || snap.seven_day_pct.is_some() {
-            let short = format_short_age(v_ms, now_ms);
-            let tooltip = if cloud_stale {
-                format!("云端缓存 · {short}核验")
-            } else {
-                format!("云端核验 · {short}同步")
-            };
-            let mut five_pct = snap.five_hour_pct.map(|v| v.round().clamp(0.0, 100.0) as u32);
-            let mut offline_note = None;
-            if now_ms.saturating_sub(v_ms) > FIVE_HOUR_MS
-                && local.behavior.last_5h.assistant_turns == 0
-                && five_pct.unwrap_or(0) > 0
-            {
-                offline_note = Some("缓存超 5h 且近 5h 本地 0 轮，实际大概率已重置".into());
-                five_pct = Some(0);
+    let org_matches = |cand_org: Option<&str>| -> bool {
+        match (active_org_prefix, cand_org) {
+            (Some(want), Some(got)) if !want.is_empty() && !got.is_empty() => {
+                want.eq_ignore_ascii_case(got)
             }
-            return QuotaDisplaySummary {
-                five_hour_pct: five_pct,
-                seven_day_pct: snap.seven_day_pct.map(|v| v.round().clamp(0.0, 100.0) as u32),
-                stamp_short: short,
-                stamp_tooltip: tooltip,
-                five_hour_offline_note: offline_note,
-                seven_day_offline_note: None,
-                soft_locked,
-                source: DataSource::OfficialProbe,
-            };
+            _ => true,
+        }
+    };
+
+    let mut candidates: Vec<QuotaCandidate> = Vec::new();
+
+    // 源 1：Claude Code statusLine 原生被动桥接（零外网请求、每轮对话秒级更新）
+    if let Some(ref sl) = local.statusline_usage {
+        let explicit_org_match = match (active_org_prefix, sl.org_prefix8.as_deref()) {
+            (Some(want), Some(got)) if !want.is_empty() && !got.is_empty() => {
+                want.eq_ignore_ascii_case(got)
+            }
+            _ => false,
+        };
+        if (allow_cli_usage_fallback || explicit_org_match)
+            && (sl.five_hour_pct.is_some() || sl.seven_day_pct.is_some())
+            && org_matches(sl.org_prefix8.as_deref())
+        {
+            candidates.push(QuotaCandidate {
+                priority_rank: 4,
+                fetched_at_ms: sl.fetched_at_ms.unwrap_or(0),
+                five_hour_pct: sl.five_hour_pct,
+                five_hour_resets_at: sl.five_hour_resets_at.clone(),
+                seven_day_pct: sl.seven_day_pct,
+                seven_day_resets_at: sl.seven_day_resets_at.clone(),
+                source: DataSource::StatuslineBridge,
+                source_label: "状态栏实时",
+                action_verb: "同步",
+            });
         }
     }
 
-    // 回退到本地缓存（仅同号付费才允许回退 CLI ~/.claude.json，否则优先桌面端 plan-usage-history.json）+ 层 2 离线 .jsonl 校正
-    let local_cached_usage: Option<(&local_scan::CachedUsageSummary, &str)> =
-        if allow_cli_usage_fallback {
-            local
-                .claude_json
-                .cached_usage
-                .as_ref()
-                .map(|u| (u, "本地缓存"))
-                .or_else(|| {
-                    local
-                        .desktop
-                        .cached_usage
-                        .as_ref()
-                        .map(|u| (u, "桌面端本地缓存"))
-                })
-        } else {
-            local
-                .desktop
-                .cached_usage
-                .as_ref()
-                .map(|u| (u, "桌面端本地缓存"))
-        };
+    // 源 2：Claude Desktop 官方本地缓存 plan-usage-history.json
+    if let Some(ref dp) = local.desktop.cached_usage {
+        if (dp.five_hour_pct.is_some() || dp.seven_day_pct.is_some())
+            && org_matches(dp.org_prefix8.as_deref())
+        {
+            candidates.push(QuotaCandidate {
+                priority_rank: 2,
+                fetched_at_ms: dp.fetched_at_ms.unwrap_or(0),
+                five_hour_pct: dp.five_hour_pct,
+                five_hour_resets_at: dp.five_hour_resets_at.clone(),
+                seven_day_pct: dp.seven_day_pct,
+                seven_day_resets_at: dp.seven_day_resets_at.clone(),
+                source: DataSource::LocalConfig,
+                source_label: "桌面端缓存",
+                action_verb: "采样",
+            });
+        }
+    }
 
-    if let Some((cu, source_label)) = local_cached_usage {
-        let fetched_ms = cu.fetched_at_ms.unwrap_or(0);
+    // 源 3：Claude Code CLI ~/.claude.json cachedUsageUtilization（仅同号付费允许参与）
+    if allow_cli_usage_fallback {
+        if let Some(ref cj) = local.claude_json.cached_usage {
+            if (cj.five_hour_pct.is_some() || cj.seven_day_pct.is_some())
+                && org_matches(cj.org_prefix8.as_deref())
+            {
+                candidates.push(QuotaCandidate {
+                    priority_rank: 1,
+                    fetched_at_ms: cj.fetched_at_ms.unwrap_or(0),
+                    five_hour_pct: cj.five_hour_pct,
+                    five_hour_resets_at: cj.five_hour_resets_at.clone(),
+                    seven_day_pct: cj.seven_day_pct,
+                    seven_day_resets_at: cj.seven_day_resets_at.clone(),
+                    source: DataSource::LocalConfig,
+                    source_label: "CLI 缓存",
+                    action_verb: "采样",
+                });
+            }
+        }
+    }
+
+    // 源 4：历史手动云端核验快照（不再无条件霸占更新的本地缓存，严格按时间戳竞争）
+    if let (Some(snap), Some(v_ms)) = (cloud_snap, last_verified_ms) {
+        if snap.five_hour_pct.is_some() || snap.seven_day_pct.is_some() {
+            candidates.push(QuotaCandidate {
+                priority_rank: 3,
+                fetched_at_ms: v_ms,
+                five_hour_pct: snap.five_hour_pct,
+                five_hour_resets_at: snap.five_hour_resets_at.clone(),
+                seven_day_pct: snap.seven_day_pct,
+                seven_day_resets_at: snap.seven_day_resets_at.clone(),
+                source: DataSource::OfficialProbe,
+                source_label: if cloud_stale { "云端缓存" } else { "手动核验" },
+                action_verb: if cloud_stale { "核验" } else { "同步" },
+            });
+        }
+    }
+
+    // 按时间戳降序择优（时间戳相同时按 priority_rank 降序）
+    candidates.sort_by(|a, b| {
+        b.fetched_at_ms
+            .cmp(&a.fetched_at_ms)
+            .then_with(|| b.priority_rank.cmp(&a.priority_rank))
+    });
+
+    if let Some(best) = candidates.into_iter().next() {
+        let fetched_ms = best.fetched_at_ms;
         let short = if fetched_ms > 0 {
             format_short_age(fetched_ms, now_ms)
         } else {
             "缓存".into()
         };
         let tooltip = if fetched_ms > 0 {
-            format!("{source_label} · {short}采样")
+            format!("{} · {}{}", best.source_label, short, best.action_verb)
         } else {
-            format!("{source_label}采样")
+            format!("{}{}", best.source_label, best.action_verb)
         };
+
+        // 跨端活跃联判：不仅看 CLI .jsonl，还叠加 Desktop 主日志最近写入时间，彻底杜绝纯 Desktop 用户被误归零
+        let desktop_active_5h = local
+            .desktop
+            .last_active_ms
+            .map(|m| m > 0 && now_ms.saturating_sub(m) <= FIVE_HOUR_MS)
+            .unwrap_or(false);
+        let desktop_active_7d = local
+            .desktop
+            .last_active_ms
+            .map(|m| m > 0 && now_ms.saturating_sub(m) <= CLOUD_CACHE_TTL_MS)
+            .unwrap_or(false);
+        let any_activity_5h = local.behavior.last_5h.assistant_turns > 0 || desktop_active_5h;
+        let any_activity_7d = local.behavior.last_7d.assistant_turns > 0 || desktop_active_7d;
+
+        // 5h 窗口过窗检测与防误归零校正
         let cache_expired_5h = fetched_ms > 0 && now_ms.saturating_sub(fetched_ms) > FIVE_HOUR_MS;
-        let resets_passed = cu
+        let resets_5h_passed = best
             .five_hour_resets_at
             .as_deref()
             .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
             .map(|dt| dt.timestamp_millis() < now_ms)
             .unwrap_or(false);
-
-        let raw_5h = cu.five_hour_pct.map(|v| v.round().clamp(0.0, 100.0) as u32);
-        let (five_pct, offline_note) =
-            if (cache_expired_5h || resets_passed) && local.behavior.last_5h.assistant_turns == 0 {
+        let raw_5h = best.five_hour_pct.map(|v| v.round().clamp(0.0, 100.0) as u32);
+        let (five_pct, five_resets_out, offline_note) = if cache_expired_5h || resets_5h_passed {
+            if !any_activity_5h {
                 (
                     Some(0),
+                    None,
                     Some(format!(
-                        "本地缓存已滞后（{short}），结合近 5h 本地 0 轮对话校正为 0%"
-                    )),
-                )
-            } else {
-                (raw_5h, None)
-            };
-
-        let seven_day_resets_passed = cu
-            .seven_day_resets_at
-            .as_deref()
-            .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
-            .map(|dt| dt.timestamp_millis() < now_ms)
-            .unwrap_or(false);
-        let cache_expired_7d =
-            fetched_ms > 0 && now_ms.saturating_sub(fetched_ms) > CLOUD_CACHE_TTL_MS;
-        let raw_7d = cu.seven_day_pct.map(|v| v.round().clamp(0.0, 100.0) as u32);
-        let (seven_pct, seven_offline_note) = if seven_day_resets_passed || cache_expired_7d {
-            if local.behavior.last_7d.assistant_turns == 0 {
-                (
-                    Some(0),
-                    Some(format!(
-                        "本地缓存为 {short}旧采样（原 7d 窗口已重置），近 7 天本地 CLI 0 轮，已校正为 0%；实际实时额度可按需 sk 核验刷新"
+                        "{}已过重置点（{short}），近 5h 本地双端无活跃对话，已校正为 0%",
+                        best.source_label
                     )),
                 )
             } else {
                 (
                     None,
+                    None,
                     Some(format!(
-                        "本地 7d 缓存（{short}采样）所属周期已重置，暂停显示过期旧值，请按需云端 sk 核验刷新"
+                        "{}（{short}）原 5h 窗口已重置，但检测到近 5h 有活跃对话，暂停展示旧值，待客户端更新或手动核验",
+                        best.source_label
                     )),
                 )
             }
         } else {
-            (raw_7d, None)
+            (raw_5h, best.five_hour_resets_at.clone(), None)
         };
 
-        let source = if offline_note.is_some() || seven_offline_note.is_some() {
+        // 7d 窗口过窗检测与防误归零校正
+        let cache_expired_7d =
+            fetched_ms > 0 && now_ms.saturating_sub(fetched_ms) > CLOUD_CACHE_TTL_MS;
+        let resets_7d_passed = best
+            .seven_day_resets_at
+            .as_deref()
+            .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
+            .map(|dt| dt.timestamp_millis() < now_ms)
+            .unwrap_or(false);
+        let raw_7d = best.seven_day_pct.map(|v| v.round().clamp(0.0, 100.0) as u32);
+        let (seven_pct, seven_resets_out, seven_offline_note) =
+            if resets_7d_passed || cache_expired_7d {
+                if !any_activity_7d {
+                    (
+                        Some(0),
+                        None,
+                        Some(format!(
+                            "{}为 {short}旧采样（原 7d 窗口已重置），近 7 天本地双端无活跃，已校正为 0%",
+                            best.source_label
+                        )),
+                    )
+                } else {
+                    (
+                        None,
+                        None,
+                        Some(format!(
+                            "{}（{short}采样）所属 7d 周期已重置，暂停显示过期旧值，待客户端更新或手动核验",
+                            best.source_label
+                        )),
+                    )
+                }
+            } else {
+                (raw_7d, best.seven_day_resets_at.clone(), None)
+            };
+
+        let source = if (offline_note.is_some() || seven_offline_note.is_some())
+            && best.source != DataSource::OfficialProbe
+        {
             DataSource::OfflineJsonl
         } else {
-            DataSource::LocalConfig
+            best.source
         };
+
         return QuotaDisplaySummary {
             five_hour_pct: five_pct,
             seven_day_pct: seven_pct,
+            five_hour_resets_at: five_resets_out,
+            seven_day_resets_at: seven_resets_out,
             stamp_short: short,
+            source_label: best.source_label.to_string(),
             stamp_tooltip: tooltip,
             five_hour_offline_note: offline_note,
             seven_day_offline_note: seven_offline_note,
@@ -2368,13 +2480,60 @@ fn build_quota_summary(
     QuotaDisplaySummary {
         five_hour_pct: None,
         seven_day_pct: None,
+        five_hour_resets_at: None,
+        seven_day_resets_at: None,
         stamp_short: "暂无".into(),
-        stamp_tooltip: "本机尚无额度缓存，按需云端核验后可同步".into(),
+        source_label: "暂无".into(),
+        stamp_tooltip: "本机尚无额度缓存，登录 Claude 或开启状态栏桥接后自动同步".into(),
         five_hour_offline_note: None,
         seven_day_offline_note: None,
         soft_locked,
         source: DataSource::Unknown,
     }
+}
+
+/// 专供主窗与悬浮窗后台轻量刷新调用的快速本地额度读取（零外网请求）
+pub fn collect_quick_hud_quota(ctx: &ProfileContext, cache_path: &Path) -> QuotaDisplaySummary {
+    let now_ms = local_scan::now_epoch_ms_i64();
+    let local = scan_local_profile(ctx);
+    let cache_entry = load_profile_cloud_cache_for_local(cache_path, &ctx.profile_id, &local);
+    let last_verified_ms = cache_entry.as_ref().and_then(|c| c.last_verified_at_ms);
+    let cloud_stale = last_verified_ms
+        .map(|ms| now_ms.saturating_sub(ms) > CLOUD_CACHE_TTL_MS)
+        .unwrap_or(false);
+    let cloud_snap = cache_entry.as_ref().and_then(|c| c.last_snapshot.as_ref());
+
+    let active_org = local
+        .desktop
+        .latest_active_org_prefix
+        .as_deref()
+        .or(local.claude_json.org_uuid_prefix8.as_deref())
+        .or_else(|| cloud_snap.and_then(|s| s.org_id_prefix8.as_deref()));
+
+    let primary_matches_cli = match (
+        local.claude_json.org_uuid_prefix8.as_deref(),
+        local.desktop.latest_active_org_prefix.as_deref(),
+    ) {
+        (Some(c), Some(d)) => c.eq_ignore_ascii_case(d),
+        _ => true,
+    };
+    let cli_plan_is_free = local
+        .claude_json
+        .plan_label
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("Free"))
+        .unwrap_or(false);
+    let allow_cli = !cli_plan_is_free && primary_matches_cli;
+
+    build_quota_summary(
+        &local,
+        cloud_snap,
+        last_verified_ms,
+        cloud_stale,
+        now_ms,
+        allow_cli,
+        active_org,
+    )
 }
 
 // ==================== First-Write-Wins 无损写入 settings.json 纯函数 ====================
@@ -3783,7 +3942,7 @@ mod tests {
         let report = build_account_audit_report_with_known(local, None, &rt, &HashMap::new());
         assert_eq!(report.quota.five_hour_pct, Some(28));
         assert_eq!(report.quota.seven_day_pct, Some(41));
-        assert!(report.quota.stamp_tooltip.contains("桌面端本地缓存"));
+        assert!(report.quota.stamp_tooltip.contains("桌面端缓存"));
         assert!(
             !report
                 .score_result
@@ -4497,6 +4656,117 @@ mod tests {
         assert_eq!(
             rep.exit_colo, None,
             "实时探针已有明确出口国家但无边缘码时，绝不能回退拼接旧 sk 快照里的 TPE 边缘码"
+        );
+    }
+
+    #[test]
+    fn f12_quota_fusion_prefers_fresher_statusline_and_prevents_desktop_false_zero() {
+        let now_ms = local_scan::now_epoch_ms_i64();
+        let org = "0ffb0302";
+
+        // 1. 更新时间戳的 statusline_bridge 应覆盖过旧的 cloud_probe，并支持 Max 仅 7d（five_hour=None）
+        let mut local_max = LocalAccountAudit::default();
+        local_max.scanned_at_ms = now_ms;
+        local_max.desktop.org_id_prefixes = vec![org.into()];
+        local_max.desktop.latest_active_org_prefix = Some(org.into());
+        local_max.statusline_usage = Some(local_scan::CachedUsageSummary {
+            fetched_at_ms: Some(now_ms - 60_000),
+            org_prefix8: Some(org.into()),
+            five_hour_pct: None,
+            five_hour_resets_at: None,
+            seven_day_pct: Some(34.0),
+            seven_day_resets_at: Some("2026-12-03T00:00:00Z".into()),
+            ..Default::default()
+        });
+
+        let old_cloud = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some(org.into()),
+            verify_count: 1,
+            last_verified_at_ms: Some(now_ms - 3_600_000),
+            last_snapshot: Some(CloudProbeSnapshot {
+                verified_at_ms: now_ms - 3_600_000,
+                checked_at_iso: "2026-11-28T00:00:00Z".into(),
+                email_masked: Some("max***@example.com".into()),
+                org_id_prefix8: Some(org.into()),
+                plan: "Max".into(),
+                merchant_channel: Some("Stripe 直付".into()),
+                workspace_geo: Some("US".into()),
+                edge_country: Some("US".into()),
+                edge_colo: None,
+                account_age_days: Some(60),
+                account_created_at: None,
+                subscription_age_days: Some(30),
+                subscription_created_at: None,
+                subscription_ends_at: None,
+                chat_available: true,
+                is_banned: false,
+                appeals_redirect_enabled: false,
+                has_monitoring_notice: false,
+                active_flag_types: Vec::new(),
+                warning_summary_zh: None,
+                persona_kyc_status: Some("verified".into()),
+                persona_kyc_completed_at: None,
+                persona_kyc_age_hours: Some(200),
+                portal_hold: false,
+                portal_state: "clear".into(),
+                five_hour_pct: Some(88.0),
+                five_hour_resets_at: None,
+                seven_day_pct: Some(12.0),
+                seven_day_resets_at: None,
+                warnings: Vec::new(),
+            }),
+        };
+
+        let rt = RuntimeGuardContext {
+            clash_online: true,
+            clash_port: 7890,
+            tun_online: true,
+            group_rules_ok: true,
+            fake_ip_dns_ok: true,
+            auto_kill_switch_enabled: true,
+            exit_country: Some("US".into()),
+            ..Default::default()
+        };
+        let rep_max = build_account_audit_report(local_max, Some(&old_cloud), &rt);
+        assert_eq!(rep_max.quota.five_hour_pct, None, "更新的 Max 仅 7d 状态栏应覆盖旧云端 5h 残留");
+        assert_eq!(rep_max.quota.seven_day_pct, Some(34));
+        assert_eq!(rep_max.quota.source, DataSource::StatuslineBridge);
+
+        // 2. 纯 Desktop 用户：缓存超过 5h，但 Desktop 日志在 30 分钟前刚活跃，绝不能误归零为 0%
+        let mut local_desktop = LocalAccountAudit::default();
+        local_desktop.scanned_at_ms = now_ms;
+        local_desktop.desktop.org_id_prefixes = vec![org.into()];
+        local_desktop.desktop.latest_active_org_prefix = Some(org.into());
+        local_desktop.desktop.last_active_ms = Some(now_ms - 30 * 60_000);
+        local_desktop.desktop.cached_usage = Some(local_scan::CachedUsageSummary {
+            fetched_at_ms: Some(now_ms - 6 * 3_600_000),
+            org_prefix8: Some(org.into()),
+            five_hour_pct: Some(46.0),
+            five_hour_resets_at: None,
+            seven_day_pct: Some(22.0),
+            seven_day_resets_at: None,
+            ..Default::default()
+        });
+        let rep_desktop = build_account_audit_report(local_desktop, None, &rt);
+        assert_ne!(
+            rep_desktop.quota.five_hour_pct,
+            Some(0),
+            "Desktop 最近 5h 内有活跃记录时绝不能仅凭 CLI 0 轮将 5h 额度误归零"
+        );
+        assert_eq!(
+            rep_desktop.quota.five_hour_pct, None,
+            "超过 5h 且近 5h 有活跃对话时应诚实暂停展示过期旧值（等待刷新），而非误报 0%"
+        );
+        assert!(
+            rep_desktop
+                .quota
+                .five_hour_offline_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("活跃对话"),
+            "应附带近 5h 有活跃对话的透明说明"
         );
     }
 }

@@ -134,6 +134,17 @@ pub struct ClaudeSettingsEnvBaseline {
     pub original_env: BTreeMap<String, Option<String>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeStatusLineBaseline {
+    pub captured_at_ms: i64,
+    pub settings_path: String,
+    pub existed_before: bool,
+    /// First-Write-Wins：记录修改前 `statusLine` 的原始 JSON 值（原不存在记为 None）
+    #[serde(default)]
+    pub original_statusline: Option<Value>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemBaseline {
@@ -147,6 +158,8 @@ pub struct SystemBaseline {
     pub firewall: Option<FirewallBaseline>,
     #[serde(default)]
     pub original_claude_settings_env: Option<ClaudeSettingsEnvBaseline>,
+    #[serde(default)]
+    pub original_claude_statusline: Option<ClaudeStatusLineBaseline>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -864,6 +877,38 @@ pub fn capture_claude_settings_env_baseline_if_needed(
     });
 }
 
+/// 首次修改 `~/.claude/settings.json` 中的 `statusLine` 桥接前捕获 First-Write-Wins 基线
+pub fn capture_claude_statusline_baseline_if_needed(
+    settings_path: &Path,
+    existed_before: bool,
+    original_statusline: Option<&Value>,
+) {
+    update_baseline(|bl| {
+        if bl.original_claude_statusline.is_some() {
+            return false;
+        }
+        bl.original_claude_statusline = Some(ClaudeStatusLineBaseline {
+            captured_at_ms: now_ms(),
+            settings_path: settings_path.to_string_lossy().to_string(),
+            existed_before,
+            original_statusline: original_statusline.cloned(),
+        });
+        true
+    });
+}
+
+/// 关闭 `statusLine` 实时额度桥接后清理基线标记
+pub fn clear_claude_statusline_baseline() {
+    update_baseline(|bl| {
+        if bl.original_claude_statusline.is_some() {
+            bl.original_claude_statusline = None;
+            true
+        } else {
+            false
+        }
+    });
+}
+
 /// 标记本工具写入过防火墙规则或计划任务
 pub fn mark_firewall_touched(helper_task_installed: bool, killswitch_applied: bool) {
     update_baseline(|bl| {
@@ -1043,7 +1088,8 @@ pub async fn inspect_rollback_status() -> RollbackOverview {
     let loc_touched = bl.sys_location.is_some();
     let webrtc_touched = bl.sys_webrtc.is_some();
     let env_touched = bl.sys_env.is_some();
-    let claude_settings_touched = bl.original_claude_settings_env.is_some();
+    let claude_settings_touched =
+        bl.original_claude_settings_env.is_some() || bl.original_claude_statusline.is_some();
     let fw_touched = bl.firewall.is_some() || active_fw || helper_exists;
 
     let items = vec![
@@ -1157,19 +1203,34 @@ pub async fn inspect_rollback_status() -> RollbackOverview {
             category: "Claude 配置".into(),
             touched_by_guard: claude_settings_touched,
             can_rollback: claude_settings_touched,
-            original_summary: match &bl.original_claude_settings_env {
-                Some(s) => format!(
+            original_summary: match (&bl.original_claude_settings_env, &bl.original_claude_statusline) {
+                (Some(s), Some(_)) => format!(
+                    "已记录 {} 个 env 键与原始 statusLine 配置（首次基线）",
+                    s.original_env.len()
+                ),
+                (Some(s), None) => format!(
                     "已记录 {} 个 settings.json env 键修改前原值（首次基线）",
                     s.original_env.len()
                 ),
-                None => "本工具未修改过 ~/.claude/settings.json".into(),
+                (None, Some(sl)) => {
+                    if sl.original_statusline.is_some() {
+                        "原存在自定义 statusLine（已记录首次基线与链式透传）".into()
+                    } else {
+                        "原无 statusLine 配置（已记录首次基线）".into()
+                    }
+                }
+                (None, None) => "本工具未修改过 ~/.claude/settings.json".into(),
             },
             current_summary: if claude_settings_touched {
-                "已由本工具补齐降噪开关或还原官方端点".into()
+                if bl.original_claude_statusline.is_some() {
+                    "已由本工具写入降噪/端点配置或实时额度 statusLine 桥接".into()
+                } else {
+                    "已由本工具补齐降噪开关或还原官方端点".into()
+                }
             } else {
                 "保持配置原状".into()
             },
-            risk_note: "仅精准还原被本工具改动的 env 键，100% 保留你的自定义 hooks 与 permissions。".into(),
+            risk_note: "仅精准还原被本工具改动的 env 键与 statusLine，100% 保留你的自定义 hooks 与 permissions。".into(),
         },
         RollbackItemStatus {
             id: "firewall".into(),
@@ -1581,16 +1642,48 @@ fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
 }
 
 fn rollback_claude_settings_inner(bl: &SystemBaseline) -> Result<String, String> {
-    let Some(ref cs) = bl.original_claude_settings_env else {
+    if bl.original_claude_settings_env.is_none() && bl.original_claude_statusline.is_none() {
         return Ok("本工具未修改过 ~/.claude/settings.json，无需撤回。".into());
-    };
-    let settings_path = PathBuf::from(&cs.settings_path);
+    }
+    let settings_path_str = bl
+        .original_claude_settings_env
+        .as_ref()
+        .map(|s| s.settings_path.as_str())
+        .or_else(|| {
+            bl.original_claude_statusline
+                .as_ref()
+                .map(|s| s.settings_path.as_str())
+        })
+        .unwrap_or_default();
+    let existed_before = bl
+        .original_claude_settings_env
+        .as_ref()
+        .map(|s| s.existed_before)
+        .unwrap_or(true)
+        && bl
+            .original_claude_statusline
+            .as_ref()
+            .map(|s| s.existed_before)
+            .unwrap_or(true);
+    let settings_path = PathBuf::from(settings_path_str);
+
     if settings_path.exists() {
-        let raw = fs::read_to_string(&settings_path)
+        let mut current = fs::read_to_string(&settings_path)
             .map_err(|e| format!("读取 settings.json 失败: {e}"))?;
-        let restored = crate::account_audit::rollback_settings_json_env_keys(&raw, &cs.original_env)?;
-        if !cs.existed_before {
-            let is_empty_env_only = serde_json::from_str::<Value>(&restored)
+        if let Some(ref cs) = bl.original_claude_settings_env {
+            current = crate::account_audit::rollback_settings_json_env_keys(
+                &current,
+                &cs.original_env,
+            )?;
+        }
+        if let Some(ref sl) = bl.original_claude_statusline {
+            current = crate::account_audit::statusline_bridge::unpatch_settings_json_statusline_bridge(
+                &current,
+                sl.original_statusline.as_ref(),
+            )?;
+        }
+        if !existed_before {
+            let is_empty_env_only = serde_json::from_str::<Value>(&current)
                 .ok()
                 .and_then(|v| v.as_object().cloned())
                 .map(|obj| {
@@ -1605,28 +1698,52 @@ fn rollback_claude_settings_inner(bl: &SystemBaseline) -> Result<String, String>
             if is_empty_env_only {
                 let _ = fs::remove_file(&settings_path);
             } else {
-                fs::write(&settings_path, restored)
+                fs::write(&settings_path, current)
                     .map_err(|e| format!("写回 settings.json 失败: {e}"))?;
             }
         } else {
-            fs::write(&settings_path, restored)
+            fs::write(&settings_path, current)
                 .map_err(|e| format!("写回 settings.json 失败: {e}"))?;
         }
     }
 
+    if bl.original_claude_statusline.is_some() {
+        let _ = fs::remove_file(
+            crate::account_audit::statusline_bridge::default_statusline_chain_path(),
+        );
+    }
+
+    let env_cnt = bl
+        .original_claude_settings_env
+        .as_ref()
+        .map(|s| s.original_env.len())
+        .unwrap_or(0);
+    let had_sl = bl.original_claude_statusline.is_some();
+
     update_baseline(|b| {
+        let mut changed = false;
         if b.original_claude_settings_env.is_some() {
             b.original_claude_settings_env = None;
-            true
-        } else {
-            false
+            changed = true;
         }
+        if b.original_claude_statusline.is_some() {
+            b.original_claude_statusline = None;
+            changed = true;
+        }
+        changed
     });
 
-    Ok(format!(
-        "已精准撤回 ~/.claude/settings.json 的 {} 个 env 键并完整保留自定义 hooks/permissions。",
-        cs.original_env.len()
-    ))
+    if had_sl && env_cnt > 0 {
+        Ok(format!(
+            "已精准撤回 ~/.claude/settings.json 的 {env_cnt} 个 env 键与 statusLine 桥接，完整保留自定义 hooks/permissions。"
+        ))
+    } else if had_sl {
+        Ok("已精准撤回 ~/.claude/settings.json 的 statusLine 实时额度桥接并还原原配置。".into())
+    } else {
+        Ok(format!(
+            "已精准撤回 ~/.claude/settings.json 的 {env_cnt} 个 env 键并完整保留自定义 hooks/permissions。"
+        ))
+    }
 }
 
 fn rollback_firewall_inner() -> Result<String, String> {

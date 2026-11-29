@@ -82,9 +82,10 @@ use tauri::{
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_notification::NotificationExt;
 
-const HUD_WIDTH: f64 = 360.0; // 348px 卡片 + 两侧 6px 阴影留边
-const HUD_EXPANDED_HEIGHT: f64 = 306.0;
-const HUD_FOLDED_HEIGHT: f64 = 166.0;
+const HUD_WIDTH: f64 = 288.0; // 276px 同心套环卡片 + 两侧 6px 阴影留边
+const HUD_EXPANDED_HEIGHT: f64 = 148.0;
+const HUD_FOLDED_WIDTH: f64 = 118.0; // 106px 纯圆玻璃球 + 两侧 6px 阴影留边
+const HUD_FOLDED_HEIGHT: f64 = 118.0;
 const EDGE_TAB_WIDTH: f64 = 20.0;
 const EDGE_TAB_HEIGHT: f64 = 84.0;
 const HUD_RIGHT_MARGIN: f64 = 16.0;
@@ -746,8 +747,8 @@ fn resize_hud_height(
     if docked {
         return Ok(());
     }
-    let clamped_w = width.unwrap_or(HUD_WIDTH).clamp(HUD_WIDTH, 460.0);
-    let clamped_h = height.clamp(96.0, 520.0);
+    let clamped_w = width.unwrap_or(HUD_WIDTH).clamp(96.0, 460.0);
+    let clamped_h = height.clamp(80.0, 520.0);
     if let Some(hud) = app.get_webview_window("hud") {
         set_hud_physical_size(&hud, clamped_w, clamped_h, dpr)?;
     }
@@ -792,10 +793,10 @@ fn apply_hud_edge_dock(app: &AppHandle, cfg: &AppConfig, docked: bool, expanded:
         .unwrap_or((64.0 * scale) as i32)
         .max(0);
 
-    let full_h = if cfg.hud_folded {
-        HUD_FOLDED_HEIGHT
+    let (full_w, full_h) = if cfg.hud_folded {
+        (HUD_FOLDED_WIDTH, HUD_FOLDED_HEIGHT)
     } else {
-        HUD_EXPANDED_HEIGHT
+        (HUD_WIDTH, HUD_EXPANDED_HEIGHT)
     };
 
     if docked && !expanded {
@@ -803,9 +804,9 @@ fn apply_hud_edge_dock(app: &AppHandle, cfg: &AppConfig, docked: bool, expanded:
         let _ = set_hud_physical_size(&hud, EDGE_TAB_WIDTH, EDGE_TAB_HEIGHT, None);
         let _ = hud.set_position(PhysicalPosition::new((mon_w - w_phys).max(0), current_y));
     } else {
-        let w_phys = (HUD_WIDTH * scale).ceil() as i32;
+        let w_phys = (full_w * scale).ceil() as i32;
         let right_margin = (HUD_RIGHT_MARGIN * scale).ceil() as i32;
-        let _ = set_hud_physical_size(&hud, HUD_WIDTH, full_h, None);
+        let _ = set_hud_physical_size(&hud, full_w, full_h, None);
         let _ = hud.set_position(PhysicalPosition::new(
             (mon_w - w_phys - right_margin).max(0),
             current_y,
@@ -3170,7 +3171,35 @@ async fn sync_killswitch_cleared_if_firewall_gone(app: &AppHandle, state: &AppSt
     logger::log_info("killswitch", format!("同步复位熔断与事务盯防态: {reason}"));
 }
 
+/// 将 F-12 零风控额度汇总同步写入 `GuardSnapshot`（供悬浮窗与主窗秒级共享）
+fn apply_quota_to_snapshot(
+    snap: &mut GuardSnapshot,
+    quota: &crate::account_audit::QuotaDisplaySummary,
+) {
+    snap.quota_five_hour_pct = quota.five_hour_pct;
+    snap.quota_five_hour_resets_at = quota.five_hour_resets_at.clone();
+    snap.quota_seven_day_pct = quota.seven_day_pct;
+    snap.quota_seven_day_resets_at = quota.seven_day_resets_at.clone();
+    snap.quota_source_label = quota.source_label.clone();
+    snap.quota_stamp_short = quota.stamp_short.clone();
+    snap.quota_stamp_tooltip = quota.stamp_tooltip.clone();
+}
+
 fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot) {
+    // 继承当前内存中已同步好的本地额度快照，避免预检重建 GuardSnapshot 时把悬浮窗额度冲空
+    if snap.quota_stamp_short.is_empty() {
+        if let Ok(prev) = state.snapshot.read() {
+            if !prev.quota_stamp_short.is_empty() {
+                snap.quota_five_hour_pct = prev.quota_five_hour_pct;
+                snap.quota_five_hour_resets_at = prev.quota_five_hour_resets_at.clone();
+                snap.quota_seven_day_pct = prev.quota_seven_day_pct;
+                snap.quota_seven_day_resets_at = prev.quota_seven_day_resets_at.clone();
+                snap.quota_source_label = prev.quota_source_label.clone();
+                snap.quota_stamp_short = prev.quota_stamp_short.clone();
+                snap.quota_stamp_tooltip = prev.quota_stamp_tooltip.clone();
+            }
+        }
+    }
     if let Ok(ks) = state.killswitch.read() {
         snap.kill_switch_active = ks.active;
         if ks.active {
@@ -3207,17 +3236,17 @@ fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot)
 
 fn apply_hud_fold_size(app: &AppHandle, folded: bool) {
     if let Some(hud) = app.get_webview_window("hud") {
-        let height = if folded {
-            HUD_FOLDED_HEIGHT
+        let (width, height) = if folded {
+            (HUD_FOLDED_WIDTH, HUD_FOLDED_HEIGHT)
         } else {
-            HUD_EXPANDED_HEIGHT
+            (HUD_WIDTH, HUD_EXPANDED_HEIGHT)
         };
         let scale = effective_hud_scale(&hud, None);
-        let _ = set_hud_physical_size(&hud, HUD_WIDTH, height, None);
+        let _ = set_hud_physical_size(&hud, width, height, None);
         logger::log_info(
             "hud",
             format!(
-                "应用悬浮窗尺寸: folded={folded}, logical={HUD_WIDTH:.0}x{height:.0}, effective_scale={scale:.2}"
+                "应用悬浮窗尺寸: folded={folded}, logical={width:.0}x{height:.0}, effective_scale={scale:.2}"
             ),
         );
     }
@@ -4568,6 +4597,7 @@ fn build_runtime_guard_context(
 
 #[tauri::command]
 async fn audit_account_local(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditReport, String> {
@@ -4582,7 +4612,7 @@ async fn audit_account_local(
         },
     );
     let cache_path = crate::account_audit::default_audit_cache_path();
-    tokio::task::spawn_blocking(move || {
+    let report = tokio::task::spawn_blocking(move || {
         let local = crate::account_audit::local_scan::scan_local_profile(&ctx);
         let cache = crate::account_audit::load_profile_cloud_cache_for_local(
             &cache_path,
@@ -4599,7 +4629,13 @@ async fn audit_account_local(
         report
     })
     .await
-    .map_err(|e| format!("账户本地审计任务异常: {e}"))
+    .map_err(|e| format!("账户本地审计任务异常: {e}"))?;
+
+    if let Ok(mut snap) = state.snapshot.write() {
+        apply_quota_to_snapshot(&mut snap, &report.quota);
+        let _ = app.emit("guard://snapshot", snap.clone());
+    }
+    Ok(report)
 }
 
 #[tauri::command]
@@ -4631,6 +4667,7 @@ async fn delete_account_audit_history(
 
 #[tauri::command]
 async fn verify_account_cloud_with_sk(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
     raw_input: String,
@@ -4650,7 +4687,7 @@ async fn verify_account_cloud_with_sk(
         },
     );
     let cache_path = crate::account_audit::default_audit_cache_path();
-    crate::account_audit::run_desktop_cloud_verify(
+    let report = crate::account_audit::run_desktop_cloud_verify(
         &ctx,
         &cache_path,
         &raw_input,
@@ -4658,11 +4695,45 @@ async fn verify_account_cloud_with_sk(
         allow_switch_primary.unwrap_or(false),
     )
     .await
-    .map_err(|e| e.message)
+    .map_err(|e| e.message)?;
+
+    if let Ok(mut snap) = state.snapshot.write() {
+        apply_quota_to_snapshot(&mut snap, &report.quota);
+        let _ = app.emit("guard://snapshot", snap.clone());
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+async fn set_statusline_quota_bridge(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    profile_id: Option<String>,
+) -> Result<crate::account_audit::AccountAuditActionResult, String> {
+    let cli_dir = dirs::home_dir()
+        .map(|h| h.join(".claude"))
+        .ok_or_else(|| "无法定位用户主目录 ~/.claude".to_string())?;
+    let msg = tokio::task::spawn_blocking(move || {
+        crate::account_audit::statusline_bridge::set_claude_statusline_quota_bridge(
+            &cli_dir, enabled,
+        )
+    })
+    .await
+    .map_err(|e| format!("切换 Claude Code 实时额度桥接异常: {e}"))??;
+    crate::rollback::invalidate_rollback_overview_cache();
+    let report = audit_account_local(app, state, profile_id).await.ok();
+    Ok(crate::account_audit::AccountAuditActionResult {
+        ok: true,
+        action: "set_statusline_quota_bridge".into(),
+        message: msg,
+        report,
+    })
 }
 
 #[tauri::command]
 async fn fix_claude_telemetry_env(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
@@ -4674,7 +4745,7 @@ async fn fix_claude_telemetry_env(
     })
     .await
     .map_err(|e| format!("执行降噪开关修复异常: {e}"))??;
-    let report = audit_account_local(state, profile_id).await.ok();
+    let report = audit_account_local(app, state, profile_id).await.ok();
     Ok(crate::account_audit::AccountAuditActionResult {
         ok: true,
         action: "fix_claude_telemetry_env".into(),
@@ -4685,6 +4756,7 @@ async fn fix_claude_telemetry_env(
 
 #[tauri::command]
 async fn clean_claude_telemetry_dir(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
@@ -4696,7 +4768,7 @@ async fn clean_claude_telemetry_dir(
     })
     .await
     .map_err(|e| format!("清理 telemetry 目录异常: {e}"))??;
-    let report = audit_account_local(state, profile_id).await.ok();
+    let report = audit_account_local(app, state, profile_id).await.ok();
     Ok(crate::account_audit::AccountAuditActionResult {
         ok: true,
         action: "clean_claude_telemetry_dir".into(),
@@ -4707,6 +4779,7 @@ async fn clean_claude_telemetry_dir(
 
 #[tauri::command]
 async fn restore_claude_official_endpoint(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
@@ -4716,7 +4789,7 @@ async fn restore_claude_official_endpoint(
     })
     .await
     .map_err(|e| format!("还原官方端点异常: {e}"))??;
-    let report = audit_account_local(state, profile_id).await.ok();
+    let report = audit_account_local(app, state, profile_id).await.ok();
     Ok(crate::account_audit::AccountAuditActionResult {
         ok: true,
         action: "restore_claude_official_endpoint".into(),
@@ -4727,6 +4800,7 @@ async fn restore_claude_official_endpoint(
 
 #[tauri::command]
 async fn clean_claude_cli_credentials_with_backup(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
@@ -4735,7 +4809,7 @@ async fn clean_claude_cli_credentials_with_backup(
     )
     .await
     .map_err(|e| format!("备份清理 CLI 凭据任务异常: {e}"))??;
-    let report = audit_account_local(state, profile_id).await.ok();
+    let report = audit_account_local(app, state, profile_id).await.ok();
     Ok(crate::account_audit::AccountAuditActionResult {
         ok: true,
         action: "clean_claude_cli_credentials_with_backup".into(),
@@ -4849,6 +4923,47 @@ fn spawn_delayed_silent_update_check(app: AppHandle, delay_secs: u64) {
                 .and_then(|s| if s.clash_online { Some(s.clash_port) } else { None })
         });
         let _ = crate::updater::check_for_app_update(&app, clash_port, false).await;
+    });
+}
+
+/// F-12 零外网本地额度文件监视器：
+/// - 启动后立即采集 1 次本地官方额度写进 `GuardSnapshot`（消除冷启动空白）；
+/// - 之后每 20 秒仅对 `statusline-quota.json` / `~/.claude.json` / `plan-usage-history.json` 做轻量 `stat`；
+/// - 仅在 `mtime/len` 变化时读取本地缓存，刷新 `GuardSnapshot` 并向主窗与悬浮窗广播最新额度。
+fn spawn_local_quota_watcher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_fp: Option<String> = None;
+        loop {
+            let ctx = crate::account_audit::local_scan::ProfileContext::default_local(
+                None, None, None,
+            );
+            let fp = tokio::task::spawn_blocking({
+                let c = ctx.clone();
+                move || crate::account_audit::local_scan::quota_files_fingerprint(&c)
+            })
+            .await
+            .unwrap_or_default();
+
+            let changed = last_fp.as_deref() != Some(fp.as_str());
+            if changed {
+                last_fp = Some(fp);
+                let cache_path = crate::account_audit::default_audit_cache_path();
+                if let Ok(quota) = tokio::task::spawn_blocking(move || {
+                    crate::account_audit::collect_quick_hud_quota(&ctx, &cache_path)
+                })
+                .await
+                {
+                    if let Some(st) = app.try_state::<AppState>() {
+                        if let Ok(mut snap) = st.snapshot.write() {
+                            apply_quota_to_snapshot(&mut snap, &quota);
+                            let _ = app.emit("guard://snapshot", snap.clone());
+                        }
+                    }
+                    let _ = app.emit("guard://quota-updated", quota);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
     });
 }
 
@@ -5053,6 +5168,7 @@ pub fn run() {
             }
 
             spawn_background_engines(handle.clone());
+            spawn_local_quota_watcher(handle.clone());
             spawn_smart_update_scheduler(handle.clone());
 
             if let Some(hud_win) = handle.get_webview_window("hud") {
@@ -5218,6 +5334,7 @@ pub fn run() {
             get_account_audit_history_report,
             delete_account_audit_history,
             verify_account_cloud_with_sk,
+            set_statusline_quota_bridge,
             fix_claude_telemetry_env,
             clean_claude_telemetry_dir,
             restore_claude_official_endpoint,

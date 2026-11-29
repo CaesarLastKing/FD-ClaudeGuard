@@ -112,16 +112,16 @@ describe("FD Claude Guard M1 核心功能与设计红线验收", () => {
     expect(screen.getByTestId("hud-tile-flow")).toBeInTheDocument();
     expect(screen.getByTestId("hud-tile-proc")).toBeInTheDocument();
 
-    // 默认展开，可见 hud-body 与底部跳回控制台按钮
-    expect(screen.getByTestId("hud-body")).toBeInTheDocument();
+    // 默认展开为卡片形态，可见额度环与底部跳回控制台按钮
+    expect(screen.getByTestId("hud-quota")).toBeInTheDocument();
     const gotoBtn = screen.getByTestId("hud-cta");
     fireEvent.click(gotoBtn);
     expect(onGoConsole).toHaveBeenCalledWith(true, "console", null);
 
-    // 点击收折图标后折叠动态体，但三维微卡片常驻
+    // 点击切换为圆形悬浮球，底部三颗微状态点与额度仍常驻可见
     fireEvent.click(screen.getByTestId("hud-btn-fold"));
     await waitFor(() => {
-      expect(screen.queryByTestId("hud-body")).not.toBeInTheDocument();
+      expect(screen.getByTestId("hud-card").className).toContain("is-folded");
       expect(screen.getByTestId("hud-metrics")).toBeInTheDocument();
     });
   });

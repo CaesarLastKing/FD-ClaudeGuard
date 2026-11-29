@@ -154,6 +154,11 @@ export function formatEvidenceKeyZh(rawKey: string): string {
   if (/^Single-Account KYC\/Auth Notice/i.test(k)) return "单号认证说明";
   if (/^外网 IPv6 连通探针/.test(k)) return "外网 IPv6 连通";
   if (/^Mihomo GET /i.test(k)) return "代理组接口";
+  if (/^设备级定位/.test(k)) return "设备级定位权限";
+  if (/^当前用户定位/.test(k)) return "当前用户定位权限";
+  if (/^桌面应用定位/.test(k)) return "桌面应用定位权限";
+  if (/^地理定位服务/.test(k)) return "地理定位服务 (lfsvc)";
+  if (k === "状态") return "服务运行状态";
   return k;
 }
 
@@ -271,13 +276,28 @@ export function parseEvidenceKv(evidence: string): EvidenceKvRow[] | null {
       !rawK ||
       !rawV ||
       /^https?$/i.test(rawK) ||
-      rawK.includes("\\") ||
+      /^[A-Za-z]:\\/i.test(rawK) ||
       /^[A-Za-z]$/.test(rawK)
     ) {
       return null;
     }
     const k = formatEvidenceKeyZh(rawK);
-    const v = formatEvidenceValueZh(rawV);
+    const isLocationPermKey = /定位权限/.test(k);
+    const isLocationSvcKey = /地理定位服务|服务运行状态/.test(k);
+    let v = formatEvidenceValueZh(rawV);
+    if (isLocationPermKey) {
+      if (/^deny$/i.test(rawV.trim())) {
+        v = "已禁止（安全）";
+      } else if (/^allow$/i.test(rawV.trim())) {
+        v = "已允许（存在定位暴露风险）";
+      }
+    } else if (isLocationSvcKey) {
+      if (/disabled/i.test(rawV) || /已禁用/.test(rawV)) {
+        v = "已禁用（安全）";
+      } else if (/stopped/i.test(rawV) || /已停止/.test(rawV)) {
+        v = "已停止（安全）";
+      }
+    }
     // 单号卫生锁中「主号候选标识」若与「已绑定主号」完全重复，跳过冗余行
     if (
       k === "主号候选标识" &&
@@ -534,6 +554,15 @@ export function ConsolePage() {
    * - claude_acct：单号 Warn 时确认当前号或清理；多号 Fail 时仅引导清理全部登录状态
    */
   const handleFixItemClick = (item: PreflightItem) => {
+    if (item.id === "node_proxy" && !snapshot.clashInstalled && !snapshot.clashOnline) {
+      useGuardStore.getState().openSettingsModal("update");
+      pushToast(
+        "尚未检测到 Clash Verge Rev",
+        "已为你打开「版本更新 → 代理核心依赖」安装入口，请先下载安装后再启动。",
+        "info"
+      );
+      return;
+    }
     if (item.id === "node_geo" || item.id === "opt_exit_geo") {
       setActiveTab("nodes");
       setNodesSubTab("quality");

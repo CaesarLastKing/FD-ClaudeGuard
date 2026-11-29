@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
 import { ipc } from "@/lib/ipc";
+import { formatResetCountdown } from "@/lib/protocol";
 import { LogAnalysisPage } from "@/pages/LogAnalysisPage";
 import { useGuardStore } from "@/stores/guardStore";
 import type { AccountAuditReport, ArchivedAccountSummary } from "@/types/guard";
@@ -153,6 +154,51 @@ export function AccountAuditPage() {
 
   const isViewingHistory = Boolean(viewingHistoryOrg && historyReport);
   const activeReport = isViewingHistory ? historyReport : report;
+
+  // 订阅后台 20s 轻量本地额度文件变动，收到最新官方 5h/7d 快照即时更新界面
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void ipc.listenQuotaUpdated((nextQuota) => {
+      if (!active) return;
+      const cur = useGuardStore.getState().accountAudit;
+      if (cur) {
+        setAccountAudit({ ...cur, quota: nextQuota });
+      }
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [setAccountAudit]);
+
+  const handleToggleStatuslineBridge = async (nextEnabled: boolean) => {
+    if (busyKey) return;
+    setBusyKey("statusline_bridge");
+    try {
+      const res = await ipc.setStatuslineQuotaBridge(nextEnabled);
+      if (res.report) {
+        setAccountAudit(res.report);
+      } else {
+        void refreshAccountAudit(true);
+      }
+      pushToast(
+        nextEnabled ? "已开启实时额度桥接" : "已关闭并还原配置",
+        res.message,
+        "ok"
+      );
+    } catch (err) {
+      pushToast("切换实时额度桥接失败", String(err), "danger");
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const handleSelectCurrentAccount = () => {
     setViewingHistoryOrg(null);
@@ -1997,9 +2043,20 @@ export function AccountAuditPage() {
                           className="audit-q-row"
                           title={report.quota.fiveHourOfflineNote ?? report.quota.stampTooltip}
                         >
-                          <span>5h 额度</span>
+                          <span>
+                            5h 额度
+                            {formatResetCountdown(report.quota.fiveHourResetsAt, true) && (
+                              <span style={{ color: "var(--text-4)", marginLeft: 4, fontSize: 10 }}>
+                                {formatResetCountdown(report.quota.fiveHourResetsAt, true)}
+                              </span>
+                            )}
+                          </span>
                           <span style={{ fontWeight: 500, color: "var(--text-1)" }}>
-                            {report.quota.fiveHourPct != null ? `${report.quota.fiveHourPct}%` : "—"}
+                            {report.quota.fiveHourPct != null
+                              ? `${report.quota.fiveHourPct}%`
+                              : report.quota.fiveHourOfflineNote
+                              ? "待同步"
+                              : "—"}
                           </span>
                         </div>
                         <div className="audit-q-track">
@@ -2014,12 +2071,19 @@ export function AccountAuditPage() {
                           className="audit-q-row"
                           title={report.quota.sevenDayOfflineNote ?? report.quota.stampTooltip}
                         >
-                          <span>7d 额度</span>
+                          <span>
+                            7d 额度
+                            {formatResetCountdown(report.quota.sevenDayResetsAt, true) && (
+                              <span style={{ color: "var(--text-4)", marginLeft: 4, fontSize: 10 }}>
+                                {formatResetCountdown(report.quota.sevenDayResetsAt, true)}
+                              </span>
+                            )}
+                          </span>
                           <span style={{ fontWeight: 500, color: "var(--text-1)" }}>
                             {report.quota.sevenDayPct != null
                               ? `${report.quota.sevenDayPct}%`
                               : report.quota.sevenDayOfflineNote
-                              ? "待核"
+                              ? "待同步"
                               : "—"}
                           </span>
                         </div>
@@ -2031,6 +2095,72 @@ export function AccountAuditPage() {
                         </div>
                       </div>
                     </div>
+
+                    {report.local.hygiene.cliInstalled && (
+                      <div
+                        data-testid="audit-statusline-bridge-row"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          paddingTop: 6,
+                          paddingBottom: 6,
+                          borderBottom: "1px solid var(--divider)",
+                          fontSize: 11,
+                        }}
+                        title="通过 Claude Code 原生 statusLine 被动落盘官方 5h/7d 额度：零额外网络请求、零封号风险、保留原有状态栏输出、可随时一键撤回。"
+                      >
+                        <span style={{ color: "var(--text-2)", display: "inline-flex", alignItems: "center", gap: 5 }}>
+                          <span
+                            className={`guard-dot ${
+                              report.local.hygiene.statuslineBridgeEnabled
+                                ? report.local.hygiene.statuslineBridgePathStale
+                                  ? "warn"
+                                  : ""
+                                : ""
+                            }`}
+                            style={{
+                              background: report.local.hygiene.statuslineBridgeEnabled
+                                ? undefined
+                                : "var(--text-4)",
+                            }}
+                          />
+                          <span>
+                            {report.local.hygiene.statuslineBridgeEnabled
+                              ? report.local.hygiene.statuslineBridgePathStale
+                                ? "实时额度桥接（路径待刷新）"
+                                : "CLI 实时额度桥接已开启"
+                              : "CLI 实时额度桥接"}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="btn-toggle-statusline-bridge"
+                          disabled={busyKey !== null}
+                          className="guard-btn guard-btn-xs"
+                          style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const shouldEnable =
+                              !report.local.hygiene.statuslineBridgeEnabled ||
+                              Boolean(report.local.hygiene.statuslineBridgePathStale);
+                            void handleToggleStatuslineBridge(shouldEnable);
+                          }}
+                        >
+                          {busyKey === "statusline_bridge" ? (
+                            <Loader2 size={10.5} className="guard-spin" />
+                          ) : null}
+                          <span>
+                            {report.local.hygiene.statuslineBridgeEnabled
+                              ? report.local.hygiene.statuslineBridgePathStale
+                                ? "刷新路径"
+                                : "关闭还原"
+                              : "开启"}
+                          </span>
+                        </button>
+                      </div>
+                    )}
 
                     <div className="audit-acct-tags">
                       <span

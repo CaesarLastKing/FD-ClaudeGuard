@@ -53,7 +53,7 @@ describe("v0.2.7 日志风险/异常分开统计、OAuth v2 拆分折叠与匿�
     const logTile = screen.getByTestId("hud-tile-log");
     expect(logTile).toHaveClass("is-warn");
     expect(logTile).toHaveTextContent("风险 1");
-    expect(screen.getByText(/前往账户审计查看日志（风险 1）/)).toBeInTheDocument();
+    expect(screen.getByText(/检出日志提醒（风险 1）/)).toBeInTheDocument();
     first.unmount();
 
     const second = render(
@@ -68,7 +68,7 @@ describe("v0.2.7 日志风险/异常分开统计、OAuth v2 拆分折叠与匿�
     );
     expect(screen.getByTestId("hud-tile-log")).toHaveClass("is-fail");
     expect(screen.getByTestId("hud-tile-log")).toHaveTextContent("风险 1 · 异常 2");
-    expect(screen.getByText(/前往账户审计查看日志（风险 1 · 异常 2）/)).toBeInTheDocument();
+    expect(screen.getByText(/检出日志提醒（风险 1 · 异常 2）/)).toBeInTheDocument();
     second.unmount();
 
     render(
@@ -83,7 +83,7 @@ describe("v0.2.7 日志风险/异常分开统计、OAuth v2 拆分折叠与匿�
     );
     expect(screen.getByTestId("hud-tile-log")).toHaveClass("is-ok");
     expect(screen.getByTestId("hud-tile-log")).toHaveTextContent("正常");
-    expect(screen.getByText(/前往控制台安全启动 Claude/)).toBeInTheDocument();
+    expect(screen.queryByTestId("hud-cta")).not.toBeInTheDocument();
   });
 
   it("侧边栏账户审计角标仅风险呈黄、有异常呈红、全部已读回绿 OK", () => {

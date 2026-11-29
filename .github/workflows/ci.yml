@@ -45,6 +45,12 @@ jobs:
       - name: Run frontend Vitest suite
         run: npm test
 
+      - name: Build non-UAC quota bridge sidecar
+        run: |
+          cargo build --release --manifest-path src-tauri/quota-bridge/Cargo.toml
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          Copy-Item -Force src-tauri/quota-bridge/target/release/fd-quota-bridge.exe src-tauri/binaries/fd-quota-bridge-x86_64-pc-windows-msvc.exe
+
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 

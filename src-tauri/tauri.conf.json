@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FD Claude Guard",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "identifier": "com.fdtools.claude-guard",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -16,8 +16,8 @@
         "label": "hud",
         "title": "FD Claude Guard 悬浮状态卡",
         "url": "hud.html",
-        "width": 360,
-        "height": 306,
+        "width": 288,
+        "height": 148,
         "resizable": false,
         "decorations": false,
         "transparent": true,
@@ -35,6 +35,7 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "targets": ["nsis"],
+    "externalBin": ["binaries/fd-quota-bridge"],
     "windows": {
       "nsis": {
         "installMode": "perMachine",

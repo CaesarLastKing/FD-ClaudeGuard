@@ -255,11 +255,13 @@ pub struct BackupAccountRecord {
     pub backup_count: usize,
 }
 
-/// 本地缓存用量快照（源自 `~/.claude.json`）
+/// 本地缓存用量快照（源自 `~/.claude.json`、Desktop `plan-usage-history.json` 或 `statusline-quota.json`）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedUsageSummary {
     pub fetched_at_ms: Option<i64>,
+    #[serde(default)]
+    pub org_prefix8: Option<String>,
     pub five_hour_pct: Option<f64>,
     pub five_hour_resets_at: Option<String>,
     pub five_hour_locked_reason: Option<String>,
@@ -332,6 +334,12 @@ pub struct SettingsHygieneSummary {
     pub scheduled_tasks_dir: Option<String>,
     pub backup_file_count: usize,
     pub backup_accounts: Vec<BackupAccountRecord>,
+    /// `~/.claude/settings.json` 是否已启用本工具的 Claude Code `statusLine` 实时额度桥接
+    #[serde(default)]
+    pub statusline_bridge_enabled: bool,
+    /// 若已启用桥接但 `settings.json` 中的可执行路径与当前程序不一致（如重装/移动目录），提示一键修复
+    #[serde(default)]
+    pub statusline_bridge_path_stale: bool,
 }
 
 /// 单时间窗口离线 `.jsonl` 统计
@@ -395,6 +403,9 @@ pub struct DesktopLogsSummary {
     /// 桌面端 `plan-usage-history.json` 本地缓存的 5h/7d 用量（付费号无需输 sk 即可回退显示）
     #[serde(default)]
     pub cached_usage: Option<CachedUsageSummary>,
+    /// 桌面端主日志（main.log / claude.ai-web.log / cowork_vm_node.log）最近一次写入毫秒时间戳（防跨端误归零）
+    #[serde(default)]
+    pub last_active_ms: Option<i64>,
     /// 提取用于「实时异常日志流」与消歧的脱敏日志摘录
     pub recent_samples: Vec<LocalLogSample>,
 }
@@ -422,6 +433,9 @@ pub struct LocalAccountAudit {
     pub hygiene: SettingsHygieneSummary,
     pub behavior: OfflineBehaviorSummary,
     pub desktop: DesktopLogsSummary,
+    /// Claude Code 原生 `statusLine` 被动桥接落盘的官方实时 5h/7d 快照（零外网请求）
+    #[serde(default)]
+    pub statusline_usage: Option<CachedUsageSummary>,
     /// CLI 与 Desktop 跨端组织是否冲突
     pub cross_client_org_mismatch: bool,
     /// 本机观测到的全部唯一 orgId 前缀（CLI + Desktop + Backups 并集）
@@ -549,7 +563,7 @@ fn prefix8(raw: Option<&str>) -> Option<String> {
         .map(|s| s.chars().take(8).collect::<String>().to_ascii_lowercase())
 }
 
-fn now_epoch_ms_i64() -> i64 {
+pub(crate) fn now_epoch_ms_i64() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -663,6 +677,7 @@ pub fn scan_claude_json(path: Option<&Path>, now_ms: i64) -> ClaudeJsonSummary {
         let u = cu.get("utilization");
         CachedUsageSummary {
             fetched_at_ms: cu.get("fetchedAtMs").and_then(|v| v.as_i64()),
+            org_prefix8: org_uuid_prefix8.clone(),
             five_hour_pct: u
                 .and_then(|x| x.get("five_hour"))
                 .and_then(|x| x.get("utilization"))
@@ -1051,6 +1066,11 @@ pub fn scan_settings_and_hygiene_at(
     if settings_path.exists() {
         summary.settings_exists = true;
         if let Ok(raw) = read_text_shared(&settings_path) {
+            let cur_exe = std::env::current_exe().ok();
+            let (sl_enabled, sl_stale) =
+                super::statusline_bridge::inspect_statusline_bridge_state(Some(&raw), cur_exe.as_deref());
+            summary.statusline_bridge_enabled = sl_enabled;
+            summary.statusline_bridge_path_stale = sl_stale;
             if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
                 if let Some(env_map) = val.get("env").and_then(|e| e.as_object()) {
                     for k in PRIVACY_ENV_KEYS {
@@ -1376,8 +1396,18 @@ pub fn scan_offline_jsonl_behavior_with_desktop(
 }
 
 /// 解析桌面端 `plan-usage-history.json` 中最新一条有效 5h/7d 用量样本（Free 号若 `u` 为空 `{}` 则返回 None）
+/// 优先匹配 `preferred_org` 同账号样本，防止多号混登串账。
 pub fn scan_desktop_plan_usage(roots: &[DesktopDataRoot]) -> Option<CachedUsageSummary> {
-    let mut best: Option<(i64, CachedUsageSummary)> = None;
+    scan_desktop_plan_usage_for_org(roots, None)
+}
+
+pub fn scan_desktop_plan_usage_for_org(
+    roots: &[DesktopDataRoot],
+    preferred_org: Option<&str>,
+) -> Option<CachedUsageSummary> {
+    let mut best_match: Option<(i64, CachedUsageSummary)> = None;
+    let mut best_any: Option<(i64, CachedUsageSummary)> = None;
+    let pref_low = preferred_org.map(|s| s.trim().to_ascii_lowercase());
     for root in roots {
         let p = root.dir.join("plan-usage-history.json");
         if !p.is_file() {
@@ -1394,6 +1424,13 @@ pub fn scan_desktop_plan_usage(roots: &[DesktopDataRoot]) -> Option<CachedUsageS
         };
         for sample in samples {
             let t = sample.get("t").and_then(|v| v.as_i64()).unwrap_or(0);
+            let sample_org = prefix8(
+                sample
+                    .get("org")
+                    .or_else(|| sample.get("orgId"))
+                    .or_else(|| sample.get("organizationUuid"))
+                    .and_then(|v| v.as_str()),
+            );
             let Some(u) = sample.get("u").and_then(|v| v.as_object()) else {
                 continue;
             };
@@ -1428,6 +1465,7 @@ pub fn scan_desktop_plan_usage(roots: &[DesktopDataRoot]) -> Option<CachedUsageS
             }
             let cand = CachedUsageSummary {
                 fetched_at_ms: if t > 0 { Some(t) } else { None },
+                org_prefix8: sample_org.clone(),
                 five_hour_pct: five_pct,
                 five_hour_resets_at: five_resets,
                 five_hour_locked_reason: None,
@@ -1436,12 +1474,74 @@ pub fn scan_desktop_plan_usage(roots: &[DesktopDataRoot]) -> Option<CachedUsageS
                 seven_day_locked_reason: None,
                 cached_extra_usage_disabled_reason: None,
             };
-            if best.as_ref().map(|(bt, _)| t >= *bt).unwrap_or(true) {
-                best = Some((t, cand));
+            if let Some(ref want) = pref_low {
+                if sample_org.as_deref() == Some(want.as_str()) {
+                    if best_match.as_ref().map(|(bt, _)| t >= *bt).unwrap_or(true) {
+                        best_match = Some((t, cand.clone()));
+                    }
+                }
+            }
+            if best_any.as_ref().map(|(bt, _)| t >= *bt).unwrap_or(true) {
+                best_any = Some((t, cand));
             }
         }
     }
-    best.map(|(_, c)| c)
+    best_match.or(best_any).map(|(_, c)| c)
+}
+
+/// 共享只读解析 Claude Code `statusLine` 桥接落盘的官方实时额度快照
+pub fn scan_statusline_quota_from(path: &Path) -> Option<CachedUsageSummary> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = read_text_shared(path).ok()?;
+    let parsed: super::statusline_bridge::StatusLineQuotaFile =
+        serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    if parsed.five_hour_pct.is_none() && parsed.seven_day_pct.is_none() {
+        return None;
+    }
+    Some(CachedUsageSummary {
+        fetched_at_ms: if parsed.captured_at_ms > 0 {
+            Some(parsed.captured_at_ms)
+        } else {
+            None
+        },
+        org_prefix8: parsed.org_prefix8,
+        five_hour_pct: parsed.five_hour_pct,
+        five_hour_resets_at: parsed.five_hour_resets_at,
+        five_hour_locked_reason: None,
+        seven_day_pct: parsed.seven_day_pct,
+        seven_day_resets_at: parsed.seven_day_resets_at,
+        seven_day_locked_reason: None,
+        cached_extra_usage_disabled_reason: None,
+    })
+}
+
+/// 极轻量额度本地文件指纹（仅 `stat` 取 `mtime/len`，不读文件、不发网，专供后台 20s 监听）
+pub fn quota_files_fingerprint(ctx: &ProfileContext) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push_stat = |tag: &str, p: &Path| {
+        if let Ok(meta) = fs::metadata(p) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            parts.push(format!("{tag}:{mtime}:{}", meta.len()));
+        }
+    };
+    push_stat(
+        "sl",
+        &super::statusline_bridge::default_statusline_quota_path(),
+    );
+    if let Some(ref cj) = ctx.claude_json_path {
+        push_stat("cj", cj);
+    }
+    for (idx, root) in ctx.desktop_data_dirs.iter().enumerate() {
+        push_stat(&format!("dp{idx}"), &root.dir.join("plan-usage-history.json"));
+    }
+    parts.join("|")
 }
 
 /// 扫描桌面端日志（单文件尾读 <= 2MB，共享只读）
@@ -1551,6 +1651,23 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                 continue;
             }
             let fname = ent.file_name().to_string_lossy().to_string();
+            let fname_low = fname.to_ascii_lowercase();
+            // 记录 Desktop 主会话日志最近修改时间（供跨端防误归零校正）
+            if fname_low == "main.log"
+                || fname_low.contains("claude.ai-web")
+                || fname_low.contains("cowork")
+            {
+                if let Ok(meta) = fs::metadata(&p) {
+                    if let Ok(mod_time) = meta.modified() {
+                        if let Ok(dur) = mod_time.duration_since(UNIX_EPOCH) {
+                            let m_ms = dur.as_millis() as i64;
+                            if summary.last_active_ms.map(|prev| m_ms > prev).unwrap_or(true) {
+                                summary.last_active_ms = Some(m_ms);
+                            }
+                        }
+                    }
+                }
+            }
             let Ok(text) = read_tail_shared(&p, MAX_LOG_TAIL_BYTES) else {
                 continue;
             };
@@ -1740,7 +1857,8 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
         .or(config_active_org)
         .or_else(|| summary.org_id_prefixes.first().cloned());
     summary.session_dir_org_prefixes = session_dir_set.into_iter().collect();
-    summary.cached_usage = scan_desktop_plan_usage(roots);
+    summary.cached_usage =
+        scan_desktop_plan_usage_for_org(roots, summary.latest_active_org_prefix.as_deref());
     summary.recent_samples = sample_map.into_values().collect();
     summary
 }
@@ -1774,6 +1892,11 @@ pub fn scan_local_profile_at(ctx: &ProfileContext, now_ms: i64) -> LocalAccountA
         now_ms,
     );
     let desktop = scan_desktop_logs(&ctx.desktop_data_dirs);
+    let statusline_usage = if ctx.scan_system_env {
+        scan_statusline_quota_from(&super::statusline_bridge::default_statusline_quota_path())
+    } else {
+        None
+    };
 
     let cli_org = claude_json.org_uuid_prefix8.as_deref();
     let cross_client_org_mismatch = match cli_org {
@@ -1802,6 +1925,7 @@ pub fn scan_local_profile_at(ctx: &ProfileContext, now_ms: i64) -> LocalAccountA
         hygiene,
         behavior,
         desktop,
+        statusline_usage,
         cross_client_org_mismatch,
         all_observed_org_prefixes: all_orgs.into_iter().collect(),
     }

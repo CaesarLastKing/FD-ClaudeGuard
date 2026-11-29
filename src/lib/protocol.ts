@@ -89,3 +89,56 @@ export function isSameRegionSwitch(currentNode: string, targetNode: string): boo
   if (cur === "GL" || dst === "GL") return false;
   return cur === dst;
 }
+
+const REGION_ZH_MAP: Record<string, string> = {
+  US: "美国",
+  JP: "日本",
+  SG: "新加坡",
+  TW: "台湾",
+  AU: "澳大利亚",
+  GB: "英国",
+  UK: "英国",
+  DE: "德国",
+  KR: "韩国",
+  CA: "加拿大",
+  FR: "法国",
+  NL: "荷兰",
+  HK: "香港",
+  MO: "澳门",
+  CH: "瑞士",
+  SE: "瑞典",
+  IE: "爱尔兰",
+  IN: "印度",
+  BR: "巴西",
+};
+
+/**
+ * 将地区代码转为简洁中文出口归属（供悬浮窗与审计页统一复用）
+ */
+export function formatRegionGeoLabel(regionCode: string): string {
+  const code = (regionCode || "").trim().toUpperCase();
+  if (!code || code === "GL") return "待探测";
+  return REGION_ZH_MAP[code] ?? code;
+}
+
+/**
+ * 将 ISO-8601 重置时间格式化为精简倒计时文案（如 "2h18m" / "4d后" 或 "2h 18m 后重置"）
+ */
+export function formatResetCountdown(iso?: string | null, compact = true): string | null {
+  if (!iso) return null;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return null;
+  const diffMs = ts - Date.now();
+  if (diffMs <= 60_000) return compact ? "即将" : "即将重置";
+  const totalMins = Math.floor(diffMs / 60_000);
+  const days = Math.floor(totalMins / (60 * 24));
+  const hours = Math.floor((totalMins % (60 * 24)) / 60);
+  const mins = totalMins % 60;
+  if (days >= 1) {
+    return compact ? `${days}d后` : `${days} 天 ${hours}h 后重置`;
+  }
+  if (hours >= 1) {
+    return compact ? `${hours}h${mins > 0 ? `${mins}m` : ""}` : `${hours}h ${mins}m 后重置`;
+  }
+  return compact ? `${mins}m` : `${mins} 分钟后重置`;
+}

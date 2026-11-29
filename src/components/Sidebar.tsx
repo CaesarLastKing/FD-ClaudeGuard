@@ -142,7 +142,7 @@ export function Sidebar() {
   }, []);
 
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.4";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.5";
 
   return (
     <aside
@@ -259,7 +259,7 @@ export function Sidebar() {
         })}
       </nav>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         {/* Claude 进程雷达 & Kill-Hold 防复活持续盯防卡 */}
         <div
           data-testid="sidebar-proc-card"
@@ -585,8 +585,8 @@ export function Sidebar() {
           </div>
         </div>
 
-        {/* 左下角「系统设置」触发项（缩短与上方 Clash 卡片间距，保持底栏齐平） */}
-        <div style={{ marginTop: -2, paddingTop: 10, borderTop: "1px solid var(--divider)" }}>
+        {/* 左下角「系统设置」触发项（两卡间距 10px，Clash 卡片到底部分割线 12px 抵消投影，分割线到按钮 8px 居中对齐） */}
+        <div style={{ marginTop: 2, paddingTop: 8, borderTop: "1px solid var(--divider)" }}>
           <button
             type="button"
             data-testid="sidebar-settings-trigger"

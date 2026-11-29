@@ -13,7 +13,62 @@ import { useGuardStore } from "@/stores/guardStore";
 import type { ClaudeConn, NodeItem } from "@/types/guard";
 
 type NodeFilterTab = "usable" | "same" | "quarantine";
-type FlowFilterTab = "all" | "anomaly" | "rejected" | "unlisted";
+type FlowFilterTab = "all" | "client" | "web" | "anomaly" | "rejected" | "unlisted";
+type ClientSurfaceKind = "desktop" | "cli" | "web" | "unknown";
+
+const BROWSER_PROC_RE =
+  /^(chrome|msedge|firefox|brave|opera|arc|vivaldi|chromium|zen|waterfox|floorp|thorium|centbrowser|360chrome|360se|qqbrowser|yandex|safari)(\.exe)?$/i;
+const CLI_PROC_RE =
+  /^(node|bun|deno|claude-code|pwsh|powershell|wt|cmd|code|cursor|windsurf)(\.exe)?$/i;
+
+/** 解析单条实时连接的端来源分类（优先使用后端结构化字段，缺失时按进程名兜底） */
+export function resolveConnClientSurface(c: ClaudeConn): {
+  kind: ClientSurfaceKind;
+  label: string;
+  cleanProcess: string;
+  tipDesc: string;
+} {
+  const rawProc = (c.process || "").trim();
+  const cleanProcess = rawProc.replace(/\s*\(网页端\)\s*$/u, "").trim() || "系统连接";
+
+  let kind: ClientSurfaceKind = "unknown";
+  if (
+    c.clientSurface === "desktop" ||
+    c.clientSurface === "cli" ||
+    c.clientSurface === "web" ||
+    c.clientSurface === "unknown"
+  ) {
+    kind = c.clientSurface;
+  } else if (rawProc.includes("网页端") || BROWSER_PROC_RE.test(cleanProcess)) {
+    kind = "web";
+  } else if (CLI_PROC_RE.test(cleanProcess)) {
+    kind = "cli";
+  } else if (/claude|chrome-native-host/i.test(cleanProcess)) {
+    kind = "desktop";
+  }
+
+  const label =
+    c.clientSurfaceLabel && c.clientSurfaceLabel.trim()
+      ? c.clientSurfaceLabel.trim()
+      : kind === "desktop"
+      ? "客户端"
+      : kind === "cli"
+      ? "CLI"
+      : kind === "web"
+      ? "网页端"
+      : "未识别";
+
+  const tipDesc =
+    kind === "desktop"
+      ? `桌面客户端（${cleanProcess}）`
+      : kind === "cli"
+      ? `CLI / 终端（${cleanProcess}）`
+      : kind === "web"
+      ? `浏览器网页端（${cleanProcess}）`
+      : `未识别来源（短连接或 TUN 未上报进程名：${cleanProcess}）`;
+
+  return { kind, label, cleanProcess, tipDesc };
+}
 
 /** 大白话状态悬停解释（0ms 浮现，让普通用户一秒看懂拉黑/弹盾/落地禁区/AGY 限区/超时原因） */
 function getClaudeBadgeTip(status: string, label: string, detail?: string): string {
@@ -412,8 +467,29 @@ export function NodesTrafficPage() {
   const safeCount = conns.filter((c) => !c.anomaly && !isConnRejected(c)).length;
   const unlistedDomainCount = conns.filter((c) => c.isUnlistedDomain).length;
 
+  // 客户端（桌面客户端 + CLI）与网页端实时拆分统计
+  const desktopConnsCount = conns.filter((c) => resolveConnClientSurface(c).kind === "desktop").length;
+  const cliConnsCount = conns.filter((c) => resolveConnClientSurface(c).kind === "cli").length;
+  const clientConnsCount = desktopConnsCount + cliConnsCount;
+  const webConnsCount = conns.filter((c) => resolveConnClientSurface(c).kind === "web").length;
+  const surfaceBreakdownText =
+    conns.length === 0
+      ? "等待捕获桌面端、CLI 与网页端实时连接"
+      : [
+          `客户端 ${desktopConnsCount}`,
+          ...(cliConnsCount > 0 ? [`CLI ${cliConnsCount}`] : []),
+          `网页端 ${webConnsCount}`,
+        ].join(" · ");
+
   const shownConns =
-    flowFilter === "anomaly"
+    flowFilter === "client"
+      ? conns.filter((c) => {
+          const k = resolveConnClientSurface(c).kind;
+          return k === "desktop" || k === "cli";
+        })
+      : flowFilter === "web"
+      ? conns.filter((c) => resolveConnClientSurface(c).kind === "web")
+      : flowFilter === "anomaly"
       ? conns.filter((c) => c.anomaly)
       : flowFilter === "rejected"
       ? conns.filter(isConnRejected)
@@ -1198,7 +1274,9 @@ export function NodesTrafficPage() {
                     <span style={metricValStyle}>{conns.length}</span>
                     <span style={{ fontSize: 11, color: "var(--text-3)" }}>条</span>
                   </div>
-                  <div style={metricSubStyle}>含网页端 · 左下角仅计桌面进程</div>
+                  <div data-testid="flow-surface-breakdown" style={metricSubStyle}>
+                    {surfaceBreakdownText}
+                  </div>
                 </div>
 
                 <div className="metric-cell">
@@ -1230,7 +1308,7 @@ export function NodesTrafficPage() {
                   paddingTop: 2,
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                   <button
                     type="button"
                     className={`filter-tab ${flowFilter === "all" ? "active" : ""}`}
@@ -1239,6 +1317,28 @@ export function NodesTrafficPage() {
                     <span>全部连接</span>
                     <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
                       {conns.length}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-filter-client-conns"
+                    className={`filter-tab ${flowFilter === "client" ? "active" : ""}`}
+                    onClick={() => setFlowFilter("client")}
+                  >
+                    <span>客户端</span>
+                    <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
+                      {clientConnsCount}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-filter-web-conns"
+                    className={`filter-tab ${flowFilter === "web" ? "active" : ""}`}
+                    onClick={() => setFlowFilter("web")}
+                  >
+                    <span>网页端</span>
+                    <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
+                      {webConnsCount}
                     </span>
                   </button>
                   <button
@@ -1276,8 +1376,18 @@ export function NodesTrafficPage() {
                   )}
                 </div>
 
-                <span style={{ fontSize: 11, color: "var(--text-3)" }}>
-                  监控桌面端、CLI 与浏览器网页端全部 Claude 流量（仅桌面端/CLI 计入左下角进程数）· 默认省略 :443 与 {nodeReport.groupName}
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: "var(--text-3)",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    minWidth: 0,
+                  }}
+                  title={`监控桌面端、CLI 与浏览器网页端全部 Claude 流量 · 默认省略 :443 与 ${nodeReport.groupName}`}
+                >
+                  默认省略 :443 与 {nodeReport.groupName}
                 </span>
               </div>
 
@@ -1315,7 +1425,8 @@ export function NodesTrafficPage() {
                         const acked = ackedFlowIds.includes(c.id);
                         const isRejected = isConnRejected(c);
                         const cleanHost = formatDisplayHost(c.host);
-                        const hostTip = `完整目标：${c.host}\n来源进程：${c.process}`;
+                        const surface = resolveConnClientSurface(c);
+                        const hostTip = `完整目标：${c.host}\n连接来源：${surface.tipDesc}`;
                         const ruleInfo = formatRuleSummary(c.rule, isRejected, c.anomaly);
                         const chainInfo = formatChainSummary(c, nodeReport.groupName, isRejected);
                         const durText = formatConnDuration(c, nowMs, isRejected);
@@ -1343,7 +1454,7 @@ export function NodesTrafficPage() {
 
                         return (
                           <div key={c.id} className="conn-row-grid tabular">
-                            {/* 列 1：目标 / 进程 */}
+                            {/* 列 1：目标 / 端来源与进程 */}
                             <div style={{ minWidth: 0 }}>
                               <div
                                 style={{ display: "inline-block", maxWidth: "100%", cursor: "help" }}
@@ -1361,15 +1472,22 @@ export function NodesTrafficPage() {
                                 >
                                   {cleanHost}
                                 </div>
-                                <div
-                                  className="row-sub"
-                                  style={{
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {c.process}
+                                <div className="row-sub conn-surface-row">
+                                  <span
+                                    data-testid={`conn-surface-${c.id}`}
+                                    className={`conn-surface-tag is-${surface.kind}`}
+                                  >
+                                    {surface.label}
+                                  </span>
+                                  <span
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {surface.cleanProcess}
+                                  </span>
                                 </div>
                               </div>
                             </div>
@@ -1425,7 +1543,7 @@ export function NodesTrafficPage() {
                                 <div
                                   className="row-main"
                                   style={{
-                                    color: c.anomaly ? "var(--bad-fg)" : "var(--text-1)",
+                                    color: "var(--text-1)",
                                     overflow: "hidden",
                                     textOverflow: "ellipsis",
                                     whiteSpace: "nowrap",
@@ -1457,9 +1575,7 @@ export function NodesTrafficPage() {
                                   className="row-main"
                                   style={{
                                     color:
-                                      chainInfo.tone === "bad"
-                                        ? "var(--bad-fg)"
-                                        : chainInfo.tone === "muted"
+                                      chainInfo.tone === "muted"
                                         ? "var(--text-2)"
                                         : "var(--text-1)",
                                     overflow: "hidden",
@@ -1473,9 +1589,7 @@ export function NodesTrafficPage() {
                                   <div
                                     className="row-sub"
                                     style={{
-                                      color:
-                                        chainInfo.tone === "bad" ? "var(--bad-fg)" : "var(--text-3)",
-                                      opacity: chainInfo.tone === "bad" ? 0.85 : 1,
+                                      color: "var(--text-3)",
                                       overflow: "hidden",
                                       textOverflow: "ellipsis",
                                       whiteSpace: "nowrap",

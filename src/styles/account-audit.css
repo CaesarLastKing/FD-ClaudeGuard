@@ -760,7 +760,7 @@
 }
 
 .audit-group:not(.is-open) .audit-row:hover {
-  background: var(--bg-row-hover);
+  background: var(--bg-row-open);
 }
 
 .audit-chev {

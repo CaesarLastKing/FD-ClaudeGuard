@@ -2,5 +2,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    // 毫秒级无窗 CLI 分支：在 Tauri / WebView 初始化前直接拦截 Claude Code statusLine 桥接调用
+    if std::env::args().any(|arg| arg == fd_claude_guard_lib::account_audit::statusline_bridge::STATUSLINE_BRIDGE_ARG) {
+        fd_claude_guard_lib::account_audit::statusline_bridge::run_statusline_bridge_cli();
+        return;
+    }
     fd_claude_guard_lib::run();
 }

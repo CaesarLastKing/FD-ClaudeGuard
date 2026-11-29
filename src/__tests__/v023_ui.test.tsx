@@ -55,14 +55,14 @@ describe("v0.2.3 UI 核心回归门禁", () => {
       );
 
       const flowTile = screen.getByTestId("hud-tile-flow");
-      expect(flowTile).toHaveTextContent("节点漂移");
+      expect(flowTile).toHaveTextContent("漂移");
 
       fireEvent.click(flowTile);
       expect(onGoConsole).toHaveBeenCalledTimes(1);
       expect(onGoConsole).toHaveBeenCalledWith(false, "nodes", "quality");
     });
 
-    it("节点不可用时中列显示「节点异常」，点击跳转到 nodes / quality", () => {
+    it("节点不可用时中列显示「异常」，点击跳转到 nodes / quality", () => {
       const onGoConsole = vi.fn();
       render(
         <HudCard
@@ -80,7 +80,7 @@ describe("v0.2.3 UI 核心回归门禁", () => {
       );
 
       const flowTile = screen.getByTestId("hud-tile-flow");
-      expect(flowTile).toHaveTextContent("节点异常");
+      expect(flowTile).toHaveTextContent("异常");
 
       fireEvent.click(flowTile);
       expect(onGoConsole).toHaveBeenCalledTimes(1);

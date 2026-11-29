@@ -120,6 +120,21 @@ pub struct GuardSnapshot {
     pub next_full_audit_epoch_ms: u64,
     pub triggered_playbook_ids: Vec<String>,
     pub hud_events: Vec<HudEventLine>,
+    /// F-12 零风控 5h/7d 实时额度透传（供悬浮窗与主界面即时同步，零额外外网请求）
+    #[serde(default)]
+    pub quota_five_hour_pct: Option<u32>,
+    #[serde(default)]
+    pub quota_five_hour_resets_at: Option<String>,
+    #[serde(default)]
+    pub quota_seven_day_pct: Option<u32>,
+    #[serde(default)]
+    pub quota_seven_day_resets_at: Option<String>,
+    #[serde(default)]
+    pub quota_source_label: String,
+    #[serde(default)]
+    pub quota_stamp_short: String,
+    #[serde(default)]
+    pub quota_stamp_tooltip: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +243,13 @@ pub fn build_initial_snapshot(cfg: &AppConfig) -> GuardSnapshot {
             level: "warn".to_string(),
             target_tab: "console".to_string(),
         }],
+        quota_five_hour_pct: None,
+        quota_five_hour_resets_at: None,
+        quota_seven_day_pct: None,
+        quota_seven_day_resets_at: None,
+        quota_source_label: String::new(),
+        quota_stamp_short: String::new(),
+        quota_stamp_tooltip: String::new(),
     }
 }
 

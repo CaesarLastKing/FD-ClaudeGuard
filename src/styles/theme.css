@@ -52,8 +52,8 @@
   --bg-card-band: #121217;
   --bg-subtle: #1d1d24;
   --bg-nav-active: #1b1b22;
-  --bg-row-hover: #1b1b22;
-  --sel-bar-bg: #1b1b22;
+  --bg-row-hover: #191a21;
+  --sel-bar-bg: #191a21;
   --sel-bar-color: #6b7384;
   --bg-row-open: #191a21;
   --border-row-open: rgba(255, 255, 255, 0.095);
@@ -165,8 +165,8 @@
   --bg-subtle: #eff1f5;
   --bg-nav-active: #ebf3ff;
   --nav-active-fg: #1d4ed8;
-  --bg-row-hover: #eef5ff;
-  --sel-bar-bg: #eef5ff;
+  --bg-row-hover: #f5f9ff;
+  --sel-bar-bg: #f5f9ff;
   --sel-bar-color: #2563eb;
   --bg-row-open: #f5f9ff;
   --border-row-open: rgba(37, 99, 235, 0.22);
@@ -471,7 +471,7 @@ body.hud-window-body,
 }
 
 .guard-btn-primary {
-  border: none;
+  border: 1px solid transparent;
   padding: 0 13px;
   background: linear-gradient(180deg, var(--primary-hi) 0%, var(--primary) 100%);
   color: #ffffff;
@@ -867,6 +867,34 @@ body.hud-window-body,
 .node-row-grid:hover,
 .conn-row-grid:hover {
   background: var(--bg-row-hover);
+}
+/* 实时连接来源端微徽标（客户端 / CLI / 网页端 / 未识别） */
+.conn-surface-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+}
+.conn-surface-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--bg-subtle);
+  border: 1px solid var(--divider-strong);
+  color: var(--text-2);
+}
+.conn-surface-tag.is-unknown {
+  border-color: var(--divider);
+  color: var(--text-3);
 }
 .node-row-grid.is-cur {
   background: var(--sel-bar-bg);
@@ -1726,6 +1754,14 @@ body.hud-window-body,
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+/* 版本更新页签右侧三组操作按钮统一标准宽高（同高 31px、同宽 108px 竖向严丝合缝对齐） */
+.s-update-btn {
+  height: 31px;
+  min-width: 108px;
+  padding: 0 12px;
+  justify-content: center;
+  box-sizing: border-box;
 }
 
 /* 设置弹窗专用精巧开关（32×18） + 灰蓝常驻锁定开启态 */
