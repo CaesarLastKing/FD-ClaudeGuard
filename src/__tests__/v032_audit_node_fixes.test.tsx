@@ -180,6 +180,62 @@ describe("v0.3.2 节点悬浮解释、运行中 B 级警示、严防漏链与全
     expect(safeExitSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("控制台在 Claude 运行中仅存在温和 Warn（如单号待确认，0 项 Fail）时不弹清退警示横幅，顶栏允许安全退出", () => {
+    useGuardStore.setState({
+      snapshot: {
+        ...FALLBACK_SNAPSHOT,
+        bgClaudeProcs: 8,
+        killSwitchActive: false,
+        mustPassed: 11,
+        mustTotal: 12,
+      },
+      preflight: {
+        ...FALLBACK_PREFLIGHT,
+        items: FALLBACK_PREFLIGHT.items.map((it) =>
+          it.id === "claude_acct" ? { ...it, status: "warn" } : { ...it, status: "ok" }
+        ),
+      },
+    });
+
+    render(<ConsolePage />);
+    expect(screen.queryByTestId("console-running-must-fail-banner")).toBeNull();
+    expect(screen.getByTestId("btn-safe-exit-claude")).toBeEnabled();
+  });
+
+  it("账户审计：进入「实时日志」仅含普通 warn 未读时自动清零；含高危 critical 未读时不自动清零须人工确认", async () => {
+    const report = buildMockAuditReport();
+    vi.spyOn(ipc, "auditAccountLocal").mockResolvedValue(report);
+    const ackAllSpy = vi.spyOn(ipc, "ackAllLogEvents").mockResolvedValue({
+      ...FALLBACK_SNAPSHOT,
+      unreadLogAnomalies: 0,
+      unreadLogCritical: 0,
+      unreadLogWarnings: 0,
+    });
+    useGuardStore.setState({
+      accountAudit: report,
+      snapshot: {
+        ...FALLBACK_SNAPSHOT,
+        unreadLogAnomalies: 1,
+        unreadLogCritical: 1,
+        unreadLogWarnings: 0,
+      },
+    });
+
+    render(<AccountAuditPage />);
+    fireEvent.click(screen.getByRole("button", { name: /实时异常日志流/ }));
+    await screen.findByRole("button", { name: "全部标为已读" });
+    // 高危 critical 绝不自动清零
+    expect(ackAllSpy).not.toHaveBeenCalled();
+    expect(useGuardStore.getState().snapshot.unreadLogAnomalies).toBe(1);
+
+    // 人工点击「全部标为已读」后才清零
+    fireEvent.click(screen.getByRole("button", { name: "全部标为已读" }));
+    await waitFor(() => {
+      expect(ackAllSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(useGuardStore.getState().snapshot.unreadLogAnomalies).toBe(0);
+  });
+
   it("账户审计：5 重防护全绿时 8 进程运行显示「运行护航中」不报漏链；未装 CLI 自动豁免遥测；点击全部标为已读调用 ackAllLogEvents", async () => {
     const report = buildMockAuditReport();
     vi.spyOn(ipc, "auditAccountLocal").mockResolvedValue(report);

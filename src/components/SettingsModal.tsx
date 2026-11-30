@@ -212,7 +212,7 @@ export function SettingsModal() {
 
   const busy = busyKey !== null;
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.5";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.6";
 
   const showPopover = (el: HTMLElement, title: string, body: string) => {
     const rect = el.getBoundingClientRect();
@@ -820,9 +820,9 @@ export function SettingsModal() {
                       {renderSwitchRow({
                         configKey: "showHud",
                         title: "显示桌面悬浮状态窗",
-                        desc: "桌面常驻看节点、额度与守护状态，支持拖拽和靠右贴边",
+                        desc: "桌面常驻看节点、额度与守护状态，支持拖拽与拖至屏幕边缘自动靠边",
                         fullDesc:
-                          "开启后在桌面显示轻量悬浮状态窗，实时查看实时额度、出口节点、日志与流量异常；支持卡片与圆形悬浮球自由切换、任意拖拽与靠右贴边隐藏。",
+                          "开启后在桌面显示轻量悬浮状态窗，实时查看实时额度、出口节点、日志与流量异常；卡片与圆形样式可在下方设置切换，两种形态均支持任意拖拽与靠边收起。",
                         badge: config.showHud ? { text: "已开启", tone: "ok" } : { text: "建议开启", tone: "warn" },
                         checked: config.showHud,
                       })}
@@ -835,7 +835,7 @@ export function SettingsModal() {
                             </span>
                           </div>
                           <div className="s-row-desc">
-                            支持「卡片」与「圆形」两种形态自由切换，两种形态均自动适配 5h/7D 双环与 Max 仅 7D 单环
+                            仅在此切换「卡片」与「圆形」两种形态，两种形态均自动适配 5h/7D 双环与 Max 仅 7D 单环，并支持屏幕左右边缘自动靠边
                           </div>
                         </div>
                         <div className="s-row-ctrl">

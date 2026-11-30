@@ -1,6 +1,6 @@
 [package]
 name = "fd-quota-bridge"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2021"
 license = "GPL-3.0"
 description = "FD Claude Guard 轻量无 UAC 状态栏实时额度桥接器"

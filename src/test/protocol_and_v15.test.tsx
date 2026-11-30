@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 import { HudCard } from "@/components/HudCard";
 import { DEFAULT_CONFIG, FALLBACK_PREFLIGHT, FALLBACK_SNAPSHOT } from "@/lib/ipc";
@@ -125,7 +125,8 @@ describe("docs/protocol-constants.md 100% 协议常量与 v1.5 增量回归断�
     );
   });
 
-  it("HUD v2.2 支持靠右贴边自动隐藏与耳标移入展开", async () => {
+  it("HUD 取消靠边按钮，支持拖至边缘松手即自动折叠收起、冷却后移入展开", async () => {
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(10_000);
     render(
       <HudCard
         initialConfig={{ ...DEFAULT_CONFIG, hudPinned: true, hudFolded: false, hudEdgeDocked: false }}
@@ -142,16 +143,41 @@ describe("docs/protocol-constants.md 100% 协议常量与 v1.5 增量回归断�
     );
 
     expect(screen.getByTestId("hud-region-badge")).toHaveTextContent("US");
-    const edgeBtn = screen.getByTestId("hud-btn-edge");
-    fireEvent.click(edgeBtn);
+    expect(screen.queryByTestId("hud-btn-edge")).toBeNull();
+    expect(screen.getByTestId("hud-btn-pin")).toBeInTheDocument();
+    expect(screen.getByTestId("hud-btn-close")).toBeInTheDocument();
+
+    const card = screen.getByTestId("hud-card");
+    vi.spyOn(card, "getBoundingClientRect").mockReturnValue({
+      x: window.innerWidth - 278,
+      y: 64,
+      width: 276,
+      height: 132,
+      top: 64,
+      left: window.innerWidth - 278,
+      right: window.innerWidth - 2,
+      bottom: 196,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    fireEvent.mouseDown(card, { button: 0, clientX: 200, clientY: 100 });
+    fireEvent.mouseMove(window, { clientX: 260, clientY: 100 });
+    fireEvent.mouseUp(window);
+
     await waitFor(() => {
       expect(screen.getByTestId("hud-shell").className).toContain("docked");
+      expect(screen.getByTestId("hud-card").className).toContain("is-dock-peeking");
     });
+    expect(screen.queryByTestId("edge-tab")).toBeNull();
 
-    fireEvent.mouseEnter(screen.getByTestId("edge-tab"));
+    // 刚吸附 450ms 冷却内不误触发展开，冷却过后移入即平滑展开
+    nowSpy.mockReturnValue(10_500);
+    fireEvent.mouseEnter(screen.getByTestId("hud-shell"));
     await waitFor(() => {
       expect(screen.getByTestId("hud-shell").className).toContain("docked-open");
+      expect(screen.getByTestId("hud-card").className).not.toContain("is-dock-peeking");
     });
+    nowSpy.mockRestore();
   });
 
   it("v0.3.2 三大纯粹操作边界（12 必须 + 7 建议含出口合规建议项）、运行态 CTA 切换与账户审计日志取证闭环", async () => {

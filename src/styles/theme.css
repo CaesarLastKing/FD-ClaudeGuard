@@ -1397,6 +1397,62 @@ body.hud-window-body,
   min-width: 0;
   max-width: 58%;
 }
+
+/* 控制台方案 B：同会话已确认单号轻量单行提醒条（0 进程 + 全绿态显示，克制中性不抢主蓝 CTA） */
+.console-acct-strip {
+  min-height: 40px;
+  padding: 6px 10px 6px 12px;
+  border-radius: var(--r-card);
+  background: var(--bg-card);
+  border: 1px solid var(--border-card);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.console-acct-strip-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.4;
+}
+.console-acct-strip-ico {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--icon-border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+.console-acct-strip-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.console-acct-strip-email {
+  color: var(--text-strong);
+  font-weight: 500;
+}
+.console-acct-strip-tag {
+  display: inline-block;
+  margin: 0 5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  color: var(--text-2);
+  background: var(--bg-subtle);
+  border: 1px solid var(--divider-strong);
+  vertical-align: 0.5px;
+}
 .c-kv-v.is-bad {
   color: var(--bad-fg);
   font-weight: 500;

@@ -321,6 +321,84 @@ pub fn load_known_accounts_map(path: &Path) -> HashMap<String, KnownAccountMeta>
     map
 }
 
+/// 判断缓存中指定组织（或默认主档案）是否已由官方云端核验为「安全 Free 套餐」（无封禁、无 Portal 拦截、无待完成/过期 KYC）。
+/// 仅供后台 `watchdog` 与 `account_audit` 统一 Free 套餐背景 OAuth 403 / auth_error 降噪口径，严禁对未知套餐、Pro/Max 或 KYC 异常账号放水。
+pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&str>) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(store) = serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return false;
+    };
+
+    let snap_opt: Option<&CloudProbeSnapshot> = if let Some(org) =
+        org_prefix8.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let key = org.to_ascii_lowercase();
+        store
+            .org_snapshots
+            .get(&key)
+            .and_then(|c| c.last_snapshot.as_ref())
+            .or_else(|| {
+                store.profiles.values().find_map(|p| {
+                    let s = p.last_snapshot.as_ref()?;
+                    let matches_org = s
+                        .org_id_prefix8
+                        .as_deref()
+                        .map(|o| o.eq_ignore_ascii_case(&key))
+                        .unwrap_or(false)
+                        || p.bound_org_prefix8
+                            .as_deref()
+                            .map(|o| o.eq_ignore_ascii_case(&key))
+                            .unwrap_or(false);
+                    if matches_org {
+                        Some(s)
+                    } else {
+                        None
+                    }
+                })
+            })
+    } else {
+        store
+            .profiles
+            .get("default")
+            .and_then(|p| p.last_snapshot.as_ref())
+            .or_else(|| {
+                store
+                    .org_snapshots
+                    .values()
+                    .filter_map(|c| c.last_snapshot.as_ref())
+                    .max_by_key(|s| s.verified_at_ms)
+            })
+    };
+
+    let Some(snap) = snap_opt else {
+        return false;
+    };
+    if !snap.plan.eq_ignore_ascii_case("Free") {
+        return false;
+    }
+    if snap.is_banned || snap.portal_hold || snap.appeals_redirect_enabled {
+        return false;
+    }
+    if let Some(ref kyc) = snap.persona_kyc_status {
+        let lk = kyc.trim().to_ascii_lowercase();
+        if matches!(
+            lk.as_str(),
+            "pending" | "required" | "expired" | "failed" | "blocked" | "needs_review"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 使用默认审计缓存路径判断指定组织（或默认主档案）是否为安全 Free 套餐
+pub fn is_known_safe_free_org_from_cache(org_prefix8: Option<&str>) -> bool {
+    is_known_safe_free_org_in_cache_path(&default_audit_cache_path(), org_prefix8)
+}
+
 /// 单独登记一条脱敏账号元数据（即使本次核验因需切换确认未覆盖主档案，也保留脱敏邮箱映射供提示与清理弹窗使用）
 pub fn record_known_account_meta(path: &Path, meta: KnownAccountMeta) {
     let key = meta.org_prefix8.trim().to_ascii_lowercase();
@@ -4768,5 +4846,84 @@ mod tests {
                 .contains("活跃对话"),
             "应附带近 5h 有活跃对话的透明说明"
         );
+    }
+
+    #[test]
+    fn t_free_org_cache_safety_filter_only_allows_clean_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("account-audit-cache.json");
+        let make_snap = |org: &str, plan: &str, kyc: Option<&str>, banned: bool| CloudProbeSnapshot {
+            verified_at_ms: 1_795_953_137_463,
+            checked_at_iso: "2026-11-29T11:52:17Z".into(),
+            email_masked: Some("test***@gmail.com".into()),
+            org_id_prefix8: Some(org.into()),
+            plan: plan.into(),
+            merchant_channel: Some("Free 无订阅".into()),
+            workspace_geo: Some("US".into()),
+            edge_country: Some("US".into()),
+            edge_colo: Some("SJC".into()),
+            account_age_days: Some(88),
+            account_created_at: None,
+            subscription_age_days: None,
+            subscription_created_at: None,
+            subscription_ends_at: None,
+            chat_available: !banned,
+            is_banned: banned,
+            appeals_redirect_enabled: false,
+            has_monitoring_notice: false,
+            active_flag_types: Vec::new(),
+            warning_summary_zh: None,
+            persona_kyc_status: kyc.map(ToString::to_string),
+            persona_kyc_completed_at: None,
+            persona_kyc_age_hours: Some(120),
+            portal_hold: false,
+            portal_state: "unknown".into(),
+            five_hour_pct: None,
+            five_hour_resets_at: None,
+            seven_day_pct: None,
+            seven_day_resets_at: None,
+            warnings: Vec::new(),
+        };
+        let mut org_snapshots = HashMap::new();
+        org_snapshots.insert(
+            "a4722ea6".to_string(),
+            ProfileCloudCache {
+                profile_id: "default".into(),
+                bound_org_prefix8: Some("a4722ea6".into()),
+                last_snapshot: Some(make_snap("a4722ea6", "Free", Some("verified"), false)),
+                ..Default::default()
+            },
+        );
+        org_snapshots.insert(
+            "0ffb0302".to_string(),
+            ProfileCloudCache {
+                profile_id: "default".into(),
+                bound_org_prefix8: Some("0ffb0302".into()),
+                last_snapshot: Some(make_snap("0ffb0302", "Free", Some("expired"), false)),
+                ..Default::default()
+            },
+        );
+        org_snapshots.insert(
+            "pro12345".to_string(),
+            ProfileCloudCache {
+                profile_id: "default".into(),
+                bound_org_prefix8: Some("pro12345".into()),
+                last_snapshot: Some(make_snap("pro12345", "Pro", Some("verified"), false)),
+                ..Default::default()
+            },
+        );
+        let store = AuditCacheStore {
+            version: 2,
+            profiles: HashMap::new(),
+            org_snapshots,
+            known_accounts: HashMap::new(),
+            account_history: HashMap::new(),
+        };
+        fs::write(&path, serde_json::to_string(&store).unwrap()).unwrap();
+
+        assert!(is_known_safe_free_org_in_cache_path(&path, Some("a4722ea6")));
+        assert!(!is_known_safe_free_org_in_cache_path(&path, Some("0ffb0302")));
+        assert!(!is_known_safe_free_org_in_cache_path(&path, Some("pro12345")));
+        assert!(!is_known_safe_free_org_in_cache_path(&path, Some("unknown9")));
     }
 }

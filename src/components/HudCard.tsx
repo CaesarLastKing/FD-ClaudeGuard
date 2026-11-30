@@ -1,17 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import {
-  ArrowLeftFromLine,
-  ArrowRightToLine,
-  ChevronDown,
-  ChevronLeft,
-  ChevronUp,
-  Pin,
-  X,
-} from "lucide-react";
+import { Pin, X } from "lucide-react";
 import { DEFAULT_CONFIG, FALLBACK_SNAPSHOT, ipc, isTauriRuntime } from "@/lib/ipc";
 import {
   extractRegionCode,
-  formatCleanNodeName,
   formatRegionGeoLabel,
   formatResetCountdown,
 } from "@/lib/protocol";
@@ -24,11 +15,11 @@ interface HudCardProps {
 }
 
 /**
- * 桌面悬浮状态窗（双形态：卡片 276×132px ↔ 纯圆玻璃球 106×106px）：
+ * 桌面悬浮状态窗（双形态：卡片 276×132px / 纯圆玻璃球 106×106px，仅在系统设置中切换）：
  * - 同心套环实时额度：常规账号「外环 7D 灰 + 内环 5h 蓝」，仅展示 5h 百分比与重置倒计时；Max 无 5h 自动切单外环 7D 蓝
- * - 卡片右侧：上「出口归属 + 信号条测速」柔卡 / 下「日志 · 流量 · 进程」3 颗独立微胶囊
+ * - 卡片右侧：上「出口归属 + 信号条测速」柔卡 / 下「日志 · 流量 · 进程」3 颗独立微胶囊（固定紧凑高度，不追加底部扩展条）
  * - 圆形悬浮球：左「测速延迟 / ● 归属地」｜右「5h 或 7D 额度」，底部 3 颗微状态点；轻点回主界面，按住拖动位置
- * - 支持在悬浮窗或主界面「常规设置」中自由二选一（卡片 / 圆形）
+ * - 两种形态均支持拖拽至屏幕左右外边缘自动吸附靠边或按钮靠边，本体平滑缩进仅露出一小部分，悬停丝滑滑出
  */
 export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCardProps) {
   const [config, setConfig] = useState<AppConfig>(initialConfig ?? DEFAULT_CONFIG);
@@ -44,6 +35,8 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   const shellRef = useRef<HTMLDivElement | null>(null);
   const dockCloseTimerRef = useRef<number | null>(null);
   const suppressClickTimerRef = useRef<number | null>(null);
+  const ignoreEnterUntilRef = useRef<number>(0);
+  const prevEdgeDockedRef = useRef<boolean>(Boolean((initialConfig ?? DEFAULT_CONFIG).hudEdgeDocked));
   const lastReportedSizeRef = useRef<{ w: number; h: number; dpr: number } | null>(null);
 
   // 整卡任意位置拖拽状态（5px 防误触死区）
@@ -73,6 +66,19 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
       setConfig((c) => ({ ...c, hudFolded: true }));
     } else if (foldedParam === "0" || foldedParam === "false") {
       setConfig((c) => ({ ...c, hudFolded: false }));
+    }
+    const dockedParam = params.get("docked");
+    const sideParam = params.get("side");
+    if (dockedParam === "1" || dockedParam === "true") {
+      setConfig((c) => ({
+        ...c,
+        hudEdgeDocked: true,
+        hudDockSide: sideParam === "left" ? "left" : "right",
+      }));
+    } else if (dockedParam === "0" || dockedParam === "false") {
+      setConfig((c) => ({ ...c, hudEdgeDocked: false }));
+    } else if (sideParam === "left" || sideParam === "right") {
+      setConfig((c) => ({ ...c, hudDockSide: sideParam }));
     }
 
     const stateParam = params.get("state");
@@ -250,10 +256,10 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     }
   }, [tauriMode, initialSnapshot]);
 
-  // 动态贴合 Tauri 独立窗口物理尺寸（带尺寸去重与 32ms 防抖）
+  // 动态贴合 Tauri 独立窗口物理尺寸（靠边态由后端锁定固定形态尺寸，避免反复 resize 抖动）
   useLayoutEffect(() => {
     if (!tauriMode) return;
-    if (config.hudEdgeDocked && !dockedOpen) {
+    if (config.hudEdgeDocked) {
       lastReportedSizeRef.current = null;
       return;
     }
@@ -293,13 +299,19 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
       }
       ro?.disconnect();
     };
-  }, [tauriMode, config.hudFolded, config.hudEdgeDocked, dockedOpen]);
+  }, [tauriMode, config.hudFolded, config.hudEdgeDocked]);
 
   useEffect(() => {
     let mounted = true;
     const params = !tauriMode ? new URLSearchParams(window.location.search) : null;
     const hasPreviewOverride = Boolean(
-      params && (params.get("state") || params.get("theme") || params.get("size") || params.get("folded"))
+      params &&
+        (params.get("state") ||
+          params.get("theme") ||
+          params.get("size") ||
+          params.get("folded") ||
+          params.get("docked") ||
+          params.get("side"))
     );
     const sync = async () => {
       try {
@@ -349,7 +361,25 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
         } catch {
           // 忽略受限存储异常
         }
+        if (cfg.hudEdgeDocked && !prevEdgeDockedRef.current) {
+          ignoreEnterUntilRef.current = Date.now() + 450;
+          setDockedOpen(false);
+        }
+        prevEdgeDockedRef.current = cfg.hudEdgeDocked;
         setConfig(cfg);
+      })
+    );
+    register(
+      ipc.listenHudDockHover((expanded) => {
+        if (!mounted) return;
+        if (dockCloseTimerRef.current !== null) {
+          window.clearTimeout(dockCloseTimerRef.current);
+          dockCloseTimerRef.current = null;
+        }
+        if (!expanded) {
+          ignoreEnterUntilRef.current = Date.now() + 320;
+        }
+        setDockedOpen(expanded);
       })
     );
 
@@ -394,40 +424,17 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     }
   };
 
-  const handleToggleFold = async () => {
-    const prev = config.hudFolded;
-    const next = !prev;
-    setConfig((c) => ({ ...c, hudFolded: next }));
-    try {
-      await ipc.setHudFolded(next);
-    } catch {
-      setConfig((c) => ({ ...c, hudFolded: prev }));
-    }
-  };
-
-  const handleToggleEdgeDock = useCallback(async () => {
-    clearDockTimer();
-    const prev = config.hudEdgeDocked;
-    const next = !prev;
-    lastReportedSizeRef.current = null;
-    setShellPos((p) => ({ left: null, top: p.top }));
-    setDockedOpen(false);
-    setConfig((c) => ({ ...c, hudEdgeDocked: next }));
-    try {
-      await ipc.setHudEdgeDocked(next, false);
-    } catch {
-      setConfig((c) => ({ ...c, hudEdgeDocked: prev }));
-    }
-  }, [clearDockTimer, config.hudEdgeDocked]);
-
   const handleEdgeEnter = useCallback(() => {
-    if (!config.hudEdgeDocked) return;
+    if (!config.hudEdgeDocked || dragStateRef.current.active) return;
+    if (Date.now() < ignoreEnterUntilRef.current) return;
     clearDockTimer();
-    setDockedOpen(true);
-    if (tauriMode) {
-      void ipc.setHudEdgeDocked(true, true);
+    if (!dockedOpen) {
+      setDockedOpen(true);
+      if (tauriMode) {
+        void ipc.setHudDockHover(true);
+      }
     }
-  }, [clearDockTimer, config.hudEdgeDocked, tauriMode]);
+  }, [clearDockTimer, config.hudEdgeDocked, dockedOpen, tauriMode]);
 
   const handleShellLeave = useCallback(() => {
     if (!config.hudEdgeDocked || dragStateRef.current.active) return;
@@ -435,9 +442,9 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     dockCloseTimerRef.current = window.setTimeout(() => {
       setDockedOpen(false);
       if (tauriMode) {
-        void ipc.setHudEdgeDocked(true, false);
+        void ipc.setHudDockHover(false);
       }
-    }, 220);
+    }, 320);
   }, [clearDockTimer, config.hudEdgeDocked, tauriMode]);
 
   const handleNavigate = useCallback(
@@ -456,7 +463,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     [onGoConsole]
   );
 
-  // 整卡任意位置拖拽（5px 防误触死区）
+  // 整卡任意位置拖拽（5px 防误触死区；拖离边缘立即取消靠边，拖近左右边缘自动靠边吸附）
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
       const ds = dragStateRef.current;
@@ -471,8 +478,9 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
         if (config.hudEdgeDocked) {
           clearDockTimer();
           setDockedOpen(false);
+          prevEdgeDockedRef.current = false;
           setConfig((c) => ({ ...c, hudEdgeDocked: false }));
-          void ipc.setHudEdgeDocked(false, false);
+          void ipc.setHudEdgeDocked(false, true, undefined, true);
         }
 
         if (tauriMode) {
@@ -491,12 +499,12 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
       }
 
       if (!tauriMode) {
-        const cardW = cardRef.current?.offsetWidth || 318;
-        const cardH = cardRef.current?.offsetHeight || 132;
-        const maxLeft = Math.max(8, window.innerWidth - cardW - 8);
-        const maxTop = Math.max(16, window.innerHeight - cardH - 16);
-        const clampedLeft = Math.max(8, Math.min(maxLeft, e.clientX - ds.grabOffsetX));
-        const clampedTop = Math.max(16, Math.min(maxTop, e.clientY - ds.grabOffsetY));
+        const cardW = cardRef.current?.offsetWidth || (config.hudFolded ? 88 : 238);
+        const cardH = cardRef.current?.offsetHeight || (config.hudFolded ? 88 : 104);
+        const maxLeft = Math.max(0, window.innerWidth - cardW);
+        const maxTop = Math.max(12, window.innerHeight - cardH - 12);
+        const clampedLeft = Math.max(0, Math.min(maxLeft, e.clientX - ds.grabOffsetX));
+        const clampedTop = Math.max(12, Math.min(maxTop, e.clientY - ds.grabOffsetY));
         setShellPos({ left: clampedLeft, top: clampedTop });
       }
     };
@@ -513,6 +521,27 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
           ds.suppressClick = false;
           suppressClickTimerRef.current = null;
         }, 180);
+
+        // 非 Tauri 预览态拖拽至左右边缘松手后立即自动折叠靠边
+        if (!tauriMode) {
+          const rect = cardRef.current?.getBoundingClientRect();
+          if (rect) {
+            const threshold = 16;
+            if (rect.right >= window.innerWidth - threshold) {
+              ignoreEnterUntilRef.current = Date.now() + 450;
+              prevEdgeDockedRef.current = true;
+              setConfig((c) => ({ ...c, hudEdgeDocked: true, hudDockSide: "right" }));
+              setDockedOpen(false);
+              setShellPos((p) => ({ left: null, top: p.top }));
+            } else if (rect.left <= threshold) {
+              ignoreEnterUntilRef.current = Date.now() + 450;
+              prevEdgeDockedRef.current = true;
+              setConfig((c) => ({ ...c, hudEdgeDocked: true, hudDockSide: "left" }));
+              setDockedOpen(false);
+              setShellPos((p) => ({ left: null, top: p.top }));
+            }
+          }
+        }
       }
       ds.pending = false;
       ds.active = false;
@@ -525,7 +554,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
     };
-  }, [clearDockTimer, config.hudEdgeDocked, tauriMode]);
+  }, [clearDockTimer, config.hudEdgeDocked, config.hudFolded, tauriMode]);
 
   const handleCardMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -592,7 +621,6 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     snapshot.unreadLogCritical !== undefined || snapshot.unreadLogWarnings !== undefined;
   const logCritCount = hasExplicitSplit ? snapshot.unreadLogCritical ?? 0 : logTotalCount;
   const logWarnCount = hasExplicitSplit ? snapshot.unreadLogWarnings ?? 0 : 0;
-  const logAnomCount = hasExplicitSplit ? logCritCount + logWarnCount : logTotalCount;
   const logTileLabel =
     logCritCount > 0 && logWarnCount > 0
       ? `风险 ${logWarnCount} · 异常 ${logCritCount}`
@@ -648,18 +676,15 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   const hasDualRings = !isSevenDayOnly && q7Pct != null;
   const q5Reset = formatResetCountdown(snapshot.quotaFiveHourResetsAt, true);
   const q7Reset = formatResetCountdown(snapshot.quotaSevenDayResetsAt, true);
-  const quotaTooltip =
-    snapshot.quotaStampTooltip ||
-    "本机尚无额度缓存，登录 Claude 或开启状态栏桥接后自动同步（点击前往账户审计）";
 
   // 统一同心套环配色与几何参数：
   // - 常规 5h+7D：外环 = 7D（灰），内环 = 5h（蓝），中心只显示 5h 额度（不显示 7D 数值）
   // - Max 仅 7D：单外环 = 7D（蓝），无内环，中心显示 7D 额度
-  const ringSize = 54;
-  const ringOuterR = 23.5;
-  const ringOuterStroke = hasDualRings ? 3.5 : 3.8;
-  const ringInnerR = 18.2;
-  const ringInnerStroke = 3.4;
+  const ringSize = 46;
+  const ringOuterR = 20.0;
+  const ringOuterStroke = hasDualRings ? 3.2 : 3.5;
+  const ringInnerR = 15.2;
+  const ringInnerStroke = 3.1;
   const ringOuterCirc = 2 * Math.PI * ringOuterR;
   const ringInnerCirc = 2 * Math.PI * ringInnerR;
   const calcDashOffset = (pct: number | null, circ = ringOuterCirc) => {
@@ -686,61 +711,26 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   const innerRingPct = hasDualRings ? q5Pct : null;
   const innerRingColor = primaryColor;
 
-  // 纯圆折叠玻璃球（106×106）几何参数（与卡片保持完全一致的内外环语义）
+  // 纯圆折叠玻璃球（88×88 紧凑版）几何参数（外环紧贴圆周最外缘，消除黑边空白）
   const orbPrimaryTag = isSevenDayOnly ? "7D" : q5Pct != null ? "5h" : "额度";
-  const orbOuterCirc = 2 * Math.PI * 46.5;
-  const orbInnerCirc = 2 * Math.PI * 39.8;
+  const orbOuterR = hasDualRings ? 41.9 : 41.7;
+  const orbInnerR = 36.8;
+  const orbOuterCirc = 2 * Math.PI * orbOuterR;
+  const orbInnerCirc = 2 * Math.PI * orbInnerR;
   const orbLatMatch = !isDanger && snapshot.clashOnline
     ? snapshot.latencyLabel.trim().match(/^(\d+)\s*(ms)$/i)
     : null;
   const orbLatencyNum = orbLatMatch ? orbLatMatch[1] : "—";
   const orbLatencyUnit = orbLatMatch ? orbLatMatch[2].toLowerCase() : "";
 
-  const showAlertBar = isDanger || mustFail > 0 || logAnomCount > 0;
-  const logOnlyFocus = !isDanger && mustFail === 0 && logAnomCount > 0;
-  const ctaText = snapshot.killSwitchActive
-    ? "防火墙已锁死出站 · 前往应急处理"
-    : snapshot.nodeDown
-    ? "当前节点不可用 · 前往更换节点"
-    : mustFail > 0
-    ? `${mustFail} 项启动体检待办 · 前往处理`
-    : `检出日志提醒（${logTileLabel}）· 查看`;
-  const ctaTargetTab: NavTab = snapshot.nodeDown
-    ? "nodes"
-    : logOnlyFocus
-    ? "audit"
-    : "console";
-
-  const isDockedCollapsed = config.hudEdgeDocked && !dockedOpen;
-
-  if (tauriMode && isDockedCollapsed) {
-    return (
-      <div
-        data-testid="hud-shell"
-        className="hud-shell docked"
-        style={{ position: "fixed", inset: 0, width: 20, height: 84, right: 0, top: 0 }}
-        onMouseEnter={handleEdgeEnter}
-      >
-        <div
-          data-testid="edge-tab"
-          className={`edge-tab ${isDanger ? "danger" : ""}`}
-          title="鼠标悬浮展开 FD Claude Guard"
-          style={{ display: "flex" }}
-        >
-          <span className={dotClass} />
-          <span className="edge-grip" />
-          <ChevronLeft size={10} strokeWidth={2} className="edge-chev" />
-        </div>
-        <style>{HUD_STYLES}</style>
-      </div>
-    );
-  }
-
-  const cardLogicalWidth = config.hudFolded ? 106 : 276;
+  const dockSide: "left" | "right" = config.hudDockSide === "left" ? "left" : "right";
+  const isDockPeeking = config.hudEdgeDocked && !dockedOpen;
+  const cardLogicalWidth = config.hudFolded ? 88 : 238;
   const shellClassName = [
     "hud-shell",
     !config.hudPinned ? "unpinned" : "",
     !tauriMode && config.hudEdgeDocked ? "docked" : "",
+    !tauriMode && config.hudEdgeDocked ? `dock-${dockSide}` : "",
     !tauriMode && config.hudEdgeDocked && dockedOpen ? "docked-open" : "",
   ]
     .filter(Boolean)
@@ -757,9 +747,11 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     ? {
         position: "fixed",
         top: shellPos.top,
-        right: 0,
-        left: "auto",
-        width: dockedOpen ? cardLogicalWidth + 16 : 20,
+        ...(dockSide === "left"
+          ? { left: 0, right: "auto", paddingLeft: 6 }
+          : { right: 0, left: "auto", paddingRight: 6 }),
+        width: cardLogicalWidth + 6,
+        boxSizing: "border-box",
       }
     : shellPos.left !== null
     ? {
@@ -781,37 +773,13 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     <div className="hud-ctrls">
       <button
         type="button"
-        data-testid="hud-btn-fold"
-        aria-label={config.hudFolded ? "切换为卡片悬浮窗" : "切换为圆形悬浮球"}
-        aria-pressed={config.hudFolded}
-        title={config.hudFolded ? "切换为卡片悬浮窗" : "切换为圆形悬浮球"}
-        onClick={() => void handleToggleFold()}
-        className={`h-btn ${config.hudFolded ? "is-folded" : ""}`}
-      >
-        {config.hudFolded ? <ChevronDown size={12} strokeWidth={1.85} /> : <ChevronUp size={12} strokeWidth={1.85} />}
-      </button>
-      <button
-        type="button"
-        data-testid="hud-btn-edge"
-        aria-label={config.hudEdgeDocked ? "取消贴边自动隐藏" : "靠右贴边自动隐藏"}
-        aria-pressed={config.hudEdgeDocked}
-        title={config.hudEdgeDocked ? "已贴边（点击恢复固定）" : "靠右贴边自动隐藏"}
-        onClick={() => void handleToggleEdgeDock()}
-        className={`h-btn ${config.hudEdgeDocked ? "is-active" : ""}`}
-      >
-        {config.hudEdgeDocked ? (
-          <ArrowLeftFromLine size={11.5} strokeWidth={1.75} />
-        ) : (
-          <ArrowRightToLine size={11.5} strokeWidth={1.75} />
-        )}
-      </button>
-      <button
-        type="button"
         data-testid="hud-btn-pin"
         aria-label={config.hudPinned ? "取消固定置顶" : "固定置顶"}
         aria-pressed={config.hudPinned}
-        title={config.hudPinned ? "已固定置顶（点击取消）" : "点击固定置顶"}
-        onClick={() => void handleTogglePin()}
+        onClick={(e) => {
+          e.stopPropagation();
+          void handleTogglePin();
+        }}
         className={`h-btn ${config.hudPinned ? "is-active" : ""}`}
       >
         <Pin size={11} strokeWidth={1.75} fill={config.hudPinned ? "currentColor" : "none"} />
@@ -820,8 +788,8 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
         type="button"
         data-testid="hud-btn-close"
         aria-label="隐藏到托盘"
-        title="隐藏到托盘"
-        onClick={() => {
+        onClick={(e) => {
+          e.stopPropagation();
           setConfig((c) => ({ ...c, showHud: false }));
           void ipc.toggleHudWindow(false);
         }}
@@ -838,62 +806,55 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
       data-testid="hud-shell"
       className={shellClassName}
       style={shellStyle}
-      onMouseEnter={config.hudEdgeDocked && dockedOpen ? clearDockTimer : undefined}
+      onMouseEnter={handleEdgeEnter}
+      onMouseMove={!dockedOpen && config.hudEdgeDocked ? handleEdgeEnter : undefined}
       onMouseLeave={handleShellLeave}
     >
-      {!tauriMode && (
-        <div
-          data-testid="edge-tab"
-          className={`edge-tab ${isDanger ? "danger" : ""}`}
-          title="鼠标悬浮展开 FD Claude Guard"
-          onMouseEnter={handleEdgeEnter}
-        >
-          <span className={dotClass} />
-          <span className="edge-grip" />
-          <ChevronLeft size={10} strokeWidth={2} className="edge-chev" />
-        </div>
-      )}
-
-      {/* 悬浮窗本体：双形态「卡片 276×132px ↔ 纯圆玻璃球 106×106px」 */}
+      {/* 悬浮窗本体：双形态「卡片 276×132px / 纯圆玻璃球 106×106px」（仅可在系统设置中切换；拖至边缘自动折叠，点击任意非按钮区唤起主界面） */}
       <div
         ref={cardRef}
         data-testid="hud-card"
         className={`hud-v3 tabular ${isDanger ? "danger" : ""} ${
           config.hudFolded ? "is-folded" : ""
+        } ${isDockPeeking ? "is-dock-peeking" : ""} ${
+          config.hudEdgeDocked ? `dock-side-${dockSide}` : ""
         } ${dragging ? "is-dragging" : ""}`}
         onMouseDown={handleCardMouseDown}
         onClickCapture={handleCardClickCapture}
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          handleNavigate("console", null, !config.hudFolded && (mustFail > 0 || isDanger));
+        }}
       >
+        {!config.hudFolded && config.hudEdgeDocked && (
+          <span
+            data-testid="hud-dock-indicator"
+            className={`hud-dock-indicator ${chipTone}`}
+            aria-hidden="true"
+          />
+        )}
         {config.hudFolded ? (
-          /* ===================== 形态 1：106×106 纯圆左右分列玻璃悬浮球（外环 7D 灰 + 内环 5h 蓝；Max 单外环 7D 蓝） ===================== */
-          <div
-            className="hud-orb"
-            data-testid="hud-header"
-            title={`${quotaTooltip} · 出口：${geoLabel}（${snapshot.latencyLabel}）· 轻点打开主界面 · 按住拖动位置`}
-            onClick={(e) => {
-              if ((e.target as HTMLElement).closest("button")) return;
-              handleNavigate("console", null, false);
-            }}
-          >
-            <svg className="orb-svg" width={106} height={106} viewBox="0 0 106 106" aria-hidden="true">
-              {/* 外环：双环时画 7D（灰）；Max 仅 7D 单环时画 7D（蓝） */}
+          /* ===================== 形态 1：88×88 紧凑纯圆左右分列悬浮球（外环紧贴最外缘，零黑边） ===================== */
+          <div className="hud-orb" data-testid="hud-header">
+            <svg className="orb-svg" width={88} height={88} viewBox="0 0 88 88" aria-hidden="true">
+              {/* 外环：双环时画 7D（灰）；Max 仅 7D 单环时画 7D（蓝），紧贴外缘 */}
               <circle
                 className={hasDualRings ? "ring-bg-soft" : "ring-bg"}
-                cx={53}
-                cy={53}
-                r={46.5}
+                cx={44}
+                cy={44}
+                r={orbOuterR}
                 fill="none"
-                strokeWidth={hasDualRings ? 3.8 : 4.2}
+                strokeWidth={hasDualRings ? 3.2 : 3.6}
               />
               {outerRingPct != null && (
                 <circle
                   className="ring-fg"
-                  cx={53}
-                  cy={53}
-                  r={46.5}
+                  cx={44}
+                  cy={44}
+                  r={orbOuterR}
                   fill="none"
                   stroke={outerRingColor}
-                  strokeWidth={hasDualRings ? 3.8 : 4.2}
+                  strokeWidth={hasDualRings ? 3.2 : 3.6}
                   strokeLinecap="round"
                   strokeDasharray={orbOuterCirc.toFixed(2)}
                   strokeDashoffset={calcDashOffset(outerRingPct, orbOuterCirc).toFixed(2)}
@@ -904,21 +865,21 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                 <>
                   <circle
                     className="ring-bg"
-                    cx={53}
-                    cy={53}
-                    r={39.8}
+                    cx={44}
+                    cy={44}
+                    r={orbInnerR}
                     fill="none"
-                    strokeWidth={3.6}
+                    strokeWidth={3.2}
                   />
                   {innerRingPct != null && (
                     <circle
                       className="ring-fg"
-                      cx={53}
-                      cy={53}
-                      r={39.8}
+                      cx={44}
+                      cy={44}
+                      r={orbInnerR}
                       fill="none"
                       stroke={innerRingColor}
-                      strokeWidth={3.6}
+                      strokeWidth={3.2}
                       strokeLinecap="round"
                       strokeDasharray={orbInnerCirc.toFixed(2)}
                       strokeDashoffset={calcDashOffset(innerRingPct, orbInnerCirc).toFixed(2)}
@@ -975,62 +936,43 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
               </div>
             </div>
 
-            {/* 底部独立下沉的 3 颗微状态点（日志 / 流量 / 进程），间距拉开；悬停时平滑让位给展开微按钮 */}
-            <div
-              className="orb-dots"
-              data-testid="hud-metrics"
-              title={`日志${logTileLabel} · 流量${flowValueText} · 进程${procValueText}`}
-            >
+            {/* 底部独立下沉的 3 颗微状态点（日志 / 流量 / 进程），常驻清晰可见 */}
+            <div className="orb-dots" data-testid="hud-metrics">
               <span data-testid="hud-tile-log" className={`orb-mini-dot ${logTileTone}`} />
               <span data-testid="hud-tile-flow" className={`orb-mini-dot ${flowTileTone}`} />
               <span data-testid="hud-tile-proc" className={`orb-mini-dot ${procTileTone}`} />
             </div>
-
-            {/* 悬停在玻璃球下方时淡入极简切换微按钮（阻止冒泡，不触发打开主界面） */}
-            <button
-              type="button"
-              data-testid="hud-btn-fold"
-              aria-label="切换为卡片悬浮窗"
-              aria-pressed={true}
-              title="切换为卡片悬浮窗"
-              onClick={(e) => {
-                e.stopPropagation();
-                void handleToggleFold();
-              }}
-              className="orb-expand-btn"
-            >
-              <ChevronDown size={11} strokeWidth={2} />
-            </button>
           </div>
         ) : (
-          /* ===================== 形态 2：276×132 同心套环卡片悬浮窗 ===================== */
+          /* ===================== 形态 2：276×132 固定紧凑高度同心套环卡片悬浮窗 ===================== */
           <>
-            <div
-              className="hud-hd"
-              data-testid="hud-header"
-              onDoubleClick={(e) => {
-                if ((e.target as HTMLElement).closest("button")) return;
-                void handleToggleFold();
-              }}
-            >
+            <div className="hud-hd" data-testid="hud-header">
               <div
                 className="hud-brand"
-                title="点击打开 FD Claude Guard 控制台 · 双击切换为圆形悬浮球"
-                onClick={() => handleNavigate("console", null, false)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleNavigate("console", null, false);
+                }}
               >
                 <img
                   src="/app-icon.png"
                   alt="FD Claude Guard"
                   data-testid="hud-app-icon"
-                  width={15}
-                  height={15}
+                  width={13}
+                  height={13}
                   className="hud-app-img"
                 />
                 <span className="hud-brand-name">FD Guard</span>
               </div>
 
               <div className="hud-hd-right">
-                <span className={`hud-status-pill ${chipTone}`}>
+                <span
+                  className={`hud-status-pill ${chipTone}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleNavigate("console", null, mustFail > 0 || isDanger);
+                  }}
+                >
                   <span className={dotClass} />
                   <span>{chipText}</span>
                 </span>
@@ -1043,8 +985,10 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
               <div
                 className="hud-rings-card"
                 data-testid="hud-quota"
-                title={quotaTooltip}
-                onClick={() => handleNavigate("audit", "audit", false)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleNavigate("audit", "audit", false);
+                }}
               >
                 <div className="ring-box">
                   <div className="ring-wrap" style={{ width: ringSize, height: ringSize }}>
@@ -1134,8 +1078,10 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                 <div
                   className="hud-geo-card"
                   data-testid="hud-node-hero"
-                  title={`节点：${formatCleanNodeName(snapshot.currentNode)} · ${snapshot.exitIpMasked}（点击前往节点流量）`}
-                  onClick={() => handleNavigate("nodes", "quality", false)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleNavigate("nodes", "quality", false);
+                  }}
                 >
                   <div className="geo-l">
                     <span
@@ -1160,12 +1106,10 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                   <div
                     data-testid="hud-tile-log"
                     className={`hud-pill ${logTileTone}`}
-                    title={
-                      logAnomCount > 0
-                        ? `点击前往账户审计 → 实时日志（风险 ${logWarnCount} · 异常 ${logCritCount}）`
-                        : "点击前往账户审计 → 实时日志"
-                    }
-                    onClick={() => handleNavigate("audit", "logs", false)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleNavigate("audit", "logs", false);
+                    }}
                   >
                     <span className="pill-k">
                       <span
@@ -1181,16 +1125,10 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                   <div
                     data-testid="hud-tile-flow"
                     className={`hud-pill ${flowTileTone}`}
-                    title={
-                      snapshot.killSwitchActive
-                        ? "已触发熔断断流 · 点击查看实时流量监控"
-                        : liveFlowCount > 0
-                        ? "检测到实时异常连接拦截 · 点击前往实时流量监控"
-                        : snapshot.nodeDown || hasNodeDrift
-                        ? "当前节点存在不可用或漂移风险 · 点击前往节点质量与容灾"
-                        : "点击前往实时流量监控"
-                    }
-                    onClick={() => handleNavigate("nodes", flowRouteSubTab, false)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleNavigate("nodes", flowRouteSubTab, false);
+                    }}
                   >
                     <span className="pill-k">
                       <span
@@ -1210,12 +1148,10 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                   <div
                     data-testid="hud-tile-proc"
                     className={`hud-pill ${procTileTone}`}
-                    title={
-                      holdActive
-                        ? `Kill-Hold 防复活持续盯防中（已拦 ${snapshot.killHoldBlockedCount ?? 0} 次）`
-                        : "点击前往系统设置 → 清理恢复"
-                    }
-                    onClick={() => handleNavigate("maintain", null, false)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleNavigate("maintain", null, false);
+                    }}
                   >
                     <span className="pill-k">
                       <span
@@ -1230,25 +1166,6 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                 </div>
               </div>
             </div>
-
-            {/* 仅在待办 / 异常 / 熔断时按需浮现的 1 行紧凑行动条（全绿常态完全隐藏） */}
-            {showAlertBar && (
-              <button
-                type="button"
-                data-testid="hud-cta"
-                className={`hud-alert-cta ${isDanger ? "is-danger" : "is-warn"}`}
-                onClick={() =>
-                  handleNavigate(
-                    ctaTargetTab,
-                    logOnlyFocus ? "logs" : null,
-                    ctaTargetTab === "console" && (mustFail > 0 || isDanger)
-                  )
-                }
-              >
-                <span className="hud-alert-msg">{ctaText}</span>
-                <span style={{ flexShrink: 0 }}>→</span>
-              </button>
-            )}
           </>
         )}
       </div>
@@ -1260,9 +1177,10 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
 
 const HUD_STYLES = `
   :root, [data-theme="dark"] {
-    --hud-surface: linear-gradient(180deg, rgba(28, 30, 38, 0.96) 0%, rgba(20, 21, 27, 0.98) 100%);
-    --hud-outer-border: rgba(255, 255, 255, 0.095);
-    --hud-outer-shadow: 0 22px 48px -10px rgba(0, 0, 0, 0.66), 0 1px 0 rgba(255, 255, 255, 0.07) inset;
+    --hud-surface: linear-gradient(180deg, rgba(28, 30, 38, 0.98) 0%, rgba(20, 21, 27, 0.99) 100%);
+    --hud-outer-border: rgba(255, 255, 255, 0.13);
+    --hud-outer-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28), 0 1px 0 rgba(255, 255, 255, 0.07) inset;
+    --hud-orb-shadow: none;
     --hud-sub-bg: rgba(255, 255, 255, 0.036);
     --hud-sub-hover: rgba(255, 255, 255, 0.072);
     --hud-sub-border: rgba(255, 255, 255, 0.068);
@@ -1275,9 +1193,10 @@ const HUD_STYLES = `
     --hud-ctrl-hover: rgba(255, 255, 255, 0.14);
   }
   [data-theme="light"] {
-    --hud-surface: rgba(255, 255, 255, 0.94);
-    --hud-outer-border: rgba(255, 255, 255, 0.88);
-    --hud-outer-shadow: 0 0 0 1px rgba(15, 23, 42, 0.075), 0 20px 44px -10px rgba(15, 23, 42, 0.15), 0 4px 12px -2px rgba(15, 23, 42, 0.05);
+    --hud-surface: rgba(255, 255, 255, 0.98);
+    --hud-outer-border: rgba(15, 23, 42, 0.12);
+    --hud-outer-shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 0 rgba(255, 255, 255, 0.92) inset;
+    --hud-orb-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
     --hud-sub-bg: #f6f8fb;
     --hud-sub-hover: #eef2f8;
     --hud-sub-border: rgba(15, 23, 42, 0.058);
@@ -1295,91 +1214,115 @@ const HUD_STYLES = `
     transition: opacity 0.16s var(--ease);
   }
   .hud-shell.unpinned { opacity: 0.9; }
+
+  /* 浏览器预览态平滑本体靠边（固定尺寸平移露出 10px 卡片 / 12px 圆形；展开态整块桥接至屏幕最边缘 0px 死区，彻底消灭边缘振荡） */
   .hud-shell.docked {
-    width: 20px;
-    height: 84px;
     pointer-events: none;
   }
   .hud-shell.docked.docked-open {
-    height: auto;
     pointer-events: auto;
   }
-
-  .edge-tab {
-    display: none;
-    position: absolute;
-    right: 0;
-    top: 0;
-    width: 20px;
-    height: 84px;
-    border-radius: 10px 0 0 10px;
-    background: var(--hud-surface);
-    backdrop-filter: blur(20px) saturate(160%);
-    border: 1px solid var(--border-strong);
-    border-right: none;
-    box-shadow: -4px 6px 20px rgba(0, 0, 0, 0.28);
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    cursor: pointer;
-    pointer-events: auto;
-    transition: opacity 0.15s var(--ease), border-color 0.16s;
-  }
-  .edge-tab:hover { border-color: var(--text-3); }
-  .edge-tab.danger { border-color: var(--bad-border); }
-  .edge-grip { width: 2px; height: 22px; border-radius: 99px; background: var(--text-3); opacity: 0.45; }
-  .edge-chev { color: var(--text-3); opacity: 0.65; }
-  .hud-shell.docked .edge-tab { display: flex; }
   .hud-shell.docked .hud-v3 {
-    position: absolute;
-    right: 16px;
-    top: 0;
-    opacity: 0;
-    pointer-events: none;
-    transform: translateX(6px);
+    pointer-events: auto;
+    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s, border-color 0.2s;
   }
-  .hud-shell.docked.docked-open .edge-tab { opacity: 0; pointer-events: none; }
-  .hud-shell.docked.docked-open .hud-v3 { opacity: 1; pointer-events: auto; transform: translateX(0); }
+  .hud-shell.docked.dock-right .hud-v3 {
+    transform: translateX(calc(100% - 4px));
+  }
+  .hud-shell.docked.dock-right .hud-v3.is-folded {
+    transform: translateX(calc(100% - 6px));
+  }
+  .hud-shell.docked.dock-right.docked-open .hud-v3 {
+    transform: translateX(0);
+  }
+  .hud-shell.docked.dock-left .hud-v3 {
+    transform: translateX(calc(-100% + 4px));
+  }
+  .hud-shell.docked.dock-left .hud-v3.is-folded {
+    transform: translateX(calc(-100% + 6px));
+  }
+  .hud-shell.docked.dock-left.docked-open .hud-v3 {
+    transform: translateX(0);
+  }
 
-  /* 本体外壳：卡片 276px ↔ 圆形 106px */
+  /* 本体外壳：卡片 238×~103px / 圆形 88×88px（压紧外边与缝隙，把空间还给文字） */
   .hud-v3 {
-    width: 276px;
-    padding: 9px 10px 10px;
+    position: relative;
+    width: 238px;
+    padding: 5px 6px 6px;
     background: var(--hud-surface);
-    backdrop-filter: blur(24px) saturate(180%);
-    border-radius: 16px;
+    border-radius: 13px;
     border: 1px solid var(--hud-outer-border);
     box-shadow: var(--hud-outer-shadow);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 4px;
     color: var(--text-1);
-    cursor: grab;
-    transition: transform 0.18s var(--ease), opacity 0.16s, border-color 0.2s, width 0.18s var(--ease);
+    cursor: pointer;
+    transition: transform 0.18s var(--ease), opacity 0.16s, border-color 0.2s;
   }
   .hud-v3.is-folded {
-    width: 106px;
-    height: 106px;
+    width: 88px;
+    height: 88px;
     padding: 0;
     border-radius: 50%;
+    border: none;
+    box-shadow: var(--hud-orb-shadow);
+    overflow: hidden;
     gap: 0;
   }
   .hud-v3.danger {
     border-color: var(--bad-border);
   }
+  .hud-v3.is-folded.danger {
+    border-color: transparent;
+  }
   .hud-v3.is-dragging { cursor: grabbing !important; transition: none !important; }
   .hud-v3.is-dragging * { cursor: grabbing !important; }
 
+  /* 靠边收起只露出一小部分时，内部文字/数字淡隐，避免半截裁切，仅留圆润外壳、外环弧光与状态指示条 */
+  .hud-hd,
+  .hud-grid,
+  .orb-center,
+  .orb-dots {
+    transition: opacity 0.16s var(--ease);
+  }
+  .hud-v3.is-dock-peeking:not(.is-folded) .hud-hd,
+  .hud-v3.is-dock-peeking:not(.is-folded) .hud-grid,
+  .hud-v3.is-dock-peeking.is-folded .orb-center,
+  .hud-v3.is-dock-peeking.is-folded .orb-dots {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .hud-dock-indicator {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 3px;
+    height: 24px;
+    border-radius: 99px;
+    background: var(--ok-dot);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.16s var(--ease);
+    z-index: 4;
+  }
+  .hud-v3.dock-side-right .hud-dock-indicator { left: 3.5px; }
+  .hud-v3.dock-side-left .hud-dock-indicator { right: 3.5px; }
+  .hud-v3.is-dock-peeking .hud-dock-indicator { opacity: 0.92; }
+  .hud-dock-indicator.warn { background: var(--warning-dot); }
+  .hud-dock-indicator.danger { background: var(--bad-dot); }
+  .hud-dock-indicator.hold { background: var(--primary); }
+
   .hud-app-img {
-    border-radius: 4px;
+    border-radius: 3.5px;
     display: block;
     flex-shrink: 0;
   }
 
   /* 展开态顶栏 + Hover-Reveal 隐形窗控 */
   .hud-hd {
-    height: 21px;
+    height: 19px;
     padding: 0 2px;
     display: flex;
     align-items: center;
@@ -1389,7 +1332,7 @@ const HUD_STYLES = `
   .hud-brand {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     cursor: pointer;
     min-width: 0;
   }
@@ -1402,21 +1345,22 @@ const HUD_STYLES = `
   }
   .hud-hd-right {
     position: relative;
-    height: 21px;
+    height: 19px;
     display: flex;
     align-items: center;
     justify-content: flex-end;
   }
   .hud-status-pill {
-    height: 19px;
-    padding: 0 7.5px;
+    height: 18px;
+    padding: 0 7px;
     border-radius: 99px;
     font-size: 10px;
     font-weight: 500;
     display: inline-flex;
     align-items: center;
-    gap: 4.5px;
+    gap: 4px;
     white-space: nowrap;
+    cursor: pointer;
     background: var(--ok-bg);
     border: 1px solid var(--ok-border);
     color: var(--ok-fg);
@@ -1464,9 +1408,9 @@ const HUD_STYLES = `
   }
 
   .h-btn {
-    width: 20px;
-    height: 20px;
-    border-radius: 6px;
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
     border: none;
     background: var(--hud-ctrl-bg);
     color: var(--text-2);
@@ -1479,11 +1423,11 @@ const HUD_STYLES = `
   .h-btn.is-active { color: var(--text-strong); }
   .h-btn.close:hover { background: var(--bad-bg); color: var(--bad-fg); }
 
-  /* 左右主体：左侧 96px 同心套环，右侧自适应展示归属测速与三胶囊 */
+  /* 左右主体：左侧 82px 同心套环，右侧自适应展示归属测速与三胶囊（缝隙 4px 让文字更舒展） */
   .hud-grid {
     display: grid;
-    grid-template-columns: 96px minmax(0, 1fr);
-    gap: 8px;
+    grid-template-columns: 82px minmax(0, 1fr);
+    gap: 4px;
     align-items: stretch;
   }
 
@@ -1491,8 +1435,8 @@ const HUD_STYLES = `
   .hud-rings-card {
     background: var(--hud-quota-bg);
     border: 1px solid var(--hud-quota-border);
-    border-radius: 11px;
-    padding: 7px 5px 6px;
+    border-radius: 9px;
+    padding: 4px 2px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -1504,7 +1448,7 @@ const HUD_STYLES = `
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 5px;
+    gap: 3.5px;
     min-width: 0;
   }
   .ring-wrap {
@@ -1517,7 +1461,7 @@ const HUD_STYLES = `
   .ring-fg { transition: stroke-dashoffset 280ms var(--ease), stroke 200ms var(--ease); }
   .ring-val {
     position: absolute;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 500;
     color: var(--text-strong);
     letter-spacing: -0.02em;
@@ -1526,8 +1470,8 @@ const HUD_STYLES = `
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 5px;
-    font-size: 8.5px;
+    gap: 3px;
+    font-size: 8px;
     color: var(--text-3);
     line-height: 1;
     letter-spacing: -0.02em;
@@ -1536,7 +1480,7 @@ const HUD_STYLES = `
   .ring-leg-item {
     display: inline-flex;
     align-items: center;
-    gap: 2px;
+    gap: 1.5px;
   }
   .ring-leg-key {
     font-weight: 500;
@@ -1544,54 +1488,54 @@ const HUD_STYLES = `
   }
   .ring-leg-reset {
     color: var(--text-2);
-    margin-left: 1px;
+    margin-left: 0.5px;
   }
   .ring-leg-item.is-soft {
     color: var(--text-3);
   }
   .ring-dot {
-    width: 4px;
-    height: 4px;
+    width: 3.5px;
+    height: 3.5px;
     border-radius: 50%;
     display: inline-block;
     flex-shrink: 0;
   }
 
-  /* 右侧：上归属测速 / 下三颗独立微胶囊 */
+  /* 右侧：上归属测速 / 下三颗独立微胶囊（3px 窄缝释放内部呼吸感） */
   .hud-r-col {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 3px;
     min-width: 0;
   }
 
   .hud-geo-card {
-    height: 34px;
+    height: 27px;
     background: var(--hud-sub-bg);
     border: 1px solid var(--hud-sub-border);
-    border-radius: 10px;
-    padding: 0 9px;
+    border-radius: 8px;
+    padding: 0 7px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
+    gap: 4px;
     cursor: pointer;
     transition: background-color 140ms var(--ease);
   }
   .hud-geo-card:hover { background: var(--hud-sub-hover); }
-  .geo-l { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .geo-l { display: flex; align-items: center; gap: 5px; min-width: 0; }
   .geo-code {
-    font-size: 9.5px;
+    font-size: 9px;
     font-weight: 500;
     color: var(--geo-fg);
     background: var(--geo-bg);
-    padding: 1.5px 5px;
-    border-radius: 5px;
+    padding: 1px 4.5px;
+    border-radius: 4px;
     flex-shrink: 0;
   }
   .geo-code.is-fail { background: var(--bad-bg); color: var(--bad-fg); }
   .geo-name {
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 500;
     color: var(--text-strong);
     white-space: nowrap;
@@ -1599,22 +1543,22 @@ const HUD_STYLES = `
     text-overflow: ellipsis;
   }
   .geo-lat {
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 500;
     color: var(--ok-fg);
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
     flex-shrink: 0;
     white-space: nowrap;
   }
   .geo-lat.is-fail { color: var(--bad-fg); }
 
-  .sig-bars { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 9px; }
-  .sig-bars i { width: 2px; border-radius: 1px; background: var(--ok-dot); display: block; }
-  .sig-bars i:nth-child(1) { height: 3.5px; }
-  .sig-bars i:nth-child(2) { height: 6px; }
-  .sig-bars i:nth-child(3) { height: 9px; }
+  .sig-bars { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 8px; }
+  .sig-bars i { width: 1.8px; border-radius: 1px; background: var(--ok-dot); display: block; }
+  .sig-bars i:nth-child(1) { height: 3px; }
+  .sig-bars i:nth-child(2) { height: 5.5px; }
+  .sig-bars i:nth-child(3) { height: 8px; }
   .sig-bars.is-fail i { background: var(--bad-dot); opacity: 0.32; }
   .sig-bars.is-fail i:nth-child(1) { opacity: 1; }
 
@@ -1622,14 +1566,14 @@ const HUD_STYLES = `
     flex: 1;
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 5px;
+    gap: 3px;
   }
 
   .hud-pill {
     background: var(--hud-sub-bg);
     border: 1px solid var(--hud-sub-border);
-    border-radius: 9px;
-    padding: 5px 2px;
+    border-radius: 8px;
+    padding: 4px 2px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1643,21 +1587,22 @@ const HUD_STYLES = `
   .hud-pill.is-warn { background: var(--warning-soft); border-color: var(--warning-border); }
   .hud-pill.is-fail { background: var(--bad-bg); border-color: var(--bad-border); }
   .hud-pill.is-hold { background: var(--primary-soft); border-color: var(--primary-border); }
-  .hud-pill .guard-dot { width: 4.5px; height: 4.5px; }
+  .hud-pill .guard-dot { width: 4px; height: 4px; }
 
   .pill-k {
     display: inline-flex;
     align-items: center;
-    gap: 3px;
+    gap: 2.5px;
     font-size: 9px;
+    line-height: 1.1;
     color: var(--text-3);
     white-space: nowrap;
   }
   .pill-v {
-    font-size: 10px;
+    font-size: 10.5px;
     font-weight: 500;
     color: var(--text-1);
-    line-height: 1.1;
+    line-height: 1.15;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1667,40 +1612,7 @@ const HUD_STYLES = `
   .hud-pill.is-fail .pill-v { color: var(--bad-fg); }
   .hud-pill.is-hold .pill-v { color: var(--primary); }
 
-  /* 异常按需 1 行操作条 */
-  .hud-alert-cta {
-    width: 100%;
-    height: 26px;
-    padding: 0 9px;
-    border-radius: 8px;
-    font-family: var(--font-sans);
-    font-size: 10.5px;
-    font-weight: 500;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    cursor: pointer;
-    transition: filter 140ms var(--ease);
-  }
-  .hud-alert-cta:hover { filter: brightness(0.97); }
-  .hud-alert-cta.is-warn {
-    background: var(--warning-soft);
-    border: 1px solid var(--warning-border);
-    color: var(--warning-fg);
-  }
-  .hud-alert-cta.is-danger {
-    background: var(--bad-bg);
-    border: 1px solid var(--bad-border);
-    color: var(--bad-fg);
-  }
-  .hud-alert-msg {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  /* ===================== 全新折叠态：106×106 纯圆左右分列玻璃悬浮球 ===================== */
+  /* ===================== 圆形悬浮球：88×88 紧凑纯圆左右分列 ===================== */
   .hud-orb {
     position: relative;
     width: 100%;
@@ -1730,12 +1642,12 @@ const HUD_STYLES = `
   .orb-center {
     position: relative;
     z-index: 2;
-    width: 76px;
+    width: 64px;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    margin-top: -8px;
+    margin-top: -6px;
   }
   .orb-split {
     width: 100%;
@@ -1748,17 +1660,17 @@ const HUD_STYLES = `
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 3px;
+    gap: 2.5px;
     line-height: 1;
     min-width: 0;
   }
   .orb-sep {
     width: 1px;
-    height: 22px;
+    height: 18px;
     background: var(--divider-strong);
   }
   .orb-lat-val {
-    font-size: 12.5px;
+    font-size: 11px;
     font-weight: 500;
     letter-spacing: -0.025em;
     color: var(--ok-fg);
@@ -1768,7 +1680,7 @@ const HUD_STYLES = `
     color: var(--bad-fg);
   }
   .orb-lat-unit {
-    font-size: 8px;
+    font-size: 7.5px;
     font-weight: 500;
     opacity: 0.85;
     margin-left: 0.5px;
@@ -1776,15 +1688,15 @@ const HUD_STYLES = `
   .orb-sub-geo {
     display: inline-flex;
     align-items: center;
-    gap: 2.5px;
-    font-size: 8.5px;
+    gap: 2px;
+    font-size: 8px;
     font-weight: 500;
     color: var(--text-2);
-    max-width: 35px;
+    max-width: 31px;
   }
   .orb-sub-geo .guard-dot {
-    width: 4px;
-    height: 4px;
+    width: 3.5px;
+    height: 3.5px;
     flex-shrink: 0;
   }
   .orb-geo-name {
@@ -1793,40 +1705,34 @@ const HUD_STYLES = `
     text-overflow: ellipsis;
   }
   .orb-pct {
-    font-size: 13px;
+    font-size: 11.5px;
     font-weight: 500;
     letter-spacing: -0.025em;
     color: var(--text-strong);
   }
   .orb-pct-sym {
-    font-size: 8.5px;
+    font-size: 7.5px;
     color: var(--text-3);
     margin-left: 0.5px;
   }
   .orb-win-tag {
-    font-size: 8.5px;
+    font-size: 8px;
     font-weight: 500;
     letter-spacing: -0.01em;
   }
   .orb-dots {
     position: absolute;
-    bottom: 24px;
+    bottom: 17px;
     left: 50%;
     transform: translateX(-50%);
     z-index: 2;
     display: inline-flex;
     align-items: center;
-    gap: 6.5px;
-    transition: opacity 150ms var(--ease);
-  }
-  .hud-orb:hover .orb-dots,
-  .hud-orb:focus-within .orb-dots {
-    opacity: 0;
-    pointer-events: none;
+    gap: 5.5px;
   }
   .orb-mini-dot {
-    width: 4px;
-    height: 4px;
+    width: 3.5px;
+    height: 3.5px;
     border-radius: 50%;
     background: var(--ok-dot);
     display: inline-block;
@@ -1834,34 +1740,4 @@ const HUD_STYLES = `
   .orb-mini-dot.is-warn { background: var(--warning-dot); }
   .orb-mini-dot.is-fail { background: var(--bad-dot); }
   .orb-mini-dot.is-hold { background: var(--primary); }
-
-  .orb-expand-btn {
-    position: absolute;
-    bottom: 18px;
-    left: 50%;
-    transform: translateX(-50%) translateY(2px);
-    width: 26px;
-    height: 15px;
-    border: none;
-    border-radius: 99px;
-    background: var(--hud-ctrl-bg);
-    color: var(--text-2);
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-    opacity: 0;
-    pointer-events: none;
-    z-index: 3;
-    transition: opacity 150ms var(--ease), transform 150ms var(--ease), background-color 140ms var(--ease);
-  }
-  .hud-orb:hover .orb-expand-btn,
-  .hud-orb:focus-within .orb-expand-btn {
-    opacity: 1;
-    transform: translateX(-50%) translateY(0);
-    pointer-events: auto;
-  }
-  .orb-expand-btn:hover {
-    background: var(--hud-ctrl-hover);
-    color: var(--text-strong);
-  }
 `;

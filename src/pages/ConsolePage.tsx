@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, ChevronRight, Copy, ExternalLink, Loader2, Lock, Play, Power, RefreshCw } from "lucide-react";
+import { Check, ChevronRight, Copy, ExternalLink, Loader2, Lock, Play, Power, RefreshCw, Trash2, User } from "lucide-react";
 import { CheckIcon } from "@/components/CheckIcon";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
 import { ipc, isTauriRuntime } from "@/lib/ipc";
@@ -342,6 +342,38 @@ const MUST_CATEGORIES = [
   "3. Claude 本机卫生（改 Claude）",
 ] as const;
 
+interface ConfirmedConsoleAccount {
+  displayName: string;
+  surfacePlan?: string;
+}
+
+/**
+ * 从已通过（ok）的「单号卫生锁」项中提取当前已确认沿用的本地账号信息；
+ * 若本机为 0 号纯净未登录态，返回 null，绝不误显换号提醒条。
+ */
+function extractConfirmedConsoleAccount(item?: PreflightItem): ConfirmedConsoleAccount | null {
+  if (!item || item.id !== "claude_acct" || item.status !== "ok") {
+    return null;
+  }
+  const ev = item.evidence || "";
+  const curLine = ev.match(/^当前号:\s*(.+)$/m)?.[1]?.trim();
+  const surfaceLine = ev.match(/^登录端:\s*(.+)$/m)?.[1]?.trim();
+  const summaryMatch = item.summary.match(/已确认继续使用当前号[（(](.+?)[）)]/)?.[1]?.trim();
+  const displayName =
+    curLine && curLine !== "未登录"
+      ? curLine
+      : summaryMatch && summaryMatch !== "未登录"
+      ? summaryMatch
+      : "";
+  if (!displayName) {
+    return null;
+  }
+  return {
+    displayName,
+    surfacePlan: surfaceLine && surfaceLine !== "未登录" ? surfaceLine : undefined,
+  };
+}
+
 export function ConsolePage() {
   const preflight = useGuardStore((s) => s.preflight);
   const snapshot = useGuardStore((s) => s.snapshot);
@@ -416,6 +448,14 @@ export function ConsolePage() {
   const optOk = optAll.filter((x) => x.status === "ok").length;
 
   const blocked = mustFail > 0 || snapshot.killSwitchActive || snapshot.nodeDown;
+  const acctItem = items.find((x) => x.id === "claude_acct");
+  const confirmedAccount = extractConfirmedConsoleAccount(acctItem);
+  const showConfirmedAccountStrip =
+    snapshot.bgClaudeProcs === 0 &&
+    !blocked &&
+    !snapshot.killSwitchActive &&
+    !snapshot.nodeDown &&
+    confirmedAccount !== null;
   const guardStatusPill = snapshot.killSwitchActive
     ? {
         dotClass: "guard-dot danger",
@@ -850,6 +890,25 @@ export function ConsolePage() {
                 核验节点中 ({deepAudit.currentIndex}/{deepAudit.total || "?"}) · 暂禁启动
               </span>
             </button>
+          ) : snapshot.bgClaudeProcs > 0 && hardFailCount === 0 && !snapshot.nodeDown ? (
+            <button
+              type="button"
+              data-testid="btn-safe-exit-claude"
+              className="guard-btn guard-btn-danger-soft"
+              disabled={exitingClaude || checking || fixing}
+              onClick={() => void safeExitClaude()}
+            >
+              {exitingClaude ? (
+                <Loader2 size={13} strokeWidth={1.85} className="guard-spin" />
+              ) : (
+                <Power size={13} strokeWidth={1.55} />
+              )}
+              <span>
+                {exitingClaude
+                  ? "正在安全退出..."
+                  : `安全退出 Claude（${snapshot.bgClaudeProcs} 进程运行中）`}
+              </span>
+            </button>
           ) : blocked ? (
             <button type="button" className="guard-btn guard-btn-primary" disabled>
               <Lock size={12.5} strokeWidth={1.55} />
@@ -917,7 +976,46 @@ export function ConsolePage() {
               gap: 20,
             }}
           >
-            {snapshot.bgClaudeProcs > 0 && mustFail > 0 && !snapshot.killSwitchActive && (
+            {showConfirmedAccountStrip && confirmedAccount && (
+              <div
+                data-testid="console-confirmed-account-strip"
+                className="console-acct-strip"
+              >
+                <div className="console-acct-strip-left">
+                  <span className="console-acct-strip-ico" aria-hidden="true">
+                    <User size={12.5} strokeWidth={1.6} />
+                  </span>
+                  <span
+                    className="console-acct-strip-text"
+                    title={`当前本机已登 ${confirmedAccount.displayName}${confirmedAccount.surfacePlan ? `（${confirmedAccount.surfacePlan}）` : ""} · 直接启动将沿用此号，换号请先清理`}
+                  >
+                    当前本机已登{" "}
+                    <span className="console-acct-strip-email">{confirmedAccount.displayName}</span>
+                    {confirmedAccount.surfacePlan && (
+                      <span className="console-acct-strip-tag">{confirmedAccount.surfacePlan}</span>
+                    )}
+                    <span>· 直接启动将沿用此号，换号请先清理</span>
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="btn-strip-switch-account-clean"
+                  className="guard-btn guard-btn-flat guard-btn-xs"
+                  style={{ flexShrink: 0 }}
+                  disabled={checking || fixing || launching || exitingClaude}
+                  onClick={() =>
+                    openCleanModal({
+                      sourceLabel: "来自控制台 · 单号卫生锁（换号清理登录状态）",
+                    })
+                  }
+                >
+                  <Trash2 size={11.5} strokeWidth={1.55} style={{ color: "var(--text-2)" }} />
+                  <span>换号清理</span>
+                </button>
+              </div>
+            )}
+
+            {snapshot.bgClaudeProcs > 0 && hardFailCount > 0 && !snapshot.killSwitchActive && (
               <div
                 data-testid="console-running-must-fail-banner"
                 style={{
@@ -933,7 +1031,7 @@ export function ConsolePage() {
               >
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--warning-fg)" }}>
-                    运行中防护警示：Claude 当前有 {snapshot.bgClaudeProcs} 个进程存活，且 {mustFail} 项必须项未通过
+                    运行中防护警示：Claude 当前有 {snapshot.bgClaudeProcs} 个进程存活，且 {hardFailCount} 项必须项未通过
                   </div>
                   <div
                     style={{
@@ -1268,6 +1366,8 @@ export function ConsolePage() {
                       <div style={{ fontSize: 11.5, color: "var(--ok-fg)", lineHeight: 1.5 }}>
                         {selectedItem.id === "claude_ban" && selectedItem.fixLabel?.includes("节点流量")
                           ? "本地封号与认证记录已清理通过（不阻断启动；可按需顺手更换节点）。"
+                          : selectedItem.id === "claude_acct" && confirmedAccount
+                          ? `已确认沿用 ${confirmedAccount.displayName}；若准备登录其他账号，请先清理当前登录态。`
                           : "该项已通过真实探针验收，无需额外操作。"}
                       </div>
                       {selectedItem.id === "claude_ban" &&
@@ -1286,6 +1386,23 @@ export function ConsolePage() {
                             <span>前往「节点流量」更换节点 →（建议）</span>
                           </button>
                         )}
+                      {selectedItem.id === "claude_acct" && confirmedAccount && (
+                        <button
+                          type="button"
+                          data-testid="btn-acct-ok-switch-clean"
+                          className="guard-btn guard-btn-flat"
+                          disabled={fixing || checking || launching || exitingClaude}
+                          style={{ width: "100%", height: 31, color: "var(--text-strong)" }}
+                          onClick={() =>
+                            openCleanModal({
+                              sourceLabel: "来自控制台 · 单号卫生锁（换号清理登录状态）",
+                            })
+                          }
+                        >
+                          <Trash2 size={12.5} strokeWidth={1.55} style={{ color: "var(--text-2)" }} />
+                          <span>要换别的号？清理登录状态（先备份）</span>
+                        </button>
+                      )}
                       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                         <button
                           type="button"
@@ -1543,7 +1660,7 @@ const partHdStyle: React.CSSProperties = {
   justifyContent: "space-between",
   gap: 10,
   marginBottom: 10,
-  padding: "0 2px",
+  padding: "0 16px 0 2px",
 };
 
 const partTitleStyle: React.CSSProperties = {

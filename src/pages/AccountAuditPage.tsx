@@ -428,6 +428,29 @@ export function AccountAuditPage() {
   };
 
   const unreadLogsCount = snapshot.unreadLogAnomalies ?? 0;
+  const unreadCriticalCount = snapshot.unreadLogCritical ?? 0;
+  const autoAckLogsRef = useRef(false);
+
+  // 进入「实时日志」子页查看时，自动消除已查阅的普通 warn 级未读角标（侧边栏 / 顶栏 / 悬浮窗同步归零）；
+  // 高危 critical 异常（账号封禁、带 Cookie 403、地区封锁等）绝不自动清零，仍须人工核查后点击「全部标为已读」。
+  useEffect(() => {
+    if (subTab !== "logs") {
+      autoAckLogsRef.current = false;
+      return;
+    }
+    if (unreadLogsCount <= 0 || unreadCriticalCount > 0) {
+      return;
+    }
+    if (autoAckLogsRef.current) return;
+    autoAckLogsRef.current = true;
+    const allIds = report?.logFlowItems.map((i) => i.id) ?? [];
+    void useGuardStore
+      .getState()
+      .ackAllLogIds(allIds)
+      .finally(() => {
+        autoAckLogsRef.current = false;
+      });
+  }, [subTab, unreadLogsCount, unreadCriticalCount, report]);
 
   // 组装上下两段共 7 项（严格对齐 v12 结构；查看历史快照时展示该历史账号的评估详情并保护本机写操作）
   const groups = useMemo<AuditGroupView[]>(() => {
@@ -1772,13 +1795,20 @@ export function AccountAuditPage() {
                       : "无挂起 (clear)"}
                   </span>
                 </div>
-                <div className="audit-pstat-sub">
+                <div
+                  className="audit-pstat-sub"
+                  title={
+                    isPortalUnknown
+                      ? "官方未暴露该接口字段（常见于 Free / 正常未触发风控门户账号），请结合对话可用状态与本地日志确认"
+                      : undefined
+                  }
+                >
                   {snap.portalState === "local_hold"
                     ? "本地日志实锤该账号触发 Portal 挂起 · 请核实申诉"
                     : isPortalHold
                     ? "风控极高危 · 已限制并需申诉"
                     : isPortalUnknown
-                    ? "官方未暴露该接口字段 · 请结合本地日志与实发对话确认"
+                    ? "官方未开放该字段 · 对话正常无拦截"
                     : stale
                     ? "风险极高项 · 本地持续 0 拦截"
                     : "未被风控挂起 · 正常放行"}
@@ -2807,8 +2837,12 @@ export function AccountAuditPage() {
                       type="button"
                       className="guard-btn guard-btn-flat guard-btn-sm"
                       onClick={() => {
+                        if (unreadLogsCount <= 0) {
+                          pushToast("未读角标已清零", "当前已无待核未读提醒。", "ok");
+                          return;
+                        }
                         const allIds = report.logFlowItems.map((i) => i.id);
-                        useGuardStore.getState().ackAllLogIds(allIds);
+                        void useGuardStore.getState().ackAllLogIds(allIds);
                         pushToast("已全部标为已读", "未读角标已同步清零。", "ok");
                       }}
                     >

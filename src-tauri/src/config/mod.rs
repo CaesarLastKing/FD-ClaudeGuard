@@ -57,8 +57,11 @@ pub struct AppConfig {
     pub hud_pinned: bool,
     /// 悬浮窗是否收起折叠（默认展开）
     pub hud_folded: bool,
-    /// 悬浮窗是否靠右贴边自动隐藏（默认关）
+    /// 悬浮窗是否靠边自动收起（默认关）
     pub hud_edge_docked: bool,
+    /// 悬浮窗靠边停靠方向："left" | "right"（默认 "right"）
+    #[serde(default = "default_hud_dock_side")]
+    pub hud_dock_side: String,
     /// 上次拖拽保存的悬浮窗坐标
     pub hud_position: Option<WindowPos>,
     /// 上次手动缩放/拖拽保存的主控制台窗口几何尺寸与位置（恢复前会按当前显示器边界防呆校验）
@@ -90,6 +93,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_hud_dock_side() -> String {
+    "right".to_string()
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -108,6 +115,7 @@ impl Default for AppConfig {
             hud_pinned: true,
             hud_folded: false,
             hud_edge_docked: false,
+            hud_dock_side: default_hud_dock_side(),
             hud_position: None,
             main_window_bounds: None,
             locked_node_for_ip: None,
@@ -140,6 +148,7 @@ pub struct AppConfigPatch {
     pub hud_pinned: Option<bool>,
     pub hud_folded: Option<bool>,
     pub hud_edge_docked: Option<bool>,
+    pub hud_dock_side: Option<String>,
     pub hud_position: Option<WindowPos>,
     pub bound_primary_org_id: Option<String>,
     pub kill_hold_seconds: Option<u32>,
@@ -196,6 +205,13 @@ impl AppConfig {
         }
         if let Some(v) = patch.hud_edge_docked {
             self.hud_edge_docked = v;
+        }
+        if let Some(side) = patch.hud_dock_side {
+            self.hud_dock_side = if side == "left" {
+                "left".to_string()
+            } else {
+                "right".to_string()
+            };
         }
         if let Some(pos) = patch.hud_position {
             self.hud_position = Some(pos);
@@ -303,6 +319,7 @@ mod tests {
         assert!(cfg.hud_pinned);
         assert!(!cfg.hud_folded);
         assert!(!cfg.hud_edge_docked);
+        assert_eq!(cfg.hud_dock_side, "right");
         assert!(cfg.hud_position.is_none());
     }
 
@@ -321,6 +338,7 @@ mod tests {
             wake_preblock_guard: Some(false),
             calm_24h: Some(true),
             hud_edge_docked: Some(true),
+            hud_dock_side: Some("left".into()),
             hud_position: Some(WindowPos { x: 1480, y: 64 }),
             bound_primary_org_id: Some("078cfdb1".into()),
             ..Default::default()
@@ -333,6 +351,7 @@ mod tests {
         assert!(!reloaded.notify_enabled);
         assert!(!reloaded.wake_preblock_guard);
         assert!(reloaded.hud_edge_docked);
+        assert_eq!(reloaded.hud_dock_side, "left");
         assert_eq!(reloaded.hud_position, Some(WindowPos { x: 1480, y: 64 }));
         assert_eq!(reloaded.bound_primary_org_id.as_deref(), Some("078cfdb1"));
     }

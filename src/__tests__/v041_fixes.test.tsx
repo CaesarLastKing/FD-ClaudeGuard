@@ -356,4 +356,88 @@ describe("v0.4.1 前端全面修复回归单测", () => {
     fireEvent.click(screen.getByTestId("btn-acct-confirm-current"));
     await waitFor(() => expect(confirmAcctSpy).toHaveBeenCalledTimes(1));
   });
+
+  it("方案 B：同会话已确认单号（Ok + 0 进程）在左栏顶部展示轻提示条并在右侧常驻换号清理入口，0 号纯净态不误显", () => {
+    const openCleanSpy = vi.fn();
+    const allOkWithConfirmedAcct = FALLBACK_PREFLIGHT.items.map((it) =>
+      it.id === "claude_acct"
+        ? {
+            ...it,
+            status: "ok" as const,
+            summary: "已确认继续使用当前号（star***at@outlook.com），单号环境纯净",
+            evidence: [
+              "状态: 已确认继续使用当前号",
+              "当前号: star***at@outlook.com",
+              "登录端: Free · 桌面端",
+              "CLI: 未登录",
+            ].join("\n"),
+            fixLabel: null,
+          }
+        : { ...it, status: "ok" as const, fixLabel: null }
+    );
+
+    useGuardStore.setState({
+      selectedCheckId: "claude_acct",
+      openCleanModal: openCleanSpy,
+      snapshot: {
+        ...useGuardStore.getState().snapshot,
+        bgClaudeProcs: 0,
+        killSwitchActive: false,
+        nodeDown: false,
+      },
+      preflight: {
+        ...FALLBACK_PREFLIGHT,
+        items: allOkWithConfirmedAcct,
+      },
+    });
+
+    render(<ConsolePage />);
+
+    // 1) 0 进程 + 全绿 + 已有 1 个确认账号 -> 顶部单行轻提示条 + 右侧 Ok 态常驻换号清理按钮
+    const strip = screen.getByTestId("console-confirmed-account-strip");
+    expect(strip).toHaveTextContent("star***at@outlook.com");
+    expect(strip).toHaveTextContent("Free · 桌面端");
+    fireEvent.click(screen.getByTestId("btn-strip-switch-account-clean"));
+    expect(openCleanSpy).toHaveBeenCalledTimes(1);
+
+    const okCleanBtn = screen.getByTestId("btn-acct-ok-switch-clean");
+    expect(okCleanBtn).toHaveTextContent("要换别的号？清理登录状态（先备份）");
+    fireEvent.click(okCleanBtn);
+    expect(openCleanSpy).toHaveBeenCalledTimes(2);
+
+    // 2) 运行中（bgClaudeProcs > 0）时隐藏顶部 0 进程启动提醒条
+    act(() => {
+      useGuardStore.setState({
+        snapshot: {
+          ...useGuardStore.getState().snapshot,
+          bgClaudeProcs: 3,
+        },
+      });
+    });
+    expect(screen.queryByTestId("console-confirmed-account-strip")).toBeNull();
+
+    // 3) 0 号纯净未登录态 -> 顶部提醒条与右侧换号清理按钮均不误显
+    act(() => {
+      useGuardStore.setState({
+        snapshot: {
+          ...useGuardStore.getState().snapshot,
+          bgClaudeProcs: 0,
+        },
+        preflight: {
+          ...FALLBACK_PREFLIGHT,
+          items: allOkWithConfirmedAcct.map((it) =>
+            it.id === "claude_acct"
+              ? {
+                  ...it,
+                  summary: "本机暂无已登录账号，单号环境纯净",
+                  evidence: "状态: 未登录（环境纯净）\n桌面端: 未登录\nCLI: 未登录",
+                }
+              : it
+          ),
+        },
+      });
+    });
+    expect(screen.queryByTestId("console-confirmed-account-strip")).toBeNull();
+    expect(screen.queryByTestId("btn-acct-ok-switch-clean")).toBeNull();
+  });
 });

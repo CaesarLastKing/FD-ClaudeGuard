@@ -137,6 +137,97 @@ describe("v0.4.5 双形态悬浮窗、Max 单 7D 与实时连接端来源回归�
     expect(onGoConsole).toHaveBeenCalledWith(false, "console", null);
   });
 
+  it("禁止在悬浮窗本体切换圆形/卡片、无任何 Tooltip、顶栏仅留置顶与隐藏，且点击卡片任意非按钮区唤起主界面", () => {
+    const onGoConsole = vi.fn();
+    const warnDangerSnap = makeQuotaSnapshot({
+      healthLevel: "danger",
+      killSwitchActive: true,
+      mustPassed: 9,
+      mustTotal: 12,
+      unreadLogAnomalies: 2,
+      unreadLogCritical: 2,
+    });
+
+    const { container, unmount } = render(
+      <HudCard
+        initialConfig={{ ...DEFAULT_CONFIG, hudFolded: false }}
+        initialSnapshot={warnDangerSnap}
+        onGoConsole={onGoConsole}
+      />
+    );
+    expect(screen.queryByTestId("hud-btn-fold")).toBeNull();
+    expect(screen.queryByTestId("hud-btn-edge")).toBeNull();
+    expect(screen.queryByTestId("hud-cta")).toBeNull();
+    expect(screen.getByTestId("hud-btn-pin")).toBeInTheDocument();
+    expect(screen.getByTestId("hud-btn-close")).toBeInTheDocument();
+    expect(container.querySelectorAll("[title]").length).toBe(0);
+
+    // 双击卡片顶栏不得切换为圆形悬浮球
+    fireEvent.doubleClick(screen.getByTestId("hud-header"));
+    expect(screen.getByTestId("hud-card").className).not.toContain("is-folded");
+
+    // 点击卡片外层任意非按钮区域直接唤起主界面
+    fireEvent.click(screen.getByTestId("hud-card"));
+    expect(onGoConsole).toHaveBeenCalledTimes(1);
+    expect(onGoConsole).toHaveBeenCalledWith(true, "console", null);
+    unmount();
+
+    const { container: orbContainer } = render(
+      <HudCard
+        initialConfig={{ ...DEFAULT_CONFIG, hudFolded: true }}
+        initialSnapshot={warnDangerSnap}
+      />
+    );
+    expect(screen.queryByTestId("hud-btn-fold")).toBeNull();
+    expect(orbContainer.querySelectorAll("[title]").length).toBe(0);
+  });
+
+  it("圆形悬浮球与卡片悬浮窗均支持左右外边缘平滑靠边只露出一小部分与悬停展开", async () => {
+    const { unmount } = render(
+      <HudCard
+        initialConfig={{
+          ...DEFAULT_CONFIG,
+          hudFolded: true,
+          hudEdgeDocked: true,
+          hudDockSide: "left",
+        }}
+        initialSnapshot={makeQuotaSnapshot()}
+      />
+    );
+    const orbShell = screen.getByTestId("hud-shell");
+    const orbCard = screen.getByTestId("hud-card");
+    expect(orbShell.className).toContain("docked");
+    expect(orbShell.className).toContain("dock-left");
+    expect(orbCard.className).toContain("is-folded");
+    expect(orbCard.className).toContain("is-dock-peeking");
+    expect(orbCard.className).toContain("dock-side-left");
+
+    fireEvent.mouseEnter(orbShell);
+    await waitFor(() => {
+      expect(orbShell.className).toContain("docked-open");
+      expect(orbCard.className).not.toContain("is-dock-peeking");
+    });
+    unmount();
+
+    render(
+      <HudCard
+        initialConfig={{
+          ...DEFAULT_CONFIG,
+          hudFolded: false,
+          hudEdgeDocked: true,
+          hudDockSide: "right",
+        }}
+        initialSnapshot={makeQuotaSnapshot()}
+      />
+    );
+    const cardShell = screen.getByTestId("hud-shell");
+    const cardEl = screen.getByTestId("hud-card");
+    expect(cardShell.className).toContain("docked");
+    expect(cardShell.className).toContain("dock-right");
+    expect(cardEl.className).toContain("is-dock-peeking");
+    expect(screen.getByTestId("hud-dock-indicator")).toBeInTheDocument();
+  });
+
   it("系统设置常规开关提供卡片/圆形二选一并持久化切换", async () => {
     const setFoldSpy = vi
       .spyOn(ipc, "setHudFolded")

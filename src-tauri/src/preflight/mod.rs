@@ -183,6 +183,8 @@ pub fn scan_text_for_identity_verify_confirmed(text: &str) -> Vec<&'static str> 
 struct ConsoleGuardSessionState {
     confirmed_current_account_key: Option<String>,
     contaminated_node_name: Option<String>,
+    /// 本次会话是否从「纯净 0 号未登录态」经本工具安全启动拉起 Claude（用于新登唯一健康单号自动确认，避免刚安全启动登录就被误判待确认）
+    launched_clean_empty_in_session: bool,
 }
 
 fn console_guard_session() -> &'static std::sync::RwLock<ConsoleGuardSessionState> {
@@ -198,6 +200,14 @@ pub fn confirm_current_account_in_session(account_key: &str) {
     }
     if let Ok(mut st) = console_guard_session().write() {
         st.confirmed_current_account_key = Some(key);
+        st.launched_clean_empty_in_session = false;
+    }
+}
+
+/// 标记本次会话已从「纯净 0 号未登录状态」通过安全启动拉起 Claude
+pub fn mark_clean_empty_launch_in_session() {
+    if let Ok(mut st) = console_guard_session().write() {
+        st.launched_clean_empty_in_session = true;
     }
 }
 
@@ -223,6 +233,7 @@ pub fn acknowledge_ban_warn_in_session() {
 pub fn reset_console_session_on_cleanup() {
     if let Ok(mut st) = console_guard_session().write() {
         st.confirmed_current_account_key = None;
+        st.launched_clean_empty_in_session = false;
     }
 }
 
@@ -3733,17 +3744,43 @@ async fn probe_single_account_lock() -> (PreflightItem, bool, Option<String>) {
     .await
     .unwrap_or_default();
 
-    let confirmed_key = console_guard_session()
+    let (confirmed_key, launched_clean_empty) = console_guard_session()
         .read()
         .ok()
-        .and_then(|st| st.confirmed_current_account_key.clone());
+        .map(|st| {
+            (
+                st.confirmed_current_account_key.clone(),
+                st.launched_clean_empty_in_session,
+            )
+        })
+        .unwrap_or((None, false));
 
-    evaluate_single_account_lock(
+    let (item, multi_conflict, latest_org) = evaluate_single_account_lock(
         &audit,
         &local_audit,
         &known_accounts,
         confirmed_key.as_deref(),
-    )
+    );
+
+    // 若本会话系从纯净 0 号状态经本工具安全启动拉起，且现在仅检出唯一 1 个健康无冲突账号，
+    // 自动视为用户已确认当前号并写入会话确认，避免安全启动登录后几分钟突然变成 11/12 误导用户清退。
+    if launched_clean_empty
+        && !multi_conflict
+        && item.status == CheckStatus::Warn
+        && audit.restricted_org_ids.is_empty()
+    {
+        if let Some(ref cur_org) = latest_org {
+            confirm_current_account_in_session(cur_org);
+            return evaluate_single_account_lock(
+                &audit,
+                &local_audit,
+                &known_accounts,
+                Some(cur_org.as_str()),
+            );
+        }
+    }
+
+    (item, multi_conflict, latest_org)
 }
 
 /// 控制台新增高权重红线：官方 API 端点防反代校验（与账户审计第 5 项 100% 同源）
@@ -5607,7 +5644,15 @@ pub fn detect_script_js_drift(script_raw: Option<&str>, lock_cf_and_stripe: bool
             }
         }
     }
-    if raw.contains("🇨🇳") {
+    // 仅扫描非注释代码行，避免新版脚本头部注释中的说明文字（如「绝不误杀 🇨🇳台湾」）误触发漂移预警
+    let has_bare_cn_flag_in_code = raw.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+            return false;
+        }
+        trimmed.contains("🇨🇳")
+    });
+    if has_bare_cn_flag_in_code {
         missing.push("移除误杀台湾的裸🇨🇳正则");
     }
     if missing.is_empty() {
@@ -7896,6 +7941,26 @@ function main(config) {
         let broken_marker = format!("{SCRIPT_RULES_BEGIN}\nconst CLAUDE_RULES = [];\nfunction main(c) {{ return c; }}");
         let (repaired, mode4) = merge_clash_override_script(Some(&broken_marker), true);
         assert_eq!(mode4, ScriptMergeMode::FallbackReplaced);
+
+        // 回归门禁（v0.4.6 Gate 2）：全新写入与无损升级后的 Script.js 必须 100% 通过漂移校验，不被头部注释中的「🇨🇳台湾」误报旧版；
+        // 同时旧版正则代码行含裸 🇨🇳 时仍必须精准拦截
+        assert_eq!(
+            detect_script_js_drift(Some(&fresh), true),
+            None,
+            "最新内置 Script.js 写入后绝不能被 detect_script_js_drift 误报旧版"
+        );
+        assert_eq!(
+            detect_script_js_drift(Some(&preserved), true),
+            None,
+            "无损升级后的 Script.js 必须通过漂移校验"
+        );
+        let bare_cn_in_code = fresh.replace("香港|", "香港|🇨🇳|");
+        let legacy_drift = detect_script_js_drift(Some(&bare_cn_in_code), true)
+            .expect("旧版正则代码行含裸 🇨🇳 必须检出漂移");
+        assert!(
+            legacy_drift.contains("移除误杀台湾的裸🇨🇳正则"),
+            "漂移原因应命中裸 🇨🇳 正则，实际={legacy_drift}"
+        );
         assert!(repaired.contains(SCRIPT_RULES_END));
 
         // 持久化 Script.js 漂移检测：旧脚本检出漂移，无损升级后消除漂移
@@ -8315,5 +8380,26 @@ rules:
         assert_eq!(two_fail.status, CheckStatus::Fail);
         assert_eq!(two_fail.fix_label.as_deref(), Some("清理登录状态（先备份）"));
         assert_no_org_or_primary(&two_fail);
+    }
+
+    #[test]
+    fn reset_console_session_on_cleanup_clears_confirmed_and_clean_launch_flags() {
+        reset_all_console_session_for_test();
+        mark_clean_empty_launch_in_session();
+        confirm_current_account_in_session("0ffb0302");
+        mark_clean_empty_launch_in_session();
+        assert!(is_current_account_confirmed_in_session("0ffb0302"));
+        assert!(console_guard_session()
+            .read()
+            .expect("read session")
+            .launched_clean_empty_in_session);
+
+        reset_console_session_on_cleanup();
+
+        assert!(!is_current_account_confirmed_in_session("0ffb0302"));
+        assert!(!console_guard_session()
+            .read()
+            .expect("read session")
+            .launched_clean_empty_in_session);
     }
 }

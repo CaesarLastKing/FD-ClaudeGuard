@@ -26,6 +26,7 @@ export interface AppConfig {
   hudPinned: boolean;
   hudFolded: boolean;
   hudEdgeDocked: boolean;
+  hudDockSide?: "left" | "right";
   hudPosition: WindowPos | null;
   lockedNodeForIp?: string | null;
   lockedLandingIp?: string | null;

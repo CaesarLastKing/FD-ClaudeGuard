@@ -82,12 +82,15 @@ use tauri::{
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_notification::NotificationExt;
 
-const HUD_WIDTH: f64 = 288.0; // 276px 同心套环卡片 + 两侧 6px 阴影留边
-const HUD_EXPANDED_HEIGHT: f64 = 148.0;
-const HUD_FOLDED_WIDTH: f64 = 118.0; // 106px 纯圆玻璃球 + 两侧 6px 阴影留边
-const HUD_FOLDED_HEIGHT: f64 = 118.0;
-const EDGE_TAB_WIDTH: f64 = 20.0;
-const EDGE_TAB_HEIGHT: f64 = 84.0;
+const HUD_WIDTH: f64 = 250.0; // 238px 紧凑同心套环卡片 + 两侧 6px 留边
+const HUD_EXPANDED_HEIGHT: f64 = 116.0;
+const HUD_FOLDED_WIDTH: f64 = 100.0; // 88px 紧凑纯圆玻璃球 + 两侧 6px 留边
+const HUD_FOLDED_HEIGHT: f64 = 100.0;
+const HUD_SHELL_PADDING: f64 = 6.0;
+const HUD_DOCK_OPEN_GAP: f64 = 0.0;
+const HUD_CARD_PEEK: f64 = 10.0;
+const HUD_ORB_PEEK: f64 = 12.0;
+const HUD_SNAP_THRESHOLD: f64 = 14.0;
 const HUD_RIGHT_MARGIN: f64 = 16.0;
 const PREFLIGHT_CACHE_TTL_SECS: u64 = 6;
 
@@ -575,6 +578,7 @@ fn format_config_patch_compact(patch: &AppConfigPatch) -> String {
     if let Some(v) = patch.hud_pinned { parts.push(format!("hud_pinned={v}")); }
     if let Some(v) = patch.hud_folded { parts.push(format!("hud_folded={v}")); }
     if let Some(v) = patch.hud_edge_docked { parts.push(format!("hud_edge_docked={v}")); }
+    if let Some(ref v) = patch.hud_dock_side { parts.push(format!("hud_dock_side={v}")); }
     if let Some(ref v) = patch.hud_position { parts.push(format!("hud_position=({},{})", v.x, v.y)); }
     if let Some(ref v) = patch.bound_primary_org_id { parts.push(format!("bound_primary_org_id={v:?}")); }
     if let Some(v) = patch.kill_hold_seconds { parts.push(format!("kill_hold_seconds={v}")); }
@@ -625,7 +629,7 @@ fn update_config(
         if let Some(hud) = app.get_webview_window("hud") {
             if show {
                 if updated.hud_edge_docked {
-                    apply_hud_edge_dock(&app, &updated, true, false);
+                    apply_hud_edge_dock(&app, &updated, true, false, false, false);
                 } else {
                     apply_hud_fold_size(&app, updated.hud_folded);
                 }
@@ -642,12 +646,15 @@ fn update_config(
         }
     }
     if let Some(folded) = hud_folded_changed {
-        if !updated.hud_edge_docked {
+        if updated.hud_edge_docked {
+            let expanded = state.hud_dock_expanded.load(Ordering::SeqCst);
+            apply_hud_edge_dock(&app, &updated, true, expanded, false, false);
+        } else {
             apply_hud_fold_size(&app, folded);
         }
     }
     if let Some(docked) = hud_docked_changed {
-        apply_hud_edge_dock(&app, &updated, docked, false);
+        apply_hud_edge_dock(&app, &updated, docked, false, true, false);
     }
 
     if let Ok(mut snap) = state.snapshot.write() {
@@ -755,62 +762,506 @@ fn resize_hud_height(
     Ok(())
 }
 
+/// 显示器物理矩形
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// 探测当前显示器左/右两侧是否为无相邻显示器的物理外边缘
+pub(crate) fn detect_outer_edges(current: MonitorRect, all: &[MonitorRect]) -> (bool, bool) {
+    let mut left_outer = true;
+    let mut right_outer = true;
+    let cur_r = current.x + current.w;
+    let cur_b = current.y + current.h;
+
+    for &m in all {
+        if m == current {
+            continue;
+        }
+        let m_r = m.x + m.w;
+        let m_b = m.y + m.h;
+        let y_overlap = cur_b.min(m_b) > current.y.max(m.y);
+        if !y_overlap {
+            continue;
+        }
+        if m.x < current.x && (m_r - current.x).abs() <= 16 {
+            left_outer = false;
+        }
+        if m_r > cur_r && (m.x - cur_r).abs() <= 16 {
+            right_outer = false;
+        }
+    }
+    (left_outer, right_outer)
+}
+
+/// 计算靠边展开与半隐露出状态的窗口物理 X 坐标（保持窗口尺寸固定不变）
+pub(crate) fn compute_dock_x_positions(
+    mon: MonitorRect,
+    win_w: i32,
+    peek_px: i32,
+    open_gap_px: i32,
+    side: &str,
+) -> (i32, i32) {
+    if side == "left" {
+        let open_x = mon.x + open_gap_px;
+        let peek_x = mon.x - win_w + peek_px;
+        (open_x, peek_x)
+    } else {
+        let open_x = mon.x + mon.w - win_w - open_gap_px;
+        let peek_x = mon.x + mon.w - peek_px;
+        (open_x, peek_x)
+    }
+}
+
+/// 判定拖拽松手后是否触发物理外边缘自动吸附（仅限无邻接副屏的外边缘，杜绝双屏交界误吸）
+pub(crate) fn detect_drag_snap_side(
+    win_x: i32,
+    win_w: i32,
+    mon: MonitorRect,
+    left_outer: bool,
+    right_outer: bool,
+    threshold_px: i32,
+) -> Option<&'static str> {
+    let win_r = win_x + win_w;
+    let mon_r = mon.x + mon.w;
+    let near_right = right_outer && win_r >= mon_r - threshold_px;
+    let near_left = left_outer && win_x <= mon.x + threshold_px;
+    match (near_left, near_right) {
+        (true, false) => Some("left"),
+        (false, true) => Some("right"),
+        (true, true) => {
+            let dl = (win_x - mon.x).abs();
+            let dr = (mon_r - win_r).abs();
+            if dl <= dr { Some("left") } else { Some("right") }
+        }
+        (false, false) => None,
+    }
+}
+
+#[cfg(windows)]
+fn is_left_mouse_button_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    unsafe { GetAsyncKeyState(0x01) < 0 }
+}
+
+#[cfg(not(windows))]
+fn is_left_mouse_button_down() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn get_cursor_physical_pos() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT { x: 0, y: 0 };
+    let ok = unsafe { GetCursorPos(&mut pt) };
+    if ok != 0 {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn get_cursor_physical_pos() -> Option<(i32, i32)> {
+    None
+}
+
+fn ensure_hud_physical_size_if_needed(
+    hud: &tauri::WebviewWindow,
+    logical_w: f64,
+    logical_h: f64,
+) -> (i32, i32, f64) {
+    let scale = effective_hud_scale(hud, None);
+    let target_w = (logical_w * scale).ceil().max(20.0) as u32;
+    let target_h = (logical_h * scale).ceil().max(64.0) as u32;
+    let needs_resize = match hud.outer_size() {
+        Ok(cur) => cur.width.abs_diff(target_w) > 2 || cur.height.abs_diff(target_h) > 2,
+        Err(_) => true,
+    };
+    if needs_resize {
+        let _ = set_hud_physical_size(hud, logical_w, logical_h, None);
+    }
+    (target_w as i32, target_h as i32, scale)
+}
+
+fn resolve_hud_monitors(hud: &tauri::WebviewWindow) -> Option<(MonitorRect, Vec<MonitorRect>)> {
+    let all: Vec<MonitorRect> = hud
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| MonitorRect {
+            x: m.position().x,
+            y: m.position().y,
+            w: m.size().width as i32,
+            h: m.size().height as i32,
+        })
+        .collect();
+    let cur = hud
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| hud.primary_monitor().ok().flatten())
+        .map(|m| MonitorRect {
+            x: m.position().x,
+            y: m.position().y,
+            w: m.size().width as i32,
+            h: m.size().height as i32,
+        })
+        .or_else(|| all.first().copied())?;
+    let all_list = if all.is_empty() { vec![cur] } else { all };
+    Some((cur, all_list))
+}
+
+fn resolve_dock_target(
+    cur: MonitorRect,
+    all: &[MonitorRect],
+    preferred_side: &str,
+) -> (MonitorRect, &'static str) {
+    let side = if preferred_side == "left" { "left" } else { "right" };
+    let (left_outer, right_outer) = detect_outer_edges(cur, all);
+    if (side == "left" && left_outer) || (side == "right" && right_outer) {
+        return (cur, side);
+    }
+    // 当前屏该侧贴着副屏时，寻找同一方向（垂直有重叠）的最外侧显示器，避免推入邻屏穿帮
+    let mut best: Option<MonitorRect> = None;
+    for &m in all {
+        let y_overlap = (cur.y + cur.h).min(m.y + m.h) > cur.y.max(m.y);
+        if !y_overlap {
+            continue;
+        }
+        let (ml, mr) = detect_outer_edges(m, all);
+        if side == "right" && mr {
+            if best.map_or(true, |b| m.x + m.w > b.x + b.w) {
+                best = Some(m);
+            }
+        } else if side == "left" && ml {
+            if best.map_or(true, |b| m.x < b.x) {
+                best = Some(m);
+            }
+        }
+    }
+    if let Some(m) = best {
+        return (m, side);
+    }
+    if side == "right" && left_outer {
+        return (cur, "left");
+    }
+    if side == "left" && right_outer {
+        return (cur, "right");
+    }
+    (cur, side)
+}
+
+fn animate_hud_x_to(app: &AppHandle, target_x: i32, fixed_y: i32, duration_ms: u64) {
+    let Some(hud) = app.get_webview_window("hud") else {
+        return;
+    };
+    let seq = app
+        .try_state::<AppState>()
+        .map(|st| st.hud_dock_anim_seq.fetch_add(1, Ordering::SeqCst) + 1)
+        .unwrap_or(1);
+
+    let start_x = hud
+        .outer_position()
+        .map(|p| p.x)
+        .unwrap_or(target_x);
+
+    if duration_ms == 0 || (target_x - start_x).abs() <= 1 {
+        if let Some(st) = app.try_state::<AppState>() {
+            st.hud_dock_animating.store(true, Ordering::SeqCst);
+        }
+        let _ = hud.set_position(PhysicalPosition::new(target_x, fixed_y));
+        if let Some(st) = app.try_state::<AppState>() {
+            st.hud_dock_animating.store(false, Ordering::SeqCst);
+        }
+        return;
+    }
+
+    if let Some(st) = app.try_state::<AppState>() {
+        st.hud_dock_animating.store(true, Ordering::SeqCst);
+    }
+
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let total = Duration::from_millis(duration_ms);
+        loop {
+            let current_seq = app_clone
+                .try_state::<AppState>()
+                .map(|st| st.hud_dock_anim_seq.load(Ordering::SeqCst))
+                .unwrap_or(seq);
+            if current_seq != seq {
+                // 已被更新动画抢占，由新动画接管状态
+                return;
+            }
+            let elapsed = start.elapsed();
+            let t = (elapsed.as_secs_f64() / total.as_secs_f64()).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let cur_x = (start_x as f64 + (target_x - start_x) as f64 * eased).round() as i32;
+            if let Some(win) = app_clone.get_webview_window("hud") {
+                let _ = win.set_position(PhysicalPosition::new(cur_x, fixed_y));
+            } else {
+                break;
+            }
+            if t >= 1.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+
+        if let Some(win) = app_clone.get_webview_window("hud") {
+            let _ = win.set_position(PhysicalPosition::new(target_x, fixed_y));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        if let Some(st) = app_clone.try_state::<AppState>() {
+            if st.hud_dock_anim_seq.load(Ordering::SeqCst) == seq {
+                st.hud_dock_animating.store(false, Ordering::SeqCst);
+            }
+        }
+    });
+}
+
+/// 判定物理光标是否仍在靠边悬浮窗热区内（含向停靠屏幕物理边缘延伸的桥接带，杜绝边缘振荡）
+fn is_cursor_in_hud_dock_zone(hud: &tauri::WebviewWindow, dock_side: &str) -> Option<bool> {
+    let (cx, cy) = get_cursor_physical_pos()?;
+    let pos = hud.outer_position().ok()?;
+    let size = hud.outer_size().ok()?;
+    let pad = 8i32;
+    let mut left_bound = pos.x - pad;
+    let mut right_bound = pos.x + size.width as i32 + pad;
+    if let Some((cur_mon, all_mons)) = resolve_hud_monitors(hud) {
+        let (target_mon, actual_side) = resolve_dock_target(cur_mon, &all_mons, dock_side);
+        if actual_side == "left" {
+            left_bound = left_bound.min(target_mon.x);
+        } else {
+            right_bound = right_bound.max(target_mon.x + target_mon.w);
+        }
+    }
+    let inside = cx >= left_bound
+        && cx <= right_bound
+        && cy >= pos.y - pad
+        && cy <= pos.y + size.height as i32 + pad;
+    Some(inside)
+}
+
+fn spawn_hud_dock_hover_watcher(app: &AppHandle) {
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+    if st
+        .hud_dock_watcher_active
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        let mut outside_since: Option<Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(110));
+            let Some(st) = app_clone.try_state::<AppState>() else {
+                break;
+            };
+            let cfg = match st.config.read() {
+                Ok(g) => g.clone(),
+                Err(_) => break,
+            };
+            if !cfg.hud_edge_docked || !st.hud_dock_expanded.load(Ordering::SeqCst) {
+                break;
+            }
+            if st.hud_dock_animating.load(Ordering::SeqCst) || is_left_mouse_button_down() {
+                outside_since = None;
+                continue;
+            }
+            let Some(hud) = app_clone.get_webview_window("hud") else {
+                break;
+            };
+            let Some(inside) = is_cursor_in_hud_dock_zone(&hud, &cfg.hud_dock_side) else {
+                outside_since = None;
+                continue;
+            };
+            if inside {
+                outside_since = None;
+            } else {
+                let first_out = outside_since.get_or_insert_with(Instant::now);
+                if first_out.elapsed() >= Duration::from_millis(320) {
+                    apply_hud_edge_dock(&app_clone, &cfg, true, false, true, false);
+                    let _ = app_clone.emit("guard://hud-dock-hover", false);
+                    break;
+                }
+            }
+        }
+        if let Some(st) = app_clone.try_state::<AppState>() {
+            st.hud_dock_watcher_active.store(false, Ordering::SeqCst);
+        }
+    });
+}
+
 #[tauri::command]
 fn set_hud_edge_docked(
     app: AppHandle,
     state: State<'_, AppState>,
     docked: bool,
     expanded: Option<bool>,
+    side: Option<String>,
+    keep_position: Option<bool>,
 ) -> Result<AppConfig, String> {
+    let auto_side = if docked && side.is_none() {
+        app.get_webview_window("hud").and_then(|hud| {
+            let (cur, all) = resolve_hud_monitors(&hud)?;
+            let (left_outer, right_outer) = detect_outer_edges(cur, &all);
+            let win_x = hud.outer_position().map(|p| p.x).unwrap_or(cur.x);
+            let win_w = hud.outer_size().map(|s| s.width as i32).unwrap_or(288);
+            let center_x = win_x + win_w / 2;
+            let mon_mid_x = cur.x + cur.w / 2;
+            if left_outer && (!right_outer || center_x < mon_mid_x) {
+                Some("left".to_string())
+            } else {
+                Some("right".to_string())
+            }
+        })
+    } else {
+        side
+    };
+
     let cfg = {
         let mut guard = state
             .config
             .write()
             .map_err(|_| "写入配置锁失败".to_string())?;
         guard.hud_edge_docked = docked;
+        if let Some(ref s) = auto_side {
+            guard.hud_dock_side = if s == "left" {
+                "left".to_string()
+            } else {
+                "right".to_string()
+            };
+        }
         save_config(&state.config_path, &guard)?;
         guard.clone()
     };
-    apply_hud_edge_dock(&app, &cfg, docked, expanded.unwrap_or(false));
+
+    let exp = expanded.unwrap_or(false);
+    let keep_pos = keep_position.unwrap_or(false);
+    apply_hud_edge_dock(&app, &cfg, docked, exp, !keep_pos, keep_pos);
+
+    if !docked && !keep_pos {
+        if let Some(hud) = app.get_webview_window("hud") {
+            if let Ok(pos) = hud.outer_position() {
+                if let Ok(mut guard) = state.config.write() {
+                    guard.hud_position = Some(WindowPos { x: pos.x, y: pos.y });
+                    let _ = save_config(&state.config_path, &guard);
+                }
+            }
+        }
+    }
+
+    let _ = app.emit("guard://hud-dock-hover", exp);
     let _ = app.emit("guard://config-changed", cfg.clone());
     Ok(cfg)
 }
 
-/// 单坐标零偏移贴边切换（固定态 ↔ 贴边滑出态共享同一纵坐标与右距，Δx = 0, Δy = 0）
-fn apply_hud_edge_dock(app: &AppHandle, cfg: &AppConfig, docked: bool, expanded: bool) {
+#[tauri::command]
+fn set_hud_dock_hover(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expanded: bool,
+) -> Result<(), String> {
+    let cfg = state
+        .config
+        .read()
+        .map_err(|_| "读取配置锁失败".to_string())?
+        .clone();
+    if !cfg.hud_edge_docked {
+        return Ok(());
+    }
+    let already = state.hud_dock_expanded.load(Ordering::SeqCst);
+    if expanded && !already && state.hud_dock_animating.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if !expanded {
+        if let Some(hud) = app.get_webview_window("hud") {
+            if is_cursor_in_hud_dock_zone(&hud, &cfg.hud_dock_side) == Some(true) {
+                let _ = app.emit("guard://hud-dock-hover", true);
+                return Ok(());
+            }
+        }
+    }
+    if already == expanded {
+        if expanded {
+            spawn_hud_dock_hover_watcher(&app);
+        }
+        return Ok(());
+    }
+    apply_hud_edge_dock(&app, &cfg, true, expanded, true, false);
+    Ok(())
+}
+
+/// 固定尺寸平滑靠边切换（圆形 & 卡片统一本体滑入/滑出外边缘，0 次冗余 set_size，消除跳动）
+fn apply_hud_edge_dock(
+    app: &AppHandle,
+    cfg: &AppConfig,
+    docked: bool,
+    expanded: bool,
+    animate: bool,
+    keep_current_pos_on_undock: bool,
+) {
     let Some(hud) = app.get_webview_window("hud") else {
         return;
     };
-    let Ok(Some(monitor)) = hud.primary_monitor() else {
-        return;
-    };
-    let scale = effective_hud_scale(&hud, None);
-    let mon_w = monitor.size().width as i32;
-    let current_y = hud
-        .outer_position()
-        .map(|p| p.y)
-        .or_else(|_| Ok::<i32, ()>(cfg.hud_position.map(|p| p.y).unwrap_or((64.0 * scale) as i32)))
-        .unwrap_or((64.0 * scale) as i32)
-        .max(0);
 
     let (full_w, full_h) = if cfg.hud_folded {
         (HUD_FOLDED_WIDTH, HUD_FOLDED_HEIGHT)
     } else {
         (HUD_WIDTH, HUD_EXPANDED_HEIGHT)
     };
+    let (win_w_phys, win_h_phys, scale) = ensure_hud_physical_size_if_needed(&hud, full_w, full_h);
 
-    if docked && !expanded {
-        let w_phys = (EDGE_TAB_WIDTH * scale).ceil() as i32;
-        let _ = set_hud_physical_size(&hud, EDGE_TAB_WIDTH, EDGE_TAB_HEIGHT, None);
-        let _ = hud.set_position(PhysicalPosition::new((mon_w - w_phys).max(0), current_y));
+    let Some((cur_mon, all_mons)) = resolve_hud_monitors(&hud) else {
+        return;
+    };
+    let (target_mon, actual_side) = resolve_dock_target(cur_mon, &all_mons, &cfg.hud_dock_side);
+
+    let raw_y = hud
+        .outer_position()
+        .map(|p| p.y)
+        .or_else(|_| Ok::<i32, ()>(cfg.hud_position.map(|p| p.y).unwrap_or(target_mon.y + (64.0 * scale) as i32)))
+        .unwrap_or(target_mon.y + (64.0 * scale) as i32);
+    let max_y = target_mon.y + (target_mon.h - win_h_phys).max(0);
+    let clamped_y = raw_y.clamp(target_mon.y, max_y);
+
+    let peek_logical = if cfg.hud_folded { HUD_ORB_PEEK } else { HUD_CARD_PEEK } + HUD_SHELL_PADDING;
+    let peek_px = (peek_logical * scale).round() as i32;
+    let open_gap_px = (HUD_DOCK_OPEN_GAP * scale).round() as i32;
+    let (open_x, peek_x) = compute_dock_x_positions(target_mon, win_w_phys, peek_px, open_gap_px, actual_side);
+
+    if docked {
+        if let Some(st) = app.try_state::<AppState>() {
+            st.hud_dock_expanded.store(expanded, Ordering::SeqCst);
+        }
+        let target_x = if expanded { open_x } else { peek_x };
+        animate_hud_x_to(app, target_x, clamped_y, if animate { 180 } else { 0 });
+        if expanded {
+            spawn_hud_dock_hover_watcher(app);
+        }
     } else {
-        let w_phys = (full_w * scale).ceil() as i32;
-        let right_margin = (HUD_RIGHT_MARGIN * scale).ceil() as i32;
-        let _ = set_hud_physical_size(&hud, full_w, full_h, None);
-        let _ = hud.set_position(PhysicalPosition::new(
-            (mon_w - w_phys - right_margin).max(0),
-            current_y,
-        ));
+        if let Some(st) = app.try_state::<AppState>() {
+            st.hud_dock_anim_seq.fetch_add(1, Ordering::SeqCst);
+            st.hud_dock_expanded.store(false, Ordering::SeqCst);
+            st.hud_dock_animating.store(false, Ordering::SeqCst);
+        }
+        if !keep_current_pos_on_undock {
+            animate_hud_x_to(app, open_x, clamped_y, if animate { 160 } else { 0 });
+        }
     }
 }
 
@@ -1282,17 +1733,22 @@ async fn safe_launch_claude(
 
     #[cfg(windows)]
     {
-        let exe_opt = tokio::task::spawn_blocking(crate::process::resolve_claude_exe_path)
+        let target_opt = tokio::task::spawn_blocking(crate::process::resolve_claude_launch_target)
             .await
             .unwrap_or(None);
-        if let Some(exe) = exe_opt {
-            // 仅在全部必须项复核通过且无熔断后，真正拉起前优雅释放 Kill-Hold 防复活锁
+        if let Some(target) = target_opt {
+            // 仅在全部必须项复核通过、无熔断且确认已找到 Claude 启动目标后，再优雅释放 Kill-Hold 防复活锁
             release_kill_hold_internal(&app, &state, "安全启动 Claude 复核通过，优雅释放防复活盯防锁");
-            std::process::Command::new(&exe)
-                .spawn()
-                .map_err(|e| format!("拉起 Claude Desktop 失败: {e}"))?;
-            logger::log_info("launch", format!("安全拉起 Claude Desktop 成功: {}", exe.display()));
-            return Ok("全部必须项复核通过，已优雅释放防复活盯防锁并安全拉起 Claude Desktop。".into());
+            if bundle.detected_org_id.is_none() {
+                crate::preflight::mark_clean_empty_launch_in_session();
+            }
+            let launch_desc = tokio::task::spawn_blocking(move || {
+                crate::process::launch_claude_desktop_unelevated(&target)
+            })
+            .await
+            .map_err(|e| format!("拉起 Claude Desktop 调度异常: {e}"))??;
+            logger::log_info("launch", format!("安全拉起 Claude Desktop 成功: {launch_desc}"));
+            return Ok("全部必须项复核通过，已优雅释放防复活盯防锁并以普通用户权限安全拉起 Claude Desktop。".into());
         }
         Err("全部必须项已通过，但本机未找到已安装的 Claude Desktop 可执行程序（可安全运行 Claude Code CLI）。".into())
     }
@@ -3287,20 +3743,26 @@ fn position_hud_on_startup(app: &AppHandle, cfg: &AppConfig) {
         return;
     };
 
+    let _ = hud.set_shadow(false);
     let _ = hud.set_always_on_top(cfg.hud_pinned);
     if !cfg.show_hud {
         let _ = hud.hide();
     }
 
     if cfg.hud_edge_docked {
-        apply_hud_edge_dock(app, cfg, true, false);
+        apply_hud_edge_dock(app, cfg, true, false, false, false);
         return;
     }
 
     apply_hud_fold_size(app, cfg.hud_folded);
 
     let scale = effective_hud_scale(&hud, None);
-    let hud_w = (HUD_WIDTH * scale).ceil() as i32;
+    let hud_w = ((if cfg.hud_folded {
+        HUD_FOLDED_WIDTH
+    } else {
+        HUD_WIDTH
+    }) * scale)
+        .ceil() as i32;
     let hud_h = ((if cfg.hud_folded {
         HUD_FOLDED_HEIGHT
     } else {
@@ -3418,7 +3880,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                         if next {
                             if let Ok(cfg) = st.config.read() {
                                 if cfg.hud_edge_docked {
-                                    apply_hud_edge_dock(app, &cfg, true, false);
+                                    apply_hud_edge_dock(app, &cfg, true, false, false, false);
                                 } else {
                                     apply_hud_fold_size(app, cfg.hud_folded);
                                 }
@@ -4633,6 +5095,7 @@ async fn audit_account_local(
 
     if let Ok(mut snap) = state.snapshot.write() {
         apply_quota_to_snapshot(&mut snap, &report.quota);
+        merge_killswitch_and_log_triggers(&state, &mut snap);
         let _ = app.emit("guard://snapshot", snap.clone());
     }
     Ok(report)
@@ -4697,8 +5160,26 @@ async fn verify_account_cloud_with_sk(
     .await
     .map_err(|e| e.message)?;
 
+    // 若云端核验确认当前唯一活跃单号无封禁且无跨端混登，自动写入本会话单号确认，避免控制台单号卫生锁重复卡 Warn
+    let cloud_banned = report
+        .cloud_snapshot
+        .as_ref()
+        .map(|s| s.is_banned || s.portal_hold)
+        .unwrap_or(false);
+    if !cloud_banned
+        && report.local.desktop.account_banned_hits == 0
+        && !report.local.cross_client_org_mismatch
+        && report.local.desktop.org_id_prefixes.len() <= 1
+    {
+        if let Some(ref org) = report.org_id_prefix8 {
+            crate::preflight::confirm_current_account_in_session(org);
+        }
+    }
+
     if let Ok(mut snap) = state.snapshot.write() {
         apply_quota_to_snapshot(&mut snap, &report.quota);
+        // 核验落盘后立刻重算一次未读日志计数（例如刚核验出为安全 Free 套餐，立即同步降噪并清零侧边栏与悬浮窗风险数）
+        merge_killswitch_and_log_triggers(&state, &mut snap);
         let _ = app.emit("guard://snapshot", snap.clone());
     }
     Ok(report)
@@ -5196,7 +5677,7 @@ pub fn run() {
                                 .read()
                                 .map(|c| c.hud_edge_docked)
                                 .unwrap_or(false);
-                            if is_docked {
+                            if is_docked || state.hud_dock_animating.load(Ordering::SeqCst) {
                                 return;
                             }
                             if let Ok(mut guard) = state.config.write() {
@@ -5215,30 +5696,80 @@ pub fn run() {
                                             .try_state::<AppState>()
                                             .map(|st| st.hud_move_seq.load(Ordering::SeqCst))
                                             .unwrap_or(0);
-                                        tokio::time::sleep(Duration::from_millis(400)).await;
+                                        tokio::time::sleep(Duration::from_millis(120)).await;
+                                        while is_left_mouse_button_down() {
+                                            tokio::time::sleep(Duration::from_millis(80)).await;
+                                        }
                                         let Some(st) = ah.try_state::<AppState>() else {
                                             break;
                                         };
                                         if st.hud_move_seq.load(Ordering::SeqCst) == observed {
-                                            let cfg_to_save = st.config.read().ok().map(|g| g.clone());
-                                            let path = st.config_path.clone();
-                                            if let Some(cfg) = cfg_to_save {
-                                                let pos_opt = cfg.hud_position;
-                                                let saved = tokio::task::spawn_blocking(move || {
-                                                    save_config(&path, &cfg).is_ok()
-                                                })
-                                                .await
+                                            let is_docked_now = st
+                                                .config
+                                                .read()
+                                                .map(|g| g.hud_edge_docked)
                                                 .unwrap_or(false);
-                                                if saved {
-                                                    if let Some(p) = pos_opt {
-                                                        logger::log_info(
-                                                            "hud",
-                                                            format!("防抖落盘悬浮窗坐标: ({}, {})", p.x, p.y),
-                                                        );
+                                            if !is_docked_now {
+                                                // 检测松手位置是否贴近物理外边缘，若是则立即自动靠边折叠收起
+                                                let snap_cfg = ah.get_webview_window("hud").and_then(|hud| {
+                                                    let (cur, all) = resolve_hud_monitors(&hud)?;
+                                                    let (left_outer, right_outer) = detect_outer_edges(cur, &all);
+                                                    let win_pos = hud.outer_position().ok()?;
+                                                    let win_size = hud.outer_size().ok()?;
+                                                    let scale = effective_hud_scale(&hud, None);
+                                                    let threshold = (HUD_SNAP_THRESHOLD * scale).round() as i32;
+                                                    let side = detect_drag_snap_side(
+                                                        win_pos.x,
+                                                        win_size.width as i32,
+                                                        cur,
+                                                        left_outer,
+                                                        right_outer,
+                                                        threshold,
+                                                    )?;
+                                                    Some(side.to_string())
+                                                });
+
+                                                if let Some(side) = snap_cfg {
+                                                    let cfg_saved_opt = if let Ok(mut g) = st.config.write() {
+                                                        g.hud_edge_docked = true;
+                                                        g.hud_dock_side = side.clone();
+                                                        Some(g.clone())
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some(cfg_saved) = cfg_saved_opt {
+                                                        let path = st.config_path.clone();
+                                                        let cfg_for_disk = cfg_saved.clone();
+                                                        let _ = tokio::task::spawn_blocking(move || {
+                                                            save_config(&path, &cfg_for_disk)
+                                                        })
+                                                        .await;
+                                                        apply_hud_edge_dock(&ah, &cfg_saved, true, false, true, false);
+                                                        let _ = ah.emit("guard://hud-dock-hover", false);
+                                                        let _ = ah.emit("guard://config-changed", cfg_saved);
+                                                        logger::log_info("hud", format!("拖拽至屏幕边缘自动折叠靠边: side={side}"));
+                                                    }
+                                                } else {
+                                                    let cfg_to_save = st.config.read().ok().map(|g| g.clone());
+                                                    let path = st.config_path.clone();
+                                                    if let Some(cfg) = cfg_to_save {
+                                                        let pos_opt = cfg.hud_position;
+                                                        let saved = tokio::task::spawn_blocking(move || {
+                                                            save_config(&path, &cfg).is_ok()
+                                                        })
+                                                        .await
+                                                        .unwrap_or(false);
+                                                        if saved {
+                                                            if let Some(p) = pos_opt {
+                                                                logger::log_info(
+                                                                    "hud",
+                                                                    format!("防抖落盘悬浮窗坐标: ({}, {})", p.x, p.y),
+                                                                );
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
-                                            // BUG-P2-01：释放标志前再复核一次最新序号，确保停拖瞬间尾包不丢失
                                             let latest_after_save = st.hud_move_seq.load(Ordering::SeqCst);
                                             if latest_after_save != observed {
                                                 continue;
@@ -5247,17 +5778,6 @@ pub fn run() {
                                         }
                                     }
                                     HUD_MOVE_SCHEDULED.store(false, Ordering::SeqCst);
-                                    // 极端竞态兜底：刚 store(false) 前若有新 Move 到来，再做一次安全落盘
-                                    if let Some(st) = ah.try_state::<AppState>() {
-                                        let cfg_to_save = st.config.read().ok().map(|g| g.clone());
-                                        let path = st.config_path.clone();
-                                        if let Some(cfg) = cfg_to_save {
-                                            let _ = tokio::task::spawn_blocking(move || {
-                                                save_config(&path, &cfg)
-                                            })
-                                            .await;
-                                        }
-                                    }
                                 });
                             }
                         }
@@ -5274,6 +5794,7 @@ pub fn run() {
             sync_clash_rule_policy,
             resize_hud_height,
             set_hud_edge_docked,
+            set_hud_dock_hover,
             set_hud_pinned,
             set_hud_folded,
             show_main_window,
@@ -5417,6 +5938,7 @@ mod window_size_tests {
             "update_config",
             "resize_hud_height",
             "set_hud_edge_docked",
+            "set_hud_dock_hover",
             "set_hud_pinned",
             "set_hud_folded",
             "show_main_window",
@@ -5746,5 +6268,34 @@ mod window_size_tests {
             |n| n == "US-01" || n == "JP-01",
         );
         assert_eq!(q_inc, vec!["US-02".to_string(), "SG-Timeout".to_string()]);
+    }
+
+    #[test]
+    fn hud_outer_edge_dock_math_handles_single_and_dual_monitors_without_seam_snap() {
+        let left_screen = super::MonitorRect { x: -1920, y: 0, w: 1920, h: 1080 };
+        let main_screen = super::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 };
+        let dual = [left_screen, main_screen];
+
+        // 主屏左侧紧邻副屏，仅右侧为物理外边缘
+        assert_eq!(super::detect_outer_edges(main_screen, &dual), (false, true));
+        // 副屏右侧紧邻主屏，仅左侧为物理外边缘
+        assert_eq!(super::detect_outer_edges(left_screen, &dual), (true, false));
+
+        // 拖动到两屏交界处不得误吸附
+        assert_eq!(super::detect_drag_snap_side(2, 288, main_screen, false, true, 14), None);
+        // 拖动到物理右边缘自动吸附
+        assert_eq!(super::detect_drag_snap_side(1624, 288, main_screen, false, true, 14), Some("right"));
+        // 拖动到副屏物理左边缘自动吸附
+        assert_eq!(super::detect_drag_snap_side(-1915, 118, left_screen, true, false, 14), Some("left"));
+
+        // 固定尺寸滑入/滑出坐标：右侧露出 28px（22px 本体 + 6px 透明留边），左侧同理
+        assert_eq!(
+            super::compute_dock_x_positions(main_screen, 288, 28, 6, "right"),
+            (1626, 1892)
+        );
+        assert_eq!(
+            super::compute_dock_x_positions(left_screen, 118, 30, 6, "left"),
+            (-1914, -2008)
+        );
     }
 }

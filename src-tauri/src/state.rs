@@ -6,7 +6,7 @@ use crate::watchdog::LogEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::RwLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -157,6 +157,14 @@ pub struct AppState {
     pub kill_hold: RwLock<KillHoldController>,
     pub injected_logs: RwLock<Vec<LogEvent>>,
     pub hud_move_seq: AtomicU64,
+    /// 悬浮窗靠边平移动画抢占代际号
+    pub hud_dock_anim_seq: AtomicU64,
+    /// 悬浮窗当前是否处于靠边滑出展示态（纯内存态）
+    pub hud_dock_expanded: AtomicBool,
+    /// 动画平移窗口期间抑制 WindowEvent::Moved 误记录坐标
+    pub hud_dock_animating: AtomicBool,
+    /// 防重复拉起悬停收回监督任务
+    pub hud_dock_watcher_active: AtomicBool,
     pub alert_dedup: RwLock<HashMap<String, Instant>>,
     /// 是否已完成至少一轮真实启动体检（与 `last_preflight_at` 缓存 TTL 解耦，防止撤回/急救清空缓存后防裸奔失明）
     pub initial_preflight_done: std::sync::atomic::AtomicBool,
@@ -181,6 +189,10 @@ impl AppState {
             kill_hold: RwLock::new(KillHoldController::default()),
             injected_logs: RwLock::new(Vec::new()),
             hud_move_seq: AtomicU64::new(0),
+            hud_dock_anim_seq: AtomicU64::new(0),
+            hud_dock_expanded: AtomicBool::new(false),
+            hud_dock_animating: AtomicBool::new(false),
+            hud_dock_watcher_active: AtomicBool::new(false),
             alert_dedup: RwLock::new(HashMap::new()),
             initial_preflight_done: std::sync::atomic::AtomicBool::new(false),
             killswitch_tx_held: std::sync::atomic::AtomicBool::new(false),

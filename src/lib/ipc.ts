@@ -62,6 +62,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   hudPinned: true,
   hudFolded: false,
   hudEdgeDocked: false,
+  hudDockSide: "right",
   hudPosition: null,
   killHoldSeconds: 45,
   ackedLogIds: [],
@@ -489,12 +490,31 @@ export const ipc = {
     return invoke<AppConfig>("set_hud_folded", { folded });
   },
 
-  async setHudEdgeDocked(docked: boolean, expanded = false): Promise<AppConfig> {
+  async setHudEdgeDocked(
+    docked: boolean,
+    expanded = false,
+    side?: "left" | "right",
+    keepPosition = false
+  ): Promise<AppConfig> {
     if (!isTauriRuntime()) {
-      memoryConfig = { ...memoryConfig, hudEdgeDocked: docked };
+      memoryConfig = {
+        ...memoryConfig,
+        hudEdgeDocked: docked,
+        ...(side ? { hudDockSide: side } : {}),
+      };
       return { ...memoryConfig };
     }
-    return invoke<AppConfig>("set_hud_edge_docked", { docked, expanded });
+    return invoke<AppConfig>("set_hud_edge_docked", {
+      docked,
+      expanded,
+      side: side ?? null,
+      keepPosition,
+    });
+  },
+
+  async setHudDockHover(expanded: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("set_hud_dock_hover", { expanded });
   },
 
   async resizeHudHeight(height: number, width?: number, dpr?: number): Promise<void> {
@@ -1484,6 +1504,11 @@ export const ipc = {
   async listenConfigChanged(cb: (cfg: AppConfig) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen<AppConfig>("guard://config-changed", (e) => cb(e.payload));
+  },
+
+  async listenHudDockHover(cb: (expanded: boolean) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<boolean>("guard://hud-dock-hover", (e) => cb(Boolean(e.payload)));
   },
 
   async listenStartupAuditUpdated(cb: (rep: StartupAuditReport) => void): Promise<UnlistenFn> {

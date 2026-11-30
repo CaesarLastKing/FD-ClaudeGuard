@@ -1378,6 +1378,80 @@ pub fn build_ban_attribution_snapshot(
     }
 }
 
+/// 从单行日志中提取 `orgId=<uuid>` 的 8 位小写前缀（若无则返回 None）
+fn extract_org_prefix8_from_log_text(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let idx = lower.find("orgid=")?;
+    let rest = &lower[idx + 6..];
+    let prefix: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .collect();
+    if prefix.len() == 8 {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+/// 统一 `watchdog` 与 `account_audit` 的 Free 套餐背景 OAuth 403 / auth_error 降噪口径：
+/// 仅在整批日志无封号/验证实锤、事件为非模拟的 `warn` 且归属账号已确认是安全 Free 套餐时，
+/// 将 `len=164/156` 背景 403 与伴生 `fresh exchange failed (auth_error)` 静默降噪为 `info`（`anomaly=false`）。
+/// 返回降噪事件条数。
+pub(crate) fn apply_free_plan_denoising<F>(events: &mut [LogEvent], is_safe_free_org: F) -> usize
+where
+    F: Fn(Option<&str>) -> bool,
+{
+    let has_confirmed_ban_or_verify = events.iter().any(|e| {
+        e.anomaly
+            && !e.simulated
+            && e.level == "fail"
+            && matches!(e.tag.as_str(), "账号封禁" | "验证受限")
+    });
+    if has_confirmed_ban_or_verify {
+        return 0;
+    }
+
+    let fallback_org = events
+        .iter()
+        .filter(|e| !e.simulated)
+        .find_map(|e| extract_org_prefix8_from_log_text(&e.context));
+
+    let mut denoised_count = 0usize;
+    for ev in events.iter_mut() {
+        if !ev.anomaly || ev.simulated || ev.level != "warn" {
+            continue;
+        }
+        let lower_ctx = ev.context.to_ascii_lowercase();
+        let is_free_bg_oauth_403 = ev.tag == "身份验证/权限";
+        let is_free_bg_oauth_v2 = ev.tag == "OAuth v2 鉴权"
+            && !lower_ctx.contains("session_stale_relogin")
+            && lower_ctx.contains("auth_error");
+        if !is_free_bg_oauth_403 && !is_free_bg_oauth_v2 {
+            continue;
+        }
+
+        let org_hint = extract_org_prefix8_from_log_text(&ev.context)
+            .or_else(|| fallback_org.clone());
+        if is_safe_free_org(org_hint.as_deref()) {
+            ev.anomaly = false;
+            ev.acked = true;
+            ev.level = "info".into();
+            ev.rule_id = None;
+            ev.tag = "Free 背景降噪".into();
+            ev.title = if is_free_bg_oauth_403 {
+                "Free 套餐背景 OAuth 403 已自动降噪（正常权限边界）".into()
+            } else {
+                "Free 套餐背景 OAuth v2 鉴权探测已自动降噪".into()
+            };
+            ev.cause = "已结合当前账号云端核验事实（Free 免费版 · 无封禁与 KYC 拦截）归类为桌面端探测未开通付费功能的正常背景日志，已自动静默降噪，不计入未读异常与悬浮窗风险。".into();
+            denoised_count += ev.repeat_count.max(1);
+        }
+    }
+    denoised_count
+}
+
 /// 扫描全部已知日志并按异常置顶排序 + 60s 同类折叠 + 已读游标过滤 + 分级统计摘要
 pub fn collect_log_analysis_with_acked(
     extra_events: &[LogEvent],
@@ -1400,6 +1474,17 @@ pub fn collect_log_analysis_with_acked(
         if timezone_jump_warning.is_none() && tz_warn.is_some() {
             timezone_jump_warning = tz_warn;
         }
+    }
+
+    // 统一 Free 套餐安全降噪口径，与账户审计页「7 类 403 消歧引擎」100% 对齐
+    let free_denoised = apply_free_plan_denoising(&mut all, |org_opt| {
+        crate::account_audit::is_known_safe_free_org_from_cache(org_opt)
+    });
+    if free_denoised > 0 {
+        ignored_noise_count = ignored_noise_count.saturating_add(free_denoised);
+        *noise_totals
+            .entry("Free 套餐背景 OAuth 403/鉴权已自动降噪")
+            .or_insert(0) += free_denoised;
     }
 
     // 异常置顶，其次按时间倒序，再执行 60 秒同类刷屏折叠
@@ -1842,6 +1927,80 @@ mod tests {
         let ev_o2 = parse_log_line("main.log", 99, orphan_line).expect("orphan parsed");
         assert_eq!(ev_o1.id, ev_o2.id);
         assert_eq!(ev_o1.time, "时间未知");
+    }
+
+    #[test]
+    fn t056_free_plan_background_oauth_403_and_auth_error_denoised_safely() {
+        let mut evs = vec![
+            parse_log_line(
+                "main.log",
+                100,
+                "2026-11-29 04:50:43 [info] oauth failed: authorize returned 403 <json error=permission_error len=164>",
+            )
+            .expect("oauth 403 parsed"),
+            parse_log_line(
+                "main.log",
+                101,
+                "2026-11-29 04:50:43 [info] [oauth-v2] fresh exchange failed for orgId=a4722ea6-5260-4b99-b90e-184c66adb1d7 (auth_error)",
+            )
+            .expect("oauth v2 parsed"),
+        ];
+        // 1) 安全 Free 账号（a4722ea6）应将两条背景 warn 全部静默降噪，不计入未读异常
+        let denoised = apply_free_plan_denoising(&mut evs, |org| org == Some("a4722ea6"));
+        assert_eq!(denoised, 2);
+        assert!(evs.iter().all(|e| !e.anomaly && e.level == "info" && e.acked));
+
+        // 2) 非 Free / KYC 异常账号绝不降噪
+        let mut pro_evs = vec![
+            parse_log_line(
+                "main.log",
+                200,
+                "2026-11-29 04:50:43 [info] oauth failed: authorize returned 403 <json error=permission_error len=164>",
+            )
+            .unwrap(),
+            parse_log_line(
+                "main.log",
+                201,
+                "2026-11-29 04:50:43 [info] [oauth-v2] fresh exchange failed for orgId=0ffb0302-1111-2222-3333-444444444444 (auth_error)",
+            )
+            .unwrap(),
+        ];
+        let denoised_pro = apply_free_plan_denoising(&mut pro_evs, |org| org == Some("a4722ea6"));
+        assert_eq!(denoised_pro, 0);
+        assert!(pro_evs.iter().all(|e| e.anomaly && e.level == "warn"));
+
+        // 3) 即使为 Free 账号，若出现 session_stale_relogin 或整批含封号实锤，也绝不降噪
+        let mut stale_evs = vec![parse_log_line(
+            "main.log",
+            300,
+            "2026-11-29 04:50:43 [info] [oauth-v2] fresh exchange failed for orgId=a4722ea6-5260-4b99-b90e-184c66adb1d7 (session_stale_relogin)",
+        )
+        .unwrap()];
+        assert_eq!(
+            apply_free_plan_denoising(&mut stale_evs, |org| org == Some("a4722ea6")),
+            0
+        );
+        assert!(stale_evs[0].anomaly);
+
+        let mut ban_evs = vec![
+            parse_log_line(
+                "main.log",
+                400,
+                "2026-11-29 04:50:43 [error] account_banned for orgId=a4722ea6-5260-4b99-b90e-184c66adb1d7",
+            )
+            .unwrap(),
+            parse_log_line(
+                "main.log",
+                401,
+                "2026-11-29 04:50:43 [info] oauth failed: authorize returned 403 <json error=permission_error len=164>",
+            )
+            .unwrap(),
+        ];
+        assert_eq!(
+            apply_free_plan_denoising(&mut ban_evs, |org| org == Some("a4722ea6")),
+            0
+        );
+        assert!(ban_evs[1].anomaly);
     }
 
     #[test]

@@ -94,12 +94,12 @@ describe("FD Claude Guard M1 核心功能与设计红线验收", () => {
     );
   });
 
-  it("桌面悬浮状态卡 v2.2 默认展开与固定置顶，图钉纯图标无蓝底，折叠保留三维微卡片", async () => {
+  it("桌面悬浮状态卡默认展开卡片与固定置顶，图钉纯图标无蓝底，不提供悬浮窗内切换与底部扩展条", async () => {
     const onGoConsole = vi.fn();
     render(
       <HudCard
         initialConfig={{ ...DEFAULT_CONFIG, hudPinned: true, hudFolded: false }}
-        initialSnapshot={FALLBACK_SNAPSHOT}
+        initialSnapshot={{ ...FALLBACK_SNAPSHOT, mustPassed: 10, mustTotal: 12 }}
         onGoConsole={onGoConsole}
       />
     );
@@ -112,17 +112,13 @@ describe("FD Claude Guard M1 核心功能与设计红线验收", () => {
     expect(screen.getByTestId("hud-tile-flow")).toBeInTheDocument();
     expect(screen.getByTestId("hud-tile-proc")).toBeInTheDocument();
 
-    // 默认展开为卡片形态，可见额度环与底部跳回控制台按钮
+    // 默认展开为固定紧凑高度卡片，可见额度环；不再显示底部扩展行动条与悬浮窗内形态切换按钮
     expect(screen.getByTestId("hud-quota")).toBeInTheDocument();
-    const gotoBtn = screen.getByTestId("hud-cta");
-    fireEvent.click(gotoBtn);
-    expect(onGoConsole).toHaveBeenCalledWith(true, "console", null);
+    expect(screen.queryByTestId("hud-cta")).toBeNull();
+    expect(screen.queryByTestId("hud-btn-fold")).toBeNull();
 
-    // 点击切换为圆形悬浮球，底部三颗微状态点与额度仍常驻可见
-    fireEvent.click(screen.getByTestId("hud-btn-fold"));
-    await waitFor(() => {
-      expect(screen.getByTestId("hud-card").className).toContain("is-folded");
-      expect(screen.getByTestId("hud-metrics")).toBeInTheDocument();
-    });
+    // 点击品牌区直接跳回主控制台
+    fireEvent.click(screen.getByText("FD Guard"));
+    expect(onGoConsole).toHaveBeenCalledWith(false, "console", null);
   });
 });

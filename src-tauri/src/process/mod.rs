@@ -572,6 +572,186 @@ pub fn resolve_claude_exe_path() -> Option<PathBuf> {
     None
 }
 
+/// Claude Desktop 降权启动目标（严格区分 MSIX 包激活与传统 exe 安装，双版本共存不串台）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeLaunchTarget {
+    /// Windows MSIX / Store 安装版：通过 `explorer.exe shell:AppsFolder\<AUMID>` 以普通用户权限 + 完整 AppX 包身份激活
+    MsixAppUserModelId { aumid: String, exe_path: PathBuf },
+    /// 传统安装版（如 `%LOCALAPPDATA%\AnthropicClaude\Claude.exe`）：通过 `explorer.exe <exe>` 交由普通权限桌面外壳启动
+    ClassicExe(PathBuf),
+}
+
+/// 判断可执行文件路径是否属于 Windows MSIX/Store `WindowsApps` 目录
+pub fn is_msix_windows_apps_path(path: &Path) -> bool {
+    let normalized = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    normalized.contains("\\windowsapps\\")
+}
+
+/// 校验 MSIX AppUserModelId（如 `Claude_pzs8sxrjxfjjc!Claude`）格式合法且不含命令注入字符
+pub fn is_valid_msix_aumid(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((family, app_id)) = trimmed.split_once('!') else {
+        return false;
+    };
+    if family.is_empty() || app_id.is_empty() || app_id.contains('!') {
+        return false;
+    }
+    trimmed.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '!')
+    })
+}
+
+/// 动态查询本机已安装 MSIX 版 Claude 的 AppUserModelId（绝不硬编码版本号与发布者哈希，且严格排除本工具自身）
+pub fn resolve_claude_msix_aumid() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;
+$hit = Get-StartApps | Where-Object { $_.AppID -match 'Claude' -and $_.AppID -match '!' -and $_.AppID -notmatch 'fdtools|claude-guard' } | Select-Object -First 1 -ExpandProperty AppID;
+if ($hit) { Write-Output $hit; exit 0 }
+foreach ($p in (Get-AppxPackage | Where-Object { $_.Name -match 'Anthropic|Claude' -and $_.PackageFamilyName -notmatch 'fdtools|claude-guard' })) {
+  $manifest = Join-Path $p.InstallLocation 'AppxManifest.xml';
+  if (Test-Path $manifest) {
+    try {
+      [xml]$xml = Get-Content $manifest -Raw -Encoding UTF8;
+      $appId = $xml.Package.Applications.Application | Select-Object -First 1 -ExpandProperty Id;
+      if ($appId) { Write-Output "$($p.PackageFamilyName)!$appId"; exit 0 }
+    } catch {}
+  }
+}"#;
+        let out = Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .ok()?;
+        let candidate = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(ToString::to_string)?;
+        if is_valid_msix_aumid(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 根据现有 `resolve_claude_exe_path()` 命中路径精准分流：
+/// - 命中 `\WindowsApps\` 时优先解析 MSIX AUMID 走 AppX 官方包激活；
+/// - 命中传统安装目录时走普通 `.exe` 降权启动。
+pub fn resolve_claude_launch_target() -> Option<ClaudeLaunchTarget> {
+    let exe_path = resolve_claude_exe_path()?;
+    if is_msix_windows_apps_path(&exe_path) {
+        if let Some(aumid) = resolve_claude_msix_aumid() {
+            return Some(ClaudeLaunchTarget::MsixAppUserModelId { aumid, exe_path });
+        }
+    }
+    Some(ClaudeLaunchTarget::ClassicExe(exe_path))
+}
+
+/// 构造交由普通权限桌面外壳 `explorer.exe` 拉起的单一参数
+pub fn build_unelevated_explorer_arg(target: &ClaudeLaunchTarget) -> String {
+    match target {
+        ClaudeLaunchTarget::MsixAppUserModelId { aumid, .. } => {
+            format!("shell:AppsFolder\\{aumid}")
+        }
+        ClaudeLaunchTarget::ClassicExe(path) => path.to_string_lossy().to_string(),
+    }
+}
+
+/// 检测 Windows 桌面外壳 `explorer.exe` 是否处于运行状态（Win32 Toolhelp 快照，零弹窗）
+pub fn is_windows_explorer_running() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut alive = false;
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if name.eq_ignore_ascii_case("explorer.exe") {
+                        alive = true;
+                        break;
+                    }
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snapshot);
+            alive
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 通过桌面普通权限外壳 `explorer.exe` 降权启动 Claude Desktop：
+/// - 彻底杜绝管理员进程直接 `Command::new(claude.exe).spawn()` 继承 High IL 权限；
+/// - 解决 Windows UIPI 拦截普通权限浏览器 `claude://` 授权回调与拖拽文件失效问题；
+/// - MSIX 版同时保留完整 AppX Package Identity。
+pub fn launch_claude_desktop_unelevated(target: &ClaudeLaunchTarget) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        if !is_windows_explorer_running() {
+            return Err(
+                "未检测到运行中的 Windows 桌面外壳（explorer.exe），无法安全降权拉起 Claude Desktop；请先恢复系统桌面或从开始菜单手动启动 Claude。".into(),
+            );
+        }
+        let arg = build_unelevated_explorer_arg(target);
+        Command::new("explorer.exe")
+            .arg(&arg)
+            .spawn()
+            .map_err(|e| format!("通过系统桌面外壳降权拉起 Claude Desktop 失败: {e}"))?;
+
+        // 异步委派后做短暂进程确认（最多 2.5s），确认 claude.exe 已实际拉起
+        let mut observed_procs = 0usize;
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(250));
+            let procs = list_claude_processes();
+            if !procs.is_empty() {
+                observed_procs = procs.len();
+                break;
+            }
+        }
+        let desc = match target {
+            ClaudeLaunchTarget::MsixAppUserModelId { aumid, .. } => {
+                format!("MSIX 普通用户激活（{aumid}，observed_procs={observed_procs}）")
+            }
+            ClaudeLaunchTarget::ClassicExe(path) => {
+                format!(
+                    "普通用户降权拉起（{}，observed_procs={observed_procs}）",
+                    path.display()
+                )
+            }
+        };
+        Ok(desc)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        Ok("非 Windows 平台跳过降权拉起".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,5 +840,49 @@ mod tests {
         let freed = clear_directory_contents(dir.path());
         assert_eq!(freed, 10);
         assert!(!f1.exists());
+    }
+
+    #[test]
+    fn unelevated_launch_target_splits_msix_and_classic_safely() {
+        assert!(is_msix_windows_apps_path(Path::new(
+            r"C:\Program Files\WindowsApps\Claude_6.28899.6.0_x64__pzs8sxrjxfjjc\app\claude.exe"
+        )));
+        assert!(!is_msix_windows_apps_path(Path::new(
+            r"C:\Users\demo\AppData\Local\AnthropicClaude\Claude.exe"
+        )));
+
+        assert!(is_valid_msix_aumid("Claude_pzs8sxrjxfjjc!Claude"));
+        assert!(!is_valid_msix_aumid("Claude_pzs8sxrjxfjjc"));
+        assert!(!is_valid_msix_aumid("Claude_pzs8sxrjxfjjc!Claude & calc"));
+        assert!(!is_valid_msix_aumid("Claude_pzs8sxrjxfjjc!Claude\""));
+
+        let msix = ClaudeLaunchTarget::MsixAppUserModelId {
+            aumid: "Claude_pzs8sxrjxfjjc!Claude".into(),
+            exe_path: PathBuf::from(
+                r"C:\Program Files\WindowsApps\Claude_6.28899.6.0_x64__pzs8sxrjxfjjc\app\claude.exe",
+            ),
+        };
+        assert_eq!(
+            build_unelevated_explorer_arg(&msix),
+            r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude"
+        );
+
+        let classic = ClaudeLaunchTarget::ClassicExe(PathBuf::from(
+            r"C:\Users\demo\AppData\Local\AnthropicClaude\Claude.exe",
+        ));
+        assert_eq!(
+            build_unelevated_explorer_arg(&classic),
+            r"C:\Users\demo\AppData\Local\AnthropicClaude\Claude.exe"
+        );
+    }
+
+    #[test]
+    #[ignore = "真机只读验收：校验本机 MSIX Claude AUMID 解析与桌面外壳状态"]
+    fn live_resolve_claude_msix_launch_target() {
+        let target = resolve_claude_launch_target();
+        let explorer_alive = is_windows_explorer_running();
+        println!("target={target:?}, explorer_alive={explorer_alive}");
+        assert!(explorer_alive, "Windows 桌面外壳 explorer.exe 应处于运行状态");
+        assert!(target.is_some(), "本机应解析到 Claude 启动目标");
     }
 }
