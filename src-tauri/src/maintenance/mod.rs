@@ -183,10 +183,11 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
     out = re_ipv6
         .replace_all(&out, |caps: &Captures| {
             let s = &caps[0];
-            // 排除 HH:MM:SS 时间戳格式
-            if s.len() == 8 && s.as_bytes()[2] == b':' && s.as_bytes()[5] == b':' {
-                s.to_string()
-            } else if s == "::1" || s == "::" {
+            // 排除 HH:MM:SS 时间戳与本机回环地址
+            if (s.len() == 8 && s.as_bytes()[2] == b':' && s.as_bytes()[5] == b':')
+                || s == "::1"
+                || s == "::"
+            {
                 s.to_string()
             } else {
                 REDACT_PLACEHOLDER.to_string()
@@ -534,6 +535,7 @@ fn classify_claude_file(
 }
 
 /// 递归扫描单个根目录（严格使用 symlink_metadata，严禁跟随符号链接 / NTFS Junction）
+#[allow(clippy::too_many_arguments)]
 fn scan_root_dir(
     src_dir: &Path,
     zip_prefix: &str,

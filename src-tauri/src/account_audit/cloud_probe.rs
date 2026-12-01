@@ -171,7 +171,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -885,12 +885,11 @@ pub fn assemble_cloud_snapshot(
             warning_parts_zh.push(format!("API 受限({reason})"));
         }
     }
-    if check_truthy("billable_usage_paused_until") {
-        if !active_flag_types.iter().any(|x| x == "billable_usage_paused") {
+    if check_truthy("billable_usage_paused_until")
+        && !active_flag_types.iter().any(|x| x == "billable_usage_paused") {
             active_flag_types.push("billable_usage_paused".into());
             warning_parts_zh.push("计费额度暂停".into());
         }
-    }
     if let Some(flags) = primary_org
         .and_then(|o| o.get("active_flags"))
         .and_then(|v| v.as_array())
@@ -902,7 +901,7 @@ pub fn assemble_cloud_snapshot(
                 .or_else(|| flag.get("name").and_then(|v| v.as_str()))
                 .unwrap_or("");
             let lower = ftype.to_ascii_lowercase();
-            if lower.contains("ban")
+            if (lower.contains("ban")
                 || lower.contains("restrict")
                 || lower.contains("suspend")
                 || lower.contains("abuse")
@@ -915,13 +914,11 @@ pub fn assemble_cloud_snapshot(
                 || lower.contains("portal")
                 || lower.contains("compliance")
                 || lower.contains("lock")
-                || lower.contains("review")
-            {
-                if !active_flag_types.iter().any(|x| x == ftype) {
+                || lower.contains("review"))
+                && !active_flag_types.iter().any(|x| x == ftype) {
                     active_flag_types.push(ftype.to_string());
                     warning_parts_zh.push(format!("风控标记({ftype})"));
                 }
-            }
         }
     }
 

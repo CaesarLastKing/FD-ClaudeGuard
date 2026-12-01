@@ -186,8 +186,12 @@ const tauriConf = JSON.parse(fs.readFileSync(path.join(ROOT, "src-tauri/tauri.co
 const cargoToml = fs.readFileSync(path.join(ROOT, "src-tauri/Cargo.toml"), "utf8");
 const cargoVer = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
 const cargoLic = cargoToml.match(/^license\s*=\s*"([^"]+)"/m)?.[1];
-if (pkg.version !== tauriConf.version || pkg.version !== cargoVer) {
-  errors.push(`[Version] 版本不一致: package=${pkg.version}, tauri=${tauriConf.version}, Cargo=${cargoVer}`);
+const bridgeToml = fs.readFileSync(path.join(ROOT, "src-tauri/quota-bridge/Cargo.toml"), "utf8");
+const bridgeVer = bridgeToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+if (pkg.version !== tauriConf.version || pkg.version !== cargoVer || pkg.version !== bridgeVer) {
+  errors.push(
+    `[Version] 版本不一致: package=${pkg.version}, tauri=${tauriConf.version}, Cargo=${cargoVer}, quota-bridge=${bridgeVer}`
+  );
 }
 if (pkg.license !== "GPL-3.0" || cargoLic !== "GPL-3.0") {
   errors.push(`[License] 协议非 GPL-3.0: package=${pkg.license}, Cargo=${cargoLic}`);
@@ -294,11 +298,66 @@ for (const fnName of [
   }
 }
 
+// 10. 开源安全透明契约：Rust 生产源码外连 URL/域名白名单静态扫描断言
+const ALLOWED_RUST_OUTBOUND_HOSTS = new Set([
+  // 本机回环（Clash 代理 / 控制端口 / 本地单测回环）
+  "127.0.0.1",
+  "localhost",
+  // Anthropic / Claude 官方接口与状态页
+  "claude.ai",
+  "api.anthropic.com",
+  "status.anthropic.com",
+  // 出口 IP 与纯净度探针（经本机代理只读）
+  "api.ipapi.is",
+  "ipinfo.io",
+  "ip-api.com",
+  "api.country.is",
+  // Cloudflare 连通性探测、单节点多 IP/IPv6 轻验伤与 DoH 上游配置
+  "cloudflare.com",
+  "cp.cloudflare.com",
+  "1.1.1.1",
+  "8.8.8.8",
+  // 节点双平台（Gemini / Google）只读连通性探测
+  "www.google.com",
+  "generativelanguage.googleapis.com",
+  "daily-cloudcode-pa.sandbox.googleapis.com",
+  // 网络急救宿主连通性复核
+  "www.baidu.com",
+  "connect.rom.miui.com",
+  // 官方开源仓库、签名更新与作者公开主页
+  "github.com",
+  "api.github.com",
+  "x.com",
+  // 官方开源脱敏诊断排障服务（受开关与环境变量 FD_TELEMETRY_API_URL=off 约束）
+  "diag.rookiebird.org",
+]);
+
+for (const f of rsFiles) {
+  const rel = path.relative(ROOT, f).replace(/\\/g, "/");
+  const lines = stripRustTests(fs.readFileSync(f, "utf8")).split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    // 跳过纯注释行（文档说明中的示例 URL 如 https://xxx / http://user:pass@...）
+    if (trimmed.startsWith("//")) continue;
+    // 仅扫描代码部分（去除行尾 // 注释）
+    const codePart = lines[i].replace(/(?<!:)\/\/.*$/, "");
+    const urlMatches = codePart.matchAll(/https?:\/\/([a-zA-Z0-9._-]+(?::\d+)?)/g);
+    for (const m of urlMatches) {
+      const host = m[1].toLowerCase().replace(/:\d+$/, "");
+      if (!ALLOWED_RUST_OUTBOUND_HOSTS.has(host)) {
+        errors.push(
+          `[OutboundDomainAllowlist] ${rel}:${i + 1} 出现未登记在安全白名单的外连域名 "${host}"（如需新增，请同步更新 SECURITY-AUDIT.md 与 ALLOWED_RUST_OUTBOUND_HOSTS）`
+        );
+      }
+    }
+  }
+}
+
 if (errors.length > 0) {
   console.error("❌ 跨界静态契约检查未通过:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
 
 console.log(
-  `✅ 静态契约检查通过 (9 维门禁全绿 | ${registeredCmds.length} commands, ${emitted.size} events, ${definedVars.size} CSS vars, v${pkg.version}, ${pkg.license})`
+  `✅ 静态契约检查通过 (10 维门禁全绿 | ${registeredCmds.length} commands, ${emitted.size} events, ${definedVars.size} CSS vars, v${pkg.version}, ${pkg.license})`
 );

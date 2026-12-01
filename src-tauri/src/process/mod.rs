@@ -137,7 +137,7 @@ impl KillHoldController {
         let remaining_secs = match self.deadline {
             Some(d) if d > now => {
                 let ms = d.duration_since(now).as_millis();
-                ((ms + 999) / 1000) as u32
+                ms.div_ceil(1000) as u32
             }
             _ => 0,
         };
@@ -572,6 +572,199 @@ pub fn resolve_claude_exe_path() -> Option<PathBuf> {
     None
 }
 
+/// ND-04：从候选列表去重汇总全系 Claude 防火墙目标（`main` / `native_host` / `cli`，纯函数便于单测）
+pub fn collect_claude_firewall_targets_from_candidates(
+    candidates: Vec<(String, PathBuf)>,
+) -> Vec<(String, PathBuf)> {
+    let mut seen_paths = std::collections::HashSet::<String>::new();
+    let mut out = Vec::new();
+    for (slot, path) in candidates {
+        let key = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        if !key.is_empty() && seen_paths.insert(key) {
+            out.push((slot, path));
+        }
+    }
+    out
+}
+
+/// ND-04：解析全部需要防火墙出站锁定的 Claude 相关可执行文件（Desktop `Claude.exe` + 官方桥接 `chrome-native-host.exe` + 独立 CLI `claude.exe`）
+pub fn resolve_all_claude_firewall_targets() -> Vec<(String, PathBuf)> {
+    let mut raw: Vec<(String, PathBuf)> = Vec::new();
+
+    // 1. 主客户端 Claude.exe（传统安装或 MSIX）
+    if let Some(main_exe) = resolve_claude_exe_path() {
+        // 顺带在同一安装目录下查找官方 chrome-native-host.exe
+        if let Some(parent) = main_exe.parent() {
+            for rel in [
+                parent.join("chrome-native-host.exe"),
+                parent.join("resources").join("chrome-native-host.exe"),
+            ] {
+                if rel.exists() {
+                    raw.push(("native_host".into(), rel));
+                    break;
+                }
+            }
+            if !raw.iter().any(|(slot, _)| slot == "native_host") {
+                if let Some(grand) = parent.parent() {
+                    let g_native = grand.join("chrome-native-host.exe");
+                    if g_native.exists() {
+                        raw.push(("native_host".into(), g_native));
+                    }
+                }
+            }
+        }
+        raw.push(("main".into(), main_exe));
+    }
+
+    // 2. 传统 AppData\Local\AnthropicClaude\app-*\chrome-native-host.exe 补查
+    if !raw.iter().any(|(slot, _)| slot == "native_host") {
+        if let Some(local) = dirs::data_local_dir() {
+            let base = local.join("AnthropicClaude");
+            if let Ok(entries) = fs::read_dir(&base) {
+                for e in entries.flatten() {
+                    let candidate = e.path().join("chrome-native-host.exe");
+                    if candidate.exists() {
+                        raw.push(("native_host".into(), candidate));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 独立安装的 Claude Code CLI 二进制（~/.local/bin/claude.exe、%USERPROFILE%\.claude\local\claude.exe 等）
+    if let Some(home) = dirs::home_dir() {
+        let cli_candidates = [
+            home.join(".local").join("bin").join("claude.exe"),
+            home.join(".claude").join("local").join("claude.exe"),
+            home.join(".bun").join("bin").join("claude.exe"),
+        ];
+        for cand in cli_candidates {
+            if cand.exists() {
+                raw.push(("cli".into(), cand));
+                break;
+            }
+        }
+    }
+
+    collect_claude_firewall_targets_from_candidates(raw)
+}
+
+/// ND-07：纯 Win32 原生极速强杀 Claude 进程（零子进程创建、耗时 <2ms，专用于关机/注销阶段）
+#[cfg(windows)]
+fn terminate_claude_processes_fast() -> (u32, u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    let procs = list_claude_processes();
+    let before = procs.len() as u32;
+    let mut terminated = 0u32;
+    for p in procs {
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, p.pid);
+            if !handle.is_null() {
+                if TerminateProcess(handle, 1) != 0 {
+                    terminated += 1;
+                }
+                CloseHandle(handle);
+            }
+        }
+    }
+    (before, before.saturating_sub(terminated))
+}
+
+/// ND-07：Windows 关机 / 注销前极速先杀 Claude 守望线程（提升关机通知优先级 + 隐藏顶级窗口监听 WM_QUERYENDSESSION，绝不阻塞系统关机）
+#[cfg(windows)]
+pub fn start_windows_shutdown_claude_killer() {
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::SetProcessShutdownParameters;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+        TranslateMessage, MSG, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
+    };
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    unsafe extern "system" fn shutdown_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_QUERYENDSESSION || (msg == WM_ENDSESSION && wparam != 0) {
+            let (before, after) = terminate_claude_processes_fast();
+            if before > 0 {
+                crate::logger::log_warn(
+                    "shutdown_guard",
+                    format!(
+                        "ND-07 捕获系统关机/注销事件 (msg=0x{msg:x})，已通过 Win32 原生极速强杀 Claude 防退出裸连 (before={before} after={after})"
+                    ),
+                );
+            }
+            // 返回 1 (TRUE) 允许系统继续关机，绝不弹窗阻塞关机流程
+            return 1;
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    std::thread::spawn(|| unsafe {
+        // 0x3FF 为非系统应用最高关机响应优先级，确保早于 Clash Verge 收到关机通知
+        let _ = SetProcessShutdownParameters(0x3FF, 0);
+
+        let hinstance = GetModuleHandleW(null());
+        let class_name: Vec<u16> = "FDClaudeGuard_ShutdownGuard_v1\0".encode_utf16().collect();
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(shutdown_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        let atom = RegisterClassW(&wc);
+        if atom == 0 {
+            crate::logger::log_warn("shutdown_guard", "ND-07 RegisterClassW 返回 0（可能已注册或受限）");
+        }
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            null(),
+        );
+        if hwnd.is_null() {
+            crate::logger::log_warn("shutdown_guard", "ND-07 关机守望隐藏窗口创建失败");
+            return;
+        }
+        crate::logger::log_info("shutdown_guard", "ND-07 Windows 关机/注销极速强杀守望线程已就绪");
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, hwnd, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn start_windows_shutdown_claude_killer() {}
+
 /// Claude Desktop 降权启动目标（严格区分 MSIX 包激活与传统 exe 安装，双版本共存不串台）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaudeLaunchTarget {
@@ -884,5 +1077,19 @@ mod tests {
         println!("target={target:?}, explorer_alive={explorer_alive}");
         assert!(explorer_alive, "Windows 桌面外壳 explorer.exe 应处于运行状态");
         assert!(target.is_some(), "本机应解析到 Claude 启动目标");
+    }
+
+    #[test]
+    fn nd04_collect_firewall_targets_deduplicates_paths_case_insensitively() {
+        let list = collect_claude_firewall_targets_from_candidates(vec![
+            ("main".into(), PathBuf::from(r"C:\Apps\Claude\Claude.exe")),
+            ("native_host".into(), PathBuf::from(r"C:\Apps\Claude\chrome-native-host.exe")),
+            ("cli".into(), PathBuf::from(r"c:/apps/claude/claude.exe")),
+            ("cli".into(), PathBuf::from(r"C:\Users\demo\.local\bin\claude.exe")),
+        ]);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].0, "main");
+        assert_eq!(list[1].0, "native_host");
+        assert_eq!(list[2].0, "cli");
     }
 }

@@ -14,6 +14,8 @@ import type {
   ClaudeConn,
   ClaudeDataRootsSummary,
   CleanupPlanPreview,
+  CustomDomainAction,
+  CustomDomainUpdateResult,
   DeepAuditProgress,
   DiagnosticBundleResult,
   FeedbackReportResult,
@@ -68,6 +70,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   ackedLogIds: [],
   telemetryToolDiagEnabled: true,
   telemetryClaudeSummaryEnabled: true,
+  customClaudeDomains: [],
+  customRejectDomains: [],
 };
 
 export const FALLBACK_SNAPSHOT: GuardSnapshot = {
@@ -472,6 +476,39 @@ export const ipc = {
         : "已热同步取消 CF 盾与 Stripe 锁定规则。";
     }
     return invoke<string>("sync_clash_rule_policy");
+  },
+
+  /** ND-05：从「未收录新域雷达」一键锁入 Claude-Fixed / 加入 REJECT 拦截 / 移出自定义域名 */
+  async manageCustomClaudeDomain(
+    domain: string,
+    action: CustomDomainAction
+  ): Promise<CustomDomainUpdateResult> {
+    if (!isTauriRuntime()) {
+      const norm = domain
+        .trim()
+        .replace(/^https?:\/\//i, "")
+        .split("/")[0]
+        .split(":")[0]
+        .replace(/^\.+|\.+$/g, "")
+        .toLowerCase();
+      const prevClaude = (memoryConfig.customClaudeDomains ?? []).filter((d) => d !== norm);
+      const prevReject = (memoryConfig.customRejectDomains ?? []).filter((d) => d !== norm);
+      if (action === "claude_fixed") prevClaude.push(norm);
+      if (action === "reject") prevReject.push(norm);
+      memoryConfig = {
+        ...memoryConfig,
+        customClaudeDomains: prevClaude,
+        customRejectDomains: prevReject,
+      };
+      const message =
+        action === "claude_fixed"
+          ? `已将「${norm}」锁入 Claude-Fixed 专用组并即时同步 Clash 规则。`
+          : action === "reject"
+          ? `已将「${norm}」加入 REJECT 遥测拦截清单并同步生效。`
+          : `已将「${norm}」从自定义域名规则移除并同步 Clash。`;
+      return { domain: norm, action, message, config: { ...memoryConfig } };
+    }
+    return invoke<CustomDomainUpdateResult>("manage_custom_claude_domain", { domain, action });
   },
 
   async setHudPinned(pinned: boolean): Promise<AppConfig> {
@@ -894,24 +931,33 @@ export const ipc = {
             clientSurface: "desktop",
             clientSurfaceLabel: "客户端",
           },
-          {
-            id: "qa-conn-new",
-            anomaly: false,
-            process: "Claude.exe",
-            host: "cowork-edge.anthropic-labs.dev:443",
-            rule: "Process",
-            chain: "Claude-Fixed → 🇺🇸美国1|流媒体AI",
-            action: "进程兜底放行",
-            time: "18:35:10",
-            startedAtMs: Date.now() - 185_000,
-            bytesLabel: "2.3 KB",
-            domainCategory: "unknown_new",
-            purposeLabel: "未收录新域",
-            purposeDetail: "Claude 进程访问的新外部域名，已由进程规则兜底走 Claude-Fixed",
-            isUnlistedDomain: true,
-            clientSurface: "desktop",
-            clientSurfaceLabel: "客户端",
-          },
+          (() => {
+            const newHost = "cowork-edge.anthropic-labs.dev";
+            const inClaude = (memoryConfig.customClaudeDomains ?? []).includes(newHost);
+            const inReject = (memoryConfig.customRejectDomains ?? []).includes(newHost);
+            return {
+              id: "qa-conn-new",
+              anomaly: false,
+              process: "Claude.exe",
+              host: `${newHost}:443`,
+              rule: inClaude || inReject ? "DomainSuffix" : "Process",
+              chain: inReject ? "REJECT" : "Claude-Fixed → 🇺🇸美国1|流媒体AI",
+              action: inReject ? "已拦截（防回传）" : inClaude ? "正常放行" : "进程兜底放行",
+              time: "18:35:10",
+              startedAtMs: Date.now() - 185_000,
+              bytesLabel: inReject ? "0 B" : "2.3 KB",
+              domainCategory: inReject ? "telemetry" : inClaude ? "web_chat" : "unknown_new",
+              purposeLabel: inReject ? "自定义拦截" : inClaude ? "已收编业务" : "未收录新域",
+              purposeDetail: inReject
+                ? "已由你从新域雷达加入 REJECT 拦截清单"
+                : inClaude
+                ? "已由你从新域雷达锁入 Claude-Fixed 专用组"
+                : "Claude 进程访问的新外部域名，已由进程规则兜底走 Claude-Fixed",
+              isUnlistedDomain: !inClaude && !inReject,
+              clientSurface: "desktop" as const,
+              clientSurfaceLabel: "客户端",
+            };
+          })(),
         ];
       }
       return [];
@@ -1208,6 +1254,27 @@ export const ipc = {
       };
     }
     return invoke<TelemetryInspection>("inspect_telemetry_data");
+  },
+
+  /** 上报「AI 工具箱 · 功能祈愿池」选择项与自定义心愿至后台 D1 统计 */
+  async submitWishlistVote(selectedItems: string[], customWishes: string[]): Promise<boolean> {
+    if (selectedItems.length === 0 && customWishes.length === 0) return false;
+    if (!isTauriRuntime()) {
+      return true;
+    }
+    try {
+      const deviceInfo =
+        typeof navigator !== "undefined"
+          ? `${navigator.platform || ""} / ${navigator.language || ""}`
+          : "";
+      return await invoke<boolean>("submit_wishlist_vote", {
+        selectedItems,
+        customWishes,
+        deviceInfo,
+      });
+    } catch {
+      return false;
+    }
   },
 
   async cleanupAllGuardFirewallRules(): Promise<string> {
@@ -1659,6 +1726,8 @@ export const ipc = {
         isElevated: true,
         loopbackDnsAdapters: [...mockLoopbackDnsAdapters],
         activeFirewallRules: false,
+        clashDnsDeadlockDetected: false,
+        clashGlobalDirectTrap: false,
         touchedCount: items.filter((i) => i.touchedByGuard).length,
         items,
       };
@@ -1734,6 +1803,11 @@ export const ipc = {
             step: "清除防火墙阻断规则",
             ok: true,
             detail: "当前无本工具残留的防火墙阻断规则。",
+          },
+          {
+            step: "自愈 Clash DNS 死锁与模式异常",
+            ok: true,
+            detail: "未检测到 Clash DNS 死锁（海外 DoH fallback）或 GLOBAL→DIRECT 跌落异常。",
           },
           {
             step: "刷新 DNS 并实测国内直连",

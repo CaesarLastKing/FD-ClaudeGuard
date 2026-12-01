@@ -37,3 +37,20 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   hits INTEGER NOT NULL,
   expires_at_unix INTEGER NOT NULL
 );
+
+-- AI 工具箱「功能祈愿池」需求统计表（长期留存，记录设备标识、来源 IP 与提交内容）
+CREATE TABLE IF NOT EXISTS wishlist_submissions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  install_id_hash TEXT NOT NULL,
+  device_info TEXT,
+  client_ip TEXT NOT NULL,
+  client_country TEXT,
+  app_version TEXT NOT NULL,
+  selected_items_json TEXT NOT NULL,
+  custom_wishes_json TEXT NOT NULL,
+  created_at_unix INTEGER NOT NULL,
+  created_at_iso TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_wishlist_created ON wishlist_submissions(created_at_unix DESC);
+CREATE INDEX IF NOT EXISTS idx_wishlist_device ON wishlist_submissions(install_id_hash);

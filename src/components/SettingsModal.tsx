@@ -129,6 +129,7 @@ export function SettingsModal() {
   const [popover, setPopover] = useState<PopoverState | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [copiedX, setCopiedX] = useState(false);
+  const [securityListOpen, setSecurityListOpen] = useState(false);
   const [overview, setOverview] = useState<RollbackOverview | null>(() => cachedOverview);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [overviewError, setOverviewError] = useState<string | null>(null);
@@ -164,7 +165,11 @@ export function SettingsModal() {
       setRootsSummary(roots);
       const hasLoopbackDns = (ov.loopbackDnsAdapters?.length ?? 0) > 0;
       const hasResidualFw = Boolean(ov.activeFirewallRules) && !useGuardStore.getState().snapshot.killSwitchActive;
-      setNetworkRescueAlert(hasLoopbackDns || hasResidualFw);
+      const hasClashDnsDeadlock = Boolean(ov.clashDnsDeadlockDetected);
+      const hasClashGlobalDirectTrap = Boolean(ov.clashGlobalDirectTrap);
+      setNetworkRescueAlert(
+        hasLoopbackDns || hasResidualFw || hasClashDnsDeadlock || hasClashGlobalDirectTrap
+      );
     } catch (err) {
       setOverviewError(String(err));
     } finally {
@@ -212,7 +217,7 @@ export function SettingsModal() {
 
   const busy = busyKey !== null;
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.6";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.12";
 
   const showPopover = (el: HTMLElement, title: string, body: string) => {
     const rect = el.getBoundingClientRect();
@@ -643,7 +648,14 @@ export function SettingsModal() {
 
   const hasLoopbackDns = (overview?.loopbackDnsAdapters?.length ?? 0) > 0;
   const hasResidualFw = Boolean(overview?.activeFirewallRules) && !snapshot.killSwitchActive;
-  const hasAlert = hasLoopbackDns || hasResidualFw || networkRescueAlert;
+  const hasClashDnsDeadlock = Boolean(overview?.clashDnsDeadlockDetected);
+  const hasClashGlobalDirectTrap = Boolean(overview?.clashGlobalDirectTrap);
+  const hasAlert =
+    hasLoopbackDns ||
+    hasResidualFw ||
+    hasClashDnsDeadlock ||
+    hasClashGlobalDirectTrap ||
+    networkRescueAlert;
   const touchedCount = overview?.touchedCount ?? 0;
 
   const installBtnText = !updateInstalling
@@ -806,7 +818,11 @@ export function SettingsModal() {
             </button>
           </div>
 
-          <ThinScrollArea onScrollCapture={hidePopover}>
+          <ThinScrollArea
+            onScrollCapture={hidePopover}
+            resetScrollKey={tab}
+            bodyTestId="settings-modal-scroll-body"
+          >
             <div className="s-modal-body">
               {/* ==================== 1. 常规开关 ==================== */}
               {tab === "general" && (
@@ -835,7 +851,7 @@ export function SettingsModal() {
                             </span>
                           </div>
                           <div className="s-row-desc">
-                            仅在此切换「卡片」与「圆形」两种形态，两种形态均自动适配 5h/7D 双环与 Max 仅 7D 单环，并支持屏幕左右边缘自动靠边
+                            切换「卡片」或「圆形」形态，均支持双环额度与左右边缘自动靠边
                           </div>
                         </div>
                         <div className="s-row-ctrl">
@@ -1149,7 +1165,7 @@ export function SettingsModal() {
                     <div
                       className="guard-card"
                       style={{
-                        padding: "13px 15px",
+                        padding: "12px 14px",
                         borderColor: snapshot.killSwitchActive ? "var(--bad-border)" : undefined,
                       }}
                     >
@@ -1366,6 +1382,14 @@ export function SettingsModal() {
                           <span className="guard-chip guard-chip-fail">
                             检测到死 DNS：{overview?.loopbackDnsAdapters.join("、")}
                           </span>
+                        ) : hasClashDnsDeadlock ? (
+                          <span className="guard-chip guard-chip-fail">
+                            检测到 Clash DNS 死锁（海外 DoH fallback）
+                          </span>
+                        ) : hasClashGlobalDirectTrap ? (
+                          <span className="guard-chip guard-chip-fail">
+                            检测到 Clash GLOBAL 跌落直连
+                          </span>
                         ) : hasResidualFw ? (
                           <span className="guard-chip guard-chip-fail">检测到残留防火墙规则</span>
                         ) : (
@@ -1378,7 +1402,7 @@ export function SettingsModal() {
                     <div
                       className="guard-card"
                       style={{
-                        padding: "13px 15px",
+                        padding: "12px 14px",
                         display: "flex",
                         flexDirection: "column",
                         gap: 10,
@@ -1407,12 +1431,12 @@ export function SettingsModal() {
                                 一键恢复上网与防自锁救援
                               </span>
                               {renderInfoBtn(
-                                "一键网络急救（4 步）",
-                                "依次执行 4 步并自动跳过正常项：① 重置物理网卡残留的 127.0.0.1 死 DNS 为 DHCP；② 关闭指向死端口的失效系统代理；③ 清空本工具写入的全部防火墙阻断规则；④ 刷新 DNS 缓存并现场实测国内直连。"
+                                "一键网络急救（5 步）",
+                                "依次执行 5 步并自动跳过正常项：① 重置物理网卡残留的 127.0.0.1 死 DNS 为 DHCP；② 关闭指向死端口的失效系统代理；③ 清空本工具写入的全部防火墙阻断规则；④ 排查并自愈 Clash DNS 死锁（清理旧版强注海外 DoH fallback）与 GLOBAL 跌落 DIRECT 异常；⑤ 刷新 DNS 缓存并现场实测国内直连。"
                               )}
                             </div>
                             <div className="s-row-desc">
-                              关代理/关 TUN 断网、导不了订阅或防火墙残留锁死时一键修复
+                              关代理/关 TUN 断网、Clash DNS 死锁/节点全超时、导不了订阅或防火墙残留时一键自愈
                             </div>
                           </div>
                         </div>
@@ -1680,7 +1704,7 @@ export function SettingsModal() {
                               <div key={b.fileName} className="s-bak-row">
                                 <span
                                   className="font-mono-code"
-                                  title={b.fileName}
+                                  title={b.fullPath || b.fileName}
                                   style={{
                                     fontSize: 11,
                                     color: "var(--text-1)",
@@ -1824,30 +1848,29 @@ export function SettingsModal() {
                     <div className="guard-card" data-testid="settings-clash-verge-card">
                       <div className="s-row">
                         <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0, flex: 1 }}>
-                          <div
-                            className="guard-icon-box"
-                            style={{
-                              background: snapshot.clashOnline ? "var(--ok-bg)" : "var(--bg-subtle)",
-                              color: snapshot.clashOnline ? "var(--ok-fg)" : "var(--text-2)",
-                              borderColor: snapshot.clashOnline ? "var(--ok-border)" : "var(--icon-border)",
-                            }}
-                          >
+                          <div className="guard-icon-box">
                             <Globe size={14} strokeWidth={1.55} />
                           </div>
                           <div className="s-row-info">
                             <div className="s-row-top">
                               <span className="s-row-title">Clash Verge Rev</span>
-                              <span
-                                className={`guard-chip ${
-                                  snapshot.clashOnline ? "guard-chip-pass" : "guard-chip-neutral"
-                                }`}
-                              >
-                                {snapshot.clashOnline
-                                  ? `已运行 · ${snapshot.clashVersion}`
-                                  : snapshot.clashInstalled
-                                  ? "已安装 · 未运行"
-                                  : "未安装"}
-                              </span>
+                              {snapshot.clashOnline ? (
+                                <>
+                                  {snapshot.clashVersion && (
+                                    <span className="guard-chip guard-chip-neutral tabular">
+                                      {snapshot.clashVersion.replace(/^Mihomo\s+/i, "")}
+                                    </span>
+                                  )}
+                                  <span className="guard-chip guard-chip-pass">
+                                    <CheckCircle2 size={10.5} strokeWidth={1.9} />
+                                    <span>已运行</span>
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="guard-chip guard-chip-neutral tabular">
+                                  {snapshot.clashInstalled ? "已安装 · 未运行" : "未安装"}
+                                </span>
+                              )}
                             </div>
                             <div className="s-row-desc">
                               {snapshot.clashOnline
@@ -1859,6 +1882,17 @@ export function SettingsModal() {
                           </div>
                         </div>
                         <div className="s-row-ctrl">
+                          {snapshot.clashOnline && (
+                            <button
+                              type="button"
+                              disabled
+                              data-testid="btn-settings-clash-installed"
+                              className="guard-btn guard-btn-flat s-update-btn"
+                            >
+                              <Check size={12.5} strokeWidth={1.8} />
+                              <span>已安装</span>
+                            </button>
+                          )}
                           {!snapshot.clashOnline && !snapshot.clashInstalled && (
                             <button
                               type="button"
@@ -1924,18 +1958,11 @@ export function SettingsModal() {
                     <div
                       className="guard-card"
                       data-testid="settings-updater-card"
-                      style={{ padding: "13px 15px", display: "flex", flexDirection: "column", gap: 10 }}
+                      style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 10 }}
                     >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 14 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0, flex: 1 }}>
-                          <div
-                            className="guard-icon-box"
-                            style={{
-                              background: "var(--primary-soft)",
-                              color: "var(--primary)",
-                              borderColor: "var(--primary-border)",
-                            }}
-                          >
+                          <div className="guard-icon-box">
                             <Download size={14} strokeWidth={1.55} />
                           </div>
                           <div className="s-row-info">
@@ -2053,16 +2080,68 @@ export function SettingsModal() {
                           fontSize: 11,
                           color: "var(--text-2)",
                           lineHeight: 1.55,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 12,
                         }}
                       >
-                        <span>
-                          开源透明，所有诊断日志导出均先做本地脱敏，严禁采集对话、代码与账号密钥。
-                        </span>
-                        <span className="guard-chip guard-chip-neutral">GPL-3.0 开源</span>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                          }}
+                        >
+                          <span>
+                            开源透明，所有诊断日志导出均先做本地脱敏，严禁采集对话、代码与账号密钥。
+                          </span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 9, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              data-testid="btn-toggle-security-transparency"
+                              aria-expanded={securityListOpen}
+                              className="s-sec-link-btn"
+                              onClick={() => setSecurityListOpen((v) => !v)}
+                            >
+                              {securityListOpen ? "安全透明清单 ▴" : "安全透明清单 ▾"}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="btn-open-security-audit-doc"
+                              className="s-sec-link-btn"
+                              onClick={() =>
+                                void handleOpenExternal(`${OFFICIAL_GITHUB_REPO_URL}/blob/main/SECURITY-AUDIT.md`)
+                              }
+                            >
+                              审计白皮书 ↗
+                            </button>
+                            <span className="guard-chip guard-chip-neutral">GPL-3.0 开源</span>
+                          </div>
+                        </div>
+
+                        {securityListOpen && (
+                          <div className="s-trans-panel" data-testid="settings-security-transparency-panel">
+                            <div className="s-trans-cell">
+                              <div className="s-trans-k">外连白名单（CI 静态扫描）</div>
+                              <div className="s-trans-v">全部域名公开可复现</div>
+                              <div className="s-trans-s">
+                                仅 Anthropic / GitHub / IP 探针及主动上报域 diag.rookiebird.org
+                              </div>
+                            </div>
+                            <div className="s-trans-cell">
+                              <div className="s-trans-k">敏感凭据边界（sk / OAuth）</div>
+                              <div className="s-trans-v">仅驻内存 · 零落盘</div>
+                              <div className="s-trans-s">
+                                云端核验结束立即释放，绝不读取转存 OAuth 令牌
+                              </div>
+                            </div>
+                            <div className="s-trans-cell">
+                              <div className="s-trans-k">系统配置改写与撤回</div>
+                              <div className="s-trans-v">100% 保留首次基线</div>
+                              <div className="s-trans-s">
+                                网卡 DNS / 防火墙 / Clash 均可在清理恢复一键还原
+                              </div>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>

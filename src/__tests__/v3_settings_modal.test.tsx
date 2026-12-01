@@ -167,14 +167,16 @@ describe("UI v3.1 系统设置弹窗、联系作者 (X)、AI 工具箱与 5 项�
     expect(screen.getByTestId("settings-recovery-alert-dot")).toBeInTheDocument();
   });
 
-  it("AI 工具箱预留页干净无假按钮，且账户审计与节点流量分段命名按终审精简生效", async () => {
+  it("AI 工具箱正式渲染嵌入式大厅 iframe，且账户审计与节点流量分段命名按终审精简生效", async () => {
     render(<App />);
 
-    // AI 工具箱
+    // AI 工具箱（正式嵌入「封号骑士传与功能祈愿池」iframe）
     fireEvent.click(screen.getByRole("button", { name: /AI 工具箱/ }));
     const aiPage = await screen.findByTestId("ai-tools-page");
-    expect(aiPage).toHaveTextContent("AI 工具箱");
-    expect(aiPage).toHaveTextContent("即将上线");
+    const iframe = aiPage.querySelector("iframe");
+    expect(iframe).not.toBeNull();
+    expect(iframe?.getAttribute("src")).toMatch(/^\/aitools-game\/index\.html\?theme=(light|dark)$/);
+    expect(iframe).toHaveAttribute("title", expect.stringContaining("AI 工具箱"));
 
     // 账户审计分段命名为「安全审计」与「实时日志」
     fireEvent.click(screen.getByRole("button", { name: /账户审计/ }));
@@ -185,5 +187,31 @@ describe("UI v3.1 系统设置弹窗、联系作者 (X)、AI 工具箱与 5 项�
     fireEvent.click(screen.getByRole("button", { name: /节点流量/ }));
     expect(await screen.findByRole("tab", { name: "节点质量" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "实时连接" })).toBeInTheDocument();
+  });
+
+  it("检测到 Clash DNS 死锁或 GLOBAL 跌落直连时，设置弹窗清理恢复页准确显示告警胶囊并可一键执行 5 步网络急救", async () => {
+    const baseOverview = await ipc.inspectRollbackStatus();
+    vi.spyOn(ipc, "inspectRollbackStatus").mockResolvedValue({
+      ...baseOverview,
+      loopbackDnsAdapters: [],
+      activeFirewallRules: false,
+      clashDnsDeadlockDetected: true,
+      clashGlobalDirectTrap: false,
+    });
+    const rescueSpy = vi.spyOn(ipc, "runNetworkEmergencyRescue");
+
+    render(<App />);
+    fireEvent.click(screen.getByTestId("sidebar-settings-trigger"));
+    expect(await screen.findByTestId("settings-modal")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("settings-tab-recovery"));
+
+    expect(
+      await screen.findByText("检测到 Clash DNS 死锁（海外 DoH fallback）")
+    ).toBeInTheDocument();
+    expect(useGuardStore.getState().networkRescueAlert).toBe(true);
+
+    fireEvent.click(screen.getByTestId("btn-settings-network-rescue"));
+    await waitFor(() => expect(rescueSpy).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(/自愈 Clash DNS 死锁与模式异常/)).toBeInTheDocument();
   });
 });

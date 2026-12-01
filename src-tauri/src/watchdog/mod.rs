@@ -908,22 +908,18 @@ pub fn audit_log_text_for_accounts(text: &str, audit: &mut AccountLogAudit) {
             }
         }
 
-        if lower.contains("sessionkey names a different account")
-            || (lower.contains("orgid") && lower.contains("404"))
-        {
-            if audit.cross_account_hits.len() < 5 {
+        if (lower.contains("sessionkey names a different account")
+            || (lower.contains("orgid") && lower.contains("404")))
+            && audit.cross_account_hits.len() < 5 {
                 audit
                     .cross_account_hits
                     .push(sanitize_sensitive_text(line.trim()));
             }
-        }
-        if (lower.contains("authorize returned 403") && lower.contains("permission_error"))
-            || (lower.contains("fresh exchange failed") && lower.contains("auth_error"))
-        {
-            if audit.auth_403_hits.len() < 5 {
+        if ((lower.contains("authorize returned 403") && lower.contains("permission_error"))
+            || (lower.contains("fresh exchange failed") && lower.contains("auth_error")))
+            && audit.auth_403_hits.len() < 5 {
                 audit.auth_403_hits.push(sanitize_sensitive_text(line.trim()));
             }
-        }
         if lower.contains("refreshing for account change") {
             audit.account_change_count += 1;
         }
@@ -1104,14 +1100,12 @@ fn scan_log_text_with_context_detailed(
             (Some(prev), Some(now)) => (now - prev).abs() <= 15,
             _ => false,
         };
-        if lower.contains("beforequit")
+        if (lower.contains("beforequit")
             || lower.contains("onquitcleanup")
-            || lower.contains("flusheventqueue")
-        {
-            if near_disconnect {
+            || lower.contains("flusheventqueue"))
+            && near_disconnect {
                 in_quit_after_disconnect = true;
             }
-        }
 
         if let Some(mut ev) = parse_log_line_with_fallback_ts(
             file_name,
@@ -1570,7 +1564,7 @@ pub fn collect_log_analysis_with_acked(
             count,
         })
         .collect();
-    ignored_noise_breakdown.sort_by(|a, b| b.count.cmp(&a.count));
+    ignored_noise_breakdown.sort_by_key(|a| std::cmp::Reverse(a.count));
 
     let stats = LogStats {
         total_anomalies,
@@ -1870,9 +1864,11 @@ mod tests {
             "2026-11-25 04:51:12 [error] [EventLogging] 403 | credential: cookie | response: (withheld, 182 chars)",
         )
         .unwrap();
-        let mut audit = AccountLogAudit::default();
-        audit.unique_org_ids = vec!["org11111".into(), "org22222".into()];
-        audit.restricted_org_ids = vec!["org11111".into()];
+        let audit = AccountLogAudit {
+            unique_org_ids: vec!["org11111".into(), "org22222".into()],
+            restricted_org_ids: vec!["org11111".into()],
+            ..Default::default()
+        };
         let attr = build_ban_attribution_snapshot(&[quit_ev], &audit, None, "SG", true, false);
         assert!(attr.top_risk_factors.contains(&"cross_org_ban_evasion".to_string()));
         assert!(attr.top_risk_factors.contains(&"disconnect_quit_leak".to_string()));

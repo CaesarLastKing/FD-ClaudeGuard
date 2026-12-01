@@ -6,6 +6,7 @@ import {
   Clock,
   CreditCard,
   EyeOff,
+  Fingerprint,
   Globe,
   History,
   Link2,
@@ -68,6 +69,8 @@ interface MetricCell {
   v: string;
   cls: "ok" | "warn" | "danger";
   boxState?: "" | "is-warn" | "is-danger";
+  /** 工具无法自动检测时贴克制中性灰「无法自动检测」标签 */
+  manual?: boolean;
   btn?: MetricAction;
 }
 
@@ -94,6 +97,12 @@ interface AuditGroupView {
   metrics?: MetricCell[];
   advice?: string;
   allowReverify?: boolean;
+  /** 展开区右下角简洁跳转按钮（如「查看宝典详解 →」「前往控制台 →」） */
+  footerAction?: {
+    label: string;
+    testId?: string;
+    onClick: () => void;
+  };
 }
 
 function formatBytesReadable(bytes: number): string {
@@ -125,6 +134,7 @@ export function AccountAuditPage() {
   const setAccountAudit = useGuardStore((s) => s.setAccountAudit);
   const refreshPreflight = useGuardStore((s) => s.refreshPreflight);
   const setActiveTab = useGuardStore((s) => s.setActiveTab);
+  const setSelectedCheckId = useGuardStore((s) => s.setSelectedCheckId);
   const setNodesSubTab = useGuardStore((s) => s.setNodesSubTab);
   const setSnapshot = useGuardStore((s) => s.setSnapshot);
   const openCleanModal = useGuardStore((s) => s.openCleanModal);
@@ -137,6 +147,7 @@ export function AccountAuditPage() {
   const [subShowExpire, setSubShowExpire] = useState(false);
   const [showKycExplain, setShowKycExplain] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
+  const [guideFlashSection, setGuideFlashSection] = useState<string | null>(null);
   const [weightTableOpen, setWeightTableOpen] = useState(false);
   const [forceSkInputMode, setForceSkInputMode] = useState(false);
   const [skInput, setSkInput] = useState("");
@@ -178,26 +189,27 @@ export function AccountAuditPage() {
     };
   }, [setAccountAudit]);
 
-  const handleToggleStatuslineBridge = async (nextEnabled: boolean) => {
-    if (busyKey) return;
-    setBusyKey("statusline_bridge");
-    try {
-      const res = await ipc.setStatuslineQuotaBridge(nextEnabled);
-      if (res.report) {
-        setAccountAudit(res.report);
-      } else {
-        void refreshAccountAudit(true);
-      }
-      pushToast(
-        nextEnabled ? "已开启实时额度桥接" : "已关闭并还原配置",
-        res.message,
-        "ok"
-      );
-    } catch (err) {
-      pushToast("切换实时额度桥接失败", String(err), "danger");
-    } finally {
-      setBusyKey(null);
+  // 打开单页防封宝典抽屉并平滑滚动高亮指定章节
+  const openGuideDrawer = (sectionId?: string) => {
+    setGuideOpen(true);
+    if (!sectionId) {
+      setGuideFlashSection(null);
+      return;
     }
+    setGuideFlashSection(null);
+    window.setTimeout(() => {
+      const target = document.getElementById(sectionId);
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "start" });
+        setGuideFlashSection(sectionId);
+      }
+    }, 60);
+  };
+
+  // 跳转到控制台并定位对应检查项
+  const jumpToConsoleCheck = (checkId: string) => {
+    setSelectedCheckId(checkId);
+    setActiveTab("console");
   };
 
   const handleSelectCurrentAccount = () => {
@@ -472,7 +484,7 @@ export function AccountAuditPage() {
     const inPayWindow = !isFreePlan && subDays != null && subDays <= 1;
     const inKycWindow = kycVerified && kycHours != null && kycHours <= 72;
     const planChanged = local.desktop.planChangedHits > 0;
-    const windowAnyWarn = inNewWindow || inKycWindow || planChanged || kycBlocked;
+    const windowAnyWarn = inNewWindow || inPayWindow || inKycWindow || planChanged || kycBlocked;
     const windowMissingInfo =
       regDays == null || isRealLocal || (!kycVerified && !kycNotReq && !kycBlocked);
 
@@ -485,7 +497,7 @@ export function AccountAuditPage() {
       ? kycStatusLower === "expired"
         ? "实名已过期"
         : "待实名核验"
-      : inNewWindow || inKycWindow || planChanged
+      : inNewWindow || inPayWindow || inKycWindow || planChanged
       ? "高敏观察"
       : windowMissingInfo
       ? "待核观察"
@@ -511,20 +523,30 @@ export function AccountAuditPage() {
       ? `本月订阅第 ${subCycleDay} 天`
       : "订阅状态待核";
 
+    const payWindowSummary = isFreePlan
+      ? "Free 无订阅"
+      : subDays == null
+      ? "支付时间待核"
+      : inPayWindow
+      ? `支付 ${subDays} 天（24h 敏感期）`
+      : `支付 ${subDays} 天（已过 24h）`;
+
     const gWindow: AuditGroupView = {
       part: "user",
       id: "g-window",
       icon: <Clock size={15} strokeWidth={1.45} />,
-      prefix: "经验预警",
+      prefix: "社区经验",
       prefixCls: "warn-exp",
-      title: "高敏感观察窗（新号 / KYC / 套餐跳变）",
+      title: "高敏观察窗（新号 / 支付 / KYC）",
       status: gWindowStatus,
       statusText: gWindowStatusText,
-      summary: `注册 ${regDays != null ? `${regDays} 天` : "待核"}、${kycSummaryPart}、${local.desktop.planChangedHits} 次套餐跳变。`,
-      cols: 2,
+      summary: `注册 ${regDays != null ? `${regDays} 天` : "待核"} · ${payWindowSummary} · ${kycSummaryPart}${
+        planChanged ? ` · ${local.desktop.planChangedHits} 次套餐跳变` : ""
+      }。`,
+      cols: 3,
       metrics: [
         {
-          k: "新号注册观察窗 (<7 天)",
+          k: "新号观察 (<7 天)",
           v:
             regDays == null
               ? "未读到注册时间（需云端核验）"
@@ -535,34 +557,44 @@ export function AccountAuditPage() {
           boxState: inNewWindow ? "is-warn" : "",
         },
         {
-          k: "过 KYC 后复核窗 (<=72h · 社区经验)",
+          k: "支付复审 (≤24h)",
+          v: isFreePlan
+            ? "Free 无订阅（不适用支付复审）"
+            : subDays == null
+            ? "未读到订阅开通时间（待核验）"
+            : inPayWindow
+            ? `刚订阅 ${subDays} 天 · 24h 敏感期内`
+            : `已订阅 ${subDays} 天 · 已过敏感期`,
+          cls: inPayWindow ? "warn" : "ok",
+          boxState: inPayWindow ? "is-warn" : "",
+        },
+        {
+          k: "过 KYC 复核 (≤72h)",
           v: isRealLocal
             ? "待核 KYC 状态与时间（需云端核验）"
             : kycBlocked && kycStatusRaw
             ? formatKycPendingDetail(kycStatusRaw)
             : kycVerified
             ? inKycWindow
-              ? `通过不足 72h（${kycHours}h）· 建议稳健使用`
-              : "已过 3 天 · 实名护城河缓冲"
+              ? `距今 ${kycHours} 小时（建议满 72h）`
+              : "已过 3 天 · 实名护城河 +5"
             : kycNotReq
-            ? "未触发实名抽检（无需复核观察）"
+            ? "未触发实名抽检（无需复核）"
             : "未返回 KYC 记录（待核）",
           cls: inKycWindow || kycBlocked ? "warn" : "ok",
           boxState: inKycWindow || kycBlocked ? "is-warn" : "",
         },
-        {
-          k: "近期套餐变动 (plan_changed)",
-          v: planChanged ? `检出 ${local.desktop.planChangedHits} 次套餐跳变` : "0 次异常跳变",
-          cls: planChanged ? "warn" : "ok",
-          boxState: planChanged ? "is-warn" : "",
-        },
       ],
       advice: kycBlocked
         ? "当前账号已触发 Persona 实名抽检且尚未完成（或验证链接已过期），未通过前属高敏态：请锁死单一干净节点低频操作，按官方指引完成实名核验并平稳度过 72h 复核期。"
-        : "属社区经验参考（非官方明文规则）：新号(<7天)、过 KYC 后 72h 及刚发生套餐跳变期间容错率偏低，建议锁死单一稳定节点低频使用，避免切节点或跨设备折腾。",
+        : "新号 7 天、支付/升级 24 小时及过 KYC 72 小时内容错率偏低，建议锁死单一稳定节点低频使用，避免切节点或跨设备折腾。",
+      footerAction: {
+        label: "查看宝典详解 →",
+        onClick: () => openGuideDrawer("doc-sec-window"),
+      },
     };
 
-    // F-05 独立拆分：支付方式与账单风控
+    // 支付方式与卡源隔离（支付 24h 敏感期已归回高敏观察窗，此处聚焦渠道、账单标与卡源盲区提示）
     const activeFlags = cloudSnapshot?.activeFlagTypes ?? [];
     const billingDangerFlags = activeFlags.filter((f) => {
       const fl = f.toLowerCase();
@@ -584,18 +616,14 @@ export function AccountAuditPage() {
       : `${cur.plan} · 支付渠道待核验`;
     const gPaymentStatus: AuditGroupView["status"] = hasBillingFlag
       ? "danger"
-      : inPayWindow
-      ? "warn"
-      : !isFreePlan && (subDays == null || isRealLocal)
+      : !isFreePlan && isRealLocal
       ? "pending"
       : "ok";
     const gPaymentStatusText = hasBillingFlag
       ? "账单异常"
-      : inPayWindow
-      ? "支付复审"
       : isFreePlan
       ? "免检正常"
-      : !isFreePlan && (subDays == null || isRealLocal)
+      : !isFreePlan && isRealLocal
       ? "待核账单"
       : "支付平稳";
 
@@ -603,55 +631,48 @@ export function AccountAuditPage() {
       part: "user",
       id: "g-payment",
       icon: <CreditCard size={15} strokeWidth={1.45} />,
-      prefix: "支付风控",
+      prefix: hasBillingFlag ? "官方红线" : "社区经验",
       prefixCls: hasBillingFlag ? "redline" : "warn-exp",
-      title: "支付方式与账单风控",
+      title: "支付方式与卡源隔离",
       status: gPaymentStatus,
       statusText: gPaymentStatusText,
       summary: isFreePlan
         ? "Free 无订阅，暂不涉及支付渠道复审；未来升级订阅请严守一卡一号与四同原则。"
         : hasBillingFlag
         ? `云端检出账单/订阅受限标记（${billingDangerFlags.join(" / ")}），建议优先核实官方账单状态。`
-        : `${paymentChannelText}，${subSummaryPart}。`,
-      cols: 2,
+        : `${paymentChannelText} · ${subSummaryPart} · 云端 0 条账单异常 · 卡源需自行核对。`,
+      cols: 3,
       metrics: [
         {
-          k: "当前订阅与支付渠道",
+          k: "订阅与渠道",
           v: paymentChannelText,
           cls: isFreePlan ? "ok" : rawChannel && rawChannel !== "渠道未知" ? "ok" : "warn",
           boxState: "",
         },
         {
-          k: "支付 / 升级复审窗 (<=24h)",
-          v: isFreePlan
-            ? "Free 无订阅（不适用支付复审）"
-            : subDays == null
-            ? "未读到订阅开通时间（待核验）"
-            : inPayWindow
-            ? `刚订阅 ${subDays} 天 · 24h 复审窗内`
-            : `已订阅 ${subDays} 天 · 已过复审`,
-          cls: inPayWindow ? "warn" : "ok",
-          boxState: inPayWindow ? "is-warn" : "",
-        },
-        {
-          k: "官方账单 / 订阅风控标",
+          k: "云端账单标",
           v: isRealLocal
             ? "待云端核验（本地无法直读账单标）"
             : hasBillingFlag
             ? `命中 ${billingDangerFlags.join(" / ")}`
-            : "0 条账单/订阅异常标记",
+            : "0 条账单/订阅异常",
           cls: hasBillingFlag ? "danger" : "ok",
           boxState: hasBillingFlag ? "is-danger" : "",
         },
         {
-          k: "支付源隔离自查（人工核对）",
-          v: "严禁共享虚拟卡 BIN / 黑卡，发卡国与账单区尽量同属地",
+          k: "卡源与四同",
+          v: "勿用 U 卡/黑卡/封号卡，坚持一卡一号",
           cls: "ok",
           boxState: "",
+          manual: true,
         },
       ],
       advice:
-        "支付反欺诈是 Pro/Max 封号高发诱因：升级套餐或换卡后 24 小时内严禁切节点与换设备；请坚持「一卡一号 / 独立 Apple ID 礼品卡」，尽量保持发卡国、账单邮编、出口 IP 与证件归属地一致，杜绝复用已封号银行卡或万人共享虚拟卡段。",
+        "工具仅可读取支付渠道与云端账单标；银行卡/U 卡归属与复用情况无法自动检测，请务必自行核对并坚持一卡一号、四码一致。",
+      footerAction: {
+        label: "查看宝典详解 →",
+        onClick: () => openGuideDrawer("doc-sec-payment"),
+      },
     };
 
     const activeSchedCount =
@@ -661,7 +682,8 @@ export function AccountAuditPage() {
     const rhythmBad = local.behavior.overnightBotRhythmSuspected;
     const rate429High = local.desktop.rateLimit429Hits >= 3 || local.desktop.highSideSessionHits > 0;
     const rate429Mild = !rate429High && local.desktop.rateLimit429Hits > 0;
-    const autoDanger = rhythmBad || rate429High;
+    const quotaRelaySuspected = Boolean(cur.multiAcctQuotaRelaySuspected);
+    const autoDanger = rhythmBad || rate429High || quotaRelaySuspected;
     const autoWarn = !autoDanger && (rate429Mild || schedWarn);
 
     const gAuto: AuditGroupView = {
@@ -670,44 +692,36 @@ export function AccountAuditPage() {
       icon: <Activity size={15} strokeWidth={1.45} />,
       prefix: "官方红线",
       prefixCls: "redline",
-      title: "自动化机刷与人机节律监测",
+      title: "自动化与多号接替",
       status: autoDanger ? "danger" : autoWarn ? "warn" : "ok",
-      statusText: autoDanger
+      statusText: quotaRelaySuspected
+        ? "多号接替"
+        : rhythmBad || rate429High
         ? "存在机刷"
         : schedWarn && !rate429Mild
-        ? "定时任务偏多"
+        ? "定时偏多"
         : autoWarn
         ? "偶发限流"
         : "节律正常",
-      summary: autoDanger
+      summary: quotaRelaySuspected
+        ? cur.multiAcctQuotaRelayDetail ??
+          "近 7 天检测到本机多号额度用尽高频接替痕迹，易触发同设备连坐风控。"
+        : autoDanger
         ? `检测到跨夜活跃 ${local.behavior.activeHours24h} 小时、429 限流 ${local.desktop.rateLimit429Hits} 次、活跃定时任务 ${activeSchedCount} 个，建议恢复常规人工节奏。`
         : schedWarn
         ? `检测到 ${activeSchedCount} 个近期活跃定时任务（≥6 轻度提醒阈值），另有 ${histSchedCount} 个历史留存脚本（不计风险），建议控制执行频率。`
-        : `近 5h/24h 无异常跨夜机刷循环，子代理 ${local.behavior.subagentRatio24hPct}%，活跃定时任务 ${activeSchedCount} 个${
-            histSchedCount > 0 ? `（历史留存 ${histSchedCount} 个不计风险）` : ""
-          }，${local.desktop.rateLimit429Hits} 次 429 限流。`,
-      cols: 2,
+        : `无跨夜机刷 · ${local.desktop.rateLimit429Hits} 次 429 · 活跃定时 ${activeSchedCount} · 近 7 天无多号额度用尽接替。`,
+      cols: 3,
       metrics: [
         {
-          k: "离线 .jsonl 跨夜节律（CLI + 桌面端 Code 模式）",
+          k: "跨夜节律与定时",
           v: rhythmBad
-            ? `24h 活跃 ${local.behavior.activeHours24h}h (${local.behavior.last24h.assistantTurns} 轮) · 疑似机刷`
-            : `人工停顿正常 · 子代理 ${local.behavior.subagentRatio24hPct}%${
-                (local.behavior.desktopSessionsFiles7d ?? 0) > 0
-                  ? `（含桌面端 ${local.behavior.desktopSessionsFiles7d} 份会话）`
-                  : ""
+            ? `24h 活跃 ${local.behavior.activeHours24h}h · 疑似机刷`
+            : `人工停顿正常 · 活跃定时 ${activeSchedCount}${
+                histSchedCount > 0 ? `（历史 ${histSchedCount} 不计分）` : ""
               }`,
-          cls: rhythmBad ? "danger" : "ok",
-          boxState: rhythmBad ? "is-danger" : "",
-        },
-        {
-          k: "定时任务 (活跃 ≥6 轻度提示 · 历史不计分)",
-          v:
-            histSchedCount > 0
-              ? `活跃 ${activeSchedCount} 个 · 历史留存 ${histSchedCount} 个（>72h 不计风险）`
-              : `活跃 ${activeSchedCount} 个（0~5 个正常）`,
-          cls: schedWarn ? "warn" : "ok",
-          boxState: schedWarn ? "is-warn" : "",
+          cls: rhythmBad ? "danger" : schedWarn ? "warn" : "ok",
+          boxState: rhythmBad ? "is-danger" : schedWarn ? "is-warn" : "",
           btn:
             local.hygiene.scheduledTasksDir && (activeSchedCount > 0 || histSchedCount > 0)
               ? {
@@ -722,22 +736,96 @@ export function AccountAuditPage() {
               : undefined,
         },
         {
-          k: "多开并发峰值 (sideSessions) & 429",
-          v: `峰值 ${local.desktop.maxSideSessionsSeen} · ${local.desktop.rateLimit429Hits} 次 429`,
-          cls: rate429High ? "danger" : rate429Mild ? "warn" : "ok",
+          k: "并发与 429 限流",
+          v: `峰值 ${local.desktop.maxSideSessionsSeen} · ${local.desktop.rateLimit429Hits} 次 429${
+            cur.quota.softLocked ? " · 软锁" : ""
+          }`,
+          cls: rate429High ? "danger" : rate429Mild || cur.quota.softLocked ? "warn" : "ok",
           boxState: rate429High ? "is-danger" : rate429Mild ? "is-warn" : "",
         },
         {
-          k: "缓存 5h / 7d 水位与软锁",
-          v: `${cur.quota.fiveHourPct ?? "—"}% / ${cur.quota.sevenDayPct ?? "—"}% · ${
-            cur.quota.softLocked ? "命中软锁" : "无软锁"
-          }`,
-          cls: cur.quota.softLocked ? "warn" : "ok",
-          boxState: cur.quota.softLocked ? "is-warn" : "",
+          k: "多号额度接替",
+          v: quotaRelaySuspected
+            ? "近 7 天检出前号耗尽后高频切号接替"
+            : "近 7 天 0 次高频轮换",
+          cls: quotaRelaySuspected ? "danger" : "ok",
+          boxState: quotaRelaySuspected ? "is-danger" : "",
         },
       ],
       advice:
-        "官方支持正常的定时任务能力：仅近期活跃定时任务 ≥6 个时做轻微提醒，超过 72h 未变动的历史脚本不扣分且绝不自动删除；仅真实跨夜 24×7 循环、高频 429 或高并发才会触发红灯预警。离线 .jsonl 节律已同时覆盖 CLI 与桌面端 Code/Agent 本地会话；桌面端普通云端聊天的正文与轮次仅存在官方云端、不落盘本地，此处显示 0 轮属正常边界。",
+        "保持自然人工节律，避免单个账号 5h/7d 额度耗尽后同机同 IP 立即切号接力使用；仅近期活跃定时任务 ≥6 个时做轻微提醒，历史脚本不扣分。",
+      footerAction: {
+        label: "查看宝典详解 →",
+        onClick: () => openGuideDrawer("doc-sec-multi"),
+      },
+    };
+
+    // 新增：出口网络、账号来源与跨设备（反映机房/共享/滥用梯度评分 + 透明标注盲区「无法自动检测」）
+    const ipRiskLower = (cur.exitIpRiskLevel ?? "").trim().toLowerCase();
+    const isIpAbuser = ipRiskLower === "abuser";
+    const isIpProxy = ipRiskLower === "proxy";
+    const isIpHosting = ipRiskLower === "hosting";
+    const ipTierText = isIpAbuser
+      ? "高危滥用段（abuser · -16 分，请立即换节点）"
+      : isIpProxy
+      ? "共享代理段（proxy · -10 分，建议换纯净节点）"
+      : isIpHosting
+      ? "常规机房段（hosting · -4 分，建议优先静态住宅/ISP）"
+      : cur.exitIpPurity
+      ? `${cur.exitIpPurity}`
+      : "节点质量待测（请前往节点流量页测速）";
+
+    const gNetDevice: AuditGroupView = {
+      part: "user",
+      id: "g-net-device",
+      icon: <Fingerprint size={15} strokeWidth={1.45} />,
+      prefix: isIpAbuser ? "官方红线" : "社区经验",
+      prefixCls: isIpAbuser ? "redline" : "warn-exp",
+      title: "出口网络、账号来源与跨设备",
+      status: isIpAbuser ? "danger" : isIpProxy || isIpHosting ? "warn" : "ok",
+      statusText: isIpAbuser
+        ? "高危出口"
+        : isIpProxy
+        ? "共享代理"
+        : isIpHosting
+        ? "机房出口"
+        : "出口良好",
+      summary: isIpAbuser
+        ? "当前出口命中高危滥用段（已计入评分），请立即更换干净节点；账号来源与跨设备请自行核对。"
+        : isIpProxy
+        ? "当前出口属共享代理段（已计入评分），建议切换更纯净节点；账号来源与跨设备请自行核对。"
+        : isIpHosting
+        ? "常规机房出口（已计入评分）· 账号来源与跨设备请自行核对。"
+        : "出口 IP 纯净度良好 · 账号来源、手机端出口与对话合规需自行核对。",
+      cols: 3,
+      metrics: [
+        {
+          k: "出口 IP 类型",
+          v: ipTierText,
+          cls: isIpAbuser ? "danger" : isIpProxy || isIpHosting ? "warn" : "ok",
+          boxState: isIpAbuser ? "is-danger" : isIpProxy || isIpHosting ? "is-warn" : "",
+        },
+        {
+          k: "账号来源与指纹",
+          v: "优先自建一手号；换号隔离浏览器配置",
+          cls: "ok",
+          boxState: "",
+          manual: true,
+        },
+        {
+          k: "跨设备与合规",
+          v: "手机与电脑同国出口；避免触发审查或外借",
+          cls: "ok",
+          boxState: "",
+          manual: true,
+        },
+      ],
+      advice:
+        "出口机房/共享/滥用段已按梯度独立计入 100 分评分（不被跨洲吞分）；标注「无法自动检测」的项受系统与隐私边界限制，请自行把关。",
+      footerAction: {
+        label: "查看宝典详解 →",
+        onClick: () => openGuideDrawer("doc-sec-network"),
+      },
     };
 
     // 第 3 项：注册归属地与出口一致性核对
@@ -755,7 +843,7 @@ export function AccountAuditPage() {
           icon: <Globe size={15} strokeWidth={1.45} />,
           prefix: "官方红线",
           prefixCls: "redline",
-          title: "注册归属地与出口一致性核对",
+          title: "归属地与出口一致",
           status: isCrossMismatch ? "danger" : isRealLocal ? "pending" : "ok",
           statusText: isCrossMismatch ? "跨洲错配" : isRealLocal ? "待核归属" : "重验核对",
           summary:
@@ -768,7 +856,7 @@ export function AccountAuditPage() {
           icon: <Globe size={15} strokeWidth={1.45} />,
           prefix: "官方红线",
           prefixCls: "redline",
-          title: "注册归属地与出口一致性核对",
+          title: "归属地与出口一致",
           status: isCrossMismatch ? "danger" : isRealLocal ? "pending" : "ok",
           statusText: isCrossMismatch ? "跨洲错配" : isRealLocal ? "待核归属" : "同区一致",
           summary: isCrossMismatch
@@ -902,7 +990,7 @@ export function AccountAuditPage() {
       icon: <Users size={15} strokeWidth={1.45} />,
       prefix: "官方红线",
       prefixCls: "redline",
-      title: "多号混登、设备指纹与旧号残留防连坐",
+      title: "单号与设备纯净",
       status: isHighRiskMix ? "danger" : isCrossMix || isCliStaleOrPolluted ? "warn" : "ok",
       statusText: gMixStatusText,
       summary:
@@ -995,7 +1083,7 @@ export function AccountAuditPage() {
       icon: <Link2 size={15} strokeWidth={1.45} />,
       prefix: "官方红线",
       prefixCls: "redline",
-      title: "官方 API 端点防反代检测",
+      title: "官方原生 API 端点",
       status: epBad ? "danger" : "ok",
       statusText: epBad ? "非官端点" : "原生端点",
       summary: epBad
@@ -1065,7 +1153,7 @@ export function AccountAuditPage() {
       icon: <Shield size={15} strokeWidth={1.45} />,
       prefix: "官方红线",
       prefixCls: "redline",
-      title: "Clash 断连回传 Cookie 403 防护",
+      title: "断连防漏与 403 防护",
       status: disProxyBad || dis403Bad ? "danger" : disRuntimeGap ? "warn" : "ok",
       statusText: disHasIssue
         ? "存在漏链"
@@ -1153,6 +1241,11 @@ export function AccountAuditPage() {
       ],
       advice:
         `Claude 正常使用时需满足 5 重硬防线（Clash 在线、TUN 接管、策略组规则锁死、Fake-IP DNS 无泄漏且 0 异常直连、开启运行中自动 4 层热熔断）；平时正常使用无需手动强杀，仅在准备手动切换节点、重启或关闭 Clash 代理前再点「清退并盯防 ${config.killHoldSeconds ?? 45}s」即可阻断断连瞬间的裸连回传。`,
+      footerAction: {
+        label: "前往控制台 →",
+        testId: "btn-goto-console-disconnect",
+        onClick: () => jumpToConsoleCheck("node_tun"),
+      },
     };
 
     // 第 7 项：本机遥测开关与缓存清理（2 列固定位，未装 CLI 且 0 B 缓存自动豁免）
@@ -1168,7 +1261,7 @@ export function AccountAuditPage() {
       icon: <EyeOff size={15} strokeWidth={1.45} />,
       prefix: "隐私降噪",
       prefixCls: "privacy-low",
-      title: "本机遥测开关与缓存清理（仅作用于 CLI）",
+      title: "CLI 隐私降噪与缓存",
       status: telAnyBad ? "warn" : "ok",
       statusText: cliTelExempt ? "未装 CLI · 豁免" : telAnyBad ? "缺降噪项" : "降噪已全",
       summary: cliTelExempt
@@ -1229,10 +1322,24 @@ export function AccountAuditPage() {
       ],
       advice:
         "【遥测与降噪是什么】「遥测（Telemetry）」是 Claude Code CLI 后台自动向官方发送的使用统计、崩溃堆栈与版本检查请求，断网失败后会囤积在 ~/.claude/telemetry/ 等联网重试；开启「4 项官方降噪开关」代表通知 CLI 关闭这些非必要后台上报（减少无关设备指纹与断网回传噪音，完全不影响正常对话与登录）。补齐开关前会自动保存首次基线，随时可一键撤回；安全退出或熔断时也会自动清空待传目录。",
+      footerAction: {
+        label: "前往控制台 →",
+        testId: "btn-goto-console-telemetry",
+        onClick: () => jumpToConsoleCheck("claude_tel"),
+      },
     };
 
-    // F-05 拆分高敏观察窗与支付方式风控；F-07 按官方红线严重度重排工具可介入 5 项顺序
-    const list = [gWindow, gPayment, gAuto, gCloud, gDisconnect, gMix, gEndpoint, gTelemetry];
+    const list = [
+      gWindow,
+      gPayment,
+      gAuto,
+      gNetDevice,
+      gCloud,
+      gDisconnect,
+      gMix,
+      gEndpoint,
+      gTelemetry,
+    ];
     if (!isViewingHistory) return list;
     return list.map((g) => ({
       ...g,
@@ -1497,7 +1604,12 @@ export function AccountAuditPage() {
                       {g.metrics.map((m) => (
                         <div key={m.k} className={`audit-metric-box ${m.boxState ?? ""}`}>
                           <div>
-                            <div className="k">{m.k}</div>
+                            <div className="audit-metric-k-row">
+                              <div className="k">{m.k}</div>
+                              {m.manual && (
+                                <span className="audit-manual-tag">无法自动检测</span>
+                              )}
+                            </div>
                             <div className={`v ${m.cls}`}>{m.v}</div>
                           </div>
                           {m.btn && (
@@ -1528,15 +1640,28 @@ export function AccountAuditPage() {
                         <strong>{g.part === "tool" ? "说明：" : "避坑提示："}</strong>
                         {g.advice}
                       </span>
-                      {g.allowReverify && (
-                        <button
-                          type="button"
-                          className="audit-text-btn"
-                          style={{ flexShrink: 0 }}
-                          onClick={focusCloudVerifyInput}
-                        >
-                          重验 sk
-                        </button>
+                      {(g.allowReverify || g.footerAction) && (
+                        <div className="audit-advice-actions">
+                          {g.allowReverify && (
+                            <button
+                              type="button"
+                              className="audit-text-btn"
+                              onClick={focusCloudVerifyInput}
+                            >
+                              重验 sk
+                            </button>
+                          )}
+                          {g.footerAction && (
+                            <button
+                              type="button"
+                              data-testid={g.footerAction.testId}
+                              className="guard-btn guard-btn-flat guard-btn-xs"
+                              onClick={g.footerAction.onClick}
+                            >
+                              {g.footerAction.label}
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                   )}
@@ -1996,12 +2121,13 @@ export function AccountAuditPage() {
               const totalAccounts = Math.max(1, (report.detectedAccounts ?? []).length);
               return (
                 <>
-                  <div className="audit-pane-hd">
-                    <span className="audit-pane-title tabular">当前档案 ({totalAccounts})</span>
-                  </div>
+                  <div className="audit-acct-group">
+                    <div className="audit-pane-hd">
+                      <span className="audit-pane-title tabular">当前档案 ({totalAccounts})</span>
+                    </div>
 
-                  <div
-                    className={`audit-acct-card tabular ${!isViewingHistory ? "is-selected" : ""}`}
+                    <div
+                      className={`audit-acct-card tabular ${!isViewingHistory ? "is-selected" : ""}`}
                     data-testid="audit-current-account-card"
                     onClick={handleSelectCurrentAccount}
                     onKeyDown={(e) => {
@@ -2126,72 +2252,6 @@ export function AccountAuditPage() {
                       </div>
                     </div>
 
-                    {report.local.hygiene.cliInstalled && (
-                      <div
-                        data-testid="audit-statusline-bridge-row"
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          paddingTop: 6,
-                          paddingBottom: 6,
-                          borderBottom: "1px solid var(--divider)",
-                          fontSize: 11,
-                        }}
-                        title="通过 Claude Code 原生 statusLine 被动落盘官方 5h/7d 额度：零额外网络请求、零封号风险、保留原有状态栏输出、可随时一键撤回。"
-                      >
-                        <span style={{ color: "var(--text-2)", display: "inline-flex", alignItems: "center", gap: 5 }}>
-                          <span
-                            className={`guard-dot ${
-                              report.local.hygiene.statuslineBridgeEnabled
-                                ? report.local.hygiene.statuslineBridgePathStale
-                                  ? "warn"
-                                  : ""
-                                : ""
-                            }`}
-                            style={{
-                              background: report.local.hygiene.statuslineBridgeEnabled
-                                ? undefined
-                                : "var(--text-4)",
-                            }}
-                          />
-                          <span>
-                            {report.local.hygiene.statuslineBridgeEnabled
-                              ? report.local.hygiene.statuslineBridgePathStale
-                                ? "实时额度桥接（路径待刷新）"
-                                : "CLI 实时额度桥接已开启"
-                              : "CLI 实时额度桥接"}
-                          </span>
-                        </span>
-                        <button
-                          type="button"
-                          data-testid="btn-toggle-statusline-bridge"
-                          disabled={busyKey !== null}
-                          className="guard-btn guard-btn-xs"
-                          style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const shouldEnable =
-                              !report.local.hygiene.statuslineBridgeEnabled ||
-                              Boolean(report.local.hygiene.statuslineBridgePathStale);
-                            void handleToggleStatuslineBridge(shouldEnable);
-                          }}
-                        >
-                          {busyKey === "statusline_bridge" ? (
-                            <Loader2 size={10.5} className="guard-spin" />
-                          ) : null}
-                          <span>
-                            {report.local.hygiene.statuslineBridgeEnabled
-                              ? report.local.hygiene.statuslineBridgePathStale
-                                ? "刷新路径"
-                                : "关闭还原"
-                              : "开启"}
-                          </span>
-                        </button>
-                      </div>
-                    )}
-
                     <div className="audit-acct-tags">
                       <span
                         style={{
@@ -2261,10 +2321,11 @@ export function AccountAuditPage() {
                       </div>
                     </div>
                   ))}
+                  </div>
 
                   {archivedAccounts.length > 0 && (
                     <div className="audit-history-section" data-testid="audit-history-section">
-                      <div className="audit-pane-hd" style={{ marginTop: 4 }}>
+                      <div className="audit-pane-hd">
                         <span
                           className="audit-pane-title tabular"
                           style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
@@ -2392,6 +2453,7 @@ export function AccountAuditPage() {
             >
               <div
                 style={{
+                  width: "100%",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
@@ -2511,7 +2573,7 @@ export function AccountAuditPage() {
                         flex: 1,
                       }}
                     >
-                      {/* 第 1 行：邮箱 + 来源/快照标 + 订阅周期胶囊紧密自然排布，彻底消除两列错位空洞 */}
+                      {/* 第 1 行：邮箱 + 套餐/来源胶囊 + 支付渠道 + 属地胶囊（对齐 preview-audit-v3） */}
                       <div className="audit-profile-id-line">
                         <span className="audit-profile-email">{viewReport.emailMasked}</span>
                         {isViewingHistory ? (
@@ -2531,57 +2593,31 @@ export function AccountAuditPage() {
                               title="当前顶部主档案的识别来源"
                             >
                               {viewReport.primarySource === "desktop_web"
-                                ? "桌面/网页主号"
+                                ? `${planTag} · 桌面/网页`
                                 : viewReport.primarySource === "cli_and_desktop"
-                                ? "桌面+CLI 同号"
+                                ? `${planTag} · 桌面+CLI`
                                 : viewReport.primarySource === "cli_stale"
                                 ? "CLI 残留 · 凭据失效/跨号"
-                                : "仅 CLI 账号"}
+                                : `${planTag} · CLI`}
                             </span>
                           )
                         )}
-                        {isFreeAccount ? (
-                          <span
-                            className="guard-chip guard-chip-neutral"
-                            style={{ height: 21, padding: "0 7.5px", fontSize: 11 }}
-                            title={
-                              viewReport.cloudVerified
-                                ? "云端实时核验为 Free 免费套餐"
-                                : "来自本机配置文件缓存，点击「云端核验」可实时刷新"
-                            }
-                          >
-                            Free 免费版
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            data-testid="btn-sub-toggle"
-                            className="audit-sub-toggle"
-                            style={
-                              isExpired
-                                ? {
-                                    color: "var(--bad-fg)",
-                                    background: "var(--bad-bg)",
-                                    borderColor: "var(--bad-border)",
-                                  }
-                                : undefined
-                            }
-                            title={
-                              viewReport.cloudVerified
-                                ? "云端实时核验 · 点击切换「本月周期天数」与「到期/续费日」"
-                                : "本机缓存套餐（点击「云端核验」可刷新）· 点击切换「本月周期天数」与「预计续费日」"
-                            }
-                            onClick={() => setSubShowExpire((v) => !v)}
-                          >
-                            <span>
-                              {subShowExpire ? viewReport.subscriptionRenewLabel : subPrimaryLabel}
-                            </span>
-                            <span style={{ opacity: 0.55, fontSize: 10 }}>⇄</span>
-                          </button>
-                        )}
+                        <span
+                          data-testid="audit-merchant-channel"
+                          className="guard-chip guard-chip-neutral"
+                          style={{ height: 21, padding: "0 7px", fontSize: 10.5 }}
+                          title="账号订阅支付方式（云端核验优先，未核验时读取本机 ~/.claude.json 缓存；历史归档同步记录）"
+                        >
+                          {channelLabel}
+                        </span>
+                        <span
+                          className={`audit-geo-pill ${viewReport.workspaceGeo ? "is-verified" : ""}`}
+                        >
+                          {viewReport.workspaceGeo ? `属地 ${viewReport.workspaceGeo}` : "属地 待核"}
+                        </span>
                       </div>
 
-                      {/* 第 2 行：组织 · 属地 · 订阅方式（主号与历史号统一记录展示） · 注册 · 本机 */}
+                      {/* 第 2 行：组织 xxxxxxxx 置顶最前 · 注册 X 天 · 订阅 Y 天 ⇄ · 本机 Z 天 */}
                       <div
                         style={{
                           display: "flex",
@@ -2600,26 +2636,49 @@ export function AccountAuditPage() {
                           </span>
                         </span>
                         <span style={{ opacity: 0.55 }}>·</span>
-                        <span
-                          className={`audit-geo-pill ${viewReport.workspaceGeo ? "is-verified" : ""}`}
-                        >
-                          {viewReport.workspaceGeo ? `属地 ${viewReport.workspaceGeo}` : "属地 待核"}
-                        </span>
-                        <span style={{ opacity: 0.55 }}>·</span>
-                        <span
-                          data-testid="audit-merchant-channel"
-                          style={{ color: "var(--text-2)" }}
-                          title="账号订阅支付方式（云端核验优先，未核验时读取本机 ~/.claude.json 缓存；历史归档同步记录）"
-                        >
-                          {channelLabel}
-                        </span>
-                        <span style={{ opacity: 0.55 }}>·</span>
                         <span>
                           注册{" "}
                           {viewReport.accountAgeDays != null
                             ? `${viewReport.accountAgeDays} 天`
                             : "未知"}
                         </span>
+                        <span style={{ opacity: 0.55 }}>·</span>
+                        {isFreeAccount ? (
+                          <span>Free 免费版</span>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid="btn-sub-toggle"
+                            className="audit-sub-toggle"
+                            style={{
+                              height: 20,
+                              padding: "0 6px",
+                              fontSize: 11,
+                              ...(isExpired
+                                ? {
+                                    color: "var(--bad-fg)",
+                                    background: "var(--bad-bg)",
+                                    borderColor: "var(--bad-border)",
+                                  }
+                                : {}),
+                            }}
+                            title={
+                              viewReport.cloudVerified
+                                ? "云端实时核验 · 点击切换「订阅天数」与「到期/续费日」"
+                                : "本机缓存套餐（点击「云端核验」可刷新）· 点击切换「订阅天数」与「预计续费日」"
+                            }
+                            onClick={() => setSubShowExpire((v) => !v)}
+                          >
+                            <span>
+                              {subShowExpire
+                                ? viewReport.subscriptionRenewLabel
+                                : rawDays != null
+                                ? `订阅 ${rawDays} 天`
+                                : subPrimaryLabel}
+                            </span>
+                            <span style={{ opacity: 0.55, fontSize: 10 }}>⇄</span>
+                          </button>
+                        )}
                         <span style={{ opacity: 0.55 }}>·</span>
                         <span>
                           本机{" "}
@@ -2642,13 +2701,13 @@ export function AccountAuditPage() {
                       type="button"
                       data-testid="btn-cloud-prompt-pill"
                       className="audit-verify-age is-prompt tabular"
-                      title="云端核验后可补全官方本体状态与归属地，评分更真实完整（未核验本地估分封顶 85）"
+                      title="云端核验后可补全官方本体状态与归属地，评分更真实完整（未核验本地估分封顶 76）"
                       onClick={focusCloudVerifyInput}
                     >
                       <span className="audit-pulse-blue-dot" />
                       <span>
                         {!viewReport.cloudVerified
-                          ? "本地封顶 85"
+                          ? "本地封顶 76"
                           : `${viewReport.cloudAgeDays ?? 8} 天前核验`}
                       </span>
                     </button>
@@ -3132,8 +3191,11 @@ export function AccountAuditPage() {
                 </div>
               </div>
 
-              {/* 正文：白皮书级防封知识流 */}
-              <section className="audit-doc-section">
+              {/* 正文：单页白皮书级防封知识流（按 5 大分类一级大标题分区，不拆 Tab） */}
+              <section
+                id="doc-sec-network"
+                className={`audit-doc-section ${guideFlashSection === "doc-sec-network" ? "is-flash" : ""}`}
+              >
                 <div
                   style={{
                     display: "flex",
@@ -3143,27 +3205,57 @@ export function AccountAuditPage() {
                   }}
                 >
                   <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--text-strong)" }}>
-                    一、最易触发封号的 4 大核心雷区
+                    一、网络与出口 IP（归属地、机房与断连防漏）
                   </span>
-                  <span style={{ fontSize: 11.5, color: "var(--text-3)" }}>建议优先排查</span>
+                  <span style={{ fontSize: 11.5, color: "var(--text-3)" }}>可自动检测 · 占 26 分</span>
                 </div>
 
                 <div className="audit-doc-entry is-high">
                   <div className="audit-doc-title">
-                    <span>1. 账号属地与出口 IP 错配、机房 IP 或高频换城</span>
+                    <span>1. 账号属地与出口 IP 错配、机房/共享 IP 或高频换城</span>
                     <span className="audit-w-pill w-high">高危诱因</span>
                   </div>
                   <div className="audit-doc-body">
                     Anthropic 严格执行支持国家与地区政策。若账号注册属地（如美区）与当前代理出口跨洲错配（如连澳洲/日本节点），或使用已知商业
-                    VPN、云机房 IP 段、对话中途频繁跳城市，极易触发自动风控。
-                    <strong>建议长期锁死单一、稳定、与属地一致的原生住宅类节点。</strong>
+                    VPN、云机房滥用段、共享代理池及对话中途频繁跳城市，极易触发自动风控。
+                    <strong>建议长期锁死单一、稳定、与属地一致的原生静态住宅或干净 ISP 节点。</strong>
                   </div>
                 </div>
 
                 <div className="audit-doc-entry is-high">
                   <div className="audit-doc-title">
-                    <span>2. 虚拟 U 卡、共享代充与多号同机连坐</span>
-                    <span className="audit-w-pill w-high">高危连坐</span>
+                    <span>2. 防止代理断连瞬间裸奔回传（Cookie 403）</span>
+                    <span className="audit-w-pill w-high">官方红线</span>
+                  </div>
+                  <div className="audit-doc-body">
+                    Clash 断开或切换节点瞬间，后台残留的 Claude
+                    进程发送退出清理请求可能直接暴露本地真实网络特征。切节点或重启代理前建议先开启「防复活盯防」，并保持运行中自动 4 层热熔断开启。
+                  </div>
+                </div>
+              </section>
+
+              <section
+                id="doc-sec-payment"
+                className={`audit-doc-section ${guideFlashSection === "doc-sec-payment" ? "is-flash" : ""}`}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "baseline",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--text-strong)" }}>
+                    二、支付方式与卡源隔离
+                  </span>
+                  <span className="audit-manual-tag">卡源无法自动检测</span>
+                </div>
+
+                <div className="audit-doc-entry is-high">
+                  <div className="audit-doc-title">
+                    <span>1. 虚拟 U 卡、共享代充与封号卡连坐</span>
+                    <span className="audit-manual-tag">无法自动检测</span>
                   </div>
                   <div className="audit-doc-body">
                     <ul className="audit-doc-bullets">
@@ -3173,15 +3265,62 @@ export function AccountAuditPage() {
                       </li>
                       <li>
                         <strong>警惕共享代充与高危 U 卡段：</strong>
-                        低价代充常拿同一张卡给几十个号付款，或虚拟卡段被大面积滥用，同卡/同渠道只要有账号违规，其他正常号也容易被批量波及。
-                      </li>
-                      <li>
-                        <strong>换号前彻底清理残留：</strong>
-                        同机 CLI 与桌面端混登不同账号、或未清理旧封号目录与设备指纹（machineID/userID），容易牵连新号。换号建议按序：①
-                        开防复活盯防强杀进程 → ② 备份清理桌面端与 CLI 残留 → ③ 核对设备指纹刷新 → ④
-                        使用独立干净节点与未关联支付方式。
+                        低价代充常拿同一张卡给几十个号付款，或虚拟卡 BIN 段被大面积滥用，同卡/同渠道只要有账号违规，其他正常号也容易被批量波及。
                       </li>
                     </ul>
+                  </div>
+                </div>
+
+                <div className="audit-doc-entry is-mid">
+                  <div className="audit-doc-title">
+                    <span>2. 升级 Max 或换卡时的「四码一致」建议</span>
+                    <span className="audit-manual-tag">无法自动检测</span>
+                  </div>
+                  <div className="audit-doc-body">
+                    升级高阶套餐或更换支付方式时较容易抽检触发实名核验。尽量保证
+                    <strong>发卡行国家、账单区、代理出口 IP 与实名证件签发地</strong>
+                    一致，有助于降低触发二次复审的概率。
+                  </div>
+                </div>
+              </section>
+
+              <section
+                id="doc-sec-multi"
+                className={`audit-doc-section ${guideFlashSection === "doc-sec-multi" ? "is-flash" : ""}`}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "baseline",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--text-strong)" }}>
+                    三、多号连坐、额度接替与反代红线
+                  </span>
+                  <span style={{ fontSize: 11.5, color: "var(--text-3)" }}>重点加重 · 占 42 分</span>
+                </div>
+
+                <div className="audit-doc-entry is-high">
+                  <div className="audit-doc-title">
+                    <span>1. 多号同机混登、旧封号残留与换号四步清理</span>
+                    <span className="audit-w-pill w-high">高危连坐</span>
+                  </div>
+                  <div className="audit-doc-body">
+                    同机 CLI 与桌面端混登不同账号、或未清理旧封号目录与设备指纹（machineID/userID），容易牵连新号。换号建议按序：①
+                    开防复活盯防强杀进程 → ② 备份清理桌面端与 CLI 残留 → ③ 核对设备指纹与浏览器独立配置档 → ④
+                    使用独立干净节点与未关联支付方式。
+                  </div>
+                </div>
+
+                <div className="audit-doc-entry is-high">
+                  <div className="audit-doc-title">
+                    <span>2. 多号额度用尽后高频接替使用</span>
+                    <span className="audit-w-pill w-high">高危诱因</span>
+                  </div>
+                  <div className="audit-doc-body">
+                    同一台设备、同一出口 IP 在单个账号 5h / 7d 额度耗尽或软锁后，立即切换另一账号接力高强度使用，极易被识别为多号绕过限额或共享池行为，引发同机账号连锁风控。
                   </div>
                 </div>
 
@@ -3196,19 +3335,21 @@ export function AccountAuditPage() {
                   </div>
                 </div>
 
-                <div className="audit-doc-entry is-high">
+                <div className="audit-doc-entry is-mid">
                   <div className="audit-doc-title">
-                    <span>4. 自动化脚本机刷与持续撞击 429 限流</span>
-                    <span className="audit-w-pill w-high">官方红线</span>
+                    <span>4. 账号来源（自建 vs 买号/合租）与跨设备同国</span>
+                    <span className="audit-manual-tag">无法自动检测</span>
                   </div>
                   <div className="audit-doc-body">
-                    24×7 无人值守定时脚本、失控的子代理循环或持续压线高频触发 429
-                    限流，容易被识别为非人工自动化滥用。建议保持常规人工交互节奏，留意定时任务与异常并发。
+                    优先自建一手号，避开合租/拼车/批量成品号；手机 App、平板与电脑同时在线时保持同一国家出口，避免短时间跨洲漂移。
                   </div>
                 </div>
               </section>
 
-              <section className="audit-doc-section">
+              <section
+                id="doc-sec-window"
+                className={`audit-doc-section ${guideFlashSection === "doc-sec-window" ? "is-flash" : ""}`}
+              >
                 <div
                   style={{
                     display: "flex",
@@ -3218,9 +3359,9 @@ export function AccountAuditPage() {
                   }}
                 >
                   <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--text-strong)" }}>
-                    二、3 个关键防翻车阶段与护航习惯
+                    四、高敏观察窗与使用节律
                   </span>
-                  <span style={{ fontSize: 11.5, color: "var(--text-3)" }}>社区高频实战经验</span>
+                  <span style={{ fontSize: 11.5, color: "var(--text-3)" }}>含支付 24h 复审</span>
                 </div>
 
                 <div className="audit-doc-entry is-mid">
@@ -3235,31 +3376,25 @@ export function AccountAuditPage() {
                   </div>
                 </div>
 
-                <div className="audit-doc-entry is-mid">
-                  <div className="audit-doc-title">
-                    <span>2. 升级 Max 或换卡时的「四码一致」建议</span>
-                    <span className="audit-w-pill w-mid">付费避坑</span>
-                  </div>
-                  <div className="audit-doc-body">
-                    升级高阶套餐或更换支付方式时较容易抽检触发实名核验。尽量保证
-                    <strong>发卡行国家、账单区、代理出口 IP 与实名证件签发地</strong>
-                    一致，有助于降低触发二次复审的概率。
-                  </div>
-                </div>
-
                 <div className="audit-doc-entry is-high">
                   <div className="audit-doc-title">
-                    <span>3. 防止代理断连瞬间裸奔回传（Cookie 403）</span>
+                    <span>2. 自动化脚本机刷、429 限流与使用合规</span>
                     <span className="audit-w-pill w-high">官方红线</span>
                   </div>
                   <div className="audit-doc-body">
-                    Clash 断开或切换节点瞬间，后台残留的 Claude
-                    进程发送退出清理请求可能直接暴露本地真实网络特征。切节点或重启代理前建议先开启「防复活盯防」。
+                    24×7 无人值守定时脚本、失控的子代理循环或持续压线高频触发 429
+                    限流，容易被识别为非人工自动化滥用；同时避免高频触发内容安全审查、越狱提示词或外借账号。{" "}
+                    <span className="audit-manual-tag" style={{ marginLeft: 4 }}>
+                      对话内容无法自动检测
+                    </span>
                   </div>
                 </div>
               </section>
 
-              <section className="audit-doc-section">
+              <section
+                id="doc-sec-cloud"
+                className={`audit-doc-section ${guideFlashSection === "doc-sec-cloud" ? "is-flash" : ""}`}
+              >
                 <div
                   style={{
                     display: "flex",
@@ -3269,7 +3404,7 @@ export function AccountAuditPage() {
                   }}
                 >
                   <span style={{ fontSize: 13.5, fontWeight: 500, color: "var(--text-strong)" }}>
-                    三、云端状态、403 报错与数据边界速查
+                    五、云端状态、403 报错与数据边界速查
                   </span>
                   <span style={{ fontSize: 11.5, color: "var(--text-3)" }}>看懂信号不误判</span>
                 </div>
@@ -3315,15 +3450,15 @@ export function AccountAuditPage() {
                     <span>3. 工具能查什么 / 不能查什么</span>
                   </div>
                   <div className="audit-doc-body">
-                    可自动获取：<strong>出口 IP/地区</strong>（本地）、<strong>账户属地</strong>
+                    可自动获取：<strong>出口 IP/质量/地区</strong>（本地）、<strong>账户属地</strong>
                     （输 sk）、<strong>商户渠道</strong>（Stripe/Apple/Google）；受支付与隐私隔离保护，
-                    <strong>银行卡/U 卡发卡国与 KYC 证件签发国绝不可由任何软件读取</strong>
-                    ，需由你自行核对。
+                    <strong>银行卡/U 卡发卡国、账号来源、手机端出口与对话正文绝不由软件读取</strong>
+                    ，标有「无法自动检测」的项需由你自行核对。
                   </div>
                 </div>
               </section>
 
-              {/* 底部默认折叠的 100 分权重表 */}
+              {/* 底部默认折叠的 100 分权重表（同步最新 6 项可测权重 = 100 分） */}
               <section className="audit-doc-section" style={{ paddingBottom: 6 }}>
                 <button
                   type="button"
@@ -3331,7 +3466,7 @@ export function AccountAuditPage() {
                   className="audit-weight-btn"
                   onClick={() => setWeightTableOpen((v) => !v)}
                 >
-                  <span>查看 100 分制评分权重明细（8 项总分 = 100 分）</span>
+                  <span>查看 100 分制评分权重明细（6 项可测总分 = 100 分）</span>
                   <span style={{ color: "var(--text-3)", fontSize: 12 }}>
                     {weightTableOpen ? "收起 ▴" : "展开 ▾"}
                   </span>
@@ -3339,40 +3474,40 @@ export function AccountAuditPage() {
                 {weightTableOpen && (
                   <div className="audit-weight-table tabular" data-testid="weight-table-box">
                     <div className="audit-weight-row">
-                      <span>归属地与出口 IP 一致性</span>
+                      <span>出口属地与 IP 质量/漂移（跨洲 -20 / 滥用 -16 / 共享 -10 / 机房 -4 / 漂移 -6）</span>
+                      <span className="audit-w-pill w-high">占 26 分</span>
+                    </div>
+                    <div className="audit-weight-row">
+                      <span>多号连坐与额度用尽接替（封号残留封顶 ≤55 / 混登或接替 -16）</span>
                       <span className="audit-w-pill w-high">占 24 分</span>
                     </div>
                     <div className="audit-weight-row">
-                      <span>官方 API 端点纯净度（防反代）</span>
+                      <span>官方 API 端点防反代（非官反代硬封顶 ≤60）</span>
+                      <span className="audit-w-pill w-high">占 18 分</span>
+                    </div>
+                    <div className="audit-weight-row">
+                      <span>云端本体状态与风控标（封号/Portal ≤15 · 严重限制 ≤50 · KYC 过期 ≤60）</span>
                       <span className="audit-w-pill w-high">占 16 分</span>
                     </div>
                     <div className="audit-weight-row">
-                      <span>多号隔离与设备指纹防连坐</span>
-                      <span className="audit-w-pill w-high">占 16 分</span>
-                    </div>
-                    <div className="audit-weight-row">
-                      <span>官方警告与静默监控标（封号/Portal 熔断 ≤15）</span>
-                      <span className="audit-w-pill w-high">占 12 分</span>
-                    </div>
-                    <div className="audit-weight-row">
-                      <span>高敏观察窗（新号 / 支付 / 过 KYC）</span>
+                      <span>人机节律与断连防漏（机刷 / 高频 429 / Cookie 403）</span>
                       <span className="audit-w-pill w-mid">占 10 分</span>
                     </div>
                     <div className="audit-weight-row">
-                      <span>人机节律与 429 并发安全</span>
-                      <span className="audit-w-pill w-mid">占 10 分</span>
-                    </div>
-                    <div className="audit-weight-row">
-                      <span>Clash 断连回传 Cookie 403 防护</span>
-                      <span className="audit-w-pill w-mid">占 8 分</span>
-                    </div>
-                    <div className="audit-weight-row">
-                      <span>本机隐私遥测与待传缓存</span>
-                      <span className="audit-w-pill w-low">占 4 分</span>
+                      <span>高敏观察窗（新号 / 支付 24h / 过 KYC 72h）与隐私降噪</span>
+                      <span className="audit-w-pill w-low">占 6 分</span>
                     </div>
                     <div className="audit-weight-row">
                       <span>Persona 实名护城河（过 72h 额外缓冲，封顶 100）</span>
                       <span className="audit-w-pill w-ok">额外 +5 分</span>
+                    </div>
+                    <div className="audit-weight-row">
+                      <span>未完成 sk 云端核验（存在云端盲区诚实封顶）</span>
+                      <span className="audit-w-pill w-low">封顶 76 分</span>
+                    </div>
+                    <div className="audit-weight-row">
+                      <span>U 卡/黑卡卡源 · 账号来源 · 手机/跨设备出口 · 对话内容合规</span>
+                      <span className="audit-w-pill w-low">无法自动检测</span>
                     </div>
                   </div>
                 )}

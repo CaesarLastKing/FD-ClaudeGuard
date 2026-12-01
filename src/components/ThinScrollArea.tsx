@@ -17,6 +17,8 @@ interface ThinScrollAreaProps {
   "data-testid"?: string;
   bodyTestId?: string;
   onScrollCapture?: UIEventHandler<HTMLDivElement>;
+  /** 当该值变化时自动将内部滚动容器 scrollTop 归零（例如切换 Tab 时） */
+  resetScrollKey?: string | number;
 }
 
 const THUMB_HEIGHT = 46;
@@ -37,6 +39,7 @@ export function ThinScrollArea({
   "data-testid": testId,
   bodyTestId,
   onScrollCapture,
+  resetScrollKey,
 }: ThinScrollAreaProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -76,6 +79,16 @@ export function ThinScrollArea({
     const rafId = window.requestAnimationFrame(syncThumb);
     return () => window.cancelAnimationFrame(rafId);
   }, [children, syncThumb]);
+
+  useEffect(() => {
+    if (resetScrollKey === undefined) return;
+    const body = bodyRef.current;
+    if (!body) return;
+    body.scrollTop = 0;
+    syncThumb();
+    const rafId = window.requestAnimationFrame(syncThumb);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [resetScrollKey, syncThumb]);
 
   useEffect(() => {
     const body = bodyRef.current;

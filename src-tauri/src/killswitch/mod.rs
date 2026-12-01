@@ -1,18 +1,57 @@
 use crate::mihomo::{discover_endpoint, is_blocked_node_name, mihomo_request, MihomoEndpoint};
-use crate::process::{kill_claude_process_tree, resolve_claude_exe_path};
+use crate::process::{
+    kill_claude_process_tree, resolve_all_claude_firewall_targets, resolve_claude_exe_path,
+};
 use crate::protocol::FD_ERR_KILL_SWITCH;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 增量 15：本工具写入的全部 Windows Defender 防火墙规则统一固定前缀
+/// 全进程热熔断并发抢占锁，防止 2s 哨兵、500ms 雷达与预检三条路径同时重复落锁
+static KILLSWITCH_TRIGGERING: AtomicBool = AtomicBool::new(false);
+
+/// RAII 抢占锁守卫：离开作用域自动释放并发标志
+pub struct KillSwitchTriggerGuard;
+
+impl Drop for KillSwitchTriggerGuard {
+    fn drop(&mut self) {
+        KILLSWITCH_TRIGGERING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 尝试以原子 CAS 抢占全进程熔断执行权；若已有路径正在执行熔断，返回 None
+pub fn try_acquire_killswitch_trigger_lock() -> Option<KillSwitchTriggerGuard> {
+    KILLSWITCH_TRIGGERING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()
+        .map(|_| KillSwitchTriggerGuard)
+}
+
+/// 增量 15 + ND-04：本工具写入的全部 Windows Defender 防火墙规则统一固定前缀
 pub const FIREWALL_RULE_PREFIX: &str = "FDClaudeGuard_KillSwitch_";
 pub const FIREWALL_RULE_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut";
+pub const FIREWALL_RULE_NATIVE_HOST_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut_NativeHost";
+pub const FIREWALL_RULE_CLI_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut_Cli";
 pub const FIREWALL_WAKE_RULE_NAME: &str = "FDClaudeGuard_KillSwitch_WakeWindow";
+pub const FIREWALL_WAKE_RULE_NATIVE_HOST_NAME: &str =
+    "FDClaudeGuard_KillSwitch_WakeWindow_NativeHost";
+pub const FIREWALL_WAKE_RULE_CLI_NAME: &str = "FDClaudeGuard_KillSwitch_WakeWindow_Cli";
 pub const FIREWALL_PROBE_RULE_NAME: &str = "FDClaudeGuard_KillSwitch_Probe";
 pub const FIREWALL_HELPER_TASK_NAME: &str = "FDClaudeGuard_FirewallHelper";
 /// 兼容旧版本可能遗留的规则名，清理时一并清除
 const LEGACY_FIREWALL_RULE_NAME: &str = "FDGuard_Block_Claude_Out";
+
+/// ND-04：需要检测与全量清理的全部本工具阻断防火墙规则清单（保持 100% 统一前缀与可逆清除）
+pub const ALL_ACTIVE_BLOCK_RULE_NAMES: &[&str] = &[
+    FIREWALL_RULE_NAME,
+    FIREWALL_RULE_NATIVE_HOST_NAME,
+    FIREWALL_RULE_CLI_NAME,
+    FIREWALL_WAKE_RULE_NAME,
+    FIREWALL_WAKE_RULE_NATIVE_HOST_NAME,
+    FIREWALL_WAKE_RULE_CLI_NAME,
+    LEGACY_FIREWALL_RULE_NAME,
+];
 
 /// 单条 Claude 实时连接流记录（来自 Mihomo GET /connections）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,11 +431,11 @@ pub fn classify_connection_client_surface(
     resolved_proc: Option<&str>,
     process_path: &str,
 ) -> (&'static str, &'static str) {
-    let chosen = raw_proc
-        .trim()
-        .is_empty()
-        .then_some(resolved_proc.unwrap_or("").trim())
-        .unwrap_or(raw_proc.trim());
+    let chosen = if raw_proc.trim().is_empty() {
+        resolved_proc.unwrap_or("").trim()
+    } else {
+        raw_proc.trim()
+    };
     let lower_proc = chosen.to_ascii_lowercase();
     let lower_path = process_path.trim().to_ascii_lowercase();
 
@@ -432,11 +471,11 @@ pub fn format_resolved_connection_process(
     raw_proc: &str,
     resolved_proc: Option<&str>,
 ) -> Option<String> {
-    let chosen = raw_proc
-        .trim()
-        .is_empty()
-        .then_some(resolved_proc.unwrap_or("").trim())
-        .unwrap_or(raw_proc.trim());
+    let chosen = if raw_proc.trim().is_empty() {
+        resolved_proc.unwrap_or("").trim()
+    } else {
+        raw_proc.trim()
+    };
 
     if is_self_guard_process_name(chosen) {
         return None;
@@ -594,6 +633,17 @@ pub fn parse_claude_connections_with_port_lookup(
     tcp_port_procs: &std::collections::HashMap<u16, String>,
     udp_port_procs: &std::collections::HashMap<u16, String>,
 ) -> Vec<ClaudeConn> {
+    parse_claude_connections_with_custom(raw_json, tcp_port_procs, udp_port_procs, &[], &[])
+}
+
+/// ND-05 扩展版 Mihomo 连接解析器：支持识别用户已收编的自定义 Claude 业务域与自定义遥测拦截域
+pub fn parse_claude_connections_with_custom(
+    raw_json: &str,
+    tcp_port_procs: &std::collections::HashMap<u16, String>,
+    udp_port_procs: &std::collections::HashMap<u16, String>,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+) -> Vec<ClaudeConn> {
     let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
         return Vec::new();
     };
@@ -722,8 +772,27 @@ pub fn parse_claude_connections_with_port_lookup(
         // 修复 E2：不仅检测 MATCH 脱组；对于 Claude 专属域/KYC/Claude 进程，即便命中机场自带 DOMAIN-SUFFIX 规则走向其他代理组也判定为脱组异常
         let escaped_claude_group = !is_rejected && !via_claude_fixed;
         let anomaly = blocked_chain || escaped_claude_group;
-        let (domain_category, purpose_label, purpose_detail, is_unlisted_domain) =
+        let (mut domain_category, mut purpose_label, mut purpose_detail, mut is_unlisted_domain) =
             classify_claude_domain_purpose(host_raw, is_rejected, via_claude_fixed);
+        if is_unlisted_domain {
+            if custom_reject_domains
+                .iter()
+                .any(|d| host_matches_suffix(host_only, d))
+            {
+                domain_category = "telemetry";
+                purpose_label = "自定义拦截";
+                purpose_detail = "已由你从新域雷达加入 REJECT 拦截清单";
+                is_unlisted_domain = false;
+            } else if custom_claude_domains
+                .iter()
+                .any(|d| host_matches_suffix(host_only, d))
+            {
+                domain_category = "web_chat";
+                purpose_label = "已收编业务";
+                purpose_detail = "已由你从新域雷达锁入 Claude-Fixed 专用组";
+                is_unlisted_domain = false;
+            }
+        }
         let (client_surface, client_surface_label) =
             classify_connection_client_surface(raw_process, resolved_proc, raw_process_path);
 
@@ -769,7 +838,7 @@ pub fn parse_claude_connections_with_port_lookup(
         });
     }
 
-    out.sort_by(|a, b| b.anomaly.cmp(&a.anomaly));
+    out.sort_by_key(|a| std::cmp::Reverse(a.anomaly));
     out
 }
 
@@ -800,7 +869,14 @@ pub async fn get_live_claude_connections_on(ep: &MihomoEndpoint) -> Vec<ClaudeCo
         return Vec::new();
     };
     let (tcp_map, udp_map) = build_local_port_process_map();
-    parse_claude_connections_with_port_lookup(&body, &tcp_map, &udp_map)
+    let cfg = crate::config::load_config(&crate::config::default_config_path());
+    parse_claude_connections_with_custom(
+        &body,
+        &tcp_map,
+        &udp_map,
+        &cfg.custom_claude_domains,
+        &cfg.custom_reject_domains,
+    )
 }
 
 /// 实时拉取 Mihomo 中的 Claude 相关连接
@@ -818,7 +894,7 @@ pub async fn close_mihomo_connection(id: &str) -> Result<(), String> {
         .ok_or_else(|| "未检测到在线的 Clash Verge Mihomo 实例".to_string())?;
     let path = format!("/connections/{}", urlencoding::encode(id));
     let (status, body) = mihomo_request(&ep, "DELETE", &path, None).await?;
-    if status >= 200 && status < 300 {
+    if (200..300).contains(&status) {
         Ok(())
     } else {
         Err(format!("掐断连接失败 (HTTP {status}): {body}"))
@@ -845,9 +921,35 @@ pub async fn trigger_four_layer_killswitch(
         }
     }
 
-    // 第 1B 层：追踪 Claude.exe 并写入 Windows Defender 防火墙出站阻断规则
-    let target_exe = resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string());
-    let firewall_applied = apply_defender_block_rule(FIREWALL_RULE_NAME, target_exe.as_deref());
+    // 第 1B 层（ND-04）：追踪全系 Claude 可执行文件（Claude.exe + chrome-native-host.exe + 独立 CLI claude.exe）并写入 Windows Defender 出站阻断规则
+    let all_targets = resolve_all_claude_firewall_targets();
+    let target_exe = all_targets
+        .iter()
+        .find(|(slot, _)| slot == "main")
+        .or_else(|| all_targets.first())
+        .map(|(_, p)| p.to_string_lossy().to_string())
+        .or_else(|| resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string()));
+    let mut firewall_applied = false;
+    let mut applied_rule_count = 0usize;
+    if all_targets.is_empty() {
+        firewall_applied = apply_defender_block_rule(FIREWALL_RULE_NAME, target_exe.as_deref());
+        if firewall_applied {
+            applied_rule_count = 1;
+        }
+    } else {
+        for (slot, path) in &all_targets {
+            let rule_name = match slot.as_str() {
+                "native_host" => FIREWALL_RULE_NATIVE_HOST_NAME,
+                "cli" => FIREWALL_RULE_CLI_NAME,
+                _ => FIREWALL_RULE_NAME,
+            };
+            let p_str = path.to_string_lossy();
+            if apply_defender_block_rule(rule_name, Some(p_str.as_ref())) {
+                firewall_applied = true;
+                applied_rule_count += 1;
+            }
+        }
+    }
     if firewall_applied {
         crate::rollback::mark_firewall_touched(false, true);
     }
@@ -885,7 +987,7 @@ pub async fn trigger_four_layer_killswitch(
         "killswitch_triggered",
         Some(started.elapsed().as_millis() as u64),
         format!(
-            "[{FD_ERR_KILL_SWITCH}] 触发 4 层熔断: {final_reason} | closed={closed} killed={killed_processes} fw={firewall_applied}"
+            "[{FD_ERR_KILL_SWITCH}] 触发 4 层熔断: {final_reason} | closed={closed} killed={killed_processes} fw={firewall_applied} (rules={applied_rule_count})"
         ),
         Some(serde_json::json!({
             "rule": FIREWALL_RULE_NAME,
@@ -909,14 +1011,72 @@ pub async fn trigger_four_layer_killswitch(
     }
 }
 
-/// 增量 13：休眠唤醒 / 切网临时预阻断规则挂起与释放
+/// 增量 13 + ND-04：休眠唤醒 / 切网临时预阻断规则挂起与释放（同步覆盖 Claude.exe / chrome-native-host.exe / CLI claude.exe）
 pub fn set_wake_preblock_rule(enable: bool) -> bool {
-    let target_exe = resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string());
     if enable {
-        apply_defender_block_rule(FIREWALL_WAKE_RULE_NAME, target_exe.as_deref())
+        let targets = resolve_all_claude_firewall_targets();
+        if targets.is_empty() {
+            let target_exe = resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string());
+            return apply_defender_block_rule(FIREWALL_WAKE_RULE_NAME, target_exe.as_deref());
+        }
+        let mut any_ok = false;
+        for (slot, path) in &targets {
+            let rule_name = match slot.as_str() {
+                "native_host" => FIREWALL_WAKE_RULE_NATIVE_HOST_NAME,
+                "cli" => FIREWALL_WAKE_RULE_CLI_NAME,
+                _ => FIREWALL_WAKE_RULE_NAME,
+            };
+            let p_str = path.to_string_lossy();
+            if apply_defender_block_rule(rule_name, Some(p_str.as_ref())) {
+                any_ok = true;
+            }
+        }
+        any_ok
     } else {
-        remove_defender_rule_by_name(FIREWALL_WAKE_RULE_NAME)
+        let mut ok = true;
+        for rule in [
+            FIREWALL_WAKE_RULE_NAME,
+            FIREWALL_WAKE_RULE_NATIVE_HOST_NAME,
+            FIREWALL_WAKE_RULE_CLI_NAME,
+        ] {
+            let _ = remove_defender_rule_by_name(rule);
+        }
+        ok = ok && !has_active_wake_rules();
+        ok
     }
+}
+
+#[cfg(windows)]
+fn has_active_wake_rules() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    for rule in [
+        FIREWALL_WAKE_RULE_NAME,
+        FIREWALL_WAKE_RULE_NATIVE_HOST_NAME,
+        FIREWALL_WAKE_RULE_CLI_NAME,
+    ] {
+        let exists = Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                &format!("name={rule}"),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if exists {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn has_active_wake_rules() -> bool {
+    false
 }
 
 /// 按风险确认解除 Windows 防火墙阻断规则
@@ -959,17 +1119,13 @@ pub fn release_killswitch(confirmed: bool, bg_procs: u32) -> Result<KillSwitchSt
 pub fn cleanup_all_guard_firewall_rules() -> Result<String, String> {
     #[cfg(windows)]
     {
-        for rule in [
-            FIREWALL_RULE_NAME,
-            FIREWALL_WAKE_RULE_NAME,
-            FIREWALL_PROBE_RULE_NAME,
-            LEGACY_FIREWALL_RULE_NAME,
-        ] {
+        for rule in ALL_ACTIVE_BLOCK_RULE_NAMES {
             let _ = remove_defender_rule_by_name(rule);
         }
+        let _ = remove_defender_rule_by_name(FIREWALL_PROBE_RULE_NAME);
         if has_active_guard_firewall_rules() {
             let msg = format!(
-                "[{FD_ERR_KILL_SWITCH}] 检测到仍有 {FIREWALL_RULE_PREFIX}* 防火墙规则未能移除（当前权限不足），请以管理员身份运行本工具后重试。"
+                "[{FD_ERR_KILL_SWITCH}] 检测到仍有 {FIREWALL_RULE_PREFIX}* 防火墙规则未能移除（当前非管理员权限不足），请前往「系统设置 → 清理恢复 → 一键网络急救（提权）」或以管理员身份运行本工具后重试。"
             );
             crate::logger::log_warn("killswitch", &msg);
             return Err(msg);
@@ -995,11 +1151,7 @@ pub fn has_active_guard_firewall_rules() -> bool {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        for rule in [
-            FIREWALL_RULE_NAME,
-            FIREWALL_WAKE_RULE_NAME,
-            LEGACY_FIREWALL_RULE_NAME,
-        ] {
+        for rule in ALL_ACTIVE_BLOCK_RULE_NAMES {
             let exists = Command::new("netsh")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([
@@ -1024,9 +1176,10 @@ pub fn has_active_guard_firewall_rules() -> bool {
     }
 }
 
-static FW_HELPER_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<(std::time::Instant, (bool, bool, String))>>,
-> = std::sync::OnceLock::new();
+type FwHelperCacheEntry = (std::time::Instant, (bool, bool, String));
+
+static FW_HELPER_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<FwHelperCacheEntry>>> =
+    std::sync::OnceLock::new();
 
 /// 增量 16（opt_fw）：实测免 UAC 守护计划任务是否已安装且具备读写 FDClaudeGuard_KillSwitch_* 规则能力
 /// 60 秒缓存复用结果，避免每轮体检重复向 Windows 防火墙增删探针规则（安装守护任务后自动失效缓存）
@@ -1647,5 +1800,71 @@ mod tests {
         let unknown = conns.iter().find(|c| c.id == "c-unknown").unwrap();
         assert_eq!(unknown.client_surface, "unknown");
         assert_eq!(unknown.client_surface_label, "未识别");
+    }
+
+    #[test]
+    fn nd04_all_firewall_rules_share_unified_prefix_and_cleanup_list() {
+        for rule in [
+            FIREWALL_RULE_NAME,
+            FIREWALL_RULE_NATIVE_HOST_NAME,
+            FIREWALL_RULE_CLI_NAME,
+            FIREWALL_WAKE_RULE_NAME,
+            FIREWALL_WAKE_RULE_NATIVE_HOST_NAME,
+            FIREWALL_WAKE_RULE_CLI_NAME,
+        ] {
+            assert!(
+                rule.starts_with(FIREWALL_RULE_PREFIX),
+                "规则 {rule} 必须使用统一前缀 {FIREWALL_RULE_PREFIX}"
+            );
+            assert!(
+                ALL_ACTIVE_BLOCK_RULE_NAMES.contains(&rule),
+                "规则 {rule} 必须包含在全量清理/检测列表中"
+            );
+        }
+    }
+
+    #[test]
+    fn nd05_parse_connections_marks_custom_domains_as_listed() {
+        let sample = r#"{
+            "connections": [
+                {
+                    "id": "c-biz",
+                    "upload": 100,
+                    "download": 200,
+                    "start": "2026-12-01T10:00:00Z",
+                    "rule": "DomainSuffix",
+                    "chains": ["🇺🇸美国1", "Claude-Fixed"],
+                    "metadata": { "process": "Claude.exe", "host": "sub.new-agent.dev", "destinationPort": "443" }
+                },
+                {
+                    "id": "c-rej",
+                    "upload": 0,
+                    "download": 0,
+                    "start": "2026-12-01T10:00:01Z",
+                    "rule": "DomainSuffix",
+                    "chains": ["REJECT"],
+                    "metadata": { "process": "Claude.exe", "host": "fp.tracker-x.io", "destinationPort": "443" }
+                }
+            ]
+        }"#;
+        let empty = std::collections::HashMap::new();
+        // 收编前均为未收录新域
+        let before = parse_claude_connections_with_custom(sample, &empty, &empty, &[], &[]);
+        assert!(before.iter().all(|c| c.is_unlisted_domain));
+
+        // 收编后均自动闭环脱离未收录新域
+        let after = parse_claude_connections_with_custom(
+            sample,
+            &empty,
+            &empty,
+            &["new-agent.dev".into()],
+            &["tracker-x.io".into()],
+        );
+        let biz = after.iter().find(|c| c.id == "c-biz").unwrap();
+        assert!(!biz.is_unlisted_domain);
+        assert_eq!(biz.purpose_label, "已收编业务");
+        let rej = after.iter().find(|c| c.id == "c-rej").unwrap();
+        assert!(!rej.is_unlisted_domain);
+        assert_eq!(rej.purpose_label, "自定义拦截");
     }
 }

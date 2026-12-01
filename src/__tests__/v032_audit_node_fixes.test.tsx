@@ -175,7 +175,7 @@ describe("v0.3.2 节点悬浮解释、运行中 B 级警示、严防漏链与全
     });
 
     render(<ConsolePage />);
-    expect(screen.getByTestId("console-running-must-fail-banner")).toHaveTextContent("8 个进程存活");
+    expect(screen.getByTestId("console-running-must-fail-banner")).toHaveTextContent("8 进程");
     fireEvent.click(screen.getByTestId("btn-banner-safe-exit-claude"));
     expect(safeExitSpy).toHaveBeenCalledTimes(1);
   });

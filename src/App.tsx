@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { CleanConfirmModal } from "@/components/CleanConfirmModal";
 import { PlaybookDrawer } from "@/components/PlaybookDrawer";
 import { RiskModal } from "@/components/RiskModal";
@@ -35,6 +35,13 @@ export function App() {
   const setUpdateProgress = useGuardStore((s) => s.setUpdateProgress);
   const toggleSettingsModal = useGuardStore((s) => s.toggleSettingsModal);
   const openSettingsModal = useGuardStore((s) => s.openSettingsModal);
+  const [aiToolsMounted, setAiToolsMounted] = useState(false);
+
+  useEffect(() => {
+    if (activeTab === "aitools" && !aiToolsMounted) {
+      setAiToolsMounted(true);
+    }
+  }, [activeTab, aiToolsMounted]);
 
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
@@ -242,7 +249,7 @@ export function App() {
           {activeTab === "console" && <ConsolePage />}
           {(activeTab === "audit" || activeTab === "logs") && <AccountAuditPage />}
           {activeTab === "nodes" && <NodesTrafficPage />}
-          {activeTab === "aitools" && <AiToolsPage />}
+          {aiToolsMounted && <AiToolsPage visible={activeTab === "aitools"} />}
         </main>
       </div>
       <SettingsModal />

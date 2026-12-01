@@ -36,6 +36,19 @@ export interface AppConfig {
   telemetryToolDiagEnabled?: boolean;
   telemetryClaudeSummaryEnabled?: boolean;
   lockCfAndStripeToClaude?: boolean;
+  /** ND-05：用户从「未收录新域雷达」锁入 Claude-Fixed 的自定义扩展域名 */
+  customClaudeDomains?: string[];
+  /** ND-05：用户从「未收录新域雷达」加入 REJECT 的自定义遥测拦截域名 */
+  customRejectDomains?: string[];
+}
+
+export type CustomDomainAction = "claude_fixed" | "reject" | "remove";
+
+export interface CustomDomainUpdateResult {
+  domain: string;
+  action: CustomDomainAction;
+  message: string;
+  config: AppConfig;
 }
 
 export type AppConfigPatch = Partial<AppConfig>;
@@ -228,6 +241,14 @@ export interface NodeItem {
   riskLevel?: string;
   riskDetail?: string;
   webCfChallenge?: boolean;
+  /** ND-06：3 次独立采样命中 >=2 个不同出口 IP（多 IP 动态轮询池） */
+  multiIpPool?: boolean;
+  /** ND-06：3 次采样发现的独立出口 IP 数 */
+  multiIpSampleCount?: number;
+  /** ND-06：节点远程服务器自带 IPv6 出口且归属禁区或与 IPv4 跨国分裂 */
+  ipv6LeakRisk?: boolean;
+  /** ND-06：远程 IPv6 逃逸详细说明 */
+  ipv6LeakDetail?: string;
 }
 
 export interface NodeReport {
@@ -447,6 +468,8 @@ export interface RollbackOverview {
   isElevated: boolean;
   loopbackDnsAdapters: string[];
   activeFirewallRules: boolean;
+  clashDnsDeadlockDetected?: boolean;
+  clashGlobalDirectTrap?: boolean;
   touchedCount: number;
   items: RollbackItemStatus[];
 }
@@ -787,6 +810,7 @@ export interface AccountAuditReport {
   exitCountry?: string | null;
   exitColo?: string | null;
   exitIpPurity?: string | null;
+  exitIpRiskLevel?: string | null;
   geoConsistency: GeoConsistency;
 
   cloudVerified: boolean;
@@ -813,6 +837,8 @@ export interface AccountAuditReport {
   primarySource?: string;
   detectedAccounts?: DetectedAccountBadge[];
   topology?: LocalAccountTopology;
+  multiAcctQuotaRelaySuspected?: boolean;
+  multiAcctQuotaRelayDetail?: string | null;
   archivedAccounts?: ArchivedAccountSummary[];
 }
 

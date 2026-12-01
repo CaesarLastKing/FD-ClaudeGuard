@@ -85,15 +85,50 @@ export function Sidebar() {
   const mustHardFail = mustAll.filter((x) => x.status === "fail").length;
   const mustFail = mustPending;
 
-  // 节点流量侧边栏角标双重兜底
-  const nodeGeoItem = preflight.items.find((x) => x.id === "node_geo");
-  const hasNodeFail = Boolean(snapshot.nodeDown) || nodeGeoItem?.status === "fail";
-  const hasNodeIssue =
-    hasNodeFail || snapshot.activeFlowAnomalies > 0 || nodeGeoItem?.status === "warn";
+  // 节点流量侧边栏角标严密判定：正常态显示绿色 OK；任一节点/代理/实时流异常立即切换红/橙数字角标，绝不假绿或重复计数
+  // 注意：后端 snapshot.activeFlowAnomalies 已包含 nodeDown / nodeDriftWarn 合成的 +1，因此这里统一拆用 liveFlowAnomalies 与 nodeDriftWarn
+  const nodeRelatedItems = preflight.items.filter(
+    (x) => x.id === "node_geo" || x.id === "node_group"
+  );
+  const nodePreflightFails = nodeRelatedItems.filter((x) => x.status === "fail").length;
+  const nodePreflightWarns = nodeRelatedItems.filter((x) => x.status === "warn").length;
+  const liveFlowCount =
+    snapshot.liveFlowAnomalies !== undefined
+      ? snapshot.liveFlowAnomalies
+      : snapshot.nodeDown || snapshot.nodeDriftWarn
+      ? Math.max(0, snapshot.activeFlowAnomalies - 1)
+      : snapshot.activeFlowAnomalies;
+  const hasNodeDrift = Boolean(snapshot.nodeDriftWarn);
+
+  const nodeFailReasons: string[] = [];
+  const nodeWarnReasons: string[] = [];
+  if (!snapshot.clashOnline) nodeFailReasons.push("Clash 离线");
+  if (snapshot.nodeDown) nodeFailReasons.push("主力节点断流");
+  if (snapshot.killSwitchActive) nodeFailReasons.push("热熔断保护中");
+  if (nodePreflightFails > 0) nodeFailReasons.push(`节点/规则未通过 ${nodePreflightFails} 项`);
+  if (liveFlowCount > 0) {
+    nodeWarnReasons.push(`异常实时连接 ${liveFlowCount} 条`);
+  }
+  if (hasNodeDrift) nodeWarnReasons.push("出口 IP 24h 漂移风险");
+  if (nodePreflightWarns > 0) nodeWarnReasons.push(`节点/规则警告 ${nodePreflightWarns} 项`);
+
+  const hasNodeFail = nodeFailReasons.length > 0;
+  const nodeIssueCount =
+    (!snapshot.clashOnline ? 1 : 0) +
+    (snapshot.nodeDown ? 1 : 0) +
+    (snapshot.killSwitchActive ? 1 : 0) +
+    nodePreflightFails +
+    nodePreflightWarns +
+    liveFlowCount +
+    (hasNodeDrift ? 1 : 0);
+  const hasNodeIssue = nodeIssueCount > 0;
+  const nodeBadgeTitle = hasNodeIssue
+    ? [...nodeFailReasons, ...nodeWarnReasons].join(" · ")
+    : "节点与实时流量正常";
 
   const sideDotClass = snapshot.clashOnline ? "guard-dot" : "guard-dot danger";
 
-  // 真实 Tauri 客户端静默探测死 DNS / 异常防火墙残留，点亮左下角「需急救」红点（仅真实变化时写 store，零多余渲染）
+  // 真实 Tauri 客户端静默探测死 DNS / 防火墙残留 / Clash DNS 死锁 / GLOBAL 跌落直连，点亮左下角「需急救」红点
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
@@ -104,7 +139,10 @@ export function Sidebar() {
         setRollbackOverview(overview);
         const hasLoopbackDns = (overview.loopbackDnsAdapters?.length ?? 0) > 0;
         const hasResidualFw = Boolean(overview.activeFirewallRules) && !snapshot.killSwitchActive;
-        const nextAlert = hasLoopbackDns || hasResidualFw;
+        const hasClashDnsDeadlock = Boolean(overview.clashDnsDeadlockDetected);
+        const hasClashGlobalDirectTrap = Boolean(overview.clashGlobalDirectTrap);
+        const nextAlert =
+          hasLoopbackDns || hasResidualFw || hasClashDnsDeadlock || hasClashGlobalDirectTrap;
         if (nextAlert !== useGuardStore.getState().networkRescueAlert) {
           setNetworkRescueAlert(nextAlert);
         }
@@ -115,7 +153,13 @@ export function Sidebar() {
     return () => {
       cancelled = true;
     };
-  }, [snapshot.killSwitchActive, setNetworkRescueAlert, setRollbackOverview]);
+  }, [
+    snapshot.killSwitchActive,
+    snapshot.clashOnline,
+    snapshot.exitIpMasked,
+    setNetworkRescueAlert,
+    setRollbackOverview,
+  ]);
 
   const [interceptFlash, setInterceptFlash] = useState(false);
   const prevBlockedRef = useRef(holdBlocked);
@@ -142,7 +186,7 @@ export function Sidebar() {
   }, []);
 
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.5";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.12";
 
   return (
     <aside
@@ -196,17 +240,26 @@ export function Sidebar() {
                 </span>
               )}
 
-              {item.id === "nodes" && hasNodeIssue && (
+              {item.id === "nodes" && (
                 <span
                   data-testid="nav-badge-nodes"
+                  title={nodeBadgeTitle}
                   className="tabular"
                   style={{
                     ...navBadgeStyle,
-                    background: hasNodeFail ? "var(--bad-bg)" : "var(--warning-soft)",
-                    color: hasNodeFail ? "var(--danger-bright)" : "var(--warning)",
+                    background: hasNodeFail
+                      ? "var(--bad-bg)"
+                      : hasNodeIssue
+                      ? "var(--warning-soft)"
+                      : "var(--ok-bg)",
+                    color: hasNodeFail
+                      ? "var(--bad-fg)"
+                      : hasNodeIssue
+                      ? "var(--warning-fg)"
+                      : "var(--ok-fg)",
                   }}
                 >
-                  {Math.max(1, snapshot.activeFlowAnomalies)}
+                  {hasNodeIssue ? nodeIssueCount : "OK"}
                 </span>
               )}
 
@@ -259,7 +312,7 @@ export function Sidebar() {
         })}
       </nav>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {/* Claude 进程雷达 & Kill-Hold 防复活持续盯防卡 */}
         <div
           data-testid="sidebar-proc-card"

@@ -147,12 +147,11 @@ fn atomic_write_text(path: &Path, text: &str) {
         let _ = fs::create_dir_all(parent);
     }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if fs::write(&tmp, text.as_bytes()).is_ok() {
-        if fs::rename(&tmp, path).is_err() {
+    if fs::write(&tmp, text.as_bytes()).is_ok()
+        && fs::rename(&tmp, path).is_err() {
             let _ = fs::write(path, text.as_bytes());
             let _ = fs::remove_file(&tmp);
         }
-    }
 }
 
 fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<String> {

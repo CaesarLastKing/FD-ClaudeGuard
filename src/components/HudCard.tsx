@@ -592,6 +592,13 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     : snapshot.nodeDown
     ? "节点不可用"
     : formatRegionGeoLabel(regionCode);
+  const orbGeoLabel = snapshot.killSwitchActive
+    ? "已阻断"
+    : !snapshot.clashOnline
+    ? "离线"
+    : snapshot.nodeDown
+    ? "异常"
+    : formatRegionGeoLabel(regionCode);
 
   const holdActive = Boolean(snapshot.killHoldActive);
   const holdSecs = snapshot.killHoldRemainingSecs ?? 0;
@@ -659,6 +666,8 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     ? `${liveFlowCount} 拦截`
     : hasNodeDrift
     ? "漂移"
+    : !snapshot.clashOnline
+    ? "离线"
     : "纯净";
 
   const procValueText = holdActive
@@ -701,10 +710,24 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
 
   const primaryPct = isSevenDayOnly ? q7Pct : q5Pct;
   const primaryColor = pctRingColor(primaryPct, "var(--hud-ring-primary)");
+  const primaryLabelColor =
+    primaryPct != null && primaryPct >= 90
+      ? "var(--bad-fg)"
+      : primaryPct != null && primaryPct >= 80
+      ? "var(--warning-fg)"
+      : primaryPct != null
+      ? "var(--primary)"
+      : "var(--text-3)";
   const sevenDayOuterColor = pctRingColor(
     q7Pct,
     hasDualRings ? "var(--hud-ring-soft)" : "var(--hud-ring-primary)"
   );
+  const sevenDayLabelColor =
+    q7Pct != null && q7Pct >= 90
+      ? "var(--bad-fg)"
+      : q7Pct != null && q7Pct >= 80
+      ? "var(--warning-fg)"
+      : undefined;
   // 双环时外环画 7D（灰）、内环画 5h（蓝）；单环时外环画主指标（蓝）
   const outerRingPct = hasDualRings ? q7Pct : primaryPct;
   const outerRingColor = hasDualRings ? sevenDayOuterColor : primaryColor;
@@ -899,7 +922,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                   </span>
                   <span className="orb-sub-geo">
                     <span className={dotClass} />
-                    <span className="orb-geo-name">{geoLabel}</span>
+                    <span className="orb-geo-name">{orbGeoLabel}</span>
                   </span>
                 </div>
 
@@ -919,16 +942,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                   </span>
                   <span
                     className="orb-win-tag"
-                    style={{
-                      color:
-                        primaryPct != null && primaryPct >= 80
-                          ? primaryPct >= 90
-                            ? "var(--bad-fg)"
-                            : "var(--warning-fg)"
-                          : primaryPct != null
-                          ? "var(--primary)"
-                          : "var(--text-3)",
-                    }}
+                    style={{ color: primaryLabelColor }}
                   >
                     {orbPrimaryTag}
                   </span>
@@ -1051,19 +1065,31 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                     <span className="ring-legend">
                       <span className="ring-leg-item is-primary">
                         <i className="ring-dot" style={{ background: innerRingColor }} />
-                        <b className="ring-leg-key">5h</b>
+                        <b
+                          className="ring-leg-key"
+                          data-testid="hud-quota-primary-label"
+                          style={{ color: primaryLabelColor }}
+                        >
+                          5h
+                        </b>
                         {q5Reset && <span className="ring-leg-reset">{q5Reset}</span>}
                       </span>
                       <span className="ring-leg-item is-soft">
                         <i className="ring-dot" style={{ background: outerRingColor }} />
-                        <span>7D</span>
+                        <span style={sevenDayLabelColor ? { color: sevenDayLabelColor } : undefined}>7D</span>
                       </span>
                     </span>
                   ) : (
                     <span className="ring-legend">
                       <span className="ring-leg-item is-primary">
                         <i className="ring-dot" style={{ background: primaryColor }} />
-                        <b className="ring-leg-key">{isSevenDayOnly ? "7D" : "5h"}</b>
+                        <b
+                          className="ring-leg-key"
+                          data-testid="hud-quota-primary-label"
+                          style={{ color: primaryLabelColor }}
+                        >
+                          {isSevenDayOnly ? "7D" : "5h"}
+                        </b>
                         {(isSevenDayOnly ? q7Reset : q5Reset) && (
                           <span className="ring-leg-reset">{isSevenDayOnly ? q7Reset : q5Reset}</span>
                         )}
@@ -1135,7 +1161,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                         className={`guard-dot ${
                           snapshot.killSwitchActive || snapshot.nodeDown
                             ? "danger"
-                            : liveFlowCount > 0 || hasNodeDrift
+                            : !snapshot.clashOnline || liveFlowCount > 0 || hasNodeDrift
                             ? "warn"
                             : ""
                         }`}
@@ -1188,7 +1214,9 @@ const HUD_STYLES = `
     --hud-quota-border: rgba(255, 255, 255, 0.068);
     --hud-ring-track: rgba(255, 255, 255, 0.085);
     --hud-ring-primary: #4b9eff;
-    --hud-ring-soft: #8592a6;
+    --hud-ring-soft: #96a4b8;
+    --hud-legend-reset: #b6bfcf;
+    --hud-legend-soft: #9aa5b8;
     --hud-ctrl-bg: rgba(255, 255, 255, 0.07);
     --hud-ctrl-hover: rgba(255, 255, 255, 0.14);
   }
@@ -1205,6 +1233,8 @@ const HUD_STYLES = `
     --hud-ring-track: rgba(15, 23, 42, 0.072);
     --hud-ring-primary: #2563eb;
     --hud-ring-soft: #64748b;
+    --hud-legend-reset: #475569;
+    --hud-legend-soft: #64748b;
     --hud-ctrl-bg: rgba(15, 23, 42, 0.055);
     --hud-ctrl-hover: rgba(15, 23, 42, 0.11);
   }
@@ -1487,11 +1517,11 @@ const HUD_STYLES = `
     color: var(--primary);
   }
   .ring-leg-reset {
-    color: var(--text-2);
+    color: var(--hud-legend-reset);
     margin-left: 0.5px;
   }
   .ring-leg-item.is-soft {
-    color: var(--text-3);
+    color: var(--hud-legend-soft);
   }
   .ring-dot {
     width: 3.5px;
@@ -1642,7 +1672,7 @@ const HUD_STYLES = `
   .orb-center {
     position: relative;
     z-index: 2;
-    width: 64px;
+    width: 66px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1652,7 +1682,7 @@ const HUD_STYLES = `
   .orb-split {
     width: 100%;
     display: grid;
-    grid-template-columns: 1fr 1px 1fr;
+    grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
     align-items: center;
   }
   .orb-col {
@@ -1667,6 +1697,7 @@ const HUD_STYLES = `
   .orb-sep {
     width: 1px;
     height: 18px;
+    justify-self: center;
     background: var(--divider-strong);
   }
   .orb-lat-val {

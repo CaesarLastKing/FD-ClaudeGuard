@@ -114,8 +114,12 @@ describe("v0.4.1 前端全面修复回归单测", () => {
     expect(screen.getByText(/建议开启 · 未检测到计划任务或自启项/)).toBeInTheDocument();
     expect(screen.getByText("已开启高权限后台守护自启")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId("settings-tab-update"));
-    expect(screen.getByText("GPL-3.0 开源")).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("settings-tab-update"));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("GPL-3.0 开源")).toBeInTheDocument();
+    });
     expect(screen.queryByText("MIT 开源")).not.toBeInTheDocument();
   });
 

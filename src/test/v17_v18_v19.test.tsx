@@ -247,14 +247,18 @@ describe("免费开源无锁门禁与核心交互回归（T-057 + 增量 17/18/1
     useGuardStore.setState({
       snapshot: {
         ...baseState.snapshot,
+        clashOnline: true,
+        killSwitchActive: false,
         killHoldActive: false,
         nodeDown: false,
+        nodeDriftWarn: false,
         activeFlowAnomalies: 0,
+        liveFlowAnomalies: 0,
       },
       preflight: {
         ...baseState.preflight,
         items: baseState.preflight.items.map((item) =>
-          item.id === "node_geo" ? { ...item, status: "ok" } : item
+          item.id === "node_geo" || item.id === "node_group" ? { ...item, status: "ok" } : item
         ),
       },
     });
@@ -262,7 +266,7 @@ describe("免费开源无锁门禁与核心交互回归（T-057 + 增量 17/18/1
     const { rerender } = render(<Sidebar />);
     const procCard = screen.getByTestId("sidebar-proc-card");
     expect(procCard.style.border).toContain("var(--border)");
-    expect(screen.queryByTestId("nav-badge-nodes")).not.toBeInTheDocument();
+    expect(screen.getByTestId("nav-badge-nodes")).toHaveTextContent("OK");
 
     act(() => {
       useGuardStore.setState({
@@ -293,11 +297,16 @@ describe("免费开源无锁门禁与核心交互回归（T-057 + 增量 17/18/1
     rerender(<Sidebar />);
     const warnBadge = screen.getByTestId("nav-badge-nodes");
     expect(warnBadge.textContent).toBe("1");
-    expect(warnBadge.style.color).toContain("var(--warning)");
+    expect(warnBadge.style.color).toContain("var(--warning-fg)");
 
     act(() => {
       useGuardStore.setState({
-        snapshot: { ...useGuardStore.getState().snapshot, nodeDown: true, activeFlowAnomalies: 1 },
+        snapshot: {
+          ...useGuardStore.getState().snapshot,
+          nodeDown: true,
+          activeFlowAnomalies: 1,
+          liveFlowAnomalies: 0,
+        },
         preflight: {
           ...useGuardStore.getState().preflight,
           items: useGuardStore.getState().preflight.items.map((item) =>
@@ -308,8 +317,8 @@ describe("免费开源无锁门禁与核心交互回归（T-057 + 增量 17/18/1
     });
     rerender(<Sidebar />);
     const failBadge = screen.getByTestId("nav-badge-nodes");
-    expect(failBadge.textContent).toBe("1");
-    expect(failBadge.style.color).toContain("var(--danger-bright)");
+    expect(failBadge.textContent).toBe("2");
+    expect(failBadge.style.color).toContain("var(--bad-fg)");
   });
 
   it("出口节点漂移风险(Warn 且命中 DRIFT DETECTED)才显示重置漂移基准按钮，非漂移跨洲错配与真不可用(Fail)仅引导换节点", () => {

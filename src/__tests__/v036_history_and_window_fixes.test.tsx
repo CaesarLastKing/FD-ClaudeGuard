@@ -123,12 +123,12 @@ describe("v0.3.6 账户审计多历史切换删除、观察窗/KYC联动与未�
     expect(winGroup.textContent).toContain("实名验证已过期（待重新完成 KYC · 未通过前属高敏态）");
     expect(winGroup.textContent).not.toContain("当前无实名复核观察记录");
 
-    // F-05：展开独立拆分后的「支付方式与账单风控」，验证 Free 无订阅联动更新
+    // F-05：展开独立拆分后的「支付方式与卡源隔离」，验证 Free 无订阅联动更新
     const payGroup = screen.getByTestId("audit-group-g-payment");
-    expect(payGroup.textContent).toContain("支付方式与账单风控");
+    expect(payGroup.textContent).toContain("支付方式与卡源隔离");
     expect(payGroup.textContent).toContain("免检正常");
     fireEvent.click(payGroup.querySelector(".audit-row") as HTMLElement);
-    expect(payGroup.textContent).toContain("Free 无订阅（不适用支付复审）");
+    expect(payGroup.textContent).toContain("Free 无订阅 · 暂不适用支付风控");
 
     // F-07（Q3）：验证「二、工具可介入防御与修复」5 项按新优先级顺序排列
     const allGroupIds = Array.from(document.querySelectorAll("[data-testid^='audit-group-']")).map(
@@ -138,6 +138,7 @@ describe("v0.3.6 账户审计多历史切换删除、观察窗/KYC联动与未�
       "audit-group-g-window",
       "audit-group-g-payment",
       "audit-group-g-auto",
+      "audit-group-g-net-device",
       "audit-group-g-cloud",
       "audit-group-g-disconnect",
       "audit-group-g-mix",

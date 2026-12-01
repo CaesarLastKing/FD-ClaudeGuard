@@ -21,7 +21,8 @@ use crate::config::{
 use crate::killswitch::{
     cleanup_all_guard_firewall_rules, close_mihomo_connection, get_live_claude_connections,
     get_live_claude_connections_on, has_active_guard_firewall_rules, release_killswitch,
-    set_wake_preblock_rule, trigger_four_layer_killswitch, ClaudeConn, KillSwitchState,
+    set_wake_preblock_rule, trigger_four_layer_killswitch, try_acquire_killswitch_trigger_lock,
+    ClaudeConn, KillSwitchState,
 };
 use crate::maintenance::{
     backup_and_clean_claude_dirs_selected, backups_dir, clear_all_backups_in,
@@ -33,7 +34,7 @@ use crate::mihomo::{
     build_node_report, build_node_report_with_options, discover_endpoint, extract_proxy_group,
     fetch_configs, fetch_proxies_raw, fetch_proxy_group_now, get_deep_audit_progress,
     get_fresh_verified_record, invalidate_verified_node_record, is_blocked_node_name,
-    is_deep_audit_cancelled, is_deep_audit_running, probe_single_node_deep_via_proxy,
+    is_deep_audit_cancelled, is_deep_audit_running, probe_single_node_deep_via_proxy_with_integrity,
     release_deep_audit_lock, request_cancel_deep_audit, reset_deep_audit_cancel,
     select_proxy_in_group, set_deep_audit_progress, try_acquire_deep_audit_lock,
     DeepAuditProgress, NodeReport,
@@ -129,8 +130,200 @@ fn compute_main_window_default_size(
     (w, h)
 }
 
+/// ND-02：Claude 运行中检测到非本工具主动发起的 `Claude-Fixed` 节点跳变（如机场订阅刷新回落或外部误切）分级处置
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnexpectedNodeSwitchAction {
+    /// 空闲态或本工具主动切换：允许按常规刷新锁定基线
+    AllowBaselineUpdate,
+    /// 运行中非预期同国变更（或未开自动熔断）：拒绝静默覆盖基线，立即告警并触发出口复核
+    WarnAndAudit(String),
+    /// 运行中跨国跳变或 24h 冷静期内非预期变更且已开自动熔断：立即 4 层热熔断防会话漂移
+    HotKillSwitch(String),
+}
+
+/// ND-02 纯函数：判定运行中 `Claude-Fixed` 节点名变动是否属于非预期外部/订阅偷换
+#[allow(clippy::too_many_arguments)]
+fn evaluate_unexpected_runtime_node_switch(
+    prev_node: &str,
+    cur_node: &str,
+    bg_claude_procs: u32,
+    intentional_recent: bool,
+    calm_24h: bool,
+    auto_kill_switch: bool,
+    deep_audit_running: bool,
+    already_in_killswitch: bool,
+) -> UnexpectedNodeSwitchAction {
+    if bg_claude_procs == 0
+        || intentional_recent
+        || deep_audit_running
+        || already_in_killswitch
+        || prev_node.trim().is_empty()
+        || cur_node.trim().is_empty()
+        || prev_node == cur_node
+    {
+        return UnexpectedNodeSwitchAction::AllowBaselineUpdate;
+    }
+
+    let prev_cc = crate::mihomo::extract_region_code(prev_node);
+    let cur_cc = crate::mihomo::extract_region_code(cur_node);
+    let cross_country = prev_cc != "GL" && cur_cc != "GL" && prev_cc != cur_cc;
+
+    if calm_24h {
+        let msg = format!(
+            "24h 冷静期保护：Claude 运行中检测到节点被外部/订阅刷新擅自变更（{prev_node} → {cur_node}），已拦截防漂移"
+        );
+        return if auto_kill_switch {
+            UnexpectedNodeSwitchAction::HotKillSwitch(msg)
+        } else {
+            UnexpectedNodeSwitchAction::WarnAndAudit(msg)
+        };
+    }
+
+    if cross_country {
+        let msg = format!(
+            "订阅更新或外部误切防线：Claude 运行中检测到节点跨国跳变（{prev_node} [{prev_cc}] → {cur_node} [{cur_cc}]），已拒绝静默放行"
+        );
+        return if auto_kill_switch {
+            UnexpectedNodeSwitchAction::HotKillSwitch(msg)
+        } else {
+            UnexpectedNodeSwitchAction::WarnAndAudit(msg)
+        };
+    }
+
+    UnexpectedNodeSwitchAction::WarnAndAudit(format!(
+        "Claude 运行中检测到 Claude-Fixed 节点被外部/订阅更新变更（{prev_node} → {cur_node}），已拒绝静默覆盖基线并立即复核出口"
+    ))
+}
+
+/// ND-02：记录本工具内显式主动切换的目标节点与时间戳（15 秒内豁免外部偷换告警）
+static LAST_INTENTIONAL_NODE_SWITCH: std::sync::OnceLock<
+    std::sync::Mutex<Option<(String, Instant)>>,
+> = std::sync::OnceLock::new();
+
+fn record_intentional_node_switch(node_name: &str) {
+    let lock = LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((node_name.to_string(), Instant::now()));
+    }
+}
+
+fn is_recent_intentional_node_switch(node_name: &str) -> bool {
+    let lock = LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ref target, ts)) = *guard {
+            return target == node_name && ts.elapsed() <= Duration::from_secs(15);
+        }
+    }
+    false
+}
+
+/// ND-03：日志网络断连突发滑窗追踪器（15 秒窗口内累计 >=2 次新增断连且满足 45 秒冷却即触发即时节点探活）
+#[derive(Debug, Default)]
+struct DisconnectBurstTracker {
+    recent_hits: Vec<Instant>,
+    last_probe_at: Option<Instant>,
+}
+
+impl DisconnectBurstTracker {
+    fn record_and_should_probe(&mut self, hit_count: usize, now: Instant) -> bool {
+        if hit_count == 0 {
+            return false;
+        }
+        self.recent_hits
+            .retain(|ts| now.saturating_duration_since(*ts) <= Duration::from_secs(15));
+        for _ in 0..hit_count.min(8) {
+            self.recent_hits.push(now);
+        }
+        if self.recent_hits.len() < 2 {
+            return false;
+        }
+        if let Some(last) = self.last_probe_at {
+            if now.saturating_duration_since(last) < Duration::from_secs(45) {
+                return false;
+            }
+        }
+        self.recent_hits.clear();
+        self.last_probe_at = Some(now);
+        true
+    }
+}
+
+/// 运行中热熔断分级判定：区分「0ms 立即秒断」与「需事务锁互斥 + 800ms 二次复核确认的管道/TUN 瞬断」
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeKillSwitchTrigger {
+    Immediate {
+        reason_code: &'static str,
+        reason: &'static str,
+    },
+    DebounceTransient {
+        reason_code: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl RuntimeKillSwitchTrigger {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Immediate { reason, .. } | Self::DebounceTransient { reason, .. } => reason,
+        }
+    }
+}
+
+/// 纯函数：分类判定 Claude 运行中（bg_claude_procs > 0）代理突然失守的热熔断策略
+/// - DIRECT 直连 / GLOBAL 脱组 / 切入禁区节点 -> 0ms 立即秒断
+/// - 命名管道断开 / TUN 虚拟网卡瞬断 -> 需事务锁互斥 + 800ms 二次复核防重载订阅误杀
+fn classify_runtime_killswitch_trigger(
+    prev: &(bool, bool, String, String, String),
+    cur: &(bool, bool, String, String, String),
+    bg_claude_procs: u32,
+    auto_kill_switch: bool,
+    deep_audit_running: bool,
+    already_in_killswitch: bool,
+) -> Option<RuntimeKillSwitchTrigger> {
+    // 严格防误杀红线：Claude 未运行、关闭自动熔断、后台深度核验期间、或已处于熔断态绝不触发
+    if bg_claude_procs == 0 || !auto_kill_switch || deep_audit_running || already_in_killswitch {
+        return None;
+    }
+    if cur.0 && cur.2.eq_ignore_ascii_case("direct") {
+        return Some(RuntimeKillSwitchTrigger::Immediate {
+            reason_code: "direct_mode",
+            reason: "Claude 运行中检测到 Clash 切换为全局直连（DIRECT）模式，已自动 4 层热熔断",
+        });
+    }
+    if cur.0
+        && cur.2.eq_ignore_ascii_case("global")
+        && !cur.3.is_empty()
+        && !cur.3.eq_ignore_ascii_case("Claude-Fixed")
+    {
+        return Some(RuntimeKillSwitchTrigger::Immediate {
+            reason_code: "global_escaped",
+            reason: "Claude 运行中检测到 Clash GLOBAL 模式脱离 Claude-Fixed 策略组，已自动 4 层热熔断",
+        });
+    }
+    if cur.0 && !cur.4.is_empty() && is_blocked_node_name(&cur.4) {
+        return Some(RuntimeKillSwitchTrigger::Immediate {
+            reason_code: "blocked_node",
+            reason: "Claude 运行中检测到 Claude-Fixed 切入禁区节点，已自动 4 层热熔断",
+        });
+    }
+    if prev.0 && !cur.0 {
+        return Some(RuntimeKillSwitchTrigger::DebounceTransient {
+            reason_code: "pipe_offline",
+            reason: "Claude 运行中检测到 Clash Verge 离线 / 命名管道断开，已自动 4 层热熔断防退出回传 403",
+        });
+    }
+    if prev.1 && !cur.1 {
+        return Some(RuntimeKillSwitchTrigger::DebounceTransient {
+            reason_code: "tun_disabled",
+            reason: "Claude 运行中检测到 Clash TUN 虚拟网卡被关闭，已自动 4 层热熔断防裸连泄露",
+        });
+    }
+    None
+}
+
 /// 纯函数：判定 Claude 运行中（bg_claude_procs > 0）代理突然失守是否必须触发自动 4 层热熔断
 /// 签名元组：(clash_online, tun_enable, clash_mode, global_now, claude_fixed_now)
+#[cfg_attr(not(test), allow(dead_code))]
 fn evaluate_runtime_killswitch_trigger(
     prev: &(bool, bool, String, String, String),
     cur: &(bool, bool, String, String, String),
@@ -139,30 +332,59 @@ fn evaluate_runtime_killswitch_trigger(
     deep_audit_running: bool,
     already_in_killswitch: bool,
 ) -> Option<&'static str> {
-    // 严格防误杀红线：Claude 未运行、关闭自动熔断、后台深度核验期间、或已处于熔断态绝不触发
-    if bg_claude_procs == 0 || !auto_kill_switch || deep_audit_running || already_in_killswitch {
-        return None;
+    classify_runtime_killswitch_trigger(
+        prev,
+        cur,
+        bg_claude_procs,
+        auto_kill_switch,
+        deep_audit_running,
+        already_in_killswitch,
+    )
+    .map(RuntimeKillSwitchTrigger::reason)
+}
+
+/// 统一广播熔断状态与全局快照至主窗口与 HUD，确保触发与解除两端 100% 同步
+fn emit_killswitch_and_snapshot(app: &AppHandle, ks: &KillSwitchState, snap: &GuardSnapshot) {
+    let _ = app.emit("guard://killswitch", ks.clone());
+    let _ = app.emit("guard://snapshot", snap.clone());
+}
+
+/// 同一轮未解除熔断的 (reasonCode, active) 60s 内最多推送 1 次原生通知
+fn dispatch_killswitch_alert(
+    app: &AppHandle,
+    state: &AppState,
+    reason_code: &str,
+    active: bool,
+    title: &str,
+    body: &str,
+) {
+    let key = format!("ks:{reason_code}:{}", if active { 1 } else { 0 });
+    let now = Instant::now();
+    if let Ok(mut map) = state.alert_dedup.write() {
+        if let Some(prev) = map.get(&key) {
+            if prev.elapsed() < Duration::from_secs(60) {
+                return;
+            }
+        }
+        map.insert(key.clone(), now);
     }
-    if prev.0 && !cur.0 {
-        return Some("Claude 运行中检测到 Clash Verge 离线 / 命名管道断开，已自动 4 层热熔断防退出回传 403");
+    logger::log_warn(
+        "alert",
+        format!("推送熔断原生通知 key={key} title={title}"),
+    );
+    let _ = app
+        .notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show();
+}
+
+/// 解除熔断时立即重置熔断告警去重冷却，确保后续若再次发生真实故障能够第一时间推送通知
+fn reset_killswitch_alert_dedup(state: &AppState) {
+    if let Ok(mut map) = state.alert_dedup.write() {
+        map.retain(|k, _| !k.starts_with("ks:") && !k.contains("killswitch"));
     }
-    if prev.1 && !cur.1 {
-        return Some("Claude 运行中检测到 Clash TUN 虚拟网卡被关闭，已自动 4 层热熔断防裸连泄露");
-    }
-    if cur.0 && cur.2.eq_ignore_ascii_case("direct") {
-        return Some("Claude 运行中检测到 Clash 切换为全局直连（DIRECT）模式，已自动 4 层热熔断");
-    }
-    if cur.0
-        && cur.2.eq_ignore_ascii_case("global")
-        && !cur.3.is_empty()
-        && !cur.3.eq_ignore_ascii_case("Claude-Fixed")
-    {
-        return Some("Claude 运行中检测到 Clash GLOBAL 模式脱离 Claude-Fixed 策略组，已自动 4 层热熔断");
-    }
-    if cur.0 && !cur.4.is_empty() && is_blocked_node_name(&cur.4) {
-        return Some("Claude 运行中检测到 Claude-Fixed 切入禁区节点，已自动 4 层热熔断");
-    }
-    None
 }
 
 /// 运行中预检完成后风险分级处置动作（A 级致命泄露自动 4 层热熔断；B 级非断链必须项醒目警示不清退；C 级建议项忽略）
@@ -274,6 +496,13 @@ async fn apply_post_preflight_runtime_risk(
     match action {
         RuntimePreflightAction::None => {}
         RuntimePreflightAction::HotKillSwitch(reason) => {
+            let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() else {
+                logger::log_warn("killswitch", "预检 A 级熔断跳过：已有并发熔断流程正在执行");
+                return;
+            };
+            if state.killswitch.read().map(|k| k.active).unwrap_or(false) {
+                return;
+            }
             logger::log_event(
                 "ERROR",
                 "killswitch",
@@ -303,11 +532,11 @@ async fn apply_post_preflight_runtime_risk(
                 },
             );
             snapshot.hud_events.truncate(4);
-            let _ = app.emit("guard://killswitch", ks);
-            dispatch_native_alert(
+            emit_killswitch_and_snapshot(app, &ks, snapshot);
+            dispatch_killswitch_alert(
                 app,
                 state,
-                "preflight_level_a_killswitch",
+                "preflight_level_a",
                 true,
                 "致命网络/出口泄露：已自动 4 层热熔断",
                 &reason,
@@ -671,6 +900,91 @@ fn update_config(
     Ok(updated)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomDomainUpdateResult {
+    pub domain: String,
+    pub action: String,
+    pub message: String,
+    pub config: AppConfig,
+}
+
+/// ND-05：从「未收录新域雷达」一键将新发现的外部域名锁入 Claude-Fixed、加入 REJECT 拦截，或从自定义列表移除，并即时同步 Clash 规则
+#[tauri::command]
+async fn manage_custom_claude_domain(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    domain: String,
+    action: String,
+) -> Result<CustomDomainUpdateResult, String> {
+    let act = action.trim().to_ascii_lowercase();
+    if !matches!(act.as_str(), "claude_fixed" | "reject" | "remove") {
+        return Err("不支持的操作类型，仅允许 claude_fixed / reject / remove".into());
+    }
+    let norm = crate::mihomo::normalize_and_validate_custom_domain(&domain, &act)?;
+
+    let mut removed_rules: Vec<String> = Vec::new();
+    let updated_cfg = {
+        let mut guard = state
+            .config
+            .write()
+            .map_err(|_| "写入配置锁失败".to_string())?;
+        let had_claude = guard.custom_claude_domains.iter().any(|d| d == &norm);
+        let had_reject = guard.custom_reject_domains.iter().any(|d| d == &norm);
+        guard.custom_claude_domains.retain(|d| d != &norm);
+        guard.custom_reject_domains.retain(|d| d != &norm);
+
+        match act.as_str() {
+            "claude_fixed" => {
+                if had_reject {
+                    removed_rules.push(format!("DOMAIN-SUFFIX,{norm},REJECT"));
+                }
+                guard.custom_claude_domains.push(norm.clone());
+            }
+            "reject" => {
+                if had_claude {
+                    removed_rules.push(format!("DOMAIN-SUFFIX,{norm},Claude-Fixed"));
+                }
+                guard.custom_reject_domains.push(norm.clone());
+            }
+            "remove" => {
+                if had_claude {
+                    removed_rules.push(format!("DOMAIN-SUFFIX,{norm},Claude-Fixed"));
+                }
+                if had_reject {
+                    removed_rules.push(format!("DOMAIN-SUFFIX,{norm},REJECT"));
+                }
+            }
+            _ => {}
+        }
+        guard.clone()
+    };
+
+    save_config(&state.config_path, &updated_cfg)?;
+    let sync_note =
+        crate::preflight::sync_clash_rules_for_config_with_removed(&updated_cfg, &removed_rules)
+            .await?;
+    let _ = app.emit("guard://config-changed", updated_cfg.clone());
+
+    let action_desc = match act.as_str() {
+        "claude_fixed" => format!("已将「{norm}」锁入 Claude-Fixed 专用组"),
+        "reject" => format!("已将「{norm}」加入 REJECT 遥测拦截清单"),
+        _ => format!("已将「{norm}」从自定义域名规则移除"),
+    };
+    let message = match sync_note {
+        Some(n) => format!("{action_desc}，并已即时同步 Clash 规则（{n}）。"),
+        None => format!("{action_desc}；待首次写入 Claude-Fixed 规则时自动生效。"),
+    };
+    logger::log_info("rules", &message);
+
+    Ok(CustomDomainUpdateResult {
+        domain: norm,
+        action: act,
+        message,
+        config: updated_cfg,
+    })
+}
+
 #[tauri::command]
 async fn sync_clash_rule_policy(state: State<'_, AppState>) -> Result<String, String> {
     let cfg = state
@@ -939,14 +1253,13 @@ fn resolve_dock_target(
         }
         let (ml, mr) = detect_outer_edges(m, all);
         if side == "right" && mr {
-            if best.map_or(true, |b| m.x + m.w > b.x + b.w) {
+            if best.is_none_or(|b| m.x + m.w > b.x + b.w) {
                 best = Some(m);
             }
-        } else if side == "left" && ml {
-            if best.map_or(true, |b| m.x < b.x) {
+        } else if side == "left" && ml
+            && best.is_none_or(|b| m.x < b.x) {
                 best = Some(m);
             }
-        }
     }
     if let Some(m) = best {
         return (m, side);
@@ -1835,6 +2148,8 @@ async fn switch_locked_node(
 
     // 增量 17：切节点期间启用事务级防复活锁定，切换完成后无缝衔接短时防复活盯防
     acquire_kill_hold_tx(&app, &state, &format!("正在切换锁定节点至 {name}"));
+    // ND-02：标记本次为软件内主动合法切换，避免 1s 哨兵误判为外部/订阅静默偷换
+    record_intentional_node_switch(&name);
     let select_res = select_proxy_in_group(&ep, &target_group, &name).await;
     if let Err(err) = select_res {
         release_kill_hold_tx(&app, &state, Some(cfg.kill_hold_seconds));
@@ -1854,10 +2169,10 @@ async fn switch_locked_node(
         guard.locked_landing_ip = None;
         let _ = save_config(&state.config_path, &guard);
     }
-    // 切换后立即对新锁定节点发起 100% 真实深度核验并落盘（让节点表与控制台数据同源）
+    // 切换后立即对新锁定节点发起 100% 真实深度核验 + ND-06 多 IP 轮询池与远程 IPv6 逃逸轻验伤并落盘
     let mixed_port = fetch_configs(&ep).await.map(|c| c.mixed_port).unwrap_or(7890);
     tokio::time::sleep(Duration::from_millis(220)).await;
-    let _ = probe_single_node_deep_via_proxy(&name, mixed_port).await;
+    let _ = probe_single_node_deep_via_proxy_with_integrity(&name, mixed_port, true).await;
     let mut bundle = run_all_preflight_checks(&cfg_updated, list_claude_processes().len() as u32).await;
     release_kill_hold_tx(&app, &state, Some(cfg.kill_hold_seconds));
     persist_baseline_if_needed(
@@ -2194,7 +2509,10 @@ fn spawn_deep_node_audit_task(
                     cancelled = true;
                     break;
                 }
-                let rec = probe_single_node_deep_via_proxy(node_name, mixed_port).await;
+                let run_integrity = target_node.is_some();
+                let rec =
+                    probe_single_node_deep_via_proxy_with_integrity(node_name, mixed_port, run_integrity)
+                        .await;
                 // 若探测途中被用户手动切走节点或取消，立即撤销本次落盘结果避免串线污染
                 if MANUAL_NODE_SWITCH_GEN.load(std::sync::atomic::Ordering::SeqCst) != audit_gen {
                     invalidate_verified_node_record(node_name);
@@ -2573,6 +2891,14 @@ async fn trigger_killswitch(
         format!("[{FD_ERR_KILL_SWITCH}] 触发 4 层紧急熔断: {reason_str}"),
     );
 
+    let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() else {
+        let cur = state
+            .killswitch
+            .read()
+            .map(|k| k.clone())
+            .unwrap_or_default();
+        return Ok(cur);
+    };
     let ks = trigger_four_layer_killswitch(reason_str, anti_flush).await;
     // 增量 17 + BUG-P0-05：熔断激活期间保持幂等事务级防复活锁定，防止并发/重复熔断泄漏引用计数
     acquire_killswitch_tx_once(&app, &state, &format!("熔断事务锁定: {reason_str}"));
@@ -2588,7 +2914,7 @@ async fn trigger_killswitch(
         .write()
         .ok()
         .map(|mut kh| kh.snapshot_and_sweep(Instant::now()));
-    if let Ok(mut snap) = state.snapshot.write() {
+    let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
         snap.kill_switch_active = ks.active;
         snap.health_level = "danger".into();
         snap.status_label = "已自动熔断".into();
@@ -2609,12 +2935,19 @@ async fn trigger_killswitch(
             },
         );
         snap.hud_events.truncate(2);
-        let _ = app.emit("guard://snapshot", snap.clone());
+        Some(snap.clone())
+    } else {
+        None
+    };
+    if let Some(ref s) = snap_emit {
+        emit_killswitch_and_snapshot(&app, &ks, s);
+    } else {
+        let _ = app.emit("guard://killswitch", ks.clone());
     }
-    dispatch_native_alert(
+    dispatch_killswitch_alert(
         &app,
         &state,
-        "critical:killswitch",
+        "manual",
         true,
         "FD Claude Guard 危急熔断已触发",
         reason_str,
@@ -2641,6 +2974,8 @@ async fn force_release_killswitch(
     if let Ok(mut guard) = state.killswitch.write() {
         *guard = ks.clone();
     }
+    // 解除熔断时立即重置告警去重冷却，确保后续真实故障能第一时间再次通知
+    reset_killswitch_alert_dedup(&state);
     // 解除熔断时同步彻底释放熔断事务盯防锁；仅当仍有残留进程存活时才衔接短时倒计时盯防，0 进程时直接干净放行
     let post_hold = if bg_procs > 0 {
         Some(
@@ -2654,11 +2989,45 @@ async fn force_release_killswitch(
         None
     };
     release_killswitch_tx_once(&app, &state, post_hold);
-    if let Ok(mut snap) = state.snapshot.write() {
+    let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
         snap.kill_switch_active = false;
         recompute_snapshot_health_after_ks_clear(&mut snap);
-        let _ = app.emit("guard://snapshot", snap.clone());
+        Some(snap.clone())
+    } else {
+        None
+    };
+    if let Some(ref s) = snap_emit {
+        emit_killswitch_and_snapshot(&app, &ks, s);
+    } else {
+        let _ = app.emit("guard://killswitch", ks.clone());
     }
+    // 清空预检缓存并在后台触发一次真实探针复测，确认解除后网络与规则恢复有效
+    if let Ok(mut ts) = state.last_preflight_at.write() {
+        *ts = None;
+    }
+    let app_recheck = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let st = app_recheck.state::<AppState>();
+        if let Ok(_gate) = st.preflight_gate.try_lock() {
+            let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
+            let cur_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+                .await
+                .unwrap_or(0);
+            let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
+            merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+            if let Ok(mut r) = st.last_report.write() {
+                *r = bundle.report.clone();
+            }
+            if let Ok(mut ts) = st.last_preflight_at.write() {
+                *ts = Some(Instant::now());
+            }
+            if let Ok(mut s) = st.snapshot.write() {
+                *s = bundle.snapshot.clone();
+            }
+            let _ = app_recheck.emit("guard://preflight-updated", bundle.report);
+            let _ = app_recheck.emit("guard://snapshot", bundle.snapshot);
+        };
+    });
     Ok(ks)
 }
 
@@ -3011,6 +3380,162 @@ async fn inspect_telemetry_data() -> Result<TelemetryInspection, String> {
     tokio::task::spawn_blocking(inspect_local_telemetry)
         .await
         .map_err(|e| format!("遥测扫描调度失败: {e}"))
+}
+
+/// 提交「AI 工具箱 · 功能祈愿池」投票与自定义心愿至 diag-worker D1 数据库
+/// 优先直连提交，直连失败或非 2xx 时自动通过本机 Clash 混合端口代理兜底重发，全程写入结构化诊断日志
+#[tauri::command]
+async fn submit_wishlist_vote(
+    selected_items: Vec<String>,
+    custom_wishes: Vec<String>,
+    device_info: Option<String>,
+) -> Result<bool, String> {
+    if selected_items.is_empty() && custom_wishes.is_empty() {
+        return Ok(false);
+    }
+    let Some(base_url) = telemetry_api_endpoint() else {
+        logger::log_warn("wishlist", "祈愿上报跳过：未配置遥测端点");
+        return Ok(false);
+    };
+    let started = Instant::now();
+    let url = format!("{}/api/v1/wishlist", base_url.trim_end_matches('/'));
+    let install_short = anonymous_install_short_id();
+    let os_desc = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    let dev_str = match device_info {
+        Some(extra) if !extra.trim().is_empty() => format!("{os_desc} | {}", extra.trim()),
+        _ => os_desc,
+    };
+
+    let payload = serde_json::json!({
+        "install_id_hash": install_short,
+        "device_info": dev_str,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "selected_items": selected_items,
+        "custom_wishes": custom_wishes,
+    });
+
+    // 1) 优先直连提交
+    let direct_res = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+    {
+        Ok(client) => client.post(&url).json(&payload).send().await,
+        Err(e) => {
+            logger::log_warn("wishlist", format!("构建祈愿直连客户端失败: {e}"));
+            return Err(format!("构建祈愿上报客户端失败: {e}"));
+        }
+    };
+
+    let direct_err = match direct_res {
+        Ok(resp) if resp.status().is_success() => {
+            logger::log_event(
+                "INFO",
+                "wishlist",
+                "wishlist_submitted",
+                Some(started.elapsed().as_millis() as u64),
+                format!(
+                    "祈愿提交成功（直连 HTTP {} | 选项 {} 项 | 自定义 {} 条）",
+                    resp.status().as_u16(),
+                    selected_items.len(),
+                    custom_wishes.len()
+                ),
+                Some(serde_json::json!({
+                    "viaProxy": false,
+                    "status": resp.status().as_u16(),
+                    "selectedCount": selected_items.len(),
+                    "customCount": custom_wishes.len(),
+                })),
+            );
+            return Ok(true);
+        }
+        Ok(resp) => format!("HTTP {}", resp.status().as_u16()),
+        Err(e) => e.to_string(),
+    };
+
+    // 2) 直连失败或非 2xx 时，自动经本机 Clash 混合端口兜底重试（防国内直连 Workers 偶发丢单）
+    let mixed_port = crate::preflight::resolve_active_mixed_port().await;
+    let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+    if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+        if let Ok(proxy_client) = reqwest::Client::builder()
+            .proxy(proxy)
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+        {
+            match proxy_client.post(&url).json(&payload).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    logger::log_event(
+                        "INFO",
+                        "wishlist",
+                        "wishlist_submitted",
+                        Some(started.elapsed().as_millis() as u64),
+                        format!(
+                            "祈愿提交成功（本地代理 :{mixed_port} 兜底 HTTP {} | 选项 {} 项 | 自定义 {} 条）",
+                            resp.status().as_u16(),
+                            selected_items.len(),
+                            custom_wishes.len()
+                        ),
+                        Some(serde_json::json!({
+                            "viaProxy": true,
+                            "proxyPort": mixed_port,
+                            "status": resp.status().as_u16(),
+                            "selectedCount": selected_items.len(),
+                            "customCount": custom_wishes.len(),
+                            "directErr": direct_err,
+                        })),
+                    );
+                    return Ok(true);
+                }
+                Ok(resp) => {
+                    let msg = format!(
+                        "祈愿提交失败：直连({direct_err}) 与 代理:{mixed_port}(HTTP {}) 均未成功",
+                        resp.status().as_u16()
+                    );
+                    logger::log_event(
+                        "WARN",
+                        "wishlist",
+                        "wishlist_submit_failed",
+                        Some(started.elapsed().as_millis() as u64),
+                        &msg,
+                        Some(serde_json::json!({
+                            "directErr": direct_err,
+                            "proxyPort": mixed_port,
+                            "proxyStatus": resp.status().as_u16(),
+                        })),
+                    );
+                    return Ok(false);
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "祈愿提交失败：直连({direct_err}) 与 代理:{mixed_port}({e}) 均网络异常"
+                    );
+                    logger::log_event(
+                        "WARN",
+                        "wishlist",
+                        "wishlist_submit_failed",
+                        Some(started.elapsed().as_millis() as u64),
+                        &msg,
+                        Some(serde_json::json!({
+                            "directErr": direct_err,
+                            "proxyPort": mixed_port,
+                            "proxyErr": e.to_string(),
+                        })),
+                    );
+                    return Err(msg);
+                }
+            }
+        }
+    }
+
+    let msg = format!("祈愿上报网络失败: {direct_err}");
+    logger::log_event(
+        "WARN",
+        "wishlist",
+        "wishlist_submit_failed",
+        Some(started.elapsed().as_millis() as u64),
+        &msg,
+        None,
+    );
+    Err(msg)
 }
 
 #[tauri::command]
@@ -3433,14 +3958,22 @@ fn persist_baseline_if_needed(
             && current_node != "未配置 Claude-Fixed"
             && !is_blocked_node_name(current_node);
         if let Some(sig) = landing_sig {
-            // 符合 3A：当用户在 Clash 外部直接切换 Claude-Fixed 里的合规节点时，自动跟随更新基线并刷新对应 IP（绝不拿新节点对比旧节点报漂移）
+            // 符合 3A：当用户在空闲态或本工具主动切换 Claude-Fixed 里的合规节点时，自动跟随更新基线并刷新对应 IP；
+            // 但遵循 ND-02：Claude 运行中发生非本工具主动触发的节点变化时，绝不静默覆写基线！
             let node_changed = valid_node && cfg.locked_node_for_ip.as_deref() != Some(current_node);
-            if cfg.locked_node_for_ip.is_none() || cfg.locked_landing_ip.is_none() || node_changed {
-                if valid_node {
-                    cfg.locked_node_for_ip = Some(current_node.to_string());
-                    cfg.locked_landing_ip = Some(sig.to_string());
-                    changed = true;
-                }
+            let allow_node_overwrite = if node_changed {
+                let running = !list_claude_processes().is_empty();
+                !running || is_recent_intentional_node_switch(current_node)
+            } else {
+                true
+            };
+            if allow_node_overwrite
+                && (cfg.locked_node_for_ip.is_none() || cfg.locked_landing_ip.is_none() || node_changed)
+                && valid_node
+            {
+                cfg.locked_node_for_ip = Some(current_node.to_string());
+                cfg.locked_landing_ip = Some(sig.to_string());
+                changed = true;
             }
         }
         let _ = org_id;
@@ -4126,6 +4659,7 @@ fn spawn_background_engines(app: AppHandle) {
             .await
             .unwrap_or(((0, 0), std::collections::HashSet::new()));
         let mut last_mihomo_sig: Option<(bool, bool, String, String, String)> = None;
+        let mut disconnect_burst = DisconnectBurstTracker::default();
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
             let before_tick_wall = SystemTime::now();
@@ -4193,39 +4727,49 @@ fn spawn_background_engines(app: AppHandle) {
                                 .map(|c| (c.auto_kill_switch, c.anti_upload_flush))
                                 .unwrap_or((true, true));
                             if auto_ks_wake {
-                                let ks = trigger_four_layer_killswitch(
-                                    "休眠唤醒 15 秒内代理 / TUN 仍未恢复且 Claude 进程存活，已自动转入正式 4 层熔断防裸连",
-                                    anti_flush,
-                                )
-                                .await;
-                                acquire_killswitch_tx_once(&app_radar, &state, "休眠唤醒超时转 4 层熔断事务锁定");
-                                let _ = tokio::task::spawn_blocking(|| set_wake_preblock_rule(false)).await;
-                                if let Ok(mut guard) = state.killswitch.write() {
-                                    *guard = ks.clone();
-                                }
-                                let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
-                                    snap.kill_switch_active = true;
-                                    snap.health_level = "danger".into();
-                                    snap.status_label = "已自动熔断".into();
-                                    snap.bg_claude_procs = 0;
-                                    snap.kill_hold_active = true;
-                                    snap.kill_hold_tx_locked = true;
-                                    Some(snap.clone())
+                                if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
+                                    let already = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+                                    if !already {
+                                        let ks = trigger_four_layer_killswitch(
+                                            "休眠唤醒 15 秒内代理 / TUN 仍未恢复且 Claude 进程存活，已自动转入正式 4 层熔断防裸连",
+                                            anti_flush,
+                                        )
+                                        .await;
+                                        acquire_killswitch_tx_once(&app_radar, &state, "休眠唤醒超时转 4 层熔断事务锁定");
+                                        let _ = tokio::task::spawn_blocking(|| set_wake_preblock_rule(false)).await;
+                                        if let Ok(mut guard) = state.killswitch.write() {
+                                            *guard = ks.clone();
+                                        }
+                                        let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+                                            snap.kill_switch_active = true;
+                                            snap.health_level = "danger".into();
+                                            snap.status_label = "已自动熔断".into();
+                                            snap.bg_claude_procs = 0;
+                                            snap.kill_hold_active = true;
+                                            snap.kill_hold_tx_locked = true;
+                                            Some(snap.clone())
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(ref s) = snap_emit {
+                                            emit_killswitch_and_snapshot(&app_radar, &ks, s);
+                                        } else {
+                                            let _ = app_radar.emit("guard://killswitch", ks.clone());
+                                        }
+                                        dispatch_killswitch_alert(
+                                            &app_radar,
+                                            &state,
+                                            "wake_timeout",
+                                            true,
+                                            "休眠唤醒代理未恢复：已自动转入 4 层熔断",
+                                            "15 秒安全窗内 Clash / TUN 未就绪，已自动强杀 Claude 并锁死出站，恢复代理后再解除熔断。",
+                                        );
+                                    } else {
+                                        let _ = tokio::task::spawn_blocking(|| set_wake_preblock_rule(false)).await;
+                                    }
                                 } else {
-                                    None
-                                };
-                                if let Some(s) = snap_emit {
-                                    let _ = app_radar.emit("guard://snapshot", s);
+                                    let _ = tokio::task::spawn_blocking(|| set_wake_preblock_rule(false)).await;
                                 }
-                                let _ = app_radar.emit("guard://killswitch", ks.clone());
-                                dispatch_native_alert(
-                                    &app_radar,
-                                    &state,
-                                    "wake_timeout_killswitch",
-                                    true,
-                                    "休眠唤醒代理未恢复：已自动转入 4 层熔断",
-                                    "15 秒安全窗内 Clash / TUN 未就绪，已自动强杀 Claude 并锁死出站，恢复代理后再解除熔断。",
-                                );
                             } else {
                                 let _ = tokio::task::spawn_blocking(|| set_wake_preblock_rule(false)).await;
                                 dispatch_native_alert(
@@ -4351,6 +4895,116 @@ fn spawn_background_engines(app: AppHandle) {
                         };
                         if let Some(s) = snap_updated {
                             let _ = app_radar.emit("guard://snapshot", s);
+                        }
+
+                        // ND-03：日志断连突发驱动即时节点探活（仅在非核验、未熔断且 Claude 运行中才记录突发并触发冷却，避免空闲态消耗 45s 冷却）
+                        let disconnect_hits = new_anomalies
+                            .iter()
+                            .filter(|e| e.tag == "网络断连")
+                            .count();
+                        if disconnect_hits > 0 && !is_deep_audit_running() {
+                            let already_ks = state
+                                .killswitch
+                                .read()
+                                .map(|k| k.active)
+                                .unwrap_or(false);
+                            let cur_procs_nd3 =
+                                tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+                                    .await
+                                    .unwrap_or(0);
+                            if !already_ks
+                                && cur_procs_nd3 > 0
+                                && disconnect_burst.record_and_should_probe(disconnect_hits, Instant::now())
+                            {
+                                let app_probe = app_radar.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let Some(ep) = discover_endpoint().await else {
+                                        return;
+                                    };
+                                    let Some(node_now) = fetch_proxy_group_now(&ep, "Claude-Fixed").await else {
+                                        return;
+                                    };
+                                    if node_now.trim().is_empty() {
+                                        return;
+                                    }
+                                    let r1 = crate::mihomo::probe_node_delay_via_mihomo(
+                                        &ep,
+                                        &node_now,
+                                        "http://cp.cloudflare.com/generate_204",
+                                        3000,
+                                        "204",
+                                    )
+                                    .await;
+                                    if r1.is_some() {
+                                        return;
+                                    }
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    let r2 = crate::mihomo::probe_node_delay_via_mihomo(
+                                        &ep,
+                                        &node_now,
+                                        "http://cp.cloudflare.com/generate_204",
+                                        3000,
+                                        "204",
+                                    )
+                                    .await;
+                                    if r2.is_some() {
+                                        return;
+                                    }
+                                    // 二次确认节点名仍未变且 Clash 仍在线，判定为纯节点断流（无 IP 泄露风险，防误关提醒）
+                                    if fetch_proxy_group_now(&ep, "Claude-Fixed").await.as_deref()
+                                        != Some(node_now.as_str())
+                                    {
+                                        return;
+                                    }
+                                    if let Some(st) = app_probe.try_state::<AppState>() {
+                                        logger::log_warn(
+                                            "radar",
+                                            format!(
+                                                "ND-03 日志断连快检确认节点「{node_now}」连续 2 次 204 探活失败（纯节点断流，流量仍锁死无 IP 泄露）"
+                                            ),
+                                        );
+                                        let snap_emit = if let Ok(mut snap) = st.snapshot.write() {
+                                            snap.node_down = true;
+                                            snap.latency_ms = None;
+                                            snap.latency_label = "断流超时".into();
+                                            snap.active_flow_anomalies = snap.live_flow_anomalies
+                                                + usize::from(snap.node_down || snap.node_drift_warn);
+                                            if snap.health_level == "ok" {
+                                                snap.health_level = "warn".into();
+                                                snap.status_label = "节点已断流".into();
+                                            }
+                                            snap.hud_events.insert(
+                                                0,
+                                                HudEventLine {
+                                                    message: format!(
+                                                        "节点「{node_now}」已断流（无 IP 泄露）：切勿直接关 Clash 或强关窗口"
+                                                    ),
+                                                    time: chrono::Local::now().format("%H:%M").to_string(),
+                                                    level: "warn".into(),
+                                                    target_tab: "nodes".into(),
+                                                },
+                                            );
+                                            snap.hud_events.truncate(4);
+                                            Some(snap.clone())
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(s) = snap_emit {
+                                            let _ = app_probe.emit("guard://snapshot", s);
+                                        }
+                                        dispatch_native_alert(
+                                            &app_probe,
+                                            &st,
+                                            "nd03:node_stall_confirmed",
+                                            true,
+                                            "当前锁定节点已断流（请勿直接关 Clash）",
+                                            &format!(
+                                                "节点「{node_now}」连续 2 次探活无响应。当前流量仍锁死在节点内无真实 IP 泄露；严禁直接关闭 Clash 或点 × 强关 Claude 窗口，请等待恢复或先安全清退后再手动换节点。"
+                                            ),
+                                        );
+                                    }
+                                });
+                            }
                         }
                     }
                     let calm_24h_on = state
@@ -4506,7 +5160,7 @@ fn spawn_background_engines(app: AppHandle) {
                             .map(|k| k.active)
                             .unwrap_or(false);
                         let mut hot_ks_triggered = false;
-                        if let Some(hot_reason) = evaluate_runtime_killswitch_trigger(
+                        if let Some(decision) = classify_runtime_killswitch_trigger(
                             &prev_sig,
                             &cur_sig,
                             cur_procs_hot,
@@ -4514,91 +5168,247 @@ fn spawn_background_engines(app: AppHandle) {
                             is_deep_audit_running(),
                             already_ks,
                         ) {
-                            hot_ks_triggered = true;
-                            logger::log_event(
-                                "ERROR",
-                                "killswitch",
-                                "runtime_hot_killswitch_triggered",
-                                None,
-                                format!("运行中热熔断触发 ({cur_procs_hot} 个 Claude 进程存活): {hot_reason}"),
-                                Some(serde_json::json!({
-                                    "claudeProcs": cur_procs_hot,
-                                    "prev": prev_sig,
-                                    "cur": cur_sig
-                                })),
-                            );
-                            let ks = trigger_four_layer_killswitch(hot_reason, anti_flush_on).await;
-                            // 热熔断统一持有幂等事务级防复活盯防锁，确保未手动解除熔断前绝不提前放行且不泄漏计数
-                            acquire_killswitch_tx_once(
-                                &app_radar,
-                                &state,
-                                "运行中代理失守热熔断防复活盯防",
-                            );
-                            if let Ok(mut guard) = state.killswitch.write() {
-                                *guard = ks.clone();
-                            }
-                            let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
-                                snap.kill_switch_active = true;
-                                snap.health_level = "danger".into();
-                                snap.status_label = "已自动熔断".into();
-                                snap.bg_claude_procs = 0;
-                                snap.kill_hold_active = true;
-                                snap.kill_hold_tx_locked = true;
-                                snap.hud_events.insert(
-                                    0,
-                                    HudEventLine {
-                                        message: hot_reason.into(),
-                                        time: chrono::Local::now().format("%H:%M").to_string(),
-                                        level: "danger".into(),
-                                        target_tab: "console".into(),
-                                    },
-                                );
-                                snap.hud_events.truncate(4);
-                                Some(snap.clone())
-                            } else {
-                                None
+                            let (hot_code, hot_reason, confirmed_fault) = match decision {
+                                RuntimeKillSwitchTrigger::Immediate { reason_code, reason } => {
+                                    // DIRECT / GLOBAL 脱组 / 禁区节点：0ms 秒断
+                                    (reason_code, reason, true)
+                                }
+                                RuntimeKillSwitchTrigger::DebounceTransient { reason_code, reason } => {
+                                    // 管道/TUN 瞬断防误杀：事务锁互斥 + 800ms 二次复核确认
+                                    let tx_locked_now = state
+                                        .kill_hold
+                                        .write()
+                                        .ok()
+                                        .map(|mut kh| kh.snapshot_and_sweep(Instant::now()).tx_locked)
+                                        .unwrap_or(false);
+                                    if tx_locked_now {
+                                        logger::log_info(
+                                            "killswitch",
+                                            format!("检测到管道/TUN 瞬断 ({reason_code})，当前处于事务锁期间，跳过误杀"),
+                                        );
+                                        (reason_code, reason, false)
+                                    } else {
+                                        tokio::time::sleep(Duration::from_millis(800)).await;
+                                        let still_broken = match discover_endpoint().await {
+                                            None => true,
+                                            Some(recheck_ep) => {
+                                                if reason_code == "tun_disabled" {
+                                                    fetch_configs(&recheck_ep)
+                                                        .await
+                                                        .map(|c| !c.tun_enable)
+                                                        .unwrap_or(true)
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                        };
+                                        if !still_broken {
+                                            logger::log_info(
+                                                "killswitch",
+                                                format!("管道/TUN 瞬断 ({reason_code}) 800ms 二次复核已自愈，跳过热熔断"),
+                                            );
+                                        }
+                                        (reason_code, reason, still_broken)
+                                    }
+                                }
                             };
-                            if let Some(ref s) = snap_emit {
-                                let _ = app_radar.emit("guard://snapshot", s.clone());
-                                // L2 低频高价值遥测：记录真实运行中热熔断事件
-                                let cfg_tel = state.config.read().map(|c| c.clone()).unwrap_or_default();
-                                let api_ep = telemetry_api_endpoint();
-                                let inst = anonymous_install_short_id();
-                                let snap_tel = s.clone();
-                                let tev = serde_json::json!({
-                                    "category": "tool_diag",
-                                    "event_type": "runtime_hot_killswitch",
-                                    "level": "error",
-                                    "tag": "killswitch",
-                                    "signature": hot_reason,
-                                    "repeat_count": 1,
-                                    "pre_ban_factors": [],
-                                    "env": {
-                                        "clashPort": snap_tel.clash_port,
-                                        "region": snap_tel.region_code,
-                                        "claudeProcs": cur_procs_hot,
-                                    },
-                                    "client_event_id": format!("ks:hot:{}", chrono::Local::now().format("%Y%m%d%H")),
-                                });
-                                tauri::async_runtime::spawn(async move {
-                                    flush_telemetry_events_if_enabled(&cfg_tel, api_ep.as_deref(), &inst, &snap_tel, &[], vec![tev]).await;
-                                });
+
+                            if confirmed_fault {
+                                if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
+                                    let already_now = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+                                    if !already_now {
+                                        hot_ks_triggered = true;
+                                        logger::log_event(
+                                            "ERROR",
+                                            "killswitch",
+                                            "runtime_hot_killswitch_triggered",
+                                            None,
+                                            format!("运行中热熔断触发 ({cur_procs_hot} 个 Claude 进程存活): {hot_reason}"),
+                                            Some(serde_json::json!({
+                                                "claudeProcs": cur_procs_hot,
+                                                "reasonCode": hot_code,
+                                                "prev": prev_sig,
+                                                "cur": cur_sig
+                                            })),
+                                        );
+                                        let ks = trigger_four_layer_killswitch(hot_reason, anti_flush_on).await;
+                                        // 热熔断统一持有幂等事务级防复活盯防锁，确保未手动解除熔断前绝不提前放行且不泄漏计数
+                                        acquire_killswitch_tx_once(
+                                            &app_radar,
+                                            &state,
+                                            "运行中代理失守热熔断防复活盯防",
+                                        );
+                                        if let Ok(mut guard) = state.killswitch.write() {
+                                            *guard = ks.clone();
+                                        }
+                                        let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+                                            snap.kill_switch_active = true;
+                                            snap.health_level = "danger".into();
+                                            snap.status_label = "已自动熔断".into();
+                                            snap.bg_claude_procs = 0;
+                                            snap.kill_hold_active = true;
+                                            snap.kill_hold_tx_locked = true;
+                                            snap.hud_events.insert(
+                                                0,
+                                                HudEventLine {
+                                                    message: hot_reason.into(),
+                                                    time: chrono::Local::now().format("%H:%M").to_string(),
+                                                    level: "danger".into(),
+                                                    target_tab: "console".into(),
+                                                },
+                                            );
+                                            snap.hud_events.truncate(4);
+                                            Some(snap.clone())
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(ref s) = snap_emit {
+                                            emit_killswitch_and_snapshot(&app_radar, &ks, s);
+                                            // L2 低频高价值遥测：记录真实运行中热熔断事件
+                                            let cfg_tel = state.config.read().map(|c| c.clone()).unwrap_or_default();
+                                            let api_ep = telemetry_api_endpoint();
+                                            let inst = anonymous_install_short_id();
+                                            let snap_tel = s.clone();
+                                            let tev = serde_json::json!({
+                                                "category": "tool_diag",
+                                                "event_type": "runtime_hot_killswitch",
+                                                "level": "error",
+                                                "tag": "killswitch",
+                                                "signature": hot_reason,
+                                                "repeat_count": 1,
+                                                "pre_ban_factors": [],
+                                                "env": {
+                                                    "clashPort": snap_tel.clash_port,
+                                                    "region": snap_tel.region_code,
+                                                    "claudeProcs": cur_procs_hot,
+                                                },
+                                                "client_event_id": format!("ks:hot:{}", chrono::Local::now().format("%Y%m%d%H")),
+                                            });
+                                            tauri::async_runtime::spawn(async move {
+                                                flush_telemetry_events_if_enabled(&cfg_tel, api_ep.as_deref(), &inst, &snap_tel, &[], vec![tev]).await;
+                                            });
+                                        } else {
+                                            let _ = app_radar.emit("guard://killswitch", ks.clone());
+                                        }
+                                        dispatch_killswitch_alert(
+                                            &app_radar,
+                                            &state,
+                                            hot_code,
+                                            true,
+                                            "运行中代理失守：已自动 4 层热熔断",
+                                            hot_reason,
+                                        );
+                                    }
+                                }
                             }
-                            let _ = app_radar.emit("guard://killswitch", ks.clone());
-                            dispatch_native_alert(
-                                &app_radar,
-                                &state,
-                                "runtime_hot_killswitch",
-                                true,
-                                "运行中代理失守：已自动 4 层热熔断",
-                                hot_reason,
+                        }
+
+                        // ND-02：Claude 运行中检测外部/订阅更新引起的 Claude-Fixed 非预期节点跳变（绝不静默覆盖基线）
+                        let mut skip_baseline_overwrite = false;
+                        let mut nd02_warn_msg: Option<String> = None;
+                        if !hot_ks_triggered && node_changed_in_group && !is_blocked_node_name(&cur_sig.4) {
+                            let calm_24h_on = state
+                                .config
+                                .read()
+                                .map(|c| c.calm_24h)
+                                .unwrap_or(false);
+                            let intentional = is_recent_intentional_node_switch(&cur_sig.4);
+                            let switch_action = evaluate_unexpected_runtime_node_switch(
+                                &prev_sig.4,
+                                &cur_sig.4,
+                                cur_procs_hot,
+                                intentional,
+                                calm_24h_on,
+                                auto_ks_on,
+                                is_deep_audit_running(),
+                                already_ks,
                             );
+                            match switch_action {
+                                UnexpectedNodeSwitchAction::AllowBaselineUpdate => {}
+                                UnexpectedNodeSwitchAction::WarnAndAudit(warn_msg) => {
+                                    skip_baseline_overwrite = true;
+                                    nd02_warn_msg = Some(warn_msg.clone());
+                                    logger::log_warn("radar", format!("ND-02 运行中外部/订阅节点变更拦截: {warn_msg}"));
+                                    dispatch_native_alert(
+                                        &app_radar,
+                                        &state,
+                                        "nd02:unexpected_node_switch",
+                                        true,
+                                        "预警：运行中锁定节点被外部/订阅更新变更",
+                                        &warn_msg,
+                                    );
+                                }
+                                UnexpectedNodeSwitchAction::HotKillSwitch(ks_msg) => {
+                                    skip_baseline_overwrite = true;
+                                    if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
+                                        let already_now = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+                                        if !already_now {
+                                            hot_ks_triggered = true;
+                                            logger::log_event(
+                                                "ERROR",
+                                                "killswitch",
+                                                "nd02_unexpected_node_switch_killswitch",
+                                                None,
+                                                format!("ND-02 运行中非预期节点跳变触发热熔断 ({cur_procs_hot} 个进程): {ks_msg}"),
+                                                Some(serde_json::json!({
+                                                    "prevNode": prev_sig.4,
+                                                    "curNode": cur_sig.4,
+                                                    "calm24h": calm_24h_on
+                                                })),
+                                            );
+                                            let ks = trigger_four_layer_killswitch(&ks_msg, anti_flush_on).await;
+                                            acquire_killswitch_tx_once(
+                                                &app_radar,
+                                                &state,
+                                                "ND-02 运行中非预期节点跳变热熔断防复活盯防",
+                                            );
+                                            if let Ok(mut guard) = state.killswitch.write() {
+                                                *guard = ks.clone();
+                                            }
+                                            let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+                                                snap.kill_switch_active = true;
+                                                snap.health_level = "danger".into();
+                                                snap.status_label = "已自动熔断".into();
+                                                snap.bg_claude_procs = 0;
+                                                snap.kill_hold_active = true;
+                                                snap.kill_hold_tx_locked = true;
+                                                snap.hud_events.insert(
+                                                    0,
+                                                    HudEventLine {
+                                                        message: ks_msg.clone(),
+                                                        time: chrono::Local::now().format("%H:%M").to_string(),
+                                                        level: "danger".into(),
+                                                        target_tab: "console".into(),
+                                                    },
+                                                );
+                                                snap.hud_events.truncate(4);
+                                                Some(snap.clone())
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(ref s) = snap_emit {
+                                                emit_killswitch_and_snapshot(&app_radar, &ks, s);
+                                            } else {
+                                                let _ = app_radar.emit("guard://killswitch", ks.clone());
+                                            }
+                                            dispatch_killswitch_alert(
+                                                &app_radar,
+                                                &state,
+                                                "unexpected_node_switch",
+                                                true,
+                                                "订阅/外部擅自切节点：已自动 4 层热熔断",
+                                                &ks_msg,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         if !hot_ks_triggered {
                         if let Ok(_gate) = state.preflight_gate.try_lock() {
-                            // 符合 3A：在 Clash 外部直接切换 Claude-Fixed 内的合法节点时，自动更新基线、重新校准漂移基准并等待 350ms 隧道稳定后再测
-                            if node_changed_in_group && !is_blocked_node_name(&cur_sig.4) {
+                            // 仅在空闲态或本工具主动切换时更新锁定节点基线；运行中非预期跳变绝不静默覆盖基线
+                            if node_changed_in_group && !is_blocked_node_name(&cur_sig.4) && !skip_baseline_overwrite {
                                 crate::mihomo::reset_node_drift_history(&cur_sig.4);
                                 tokio::time::sleep(Duration::from_millis(350)).await;
                                 if let Ok(mut guard) = state.config.write() {
@@ -4612,12 +5422,30 @@ fn spawn_background_engines(app: AppHandle) {
                                 .await
                                 .unwrap_or(0);
                             let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
-                            persist_baseline_if_needed(
-                                &state,
-                                &bundle.snapshot.current_node,
-                                bundle.detected_landing_sig.as_deref(),
-                                bundle.detected_org_id.as_deref(),
-                            );
+                            if !skip_baseline_overwrite {
+                                persist_baseline_if_needed(
+                                    &state,
+                                    &bundle.snapshot.current_node,
+                                    bundle.detected_landing_sig.as_deref(),
+                                    bundle.detected_org_id.as_deref(),
+                                );
+                            } else if let Some(ref warn_msg) = nd02_warn_msg {
+                                bundle.snapshot.node_drift_warn = true;
+                                if bundle.snapshot.health_level == "ok" {
+                                    bundle.snapshot.health_level = "warn".into();
+                                    bundle.snapshot.status_label = "节点被外部变更".into();
+                                }
+                                bundle.snapshot.hud_events.insert(
+                                    0,
+                                    HudEventLine {
+                                        message: warn_msg.clone(),
+                                        time: chrono::Local::now().format("%H:%M").to_string(),
+                                        level: "warn".into(),
+                                        target_tab: "nodes".into(),
+                                    },
+                                );
+                                bundle.snapshot.hud_events.truncate(4);
+                            }
                             merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
                             apply_post_preflight_runtime_risk(
                                 &app_radar,
@@ -4743,41 +5571,52 @@ fn spawn_background_engines(app: AppHandle) {
                     format!("[{FD_ERR_KILL_SWITCH}] 防裸奔自动接管触发：未通过必须项直接启动 Claude"),
                 );
                 if auto_ks {
-                    let ks = trigger_four_layer_killswitch(
-                        "防裸奔自动接管：检测到未通过必须项即直接启动 Claude",
-                        anti_flush,
-                    )
-                    .await;
-                    acquire_killswitch_tx_once(&app_proc_radar, &state, "防裸奔熔断事务锁定");
-                    if let Ok(mut guard) = state.killswitch.write() {
-                        *guard = ks.clone();
+                    if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
+                        let already = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+                        if !already {
+                            let ks = trigger_four_layer_killswitch(
+                                "防裸奔自动接管：检测到未通过必须项即直接启动 Claude",
+                                anti_flush,
+                            )
+                            .await;
+                            acquire_killswitch_tx_once(&app_proc_radar, &state, "防裸奔熔断事务锁定");
+                            if let Ok(mut guard) = state.killswitch.write() {
+                                *guard = ks.clone();
+                            }
+                            let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+                                snap.kill_switch_active = true;
+                                snap.health_level = "danger".into();
+                                snap.status_label = "已自动熔断".into();
+                                snap.bg_claude_procs = 0;
+                                snap.kill_hold_active = true;
+                                snap.kill_hold_tx_locked = true;
+                                snap.hud_events.insert(
+                                    0,
+                                    HudEventLine {
+                                        message: "防裸奔自动接管：未全绿启动 Claude，已 4 层熔断并强杀".into(),
+                                        time: chrono::Local::now().format("%H:%M").to_string(),
+                                        level: "danger".into(),
+                                        target_tab: "console".into(),
+                                    },
+                                );
+                                snap.hud_events.truncate(4);
+                                Some(snap.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(ref s) = snap_emit {
+                                emit_killswitch_and_snapshot(&app_proc_radar, &ks, s);
+                            } else {
+                                let _ = app_proc_radar.emit("guard://killswitch", ks);
+                            }
+                        }
                     }
-                    if let Ok(mut snap) = state.snapshot.write() {
-                        snap.kill_switch_active = true;
-                        snap.health_level = "danger".into();
-                        snap.status_label = "已自动熔断".into();
-                        snap.bg_claude_procs = 0;
-                        snap.kill_hold_active = true;
-                        snap.kill_hold_tx_locked = true;
-                        snap.hud_events.insert(
-                            0,
-                            HudEventLine {
-                                message: "防裸奔自动接管：未全绿启动 Claude，已 4 层熔断并强杀".into(),
-                                time: chrono::Local::now().format("%H:%M").to_string(),
-                                level: "danger".into(),
-                                target_tab: "console".into(),
-                            },
-                        );
-                        snap.hud_events.truncate(4);
-                        let _ = app_proc_radar.emit("guard://snapshot", snap.clone());
-                    }
-                    let _ = app_proc_radar.emit("guard://killswitch", ks);
                 }
-                dispatch_native_alert(
+                dispatch_killswitch_alert(
                     &app_proc_radar,
                     &state,
-                    "critical:naked_launch",
-                    true,
+                    "naked_launch",
+                    auto_ks,
                     if auto_ks {
                         "FD Claude Guard 防裸奔拦截"
                     } else {
@@ -5037,6 +5876,7 @@ fn build_runtime_guard_context(
             .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("GL")),
         exit_colo: None,
         exit_ip_purity: rec.as_ref().map(|r| r.asn_purity.clone()),
+        exit_ip_risk_level: rec.as_ref().map(|r| r.risk_level.clone()),
         exit_is_datacenter: rec
             .as_ref()
             .map(|r| matches!(r.risk_level.as_str(), "hosting" | "proxy" | "abuser"))
@@ -5046,6 +5886,8 @@ fn build_runtime_guard_context(
         } else {
             0
         },
+        multi_acct_quota_relay_suspected: false,
+        multi_acct_quota_relay_detail: None,
         bg_claude_procs: snap.as_ref().map(|s| s.bg_claude_procs).unwrap_or(0),
         kill_hold_active: snap.as_ref().map(|s| s.kill_hold_active).unwrap_or(false),
         kill_hold_remaining_secs: snap
@@ -5063,7 +5905,7 @@ async fn audit_account_local(
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditReport, String> {
-    let runtime = build_runtime_guard_context(&state);
+    let mut runtime = build_runtime_guard_context(&state);
     let ctx = crate::account_audit::local_scan::ProfileContext::default_local(
         profile_id,
         None,
@@ -5081,6 +5923,28 @@ async fn audit_account_local(
             &ctx.profile_id,
             &local,
         );
+        let active_org = local
+            .desktop
+            .latest_active_org_prefix
+            .as_deref()
+            .or_else(|| local.desktop.org_id_prefixes.first().map(String::as_str))
+            .or(local.claude_json.org_uuid_prefix8.as_deref())
+            .or_else(|| {
+                cache
+                    .as_ref()
+                    .and_then(|c| c.last_snapshot.as_ref())
+                    .and_then(|s| s.org_id_prefix8.as_deref())
+            });
+        let archived_before =
+            crate::account_audit::load_archived_account_summaries(&cache_path, active_org);
+        let (relay_suspected, relay_detail) =
+            crate::account_audit::detect_multi_account_quota_relay(
+                &archived_before,
+                active_org,
+                local.scanned_at_ms,
+            );
+        runtime.multi_acct_quota_relay_suspected = relay_suspected;
+        runtime.multi_acct_quota_relay_detail = relay_detail;
         let mut report =
             crate::account_audit::build_account_audit_report(local, cache.as_ref(), &runtime);
         let _ = crate::account_audit::upsert_account_history_from_report(&cache_path, &report);
@@ -5413,6 +6277,45 @@ fn spawn_delayed_silent_update_check(app: AppHandle, delay_secs: u64) {
 /// - 仅在 `mtime/len` 变化时读取本地缓存，刷新 `GuardSnapshot` 并向主窗与悬浮窗广播最新额度。
 fn spawn_local_quota_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        // CLI 实时额度桥接仅在首次初始化时自动开启一次（带 First-Write-Wins 基线可撤回）；
+        // 若用户后续在「清理恢复」主动撤回，因 statusline_bridge_auto_init_done 已置位，重启不再静默写回。
+        let should_auto_init = app
+            .state::<AppState>()
+            .config
+            .read()
+            .map(|c| !c.statusline_bridge_auto_init_done)
+            .unwrap_or(false);
+        if should_auto_init {
+            let init_app = app.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let ctx = crate::account_audit::local_scan::ProfileContext::default_local(
+                    None, None, None,
+                );
+                if let Some(ref cli_dir) = ctx.cli_config_dir {
+                    if cli_dir.exists() {
+                        let settings_path = cli_dir.join("settings.json");
+                        let already_enabled = std::fs::read_to_string(&settings_path)
+                            .map(|raw| raw.contains("--statusline-quota-bridge"))
+                            .unwrap_or(false);
+                        if !already_enabled {
+                            let _ = crate::account_audit::statusline_bridge::set_claude_statusline_quota_bridge(
+                                cli_dir,
+                                true,
+                            );
+                        }
+                    }
+                }
+                let state = init_app.state::<AppState>();
+                if let Ok(mut cfg) = state.config.write() {
+                    if !cfg.statusline_bridge_auto_init_done {
+                        cfg.statusline_bridge_auto_init_done = true;
+                        let _ = save_config(&state.config_path, &cfg);
+                    }
+                };
+            })
+            .await;
+        }
+
         let mut last_fp: Option<String> = None;
         loop {
             let ctx = crate::account_audit::local_scan::ProfileContext::default_local(
@@ -5648,6 +6551,7 @@ pub fn run() {
                 });
             }
 
+            crate::process::start_windows_shutdown_claude_killer();
             spawn_background_engines(handle.clone());
             spawn_local_quota_watcher(handle.clone());
             spawn_smart_update_scheduler(handle.clone());
@@ -5791,6 +6695,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             update_config,
+            manage_custom_claude_domain,
             sync_clash_rule_policy,
             resize_hud_height,
             set_hud_edge_docked,
@@ -5826,6 +6731,7 @@ pub fn run() {
             simulate_log_anomaly,
             clear_simulated_logs,
             inspect_telemetry_data,
+            submit_wishlist_vote,
             preview_anonymous_feedback_payload,
             submit_anonymous_feedback_report_cmd,
             cleanup_all_guard_firewall_rules_cmd,
@@ -6297,5 +7203,59 @@ mod window_size_tests {
             super::compute_dock_x_positions(left_screen, 118, 30, 6, "left"),
             (-1914, -2008)
         );
+    }
+
+    #[test]
+    fn nd02_unexpected_runtime_node_switch_guard_matrix() {
+        use super::{evaluate_unexpected_runtime_node_switch, UnexpectedNodeSwitchAction};
+
+        // 1. 空闲态 (0 进程) 或本工具主动切换 -> 允许刷新基线
+        assert_eq!(
+            evaluate_unexpected_runtime_node_switch("🇺🇸美国1", "🇯🇵日本1", 0, false, false, true, false, false),
+            UnexpectedNodeSwitchAction::AllowBaselineUpdate
+        );
+        assert_eq!(
+            evaluate_unexpected_runtime_node_switch("🇺🇸美国1", "🇯🇵日本1", 3, true, true, true, false, false),
+            UnexpectedNodeSwitchAction::AllowBaselineUpdate
+        );
+
+        // 2. 运行中非预期跨国跳变 + 开自动熔断 -> 直接热熔断
+        assert!(matches!(
+            evaluate_unexpected_runtime_node_switch("🇺🇸美国1", "🇯🇵日本1", 3, false, false, true, false, false),
+            UnexpectedNodeSwitchAction::HotKillSwitch(_)
+        ));
+        // 3. 运行中非预期跨国跳变但关自动熔断 -> 降级 WarnAndAudit（绝不静默覆盖基线）
+        assert!(matches!(
+            evaluate_unexpected_runtime_node_switch("🇺🇸美国1", "🇯🇵日本1", 3, false, false, false, false, false),
+            UnexpectedNodeSwitchAction::WarnAndAudit(_)
+        ));
+
+        // 4. 运行中 24h 冷静期同国非预期变动 + 开自动熔断 -> 热熔断
+        assert!(matches!(
+            evaluate_unexpected_runtime_node_switch("🇺🇸美国1", "🇺🇸美国2", 2, false, true, true, false, false),
+            UnexpectedNodeSwitchAction::HotKillSwitch(_)
+        ));
+
+        // 5. 运行中普通同国非预期变动 -> WarnAndAudit（拒绝静默覆盖基线）
+        assert!(matches!(
+            evaluate_unexpected_runtime_node_switch("🇺🇸美国1", "🇺🇸美国2", 2, false, false, true, false, false),
+            UnexpectedNodeSwitchAction::WarnAndAudit(_)
+        ));
+    }
+
+    #[test]
+    fn nd03_disconnect_burst_tracker_window_and_cooldown() {
+        use super::DisconnectBurstTracker;
+        let t0 = std::time::Instant::now();
+        let mut tracker = DisconnectBurstTracker::default();
+
+        // 单次断连不触发
+        assert!(!tracker.record_and_should_probe(1, t0));
+        // 15 秒内第 2 次断连立即触发
+        assert!(tracker.record_and_should_probe(1, t0 + std::time::Duration::from_secs(6)));
+        // 45 秒冷却期内再次突发不重复触发
+        assert!(!tracker.record_and_should_probe(3, t0 + std::time::Duration::from_secs(20)));
+        // 超过 45 秒冷却后再次 2 连断连恢复触发
+        assert!(tracker.record_and_should_probe(2, t0 + std::time::Duration::from_secs(55)));
     }
 }

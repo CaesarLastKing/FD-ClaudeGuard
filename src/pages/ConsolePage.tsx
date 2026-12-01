@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, ChevronRight, Copy, ExternalLink, Loader2, Lock, Play, Power, RefreshCw, Trash2, User } from "lucide-react";
+import { Check, ChevronRight, Copy, ExternalLink, Loader2, Lock, Play, Power, RefreshCw, ShieldAlert, Trash2, User } from "lucide-react";
 import { CheckIcon } from "@/components/CheckIcon";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
 import { ipc, isTauriRuntime } from "@/lib/ipc";
@@ -16,6 +16,15 @@ export interface EvidenceKvRow {
 /** 剥离 Windows WebView2 下退化为灰色小字母 us/cn 的国旗 Emoji，保持控制台摘要整洁可读 */
 function stripFlagEmoji(text: string): string {
   return (text || "").replace(/[\u{1F1E6}-\u{1F1FF}]{2}\s*/gu, "");
+}
+
+/** 判断探针 KV 值是否属于长路径 / 命名管道 / 长技术字符串，需采用上下两行左对齐展示以避免右列拥挤 */
+export function isStackedKvValue(k: string, v: string): { stacked: boolean; mono: boolean } {
+  const isPathLike =
+    /\\\\|\\pipe\\|https?:\/\/|HKCU\\|HKLM\\|~\/|\/[a-z0-9._-]+\//i.test(v) ||
+    /通信管道|配置文件|代理地址|命名管道/.test(k);
+  const isLong = v.length >= 22 || (isPathLike && v.length >= 14);
+  return { stacked: isLong, mono: isPathLike };
 }
 
 /** 将底层探针全部英文键名 100% 映射为自然易读的中文标签（覆盖 19 项预检与 Rust 真实探针） */
@@ -391,6 +400,8 @@ export function ConsolePage() {
   const safeExitClaude = useGuardStore((s) => s.safeExitClaude);
   const openRiskModal = useGuardStore((s) => s.openRiskModal);
   const openCleanModal = useGuardStore((s) => s.openCleanModal);
+  const openSettingsModal = useGuardStore((s) => s.openSettingsModal);
+  const networkRescueAlert = useGuardStore((s) => s.networkRescueAlert);
   const pushToast = useGuardStore((s) => s.pushToast);
 
   const [exportingDiag, setExportingDiag] = useState(false);
@@ -761,6 +772,12 @@ export function ConsolePage() {
     });
   };
 
+  const officialStatusAbnormal = Boolean(
+    snapshot.anthropicStatusIndicator &&
+      snapshot.anthropicStatusIndicator !== "none" &&
+      snapshot.anthropicStatusIndicator !== "unknown"
+  );
+
   return (
     <section
       style={{
@@ -819,6 +836,18 @@ export function ConsolePage() {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+          {officialStatusAbnormal && (
+            <button
+              type="button"
+              data-testid="console-official-outage-pill"
+              className="c-official-alert"
+              title={`Anthropic 官方服务波动（status.anthropic.com）：${snapshot.anthropicStatusDesc || snapshot.anthropicStatusIndicator}。若遇 529 / 超时属官网侧故障，点击直达官方状态页。`}
+              onClick={() => void ipc.openExternalUrl("https://status.anthropic.com")}
+            >
+              <span className="guard-dot warn" />
+              <span>Claude官网异常 ↗</span>
+            </button>
+          )}
           <button
             type="button"
             data-testid="console-guard-status-pill"
@@ -973,7 +1002,7 @@ export function ConsolePage() {
               padding: "14px 12px 20px",
               display: "flex",
               flexDirection: "column",
-              gap: 20,
+              gap: 16,
             }}
           >
             {showConfirmedAccountStrip && confirmedAccount && (
@@ -1018,46 +1047,47 @@ export function ConsolePage() {
             {snapshot.bgClaudeProcs > 0 && hardFailCount > 0 && !snapshot.killSwitchActive && (
               <div
                 data-testid="console-running-must-fail-banner"
-                style={{
-                  padding: "11px 14px",
-                  borderRadius: "var(--r-card)",
-                  border: "1px solid var(--warning-border)",
-                  background: "var(--warning-soft)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                }}
+                className="c-running-banner"
               >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--warning-fg)" }}>
-                    运行中防护警示：Claude 当前有 {snapshot.bgClaudeProcs} 个进程存活，且 {hardFailCount} 项必须项未通过
+                <div className="c-running-banner-left">
+                  <div className="c-running-banner-ico" aria-hidden="true">
+                    <ShieldAlert size={14.5} strokeWidth={1.65} />
                   </div>
-                  <div
-                    style={{
-                      fontSize: 11.5,
-                      color: "var(--text-2)",
-                      marginTop: 2.5,
-                      lineHeight: 1.5,
-                    }}
-                  >
-                    为避免直接强杀打断正在进行的对话，非致命断链项不会静默清退；若需修复配置或避免风险扩大，建议先安全清退并开启盯防。
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: 500,
+                        color: "var(--text-strong)",
+                        lineHeight: 1.35,
+                      }}
+                    >
+                      Claude 正在运行（{snapshot.bgClaudeProcs} 进程），但有{" "}
+                      <span style={{ color: "var(--warning-fg)" }}>{hardFailCount} 项必须项</span>
+                      未通过
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--text-2)",
+                        marginTop: 2,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      为防打断当前对话未自动关闭，修复配置前建议先安全清退。
+                    </div>
                   </div>
                 </div>
                 <button
                   type="button"
                   data-testid="btn-banner-safe-exit-claude"
-                  className="guard-btn guard-btn-danger-soft guard-btn-xs"
-                  style={{ flexShrink: 0 }}
+                  className="guard-btn guard-btn-danger-soft"
+                  style={{ height: 28, padding: "0 11px", fontSize: 11.5, flexShrink: 0 }}
                   disabled={exitingClaude || checking || fixing}
                   onClick={() => void safeExitClaude()}
                 >
-                  {exitingClaude ? (
-                    <Loader2 size={12} strokeWidth={1.85} className="guard-spin" />
-                  ) : (
-                    <Power size={12} strokeWidth={1.55} />
-                  )}
-                  <span>{exitingClaude ? "正在清退..." : "立即清退 Claude 并盯防"}</span>
+                  {exitingClaude && <Loader2 size={12} strokeWidth={1.85} className="guard-spin" />}
+                  <span>{exitingClaude ? "正在清退..." : "清退并盯防"}</span>
                 </button>
               </div>
             )}
@@ -1088,7 +1118,7 @@ export function ConsolePage() {
                 </span>
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {MUST_CATEGORIES.map((cat) => {
                   const catItems = mustAll.filter((x) => x.cat === cat);
                   return (
@@ -1129,11 +1159,11 @@ export function ConsolePage() {
               padding: "14px 12px 20px",
               display: "flex",
               flexDirection: "column",
-              gap: 10,
+              gap: 12,
             }}
           >
             {selectedItem && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {/* 右侧顶部无外框标题头：与左侧「一、必须通过 + 分类标题」水平齐平，使下方内容卡片与左侧列表卡片顶齐 */}
                 <div
                   style={{
@@ -1163,12 +1193,14 @@ export function ConsolePage() {
                       style={{
                         fontSize: 13.5,
                         fontWeight: 500,
-                        lineHeight: 1.3,
+                        lineHeight: 1.35,
                         color: "var(--text-strong)",
                         margin: 0,
-                        whiteSpace: "nowrap",
+                        display: "-webkit-box",
+                        WebkitLineClamp: 2,
+                        WebkitBoxOrient: "vertical",
                         overflow: "hidden",
-                        textOverflow: "ellipsis",
+                        wordBreak: "break-word",
                       }}
                     >
                       {selectedItem.title}
@@ -1252,24 +1284,30 @@ export function ConsolePage() {
                           className="c-kv-list tabular"
                           style={{ maxHeight: 260, overflowY: "auto" }}
                         >
-                          {kvRows.map((row) => (
-                            <div key={`${row.k}-${row.v}`} className="c-kv-row">
-                              <span className="c-kv-k">{row.k}</span>
-                              <span
-                                className={`c-kv-v ${
-                                  row.tone === "bad"
-                                    ? "is-bad"
-                                    : row.tone === "warn"
-                                    ? "is-warn"
-                                    : row.tone === "ok"
-                                    ? "is-ok"
-                                    : ""
-                                }`}
+                          {kvRows.map((row) => {
+                            const { stacked, mono } = isStackedKvValue(row.k, row.v);
+                            return (
+                              <div
+                                key={`${row.k}-${row.v}`}
+                                className={`c-kv-row ${stacked ? "is-stacked" : ""}`}
                               >
-                                {row.v}
-                              </span>
-                            </div>
-                          ))}
+                                <span className="c-kv-k">{row.k}</span>
+                                <span
+                                  className={`c-kv-v ${mono ? "font-mono-code is-code-val" : ""} ${
+                                    row.tone === "bad"
+                                      ? "is-bad"
+                                      : row.tone === "warn"
+                                      ? "is-warn"
+                                      : row.tone === "ok"
+                                      ? "is-ok"
+                                      : ""
+                                  }`.trim()}
+                                >
+                                  {row.v}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
 
@@ -1622,6 +1660,27 @@ export function ConsolePage() {
                           请按上方说明处理后点击右上角「重新实测」完成验收。
                         </div>
                       )}
+
+                      {(selectedItem.id === "node_group" ||
+                        selectedItem.id === "node_geo" ||
+                        selectedItem.id === "node_dns" ||
+                        selectedItem.id === "node_proxy" ||
+                        selectedItem.id === "node_tun") &&
+                        (networkRescueAlert || snapshot.exitIpMasked === "探测失败") && (
+                          <button
+                            type="button"
+                            data-testid="btn-console-goto-network-rescue"
+                            className="guard-btn guard-btn-flat"
+                            style={{
+                              width: "100%",
+                              color: "var(--bad-fg)",
+                              borderColor: "var(--bad-border)",
+                            }}
+                            onClick={() => openSettingsModal("recovery")}
+                          >
+                            <span>检测到断流 / DNS 异常 · 前往「一键网络急救」→</span>
+                          </button>
+                        )}
 
                       <button
                         type="button"

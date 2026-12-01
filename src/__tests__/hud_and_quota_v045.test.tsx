@@ -360,4 +360,27 @@ describe("v0.4.5 双形态悬浮窗、Max 单 7D 与实时连接端来源回归�
     expect(useGuardStore.getState().settingsModalOpen).toBe(true);
     expect(useGuardStore.getState().settingsModalTab).toBe("update");
   });
+
+  it("v0.4.12 HUD 代理离线态下「流量」磁贴文案与警示圆点同步一致（杜绝琥珀框+绿点+纯净冲突）", () => {
+    const offlineSnap = makeQuotaSnapshot({
+      clashOnline: false,
+      nodeDown: false,
+      killSwitchActive: false,
+      liveFlowAnomalies: 0,
+      nodeDriftWarn: false,
+    });
+    const { container } = render(
+      <HudCard
+        initialSnapshot={offlineSnap}
+        initialConfig={{ ...DEFAULT_CONFIG, hudFolded: false }}
+      />
+    );
+    const flowTile = container.querySelector('[data-testid="hud-tile-flow"]');
+    expect(flowTile).toBeTruthy();
+    expect(flowTile?.className).toContain("is-warn");
+    expect(flowTile?.textContent).toContain("离线");
+    expect(flowTile?.textContent).not.toContain("纯净");
+    const dot = flowTile?.querySelector(".guard-dot");
+    expect(dot?.className).toContain("warn");
+  });
 });

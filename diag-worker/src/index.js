@@ -197,6 +197,70 @@ export default {
       return jsonResp({ ok: true, accepted: events.length });
     }
 
+    // 2.5 AI 工具箱「功能祈愿池」投票与自定义心愿提交（记录设备识别、IP 与提交内容）
+    if (request.method === "POST" && path === "/api/v1/wishlist") {
+      const allowed = await checkRateLimit(env.DB, `wish:${ip}`, 20, 3600);
+      if (!allowed) {
+        return jsonResp({ ok: false, message: "提交过于频繁，请稍后再试" }, 429);
+      }
+
+      const body = await readJsonWithLimit(request, 16 * 1024);
+      if (body.error) {
+        return jsonResp({ ok: false, message: body.error }, body.status);
+      }
+
+      const parsed = body.parsed || {};
+      const selectedItems = Array.isArray(parsed.selected_items || parsed.selectedItems)
+        ? (parsed.selected_items || parsed.selectedItems)
+            .map((s) => String(s || "").trim().slice(0, 32))
+            .filter(Boolean)
+            .slice(0, 20)
+        : [];
+      const customWishes = Array.isArray(parsed.custom_wishes || parsed.customWishes)
+        ? (parsed.custom_wishes || parsed.customWishes)
+            .map((s) => String(s || "").trim().slice(0, 20))
+            .filter(Boolean)
+            .slice(0, 10)
+        : [];
+
+      if (selectedItems.length === 0 && customWishes.length === 0) {
+        return jsonResp({ ok: false, message: "祈愿内容为空" }, 400);
+      }
+
+      const installHash = String(
+        parsed.install_id_hash || parsed.installIdHash || "anonymous"
+      ).slice(0, 64);
+      const deviceInfo = String(
+        parsed.device_info || parsed.deviceInfo || request.headers.get("User-Agent") || ""
+      ).slice(0, 240);
+      const appVersion = String(
+        parsed.app_version || parsed.appVersion || "unknown"
+      ).slice(0, 32);
+      const now = new Date();
+      const nowUnix = Math.floor(now.getTime() / 1000);
+      const createdAtIso = now.toISOString();
+
+      await env.DB.prepare(
+        `INSERT INTO wishlist_submissions
+         (install_id_hash, device_info, client_ip, client_country, app_version, selected_items_json, custom_wishes_json, created_at_unix, created_at_iso)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          installHash,
+          deviceInfo,
+          String(ip).slice(0, 64),
+          country.slice(0, 8),
+          appVersion,
+          JSON.stringify(selectedItems),
+          JSON.stringify(customWishes),
+          nowUnix,
+          createdAtIso
+        )
+        .run();
+
+      return jsonResp({ ok: true, created_at: createdAtIso });
+    }
+
     // 3. 作者私有查单接口（必须配置 wrangler secret ADMIN_QUERY_KEY）
     if (request.method === "GET" && path === "/api/v1/admin/ticket") {
       const adminKey = env.ADMIN_QUERY_KEY;
@@ -222,6 +286,67 @@ export default {
       }
 
       const kind = (url.searchParams.get("kind") || "").trim();
+      if (kind === "wishlist") {
+        const rows = (
+          await env.DB.prepare(
+            "SELECT id, install_id_hash, device_info, client_ip, client_country, app_version, selected_items_json, custom_wishes_json, created_at_iso FROM wishlist_submissions ORDER BY created_at_unix DESC LIMIT 200"
+          ).all()
+        ).results || [];
+
+        const itemCounts = {};
+        const customCounts = {};
+        const uniqueDevices = new Set();
+        const uniqueIps = new Set();
+
+        // 同一设备投不同功能全部有效，仅对「同设备 + 同功能项 / 同自定义心愿」去重计票
+        const seenItemVote = new Set();
+        const seenCustomVote = new Set();
+        for (const r of rows) {
+          uniqueDevices.add(r.install_id_hash);
+          uniqueIps.add(r.client_ip);
+          const devKey = r.install_id_hash && r.install_id_hash !== "anonymous" ? r.install_id_hash : `row:${r.id}`;
+          try {
+            for (const s of JSON.parse(r.selected_items_json || "[]")) {
+              const voteKey = `${devKey}\0${s}`;
+              if (seenItemVote.has(voteKey)) continue;
+              seenItemVote.add(voteKey);
+              itemCounts[s] = (itemCounts[s] || 0) + 1;
+            }
+            for (const c of JSON.parse(r.custom_wishes_json || "[]")) {
+              const voteKey = `${devKey}\0${c}`;
+              if (seenCustomVote.has(voteKey)) continue;
+              seenCustomVote.add(voteKey);
+              customCounts[c] = (customCounts[c] || 0) + 1;
+            }
+          } catch {}
+        }
+
+        const ranking = Object.entries(itemCounts)
+          .sort((a, b) => b[1] - a[1])
+          .map(([name, votes]) => ({ name, votes }));
+
+        return jsonResp({
+          ok: true,
+          summary: {
+            total_submissions: rows.length,
+            unique_devices: uniqueDevices.size,
+            unique_ips: uniqueIps.size,
+            ranking,
+            custom_wishes: customCounts,
+          },
+          recent: rows.slice(0, 50).map((r) => ({
+            id: r.id,
+            install_id_hash: r.install_id_hash,
+            device_info: r.device_info,
+            client_ip: r.client_ip,
+            client_country: r.client_country,
+            app_version: r.app_version,
+            selected_items: JSON.parse(r.selected_items_json || "[]"),
+            custom_wishes: JSON.parse(r.custom_wishes_json || "[]"),
+            created_at_iso: r.created_at_iso,
+          })),
+        });
+      }
       if (kind === "events") {
         const evList = await env.DB.prepare(
           "SELECT id, client_event_id, install_id_hash, app_version, category, event_type, level, tag, signature, created_at_unix FROM telemetry_events ORDER BY created_at_unix DESC LIMIT 30"

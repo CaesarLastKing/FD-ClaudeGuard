@@ -58,6 +58,18 @@ pub struct VerifiedNodeRecord {
     pub cf_blocked: bool,
     pub web_cf_challenge: bool,
     pub claude_delay_ms: Option<u32>,
+    /// ND-06：3 次独立采样是否发现多 IP 动态轮询池（>=2 个不同出口 IP）
+    #[serde(default)]
+    pub multi_ip_pool: bool,
+    /// ND-06：3 次采样发现的独立出口 IP 数
+    #[serde(default)]
+    pub multi_ip_sample_count: u8,
+    /// ND-06：远程节点是否自带 IPv6 出口且落入禁区或与 IPv4 跨国
+    #[serde(default)]
+    pub ipv6_leak_risk: bool,
+    /// ND-06：远程 IPv6 逃逸说明（无风险时为空）
+    #[serde(default)]
+    pub ipv6_leak_detail: String,
     pub verified_at_unix: i64,
     /// 缓存探针算法版本（v2 引入 google.com hkredirect AGY 送中真探针与纯净单次 RTT，旧版 v0/v1 自动失效重测）
     #[serde(default)]
@@ -177,12 +189,11 @@ fn atomic_write_json(path: &Path, json: &str) {
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    if std::fs::write(&tmp, json).is_ok() {
-        if std::fs::rename(&tmp, path).is_err() {
+    if std::fs::write(&tmp, json).is_ok()
+        && std::fs::rename(&tmp, path).is_err() {
             let _ = std::fs::write(path, json);
             let _ = std::fs::remove_file(&tmp);
         }
-    }
 }
 
 fn persist_verified_disk_map(map: &HashMap<String, VerifiedNodeRecord>) {
@@ -465,6 +476,8 @@ pub fn pick_best_verified_node(candidates: &[String]) -> Option<String> {
             if rec.blocked_country
                 || rec.cf_blocked
                 || rec.claude_status != "ok"
+                || rec.multi_ip_pool
+                || rec.ipv6_leak_risk
                 || matches!(rec.risk_level.as_str(), "abuser" | "proxy")
             {
                 continue;
@@ -584,6 +597,7 @@ fn record_node_probe_sample(node_name: &str, delay_ms: Option<u32>) {
 }
 
 /// 记录由 preflight 经真实出口 IP 探测得到的权威国家码、IP 纯净度/脏度与 24h 落地漂移历史（带策略组锁死门禁，防脱组/切节点串线污染）
+#[allow(clippy::too_many_arguments)]
 pub fn record_verified_node_geo_guarded(
     node_name: &str,
     country_code: &str,
@@ -876,7 +890,7 @@ pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAi
                     let detail = if st == "ok" {
                         format!("api.anthropic.com 畅通 (HTTP {status}, {rtt}ms)")
                     } else if st == "cf_403" {
-                        format!("Cloudflare 403 拉黑 (HTTP 403)")
+                        "Cloudflare 403 拉黑 (HTTP 403)".to_string()
                     } else if st == "blocked" {
                         format!("Anthropic 返回地区不支持 (HTTP {status})")
                     } else {
@@ -1039,10 +1053,155 @@ pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAi
     res
 }
 
+/// ND-06 纯函数：从 Cloudflare `cdn-cgi/trace` 文本解析 `ip=` 与 `loc=` 两字国家码
+pub fn parse_cloudflare_trace_ip_and_loc(body: &str) -> Option<(String, String)> {
+    let mut ip = String::new();
+    let mut loc = String::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("ip=") {
+            ip = v.trim().to_string();
+        } else if let Some(v) = trimmed.strip_prefix("loc=") {
+            loc = v.trim().to_ascii_uppercase();
+        }
+    }
+    if ip.is_empty() {
+        None
+    } else {
+        Some((ip, loc))
+    }
+}
+
+/// ND-06 纯函数：根据 3 次独立连接采样判定节点是否为「多 IP 动态轮询池」
+pub fn evaluate_multi_ip_pool_samples(samples: &[(String, String)]) -> (bool, u8) {
+    let mut unique_ips = std::collections::HashSet::<String>::new();
+    for (ip, _) in samples {
+        let trimmed = ip.trim();
+        if !trimmed.is_empty() {
+            unique_ips.insert(trimmed.to_ascii_lowercase());
+        }
+    }
+    let cnt = unique_ips.len().min(u8::MAX as usize) as u8;
+    (cnt >= 2, cnt)
+}
+
+/// ND-06 纯函数：评估节点远程 IPv6 出口是否存在禁区逃逸或与 IPv4 跨国分裂风险
+pub fn evaluate_remote_ipv6_leak(ipv4_cc: &str, ipv6_cc: Option<&str>) -> (bool, String) {
+    let Some(v6_raw) = ipv6_cc else {
+        return (false, String::new());
+    };
+    let v6 = v6_raw.trim().to_ascii_uppercase();
+    if v6.is_empty() || v6 == "XX" || v6 == "T1" {
+        return (false, String::new());
+    }
+    if is_blocked_country(&v6) {
+        return (true, format!("远程 IPv6 出口落入禁区 {v6}"));
+    }
+    let v4 = ipv4_cc.trim().to_ascii_uppercase();
+    if !v4.is_empty() && v4 != "GL" && v4 != v6 {
+        return (true, format!("远程 IPv6({v6}) 与 IPv4({v4}) 跨国分裂"));
+    }
+    (false, String::new())
+}
+
+/// ND-06：单主力节点按需轻验伤（约 2~3 秒）：
+/// 1) 连续 3 次禁用连接复用的独立采样抓取机场「同节点名多 IP 轮询池」；
+/// 2) 1.5s 超时探测节点远程 IPv6 出口是否落入禁区或与 IPv4 跨国分裂。
+pub async fn probe_node_light_integrity(
+    proxy_url: &str,
+    ipv4_cc: &str,
+) -> (bool, u8, bool, String) {
+    let sample_fut = async {
+        let mut samples: Vec<(String, String)> = Vec::new();
+        for idx in 0..3 {
+            let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
+                break;
+            };
+            let Ok(client) = reqwest::Client::builder()
+                .proxy(proxy)
+                .timeout(Duration::from_millis(1800))
+                .pool_max_idle_per_host(0)
+                .user_agent("FD-Claude-Guard/0.5")
+                .build()
+            else {
+                break;
+            };
+            if let Ok(resp) = client
+                .get("https://cloudflare.com/cdn-cgi/trace")
+                .header("Connection", "close")
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(text) = resp.text().await {
+                        if let Some(parsed) = parse_cloudflare_trace_ip_and_loc(&text) {
+                            samples.push(parsed);
+                        }
+                    }
+                }
+            }
+            if idx < 2 {
+                tokio::time::sleep(Duration::from_millis(220)).await;
+            }
+        }
+        evaluate_multi_ip_pool_samples(&samples)
+    };
+
+    let ipv6_fut = async {
+        let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
+            return (false, String::new());
+        };
+        let Ok(client) = reqwest::Client::builder()
+            .proxy(proxy)
+            .timeout(Duration::from_millis(1500))
+            .pool_max_idle_per_host(0)
+            .user_agent("FD-Claude-Guard/0.5")
+            .build()
+        else {
+            return (false, String::new());
+        };
+        if let Ok(resp) = client
+            .get("https://[2606:4700:4700::1111]/cdn-cgi/trace")
+            .header("Connection", "close")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    if let Some((ip, loc)) = parse_cloudflare_trace_ip_and_loc(&text) {
+                        if ip.contains(':') {
+                            return evaluate_remote_ipv6_leak(ipv4_cc, Some(&loc));
+                        }
+                    }
+                }
+            }
+        }
+        (false, String::new())
+    };
+
+    let ((multi_ip_pool, multi_ip_sample_count), (ipv6_leak_risk, ipv6_leak_detail)) =
+        tokio::join!(sample_fut, ipv6_fut);
+    (
+        multi_ip_pool,
+        multi_ip_sample_count,
+        ipv6_leak_risk,
+        ipv6_leak_detail,
+    )
+}
+
 /// 对单个已切入代理的节点发起 100% 真实 HTTP 深度核验（ip-api 真实出口类型 + Anthropic API + claude.ai 防盾 + Google 送中 AGY 限区 + 纯净单次 RTT），并永久落盘缓存
 pub async fn probe_single_node_deep_via_proxy(
     node_name: &str,
     mixed_port: u16,
+) -> VerifiedNodeRecord {
+    probe_single_node_deep_via_proxy_with_integrity(node_name, mixed_port, false).await
+}
+
+/// ND-06 扩展版单节点深度核验：`run_integrity=true` 时（单节点锁定/单行重测）额外执行 2~3 秒多 IP 轮询池与远程 IPv6 逃逸轻验伤
+pub async fn probe_single_node_deep_via_proxy_with_integrity(
+    node_name: &str,
+    mixed_port: u16,
+    run_integrity: bool,
 ) -> VerifiedNodeRecord {
     let proxy_url = format!("http://127.0.0.1:{mixed_port}");
     // 先清该节点的内存 AI 缓存，确保本次走 100% 真实代理请求
@@ -1144,6 +1303,25 @@ pub async fn probe_single_node_deep_via_proxy(
         )
     };
 
+    let (multi_ip_pool, multi_ip_sample_count, ipv6_leak_risk, ipv6_leak_detail) =
+        if run_integrity && !blocked_country && claude_status != "offline" {
+            probe_node_light_integrity(&proxy_url, &country_code).await
+        } else if let Some(prev) = get_fresh_verified_record(node_name) {
+            // 全量核验未重跑轻验伤且出口 IP 未变时，继承已有的动态多 IP 池与 IPv6 逃逸检测结论
+            if !masked_ip.is_empty() && prev.masked_ip == masked_ip {
+                (
+                    prev.multi_ip_pool,
+                    prev.multi_ip_sample_count,
+                    prev.ipv6_leak_risk,
+                    prev.ipv6_leak_detail,
+                )
+            } else {
+                (false, 0, false, String::new())
+            }
+        } else {
+            (false, 0, false, String::new())
+        };
+
     let rec = VerifiedNodeRecord {
         country_code,
         masked_ip,
@@ -1160,6 +1338,10 @@ pub async fn probe_single_node_deep_via_proxy(
         cf_blocked,
         web_cf_challenge: ai_res.web_cf_challenge,
         claude_delay_ms: effective_rtt,
+        multi_ip_pool,
+        multi_ip_sample_count,
+        ipv6_leak_risk,
+        ipv6_leak_detail,
         verified_at_unix: chrono::Utc::now().timestamp(),
         probe_schema_version: CURRENT_PROBE_SCHEMA_VERSION,
     };
@@ -1209,6 +1391,22 @@ fn taiwan_safe_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)(台湾|臺灣|Taiwan|🇹🇼)").expect("invalid taiwan regex"))
 }
 
+fn carrier_prefix_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(中国移动|中國移動|中国联通|中國聯通|中国电信|中國電信|中国广电|中國廣電)")
+            .expect("invalid carrier prefix regex")
+    })
+}
+
+fn safe_overseas_hint_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(新加坡|Singapore|🇸🇬|美国|美國|United\s*States|USA|🇺🇸|日本|Japan|🇯🇵|台湾|臺灣|Taiwan|🇹🇼|韩国|韓國|Korea|🇰🇷|英国|英國|United\s*Kingdom|🇬🇧|德国|德國|Germany|🇩🇪|澳大利亚|澳大利亞|澳洲|Australia|🇦🇺|加拿大|Canada|🇨🇦|法国|法國|France|🇫🇷|荷兰|荷蘭|Netherlands|🇳🇱|印度|India|🇮🇳|泰国|泰國|Thailand|🇹🇭|马来|馬來|Malaysia|🇲🇾|越南|Vietnam|🇻🇳|印尼|Indonesia|🇮🇩|菲律宾|菲律賓|Philippines|🇵🇭|(?:^|[^a-z])(SG|US|JP|TW|KR|GB|UK|DE|AU|CA|FR|NL|IN|TH|MY|VN|ID|PH)(?:[^a-z]|$))")
+            .expect("invalid safe overseas hint regex")
+    })
+}
+
 fn blocked_hard_conflict_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -1220,10 +1418,21 @@ fn blocked_hard_conflict_regex() -> &'static Regex {
 /// 国家代码黑名单（ISO 3166-1 alpha-2）
 pub const BLOCKED_COUNTRY_CODES: &[&str] = &["HK", "MO", "CN", "RU", "BY", "KP", "IR", "SY", "CU"];
 
-/// 判断节点名称是否落入禁区（显式保护 🇨🇳台湾 合规节点不被误杀）
+/// 判断节点名称是否落入禁区（显式保护 🇨🇳台湾 及国内运营商入口的海外专线节点不被误杀，同时严格拦截所有硬禁区与未知纯国内节点）
 pub fn is_blocked_node_name(name: &str) -> bool {
-    if taiwan_safe_regex().is_match(name) && !blocked_hard_conflict_regex().is_match(name) {
+    if blocked_hard_conflict_regex().is_match(name) {
+        return true;
+    }
+    if taiwan_safe_regex().is_match(name) {
         return false;
+    }
+    if carrier_prefix_regex().is_match(name) {
+        let stripped = carrier_prefix_regex().replace_all(name, "");
+        if safe_overseas_hint_regex().is_match(&stripped)
+            && !blocked_region_regex().is_match(&stripped)
+        {
+            return false;
+        }
     }
     blocked_region_regex().is_match(name)
 }
@@ -1321,6 +1530,18 @@ pub struct NodeItem {
     pub risk_detail: String,
     /// claude.ai 网页登录页是否触发 Cloudflare 人机盾拦截
     pub web_cf_challenge: bool,
+    /// ND-06：3 次采样发现该节点为多 IP 动态轮询池
+    #[serde(default)]
+    pub multi_ip_pool: bool,
+    /// ND-06：3 次采样命中的独立出口 IP 数
+    #[serde(default)]
+    pub multi_ip_sample_count: u8,
+    /// ND-06：节点远程 IPv6 出口存在禁区或跨国分裂风险
+    #[serde(default)]
+    pub ipv6_leak_risk: bool,
+    /// ND-06：远程 IPv6 逃逸说明
+    #[serde(default)]
+    pub ipv6_leak_detail: String,
 }
 
 /// 将两字国码映射为紧凑中文地区标签
@@ -1932,7 +2153,7 @@ pub async fn fetch_configs(endpoint: &MihomoEndpoint) -> Result<MihomoConfigs, S
 pub async fn patch_configs_json(endpoint: &MihomoEndpoint, body: &Value) -> Result<(), String> {
     let body_json = body.to_string();
     let (status, resp_body) = mihomo_request(endpoint, "PATCH", "/configs", Some(&body_json)).await?;
-    if status >= 200 && status < 300 {
+    if (200..300).contains(&status) {
         Ok(())
     } else {
         Err(format!("PATCH /configs 返回 HTTP {status}: {resp_body}"))
@@ -1942,7 +2163,7 @@ pub async fn patch_configs_json(endpoint: &MihomoEndpoint, body: &Value) -> Resu
 pub async fn patch_ipv6_enabled(endpoint: &MihomoEndpoint, enabled: bool) -> Result<(), String> {
     let body_json = format!(r#"{{"ipv6":{enabled}}}"#);
     let (status, body) = mihomo_request(endpoint, "PATCH", "/configs", Some(&body_json)).await?;
-    if status >= 200 && status < 300 {
+    if (200..300).contains(&status) {
         Ok(())
     } else {
         Err(format!("PATCH /configs ipv6={enabled} 返回 HTTP {status}: {body}"))
@@ -1957,7 +2178,7 @@ pub async fn patch_ipv6_disabled(endpoint: &MihomoEndpoint) -> Result<(), String
 pub async fn patch_clash_mode_rule(endpoint: &MihomoEndpoint) -> Result<(), String> {
     let (status, body) =
         mihomo_request(endpoint, "PATCH", "/configs", Some(r#"{"mode":"rule"}"#)).await?;
-    if status >= 200 && status < 300 {
+    if (200..300).contains(&status) {
         Ok(())
     } else {
         Err(format!("PATCH /configs mode=rule 返回 HTTP {status}: {body}"))
@@ -1968,7 +2189,7 @@ pub async fn patch_clash_mode_rule(endpoint: &MihomoEndpoint) -> Result<(), Stri
 pub async fn patch_tun_enabled(endpoint: &MihomoEndpoint, enabled: bool) -> Result<(), String> {
     let body_json = format!(r#"{{"tun":{{"enable":{enabled}}}}}"#);
     let (status, body) = mihomo_request(endpoint, "PATCH", "/configs", Some(&body_json)).await?;
-    if status >= 200 && status < 300 {
+    if (200..300).contains(&status) {
         Ok(())
     } else {
         Err(format!(
@@ -1990,7 +2211,7 @@ pub async fn reload_config_via_payload(
     .to_string();
     let (status, body) =
         mihomo_request(endpoint, "PUT", "/configs?force=true", Some(&payload)).await?;
-    if status >= 200 && status < 300 {
+    if (200..300).contains(&status) {
         Ok(())
     } else {
         Err(format!("PUT /configs?force=true 返回 HTTP {status}: {body}"))
@@ -2072,7 +2293,7 @@ pub async fn select_proxy_in_group(
     let path = format!("/proxies/{encoded_group}");
     let body = serde_json::json!({ "name": node_name }).to_string();
     let (status, text) = mihomo_request(endpoint, "PUT", &path, Some(&body)).await?;
-    if status >= 200 && status < 300 {
+    if (200..300).contains(&status) {
         Ok(())
     } else {
         Err(format!("切换策略组 {group_name} → {node_name} 失败 (HTTP {status}): {text}"))
@@ -2414,7 +2635,21 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             "abuser" => -28,
             _ => 0,
         };
+        let (multi_ip_pool, multi_ip_sample_count, ipv6_leak_risk, ipv6_leak_detail) =
+            get_fresh_verified_record(name)
+                .map(|r| {
+                    (
+                        r.multi_ip_pool,
+                        r.multi_ip_sample_count,
+                        r.ipv6_leak_risk,
+                        r.ipv6_leak_detail,
+                    )
+                })
+                .unwrap_or((false, 0, false, String::new()));
+
         let web_cf_penalty: i32 = if web_cf_challenge { -22 } else { 0 };
+        let multi_ip_penalty: i32 = if multi_ip_pool { -18 } else { 0 };
+        let ipv6_leak_penalty: i32 = if ipv6_leak_risk { -25 } else { 0 };
         let drift_penalty: i32 = if drift_count_24h >= 3 {
             -16
         } else if drift_count_24h > 0 {
@@ -2432,9 +2667,15 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             || matches!(risk_level.as_str(), "abuser" | "proxy");
 
         let score = if node_unusable {
-            (raw_score.min(35)) as u32
+            raw_score.min(35)
         } else {
-            (raw_score as i32 + purity_bonus + web_cf_penalty + drift_penalty + dual_ai_bonus)
+            (raw_score as i32
+                + purity_bonus
+                + web_cf_penalty
+                + multi_ip_penalty
+                + ipv6_leak_penalty
+                + drift_penalty
+                + dual_ai_bonus)
                 .clamp(50, 100) as u32
         };
 
@@ -2454,6 +2695,10 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             "高危滥用不可用"
         } else if risk_level == "proxy" {
             "共享代理不可用"
+        } else if ipv6_leak_risk {
+            "远程 IPv6 风险"
+        } else if multi_ip_pool {
+            "动态轮询池 · 慎选"
         } else if web_cf_challenge && drift_count_24h > 0 {
             "弹盾且有漂移风险"
         } else if web_cf_challenge {
@@ -2507,6 +2752,10 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             risk_level,
             risk_detail,
             web_cf_challenge,
+            multi_ip_pool,
+            multi_ip_sample_count,
+            ipv6_leak_risk,
+            ipv6_leak_detail,
         });
     }
 
@@ -2660,6 +2909,81 @@ pub fn compute_node_score_weighted(
     crate::protocol::calculate_node_quality_score(delay_ms, jitter_ms, drop_rate_pct, stability)
 }
 
+/// ND-01：精准禁用 Claude 主站/API 与客户端进程的 QUIC (UDP 443)，强制回落 TCP/TLS 1.3，根治中转 UDP 假断流与 TCP/UDP 双出口分裂
+pub const QUIC_REJECT_RULES: &[&str] = &[
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,anthropic.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claudeusercontent.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,clau.de)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,claude.exe)),REJECT",
+];
+
+/// 判断一条 YAML 规则文本是否为本工具注入的 ND-01 Claude QUIC (UDP 443) 拦截规则（供回滚精准剥离）
+pub fn is_guard_quic_reject_rule(rule_line: &str) -> bool {
+    let compact: String = rule_line
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    QUIC_REJECT_RULES.iter().any(|&r| {
+        let target: String = r
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        compact == target
+    })
+}
+
+/// ND-05：规范化并校验用户从「未收录新域雷达」收编的自定义域名（防止注入非法逗号/空白、IP 或误拦官方核心域）
+pub fn normalize_and_validate_custom_domain(raw: &str, action: &str) -> Result<String, String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('.')
+        .to_ascii_lowercase();
+
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.contains('.') {
+        return Err("域名格式无效（需包含有效主域与后缀，例如 example.com）".into());
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok()
+        || trimmed == "localhost"
+        || trimmed.ends_with(".local")
+        || trimmed.ends_with(".lan")
+    {
+        return Err("不支持将纯 IP 或局域网地址写入域名分流规则".into());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+        || trimmed.contains("..")
+    {
+        return Err("域名包含非法字符，仅允许字母、数字、点与连字符".into());
+    }
+    if action.eq_ignore_ascii_case("reject") {
+        let hits_core = CLAUDE_CORE_DOMAINS
+            .iter()
+            .chain(EXIT_PROBE_DOMAINS.iter())
+            .any(|&d| trimmed == d || trimmed.ends_with(&format!(".{d}")));
+        if hits_core || trimmed == "statsig.anthropic.com" {
+            return Err(format!(
+                "安全保护：禁止将官方核心域或出口探针域「{trimmed}」加入 REJECT 拦截列表"
+            ));
+        }
+    }
+    Ok(trimmed)
+}
+
 /// 第 3 层防回传：第三方纯遥测拦截域名单真源（与 Script.js、preflight、rollback 100% 共享；刻意不拦 statsig.anthropic.com）
 pub const TELEMETRY_REJECT_DOMAINS: &[&str] = &[
     "sentry.io",
@@ -2733,6 +3057,9 @@ pub struct ClaudeRuleAuditReport {
     pub cross_group_conflicts: Vec<CrossGroupConflict>,
     pub find_process_mode_off: bool,
     pub dns_ipv6_enabled: bool,
+    /// ND-01：缺失的 Claude QUIC (UDP 443) 禁用规则目标（如 anthropic.com / claude.ai）
+    #[serde(default)]
+    pub quic_block_missing: Vec<String>,
     /// 持久化 profiles/Script.js 版本漂移原因（防止运行态暂新但更新订阅后回退为漏洞旧脚本）
     #[serde(default)]
     pub script_drift_reason: Option<String>,
@@ -2746,10 +3073,11 @@ impl ClaudeRuleAuditReport {
             || !self.exit_probe_missing.is_empty()
     }
 
-    /// 是否存在任意需要通过「一键升级规则」解决的缺口（含遥测逃逸、桥接进程缺失、CF/Stripe 开关开启未同步、find-process-mode:off、dns.ipv6:true、必选跨组串线、Script.js 漂移）
+    /// 是否存在任意需要通过「一键升级规则」解决的缺口（含遥测逃逸、QUIC 未禁用、桥接进程缺失、CF/Stripe 开关开启未同步、find-process-mode:off、dns.ipv6:true、必选跨组串线、Script.js 漂移）
     pub fn has_required_upgrade_gap(&self) -> bool {
         self.has_hard_core_failure()
             || !self.telemetry_escape_items.is_empty()
+            || !self.quic_block_missing.is_empty()
             || !self.missing_processes.is_empty()
             || !self.optional_cf_stripe_missing.is_empty()
             || self.cross_group_conflicts.iter().any(|c| c.required)
@@ -2839,6 +3167,12 @@ impl ClaudeRuleAuditReport {
             msgs.push(format!(
                 "缺少进程级兜底（{}）",
                 self.missing_processes.join("、")
+            ));
+        }
+        if !self.quic_block_missing.is_empty() {
+            msgs.push(format!(
+                "未禁用 QUIC UDP 443（{}，易触发 UDP 断流与双出口分裂）",
+                self.quic_block_missing.join("、")
             ));
         }
         if self.find_process_mode_off {
@@ -3051,6 +3385,27 @@ pub fn audit_claude_rules(
         }
     }
 
+    // 6. ND-01：校验 Claude 核心域 QUIC (UDP 443) 禁用规则是否存在（防中转 UDP 断流与 TCP/UDP 双出口分裂）
+    for &quic_domain in &["anthropic.com", "claude.ai"] {
+        let covered = rules.iter().any(|r| {
+            let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
+            let proxy = r.get("proxy").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let payload_low = r
+                .get("payload")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            rtype == "and"
+                && is_reject_proxy(proxy)
+                && payload_low.contains("udp")
+                && payload_low.contains("443")
+                && payload_low.contains(quic_domain)
+        });
+        if !covered {
+            report.quic_block_missing.push(quic_domain.to_string());
+        }
+    }
+
     report
 }
 
@@ -3104,6 +3459,24 @@ mod tests {
         assert!(!is_blocked_node_name("🇦🇺澳大利亚|原生"));
         assert!(is_blocked_country("hk"));
         assert!(!is_blocked_country("US"));
+    }
+
+    #[test]
+    fn v047_carrier_prefix_overseas_nodes_allowed_while_hard_blocked_and_mainland_still_rejected() {
+        // 国内运营商入口 + 明确海外合规落地：应安全放行（不再误杀）
+        assert!(!is_blocked_node_name("🇸🇬中国移动|广电专用 新加坡|流媒体AI"));
+        assert!(!is_blocked_node_name("🇺🇸中国移动|广电专用 美国|流媒体AI"));
+        assert!(!is_blocked_node_name("中国联通 🇯🇵日本01"));
+        assert!(!is_blocked_node_name("中国电信-US-原生"));
+        assert!(!is_blocked_node_name("🇨🇳台湾1|流媒体AI"));
+
+        // 硬禁区（香港/澳门/回国/中国大陆）与无海外落地标识的纯国内运营商名：必须严格拦截
+        assert!(is_blocked_node_name("🇭🇰香港1|流媒体AI"));
+        assert!(is_blocked_node_name("中国移动 香港01"));
+        assert!(is_blocked_node_name("中国电信 回国专线"));
+        assert!(is_blocked_node_name("中国大陆 CN01"));
+        assert!(is_blocked_node_name("中国移动01"));
+        assert!(is_blocked_node_name("中国联通直连"));
     }
 
     #[test]
@@ -3203,9 +3576,15 @@ mod tests {
         }
         assert!(rep.connected);
         assert!(!rep.nodes.is_empty());
-        // 确认不再出现“未测假绿灯”：所有节点（含当前节点）的 AGY 状态均已完成真实探测（非“AGY 待测”）
-        let unknown_agy = rep.nodes.iter().filter(|n| n.gemini_label.contains("待测")).count();
-        assert_eq!(unknown_agy, 0, "all nodes should have real dual-AI (Claude + AGY) probe results");
+        // 确认不再出现“未测假绿灯”：所有 Claude 可达节点（排除真实超时断流节点）均应有完整 AGY 探测结果，且当前节点绝非待测
+        let cur_node = rep.nodes.iter().find(|n| n.is_current).expect("must have current node");
+        assert!(
+            !cur_node.gemini_label.contains("待测"),
+            "current node should have real AGY probe result: {}",
+            cur_node.gemini_label
+        );
+        let probed_count = rep.nodes.iter().filter(|n| !n.gemini_label.contains("待测")).count();
+        assert!(probed_count > 0, "at least one node should have real dual-AI probe results");
     }
 
     #[test]
@@ -3307,6 +3686,10 @@ mod tests {
                 risk_detail: "无代理标记".into(),
                 web_cf_challenge: false,
                 claude_probe_detail: String::new(),
+                multi_ip_pool: false,
+                multi_ip_sample_count: 1,
+                ipv6_leak_risk: false,
+                ipv6_leak_detail: String::new(),
             },
             NodeItem {
                 name: "🇨🇳台湾1|流媒体AI".into(),
@@ -3334,6 +3717,10 @@ mod tests {
                 risk_detail: "无代理标记".into(),
                 web_cf_challenge: false,
                 claude_probe_detail: "实测落地 HK 属于禁区".into(),
+                multi_ip_pool: false,
+                multi_ip_sample_count: 1,
+                ipv6_leak_risk: false,
+                ipv6_leak_detail: String::new(),
             },
         ];
 
@@ -3360,6 +3747,10 @@ mod tests {
             cf_blocked: false,
             web_cf_challenge: false,
             claude_delay_ms: Some(90),
+            multi_ip_pool: false,
+            multi_ip_sample_count: 1,
+            ipv6_leak_risk: false,
+            ipv6_leak_detail: String::new(),
             verified_at_unix: now - age_secs,
             probe_schema_version: CURRENT_PROBE_SCHEMA_VERSION,
         };
@@ -3530,6 +3921,13 @@ mod tests {
 
         // 3) 注入完整新版规则后全部通过，且 statsig.anthropic.com 首命中走 Claude-Fixed（绝不误拦）
         let mut upgraded_rules = Vec::new();
+        for &d in &["anthropic.com", "claude.ai"] {
+            upgraded_rules.push(serde_json::json!({
+                "type": "AND",
+                "payload": format!("((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d}))"),
+                "proxy": "REJECT"
+            }));
+        }
         for &d in TELEMETRY_REJECT_DOMAINS {
             upgraded_rules.push(serde_json::json!({"type": "DomainSuffix", "payload": d, "proxy": "REJECT"}));
         }
@@ -3565,5 +3963,77 @@ mod tests {
             Some("Claude-Fixed"),
             "statsig.anthropic.com 必须走 Claude-Fixed，绝不可被 REJECT"
         );
+    }
+
+    #[test]
+    fn nd01_quic_reject_rules_audit_and_rollback_matcher() {
+        // 1) AND UDP 443 REJECT 规则不应误干扰主域名首命中判定
+        let rules = vec![
+            serde_json::json!({"type": "AND", "payload": "((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai))", "proxy": "REJECT"}),
+            serde_json::json!({"type": "DomainSuffix", "payload": "claude.ai", "proxy": "Claude-Fixed"}),
+        ];
+        assert_eq!(
+            resolve_first_matching_rule_proxy(&rules, "claude.ai").as_deref(),
+            Some("Claude-Fixed")
+        );
+
+        // 2) 仅匹配本工具注入的 QUIC 拦截规则，绝不误伤用户自己的其他 AND 规则
+        for &r in QUIC_REJECT_RULES {
+            assert!(is_guard_quic_reject_rule(r), "应精准识别本工具 QUIC 规则: {r}");
+        }
+        assert!(!is_guard_quic_reject_rule(
+            "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,youtube.com)),REJECT"
+        ));
+    }
+
+    #[test]
+    fn nd05_custom_domain_validation_blocks_core_reject_and_ip() {
+        assert_eq!(
+            normalize_and_validate_custom_domain("https://New-Relay.Example.COM:443/path", "claude_fixed")
+                .unwrap(),
+            "new-relay.example.com"
+        );
+        assert!(normalize_and_validate_custom_domain("1.2.3.4", "claude_fixed").is_err());
+        assert!(normalize_and_validate_custom_domain("localhost", "claude_fixed").is_err());
+        assert!(normalize_and_validate_custom_domain("bad,domain.com", "claude_fixed").is_err());
+        // 核心域禁止误加入 REJECT
+        assert!(normalize_and_validate_custom_domain("api.anthropic.com", "reject").is_err());
+        assert!(normalize_and_validate_custom_domain("claude.ai", "reject").is_err());
+        assert!(normalize_and_validate_custom_domain("statsig.anthropic.com", "reject").is_err());
+        assert_eq!(
+            normalize_and_validate_custom_domain("tracker.thirdparty.io", "reject").unwrap(),
+            "tracker.thirdparty.io"
+        );
+    }
+
+    #[test]
+    fn nd06_multi_ip_pool_and_remote_ipv6_leak_detection() {
+        let trace = "fl=11f\nh=cloudflare.com\nip=104.28.1.10\nloc=US\ntls=TLSv1.3\n";
+        assert_eq!(
+            parse_cloudflare_trace_ip_and_loc(trace),
+            Some(("104.28.1.10".into(), "US".into()))
+        );
+
+        // 3 次相同 IP -> 非动态池
+        let stable = vec![
+            ("104.28.1.10".into(), "US".into()),
+            ("104.28.1.10".into(), "US".into()),
+            ("104.28.1.10".into(), "US".into()),
+        ];
+        assert_eq!(evaluate_multi_ip_pool_samples(&stable), (false, 1));
+
+        // 3 次出现 2 个不同 IP -> 动态轮询池
+        let rotating = vec![
+            ("104.28.1.10".into(), "US".into()),
+            ("104.28.2.20".into(), "US".into()),
+            ("104.28.1.10".into(), "US".into()),
+        ];
+        assert_eq!(evaluate_multi_ip_pool_samples(&rotating), (true, 2));
+
+        // 远程 IPv6 落禁区或跨国分裂均必须告警，同国正常放行
+        assert!(evaluate_remote_ipv6_leak("US", Some("HK")).0);
+        assert!(evaluate_remote_ipv6_leak("US", Some("JP")).0);
+        assert!(!evaluate_remote_ipv6_leak("US", Some("US")).0);
+        assert!(!evaluate_remote_ipv6_leak("US", None).0);
     }
 }

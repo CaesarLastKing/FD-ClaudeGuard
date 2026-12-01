@@ -63,7 +63,10 @@ export function NetworkRescueRollbackPanel({ compact = false }: NetworkRescueRol
   const hasLoopbackDns = (overview?.loopbackDnsAdapters.length ?? 0) > 0;
   // 区分「正常熔断保护生效中的防火墙规则」与「非熔断态下的异常残留规则」，避免正常熔断时误报残留故障
   const hasResidualFirewall = Boolean(overview?.activeFirewallRules) && !snapshot.killSwitchActive;
-  const hasNetworkAlert = hasLoopbackDns || hasResidualFirewall;
+  const hasClashDnsDeadlock = Boolean(overview?.clashDnsDeadlockDetected);
+  const hasClashGlobalDirectTrap = Boolean(overview?.clashGlobalDirectTrap);
+  const hasNetworkAlert =
+    hasLoopbackDns || hasResidualFirewall || hasClashDnsDeadlock || hasClashGlobalDirectTrap;
 
   const handleRunRescue = async () => {
     setBusyKey("rescue");
@@ -206,6 +209,10 @@ export function NetworkRescueRollbackPanel({ compact = false }: NetworkRescueRol
                     <span>
                       {hasLoopbackDns
                         ? `检测到死 DNS：${overview?.loopbackDnsAdapters.join("、")}`
+                        : hasClashDnsDeadlock
+                        ? "检测到 Clash DNS 死锁（海外 DoH fallback）"
+                        : hasClashGlobalDirectTrap
+                        ? "检测到 Clash GLOBAL 跌落直连"
                         : "检测到残留防火墙规则"}
                     </span>
                   </span>

@@ -17,8 +17,10 @@ struct DedupBucket {
     suppressed: u64,
 }
 
-static REPEAT_DEDUP: std::sync::OnceLock<Mutex<std::collections::HashMap<(String, String, String, String), DedupBucket>>> =
-    std::sync::OnceLock::new();
+type RepeatDedupKey = (String, String, String, String);
+type RepeatDedupMap = std::collections::HashMap<RepeatDedupKey, DedupBucket>;
+
+static REPEAT_DEDUP: std::sync::OnceLock<Mutex<RepeatDedupMap>> = std::sync::OnceLock::new();
 
 /// 结构化运行日志记录（JSON Lines，严禁包含任何明文 Token / 邮箱 / 口令）
 #[derive(Debug, Clone, Serialize)]
@@ -77,7 +79,6 @@ pub fn log_event(
     #[cfg(test)]
     {
         let _ = (level, module, event, duration_ms, message.as_ref(), meta);
-        return;
     }
     #[cfg(not(test))]
     {
@@ -91,7 +92,6 @@ pub fn write_log(level: &str, module: &str, message: &str) {
     #[cfg(test)]
     {
         let _ = (level, module, message);
-        return;
     }
     #[cfg(not(test))]
     {

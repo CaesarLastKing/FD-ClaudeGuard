@@ -8,7 +8,7 @@ use crate::mihomo::{
     is_blocked_country, is_blocked_node_name, patch_clash_mode_rule, patch_ipv6_disabled,
     patch_tun_enabled, reload_config_via_payload, select_proxy_in_group, ClaudeRuleAuditReport,
     CrossGroupConflict, MihomoConfigs, MihomoEndpoint, CF_STRIPE_OPTIONAL_DOMAINS,
-    CLAUDE_CORE_DOMAINS, EXIT_PROBE_DOMAINS, TELEMETRY_REJECT_DOMAINS,
+    CLAUDE_CORE_DOMAINS, EXIT_PROBE_DOMAINS, QUIC_REJECT_RULES, TELEMETRY_REJECT_DOMAINS,
 };
 use crate::protocol::{
     FD_ERR_IPV6_LEAK, FD_ERR_LOG_POLLUTE, FD_ERR_PROXY_OFFLINE, FD_ERR_RULE_DRIFT,
@@ -913,13 +913,12 @@ fn probe_group_and_rules(
     let mut audit = rules
         .map(|r| audit_claude_rules(r, Some(proxies_map), mihomo_cfg, lock_cf_and_stripe))
         .unwrap_or_default();
-    if clash_mode != "global" {
-        let disk_script = clash_verge_config_dir()
-            .map(|d| d.join("profiles").join("Script.js"))
-            .and_then(|p| fs::read_to_string(p).ok());
-        audit.script_drift_reason =
-            detect_script_js_drift(disk_script.as_deref(), lock_cf_and_stripe);
-    }
+    // 无论 rule 还是 global 模式，持久化 Script.js 都负责生成 Claude-Fixed（禁区过滤/运营商专线）与防 DNS 死锁，必须统一校验漂移
+    let disk_script = clash_verge_config_dir()
+        .map(|d| d.join("profiles").join("Script.js"))
+        .and_then(|p| fs::read_to_string(p).ok());
+    audit.script_drift_reason =
+        detect_script_js_drift(disk_script.as_deref(), lock_cf_and_stripe);
     let rule_count = audit.matched_claude_rule_count;
 
     match group {
@@ -940,7 +939,7 @@ fn probe_group_and_rules(
             let global_escaped = clash_mode == "global" && !global_now.eq_ignore_ascii_case("Claude-Fixed");
             let hard_rule_fail = clash_mode != "global" && audit.has_hard_core_failure();
             let upgrade_rule_gap = if clash_mode == "global" {
-                audit.dns_ipv6_enabled
+                audit.dns_ipv6_enabled || audit.script_drift_reason.is_some()
             } else {
                 !hard_rule_fail && audit.has_required_upgrade_gap()
             };
@@ -1018,7 +1017,7 @@ fn probe_group_and_rules(
             let telemetry_line = if clash_mode == "global" {
                 "GLOBAL 托管".to_string()
             } else if audit.telemetry_escape_items.is_empty() {
-                format!("14/14 REJECT 已拦截 (OK)")
+                "14/14 REJECT 已拦截 (OK)".to_string()
             } else {
                 let items: Vec<String> = audit
                     .telemetry_escape_items
@@ -1452,14 +1451,11 @@ async fn probe_exit_geo(
             );
 
             let landing_sig = format!("{country}:{masked}");
-            let baseline_changed = match (&cfg.locked_node_for_ip, &cfg.locked_landing_ip) {
+            let baseline_changed = matches!(
+                (&cfg.locked_node_for_ip, &cfg.locked_landing_ip),
                 (Some(prev_node), Some(prev_sig))
-                    if prev_node == current_node && prev_sig != &landing_sig =>
-                {
-                    true
-                }
-                _ => false,
-            };
+                    if prev_node == current_node && prev_sig != &landing_sig
+            );
             let landing_drifted = drift_24h > 0 || baseline_changed;
             if landing_drifted {
                 crate::logger::log_event(
@@ -2361,13 +2357,12 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
             if l.contains("anthropic.com") || l.contains("claude.ai") || l.contains("claude.com") {
                 conflicts.push(format!("{scope} NO_PROXY 包含 Anthropic 直连豁免: {trimmed}"));
             }
-        } else if matches!(upper_k.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY") {
-            if !is_local_proxy_matching_port(trimmed, expected_port) {
+        } else if matches!(upper_k.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY")
+            && !is_local_proxy_matching_port(trimmed, expected_port) {
                 conflicts.push(format!(
                     "{scope} {key}={trimmed} (与本机 Clash 端口 {expected_port} 冲突)"
                 ));
             }
-        }
     };
 
     let keys = [
@@ -2531,11 +2526,11 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                     .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
                 {
                     let mut hklm_del_cmds = Vec::new();
+                    let mut hklm_pending_pairs: Vec<(String, String)> = Vec::new();
                     for k in keys {
                         if let Ok(v) = ro.get_value::<String, _>(k) {
                             if should_clear_proxy_env_var(k, &v, expected_port) {
-                                hklm_orig_pairs.push((k.to_string(), v.clone()));
-                                backed_up.insert(format!("hklm:{k}"), Value::String(v));
+                                hklm_pending_pairs.push((k.to_string(), v));
                                 hklm_del_cmds.push(format!(
                                     "Remove-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment' -Name '{}' -ErrorAction Stop",
                                     k.replace('\'', "''")
@@ -2548,7 +2543,13 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                             &hklm_del_cmds.join("; "),
                             "清理 HKLM 系统级冲突代理环境变量",
                         ) {
-                            Ok(_) => reg_changed = true,
+                            Ok(_) => {
+                                reg_changed = true;
+                                for (k, v) in hklm_pending_pairs {
+                                    backed_up.insert(format!("hklm:{k}"), Value::String(v.clone()));
+                                    hklm_orig_pairs.push((k, v));
+                                }
+                            }
                             Err(err) => hklm_perm_err = Some(err),
                         }
                     }
@@ -2841,7 +2842,8 @@ fn fix_windows_location_privacy() -> Result<String, String> {
         use winreg::enums::HKEY_CURRENT_USER;
         use winreg::RegKey;
 
-        // 先锁定 First-Write-Wins 基线快照，供用户随时一键撤回
+        // 先锁定 First-Write-Wins 基线快照，供用户随时一键撤回（记录调用前状态，防取消 UAC 产生幽灵基线）
+        let had_loc_baseline = crate::rollback::has_location_baseline();
         crate::rollback::capture_location_baseline_if_needed();
 
         const CONSENT_SUBKEY: &str =
@@ -2849,15 +2851,7 @@ fn fix_windows_location_privacy() -> Result<String, String> {
         const NON_PACKAGED_SUBKEY: &str =
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged";
 
-        // 1. 当前用户级与桌面应用级定位权限（无需 UAC，立即可写）
-        if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(CONSENT_SUBKEY) {
-            let _ = key.set_value("Value", &"Deny");
-        }
-        if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(NON_PACKAGED_SUBKEY) {
-            let _ = key.set_value("Value", &"Deny");
-        }
-
-        // 2. 管理员态直跑、非管理员态提权并校验退出码，关闭设备级定位（HKLM）并停止/禁用 lfsvc
+        // 1. 先执行需管理员提权的 HKLM 设备定位与 lfsvc 停用；若用户取消 UAC，绝不留下脏 HKCU 修改与幽灵基线
         let ps_inner = concat!(
             "$p = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location'; ",
             "if (!(Test-Path $p)) { New-Item -Path $p -Force | Out-Null }; ",
@@ -2865,7 +2859,20 @@ fn fix_windows_location_privacy() -> Result<String, String> {
             "Stop-Service -Name lfsvc -Force -ErrorAction SilentlyContinue; ",
             "Set-Service -Name lfsvc -StartupType Disabled -ErrorAction SilentlyContinue"
         );
-        crate::rollback::run_ps_elevated_checked(ps_inner, "关闭 Windows 设备定位权限与禁用 lfsvc")?;
+        if let Err(err) = crate::rollback::run_ps_elevated_checked(ps_inner, "关闭 Windows 设备定位权限与禁用 lfsvc") {
+            if !had_loc_baseline {
+                crate::rollback::clear_location_baseline();
+            }
+            return Err(err);
+        }
+
+        // 2. HKLM 提权成功后，再写入当前用户级与桌面应用级定位权限
+        if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(CONSENT_SUBKEY) {
+            let _ = key.set_value("Value", &"Deny");
+        }
+        if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(NON_PACKAGED_SUBKEY) {
+            let _ = key.set_value("Value", &"Deny");
+        }
     }
     Ok("已将系统/用户/桌面应用定位权限设为 Deny，并停止禁用 Windows 地理定位服务 lfsvc（可随时在「系统设置 → 清理恢复」一键撤回）。".into())
 }
@@ -3429,16 +3436,14 @@ fn scan_claude_logs_for_ban() -> (usize, Vec<String>, Vec<String>, bool) {
             &local_audit,
         ) {
             if let Some(ref snap) = cache.last_snapshot {
-                if snap.portal_hold
+                if (snap.portal_hold
                     || matches!(
                         snap.portal_state.trim().to_ascii_lowercase().as_str(),
                         "hold" | "verify" | "required" | "blocked"
-                    )
-                {
-                    if !verify_hits.iter().any(|x| x == "portal_verification") {
+                    ))
+                    && !verify_hits.iter().any(|x| x == "portal_verification") {
                         verify_hits.push("portal_verification".to_string());
                     }
-                }
                 if let Some(ref kyc) = snap.persona_kyc_status {
                     let kyc_l = kyc.trim().to_ascii_lowercase();
                     if matches!(
@@ -4233,6 +4238,7 @@ fn fix_browser_webrtc_policy() -> Result<String, String> {
         }
 
         // 先锁定 First-Write-Wins 基线快照，供用户随时一键清除组策略恢复浏览器原貌
+        let had_webrtc_baseline = crate::rollback::has_webrtc_baseline();
         crate::rollback::capture_webrtc_baseline_if_needed(&browsers);
 
         // 1. 若 HKLM 已有不合规策略（HKLM 优先于 HKCU），必须写 HKLM 覆盖；否则先尝试写 HKCU，受 ACL 拒绝再提权写 HKLM
@@ -4274,10 +4280,15 @@ fn fix_browser_webrtc_policy() -> Result<String, String> {
                 "New-Item -Path '{reg_path}' -Force | Out-Null; Set-ItemProperty -Path '{reg_path}' -Name 'WebRtcIPHandling' -Value 'disable_non_proxied_udp' -Type String"
             ));
         }
-        crate::rollback::run_ps_elevated_checked(
+        if let Err(err) = crate::rollback::run_ps_elevated_checked(
             &ps_cmds.join("; "),
             "写入浏览器 WebRTC 防泄露组策略 (HKLM)",
-        )?;
+        ) {
+            if !had_webrtc_baseline && hkcu_ok.is_empty() {
+                crate::rollback::clear_webrtc_baseline();
+            }
+            return Err(err);
+        }
 
         // 3. 写入后立刻真实回读验证（若用户点取消 UAC 绝不报假成功）
         let (all_locked, _, remaining) = inspect_browser_webrtc_sync();
@@ -4859,9 +4870,12 @@ pub async fn execute_fix_item(
                 message = quick_actions.join("；") + "，正在复测验收。";
             } else if let Some(ep) = ep_opt.as_ref() {
                 // 无损更新全局 Script.js + 自动排雷损坏的订阅空脚本 + 直接注入生效配置 clash-verge.yaml 并热重载 Mihomo（0 手动步骤立即生效！）
-                match apply_clash_rules_directly_and_reload_with_options(
+                match apply_clash_rules_directly_and_reload_with_custom(
                     ep,
                     cfg.lock_cf_and_stripe_to_claude,
+                    &cfg.custom_claude_domains,
+                    &cfg.custom_reject_domains,
+                    &[],
                 )
                 .await
                 {
@@ -4876,8 +4890,10 @@ pub async fn execute_fix_item(
                         let script_path = clash_verge_config_dir()
                             .map(|d| d.join("profiles").join("Script.js").to_string_lossy().to_string())
                             .unwrap_or_else(|| "%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev\\profiles\\Script.js".into());
-                        let _ = write_clash_override_script_with_options(
+                        let _ = write_clash_override_script_with_custom(
                             cfg.lock_cf_and_stripe_to_claude,
+                            &cfg.custom_claude_domains,
+                            &cfg.custom_reject_domains,
                         );
                         let _ = bring_clash_verge_to_front();
                         requires_manual_step = true;
@@ -4887,8 +4903,11 @@ pub async fn execute_fix_item(
                     }
                 }
             } else {
-                let backup_note =
-                    write_clash_override_script_with_options(cfg.lock_cf_and_stripe_to_claude)?;
+                let backup_note = write_clash_override_script_with_custom(
+                    cfg.lock_cf_and_stripe_to_claude,
+                    &cfg.custom_claude_domains,
+                    &cfg.custom_reject_domains,
+                )?;
                 let _ = bring_clash_verge_to_front();
                 requires_manual_step = true;
                 message = format!(
@@ -4952,7 +4971,8 @@ pub async fn execute_fix_item(
             }
         }
         "sys_ipv6" => {
-            // 先锁定 First-Write-Wins 物理网卡 IPv6 与 DisabledComponents 原值基线，供随时撤回
+            // 先锁定 First-Write-Wins 物理网卡 IPv6 与 DisabledComponents 原值基线，供随时撤回（防取消 UAC 产生幽灵基线）
+            let had_ipv6_baseline = crate::rollback::has_ipv6_baseline();
             crate::rollback::capture_ipv6_baseline_if_needed();
             // 仅操作 Windows 物理网卡 IPv6 绑定（绝不误伤 WSL / Hyper-V / VPN 虚拟网卡），与基线捕获/撤回 100% 同口径
             let ipv6_res = crate::rollback::run_ps_elevated_checked(
@@ -4964,6 +4984,9 @@ pub async fn execute_fix_item(
                     message = "已禁用 Windows 网卡 ms_tcpip6 绑定并设置 IPv4 优先（可随时在「系统设置 → 清理恢复」一键撤回）。".into();
                 }
                 Err(err) => {
+                    if !had_ipv6_baseline {
+                        crate::rollback::clear_ipv6_baseline();
+                    }
                     requires_manual_step = true;
                     message = err;
                 }
@@ -5152,12 +5175,34 @@ pub async fn execute_fix_item(
         .map(|i| i.status == CheckStatus::Ok)
         .unwrap_or(false);
 
+    // 联动防断流守门：若刚执行完 Clash 配置类修复（node_group / node_dns），复测却出现 Clash 在线但出口 IP 探测失败，主动告警并指引一键网络急救
+    let mut final_message = message;
+    if matches!(item_id, "node_group" | "node_dns")
+        && bundle.snapshot.clash_online
+        && (bundle.snapshot.exit_ip_masked == "探测失败"
+            || bundle
+                .report
+                .items
+                .iter()
+                .any(|i| i.id == "node_geo" && i.status == CheckStatus::Fail && i.summary.contains("探测失败")))
+    {
+        crate::logger::log_event(
+            "WARN",
+            "preflight",
+            "post_fix_connectivity_drop",
+            None,
+            format!("执行 {item_id} 修复后检测到出口探测失败（ip={}），建议检查 DNS 死锁或执行一键网络急救", bundle.snapshot.exit_ip_masked),
+            Some(serde_json::json!({ "itemId": item_id, "maskedIp": bundle.snapshot.exit_ip_masked })),
+        );
+        final_message.push_str(" 注意：热重载后检测到出口探测异常，请检查节点连通性或点击「系统设置 → 清理恢复 → 一键网络急救」自愈。");
+    }
+
     crate::logger::log_event(
         if item_ok { "INFO" } else { "WARN" },
         "preflight",
         "fix_item",
         Some(started.elapsed().as_millis() as u64),
-        format!("单项修复 item={item_id} ok={item_ok} msg={message}"),
+        format!("单项修复 item={item_id} ok={item_ok} msg={final_message}"),
         Some(serde_json::json!({
             "itemId": item_id,
             "ok": item_ok,
@@ -5170,7 +5215,7 @@ pub async fn execute_fix_item(
         // 严格以二次复测真实结果 item_ok 为准，严禁自动项未通过仍报假成功
         success: item_ok,
         requires_manual_step: !item_ok && requires_manual_step,
-        message,
+        message: final_message,
         report: bundle.report,
         snapshot: bundle.snapshot,
     })
@@ -5228,7 +5273,11 @@ pub async fn execute_one_click_fix_all(
             let _ = sync_clash_verge_tun_yaml(true);
         }
         if group_failed_init {
-            let _ = write_clash_override_script_with_options(cfg.lock_cf_and_stripe_to_claude);
+            let _ = write_clash_override_script_with_custom(
+                cfg.lock_cf_and_stripe_to_claude,
+                &cfg.custom_claude_domains,
+                &cfg.custom_reject_domains,
+            );
             if let Some(dir) = clash_verge_config_dir() {
                 let _ = repair_broken_active_profile_script(&dir);
             }
@@ -5398,8 +5447,16 @@ fn fix_claude_privacy_and_telemetry() -> Result<(), String> {
     Ok(())
 }
 
-/// 与 clash-scripts/claude-verge-override.js 保持 100% 一致的默认 Claude 全家桶、第 3 层遥测拦截、CF/Stripe 与出口监测规则（严禁干扰 AGY 或其他应用）
+/// 与 clash-scripts/claude-verge-override.js 保持 100% 一致的默认 Claude 全家桶、ND-01 QUIC 拦截、第 3 层遥测拦截、CF/Stripe 与出口监测规则（严禁干扰 AGY 或其他应用）
 const FD_CLAUDE_FIXED_RULES: &[&str] = &[
+    // ND-01：精准禁用 Claude 主站/API 与客户端进程的 QUIC (UDP 443)
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,anthropic.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claudeusercontent.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,clau.de)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,claude.exe)),REJECT",
     // 第 3 层防回传：拦截第三方纯遥测上报域名（刻意不拦 statsig.anthropic.com）
     "DOMAIN-SUFFIX,sentry.io,REJECT",
     "DOMAIN-SUFFIX,datadoghq.com,REJECT",
@@ -5442,20 +5499,50 @@ const FD_CLAUDE_FIXED_RULES: &[&str] = &[
 
 /// 按守卫配置动态生成唯一真源分流规则列表（与 clash-scripts/claude-verge-override.js 100% 同步）
 pub fn build_claude_fixed_rules(lock_cf_and_stripe: bool) -> Vec<String> {
-    let mut rules = Vec::with_capacity(FD_CLAUDE_FIXED_RULES.len());
+    build_claude_fixed_rules_with_custom(lock_cf_and_stripe, &[], &[])
+}
+
+/// ND-01 + ND-05：生成完整分流规则（内置 QUIC 禁用 + 遥测拦截 + 用户自定义拦截 + 核心全家桶 + 用户自定义业务锁死 + 进程兜底）
+pub fn build_claude_fixed_rules_with_custom(
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+) -> Vec<String> {
+    let mut rules = Vec::with_capacity(
+        FD_CLAUDE_FIXED_RULES.len() + custom_claude_domains.len() + custom_reject_domains.len(),
+    );
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut push_unique = |rule: String| {
+        if seen.insert(rule.clone()) {
+            rules.push(rule);
+        }
+    };
+    for &r in QUIC_REJECT_RULES {
+        push_unique(r.to_string());
+    }
     for &d in TELEMETRY_REJECT_DOMAINS {
-        rules.push(format!("DOMAIN-SUFFIX,{d},REJECT"));
+        push_unique(format!("DOMAIN-SUFFIX,{d},REJECT"));
+    }
+    for d in custom_reject_domains {
+        if let Ok(norm) = crate::mihomo::normalize_and_validate_custom_domain(d, "reject") {
+            push_unique(format!("DOMAIN-SUFFIX,{norm},REJECT"));
+        }
     }
     for &d in CLAUDE_CORE_DOMAINS {
-        rules.push(format!("DOMAIN-SUFFIX,{d},Claude-Fixed"));
+        push_unique(format!("DOMAIN-SUFFIX,{d},Claude-Fixed"));
+    }
+    for d in custom_claude_domains {
+        if let Ok(norm) = crate::mihomo::normalize_and_validate_custom_domain(d, "claude_fixed") {
+            push_unique(format!("DOMAIN-SUFFIX,{norm},Claude-Fixed"));
+        }
     }
     if lock_cf_and_stripe {
         for &d in CF_STRIPE_OPTIONAL_DOMAINS {
-            rules.push(format!("DOMAIN-SUFFIX,{d},Claude-Fixed"));
+            push_unique(format!("DOMAIN-SUFFIX,{d},Claude-Fixed"));
         }
     }
     for &d in EXIT_PROBE_DOMAINS {
-        rules.push(format!("DOMAIN-SUFFIX,{d},Claude-Fixed"));
+        push_unique(format!("DOMAIN-SUFFIX,{d},Claude-Fixed"));
     }
     for proc_name in [
         "Claude.exe",
@@ -5464,7 +5551,7 @@ pub fn build_claude_fixed_rules(lock_cf_and_stripe: bool) -> Vec<String> {
         "FD Claude Guard.exe",
         "fd-claude-guard.exe",
     ] {
-        rules.push(format!("PROCESS-NAME,{proc_name},Claude-Fixed"));
+        push_unique(format!("PROCESS-NAME,{proc_name},Claude-Fixed"));
     }
     rules
 }
@@ -5492,18 +5579,38 @@ fn render_blocked_region_js_block() -> String {
 const BLOCKED_REGION_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|MO|CN|RU|BY|KP|IR|SY|CU)(?:[^a-z]|$))/i;
 const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|MO|CN|RU|BY|KP|IR|SY|CU)(?:[^a-z]|$))";
 const TAIWAN_SAFE_RE = /(台湾|臺灣|Taiwan|🇹🇼)/i;
+const CARRIER_PREFIX_RE = /(中国移动|中國移動|中国联通|中國聯通|中国电信|中國電信|中国广电|中國廣電)/gi;
+const SAFE_OVERSEAS_HINT_RE = /(新加坡|Singapore|🇸🇬|美国|美國|United\s*States|USA|🇺🇸|日本|Japan|🇯🇵|台湾|臺灣|Taiwan|🇹🇼|韩国|韓國|Korea|🇰🇷|英国|英國|United\s*Kingdom|🇬🇧|德国|德國|Germany|🇩🇪|澳大利亚|澳大利亞|澳洲|Australia|🇦🇺|加拿大|Canada|🇨🇦|法国|法國|France|🇫🇷|荷兰|荷蘭|Netherlands|🇳🇱|印度|India|🇮🇳|泰国|泰國|Thailand|🇹🇭|马来|馬來|Malaysia|🇲🇾|越南|Vietnam|🇻🇳|印尼|Indonesia|🇮🇩|菲律宾|菲律賓|Philippines|🇵🇭|(?:^|[^a-z])(SG|US|JP|TW|KR|GB|UK|DE|AU|CA|FR|NL|IN|TH|MY|VN|ID|PH)(?:[^a-z]|$))/i;
 const BLOCKED_HARD_CONFLICT_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国大陆|中國大陸|国内|直连|中转|回国|回國|China\s*Mainland)/i;
 function isBlockedClaudeNodeName(name) {{
   if (typeof name !== "string" || !name) return false;
-  if (TAIWAN_SAFE_RE.test(name) && !BLOCKED_HARD_CONFLICT_RE.test(name)) return false;
+  if (BLOCKED_HARD_CONFLICT_RE.test(name)) return true;
+  if (TAIWAN_SAFE_RE.test(name)) return false;
+  const stripped = name.replace(CARRIER_PREFIX_RE, "");
+  if (stripped !== name && SAFE_OVERSEAS_HINT_RE.test(stripped) && !BLOCKED_REGION_RE.test(stripped)) {{
+    return false;
+  }}
   return BLOCKED_REGION_RE.test(name);
 }}
 {SCRIPT_BLOCKED_END}"#
     )
 }
 
+#[cfg(test)]
 fn render_claude_rules_js_block(lock_cf_and_stripe: bool) -> String {
-    let rules = build_claude_fixed_rules(lock_cf_and_stripe);
+    render_claude_rules_js_block_with_custom(lock_cf_and_stripe, &[], &[])
+}
+
+fn render_claude_rules_js_block_with_custom(
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+) -> String {
+    let rules = build_claude_fixed_rules_with_custom(
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+    );
     let mut body = String::new();
     body.push_str(SCRIPT_RULES_BEGIN);
     body.push_str("\nconst CLAUDE_RULES = [\n");
@@ -5528,16 +5635,24 @@ fn replace_marker_block(src: &str, begin: &str, end: &str, replacement: &str) ->
     Some(out)
 }
 
-fn render_full_override_script(lock_cf_and_stripe: bool) -> String {
+fn render_full_override_script_with_custom(
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+) -> String {
     let base_script = include_str!("../../../clash-scripts/claude-verge-override.js");
-    if lock_cf_and_stripe {
+    if lock_cf_and_stripe && custom_claude_domains.is_empty() && custom_reject_domains.is_empty() {
         base_script.to_string()
     } else {
         replace_marker_block(
             base_script,
             SCRIPT_RULES_BEGIN,
             SCRIPT_RULES_END,
-            &render_claude_rules_js_block(false),
+            &render_claude_rules_js_block_with_custom(
+                lock_cf_and_stripe,
+                custom_claude_domains,
+                custom_reject_domains,
+            ),
         )
         .unwrap_or_else(|| base_script.to_string())
     }
@@ -5645,15 +5760,34 @@ pub fn detect_script_js_drift(script_raw: Option<&str>, lock_cf_and_stripe: bool
         }
     }
     // 仅扫描非注释代码行，避免新版脚本头部注释中的说明文字（如「绝不误杀 🇨🇳台湾」）误触发漂移预警
-    let has_bare_cn_flag_in_code = raw.lines().any(|line| {
+    let mut has_bare_cn_flag_in_code = false;
+    let mut has_legacy_deadlock_fallback_in_code = false;
+    for line in raw.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
-            return false;
+            continue;
         }
-        trimmed.contains("🇨🇳")
-    });
+        if trimmed.contains("🇨🇳") {
+            has_bare_cn_flag_in_code = true;
+        }
+        if trimmed.contains("config.dns.fallback")
+            && trimmed.contains("1.1.1.1/dns-query")
+            && trimmed.contains("8.8.8.8/dns-query")
+        {
+            has_legacy_deadlock_fallback_in_code = true;
+        }
+    }
     if has_bare_cn_flag_in_code {
         missing.push("移除误杀台湾的裸🇨🇳正则");
+    }
+    if has_legacy_deadlock_fallback_in_code {
+        missing.push("移除引发 DNS 死锁的海外 DoH fallback 注入");
+    }
+    if !raw.contains("CARRIER_PREFIX_RE") {
+        missing.push("运营商海外专线白名单保护");
+    }
+    if !(raw.contains("NETWORK,UDP") && raw.contains("DST-PORT,443") && raw.contains("claude.ai")) {
+        missing.push("禁用 QUIC UDP 443 防双出口分裂");
     }
     if missing.is_empty() {
         None
@@ -5676,7 +5810,21 @@ pub fn merge_clash_override_script(
     existing: Option<&str>,
     lock_cf_and_stripe: bool,
 ) -> (String, ScriptMergeMode) {
-    let full = render_full_override_script(lock_cf_and_stripe);
+    merge_clash_override_script_with_custom(existing, lock_cf_and_stripe, &[], &[])
+}
+
+/// ND-05 可扩展版：按守卫配置与自定义域名清单无损合并 Script.js 标记块
+pub fn merge_clash_override_script_with_custom(
+    existing: Option<&str>,
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+) -> (String, ScriptMergeMode) {
+    let full = render_full_override_script_with_custom(
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+    );
     let Some(raw) = existing.filter(|s| !s.trim().is_empty()) else {
         return (full, ScriptMergeMode::FreshWrite);
     };
@@ -5690,8 +5838,25 @@ pub fn merge_clash_override_script(
         || raw.contains(SCRIPT_RULES_BEGIN)
         || raw.contains(SCRIPT_RULES_END);
 
-    // 1) 已有完整标记块 → 仅原地替换两个标记块内部，100% 保留块外用户代码
+    // 1) 已有完整标记块 → 先判断是否为旧版标准模板含 DNS fallback 死锁代码（无用户自定义扩展时应整模板升级到 v3）
     if has_any_marker {
+        let has_legacy_fallback_injection = raw.lines().any(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("//")
+                && !trimmed.starts_with('*')
+                && !trimmed.starts_with("/*")
+                && trimmed.contains("config.dns.fallback")
+                && trimmed.contains("1.1.1.1/dns-query")
+                && trimmed.contains("8.8.8.8/dns-query")
+        });
+        let is_pure_legacy_standard = has_legacy_fallback_injection
+            && raw.contains("FD-CLAUDE-GUARD-SCHEMA: v2")
+            && !raw.contains("AGY_TELEMETRY_RULES")
+            && !raw.contains("resolveMainProxyGroup")
+            && !raw.contains("buildMainProxyFixRules");
+        if is_pure_legacy_standard {
+            return (full, ScriptMergeMode::FallbackReplaced);
+        }
         if let Some(step1) = replace_marker_block(
             raw,
             SCRIPT_BLOCKED_BEGIN,
@@ -5702,7 +5867,11 @@ pub fn merge_clash_override_script(
                 &step1,
                 SCRIPT_RULES_BEGIN,
                 SCRIPT_RULES_END,
-                &render_claude_rules_js_block(lock_cf_and_stripe),
+                &render_claude_rules_js_block_with_custom(
+                    lock_cf_and_stripe,
+                    custom_claude_domains,
+                    custom_reject_domains,
+                ),
             ) {
                 if step2 == raw {
                     return (step2, ScriptMergeMode::Unchanged);
@@ -5750,7 +5919,11 @@ pub fn merge_clash_override_script(
                 merged.push_str(&raw[..b1_s]);
                 merged.push_str(&render_blocked_region_js_block());
                 merged.push_str(&raw[b2_e..r_s]);
-                merged.push_str(&render_claude_rules_js_block(lock_cf_and_stripe));
+                merged.push_str(&render_claude_rules_js_block_with_custom(
+                    lock_cf_and_stripe,
+                    custom_claude_domains,
+                    custom_reject_domains,
+                ));
                 let tail = raw[r_e..].replace(
                     "!BLOCKED_REGION_RE.test(name)",
                     "!isBlockedClaudeNodeName(name)",
@@ -5761,7 +5934,7 @@ pub fn merge_clash_override_script(
         }
     }
 
-    // 3) 旧版标准 FD 模板或无法安全定位的结构 → 升级到完整 v2 模板（调用方会先做 .bak 备份）
+    // 3) 旧版标准 FD 模板或无法安全定位的结构 → 升级到完整模板（调用方会先做 .bak 备份）
     (full, ScriptMergeMode::FallbackReplaced)
 }
 
@@ -5830,7 +6003,15 @@ fn ensure_global_script_registered_in_profiles_yaml(dir: &Path) -> Result<bool, 
     Ok(true)
 }
 
-fn write_clash_override_script_with_options(lock_cf_and_stripe: bool) -> Result<String, String> {
+pub fn write_clash_override_script_with_options(lock_cf_and_stripe: bool) -> Result<String, String> {
+    write_clash_override_script_with_custom(lock_cf_and_stripe, &[], &[])
+}
+
+pub fn write_clash_override_script_with_custom(
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+) -> Result<String, String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
     // First-Write-Wins：首次改动 Clash 配置前锁定原始状态，供用户随时精准撤回
@@ -5851,8 +6032,12 @@ fn write_clash_override_script_with_options(lock_cf_and_stripe: bool) -> Result<
     } else {
         None
     };
-    let (script_content, mode) =
-        merge_clash_override_script(existing.as_deref(), lock_cf_and_stripe);
+    let (script_content, mode) = merge_clash_override_script_with_custom(
+        existing.as_deref(),
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+    );
 
     match mode {
         ScriptMergeMode::Unchanged => {
@@ -6055,13 +6240,24 @@ pub fn inject_claude_fixed_into_yaml_value_with_options(
     doc: &mut serde_yaml::Value,
     lock_cf_and_stripe: bool,
 ) -> Result<usize, String> {
+    inject_claude_fixed_into_yaml_value_with_custom(doc, lock_cf_and_stripe, &[], &[], &[])
+}
+
+/// ND-05 完整版纯函数：支持自定义业务域/遥测拦截域注入，并在移除旧自定义域时同步从 YAML 清理
+pub fn inject_claude_fixed_into_yaml_value_with_custom(
+    doc: &mut serde_yaml::Value,
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+    removed_rules: &[String],
+) -> Result<usize, String> {
     let map = doc
         .as_mapping_mut()
         .ok_or_else(|| "clash-verge.yaml 根节点不是有效的 YAML 映射".to_string())?;
 
     // 1. 提取订阅中的所有合法非禁区节点名，同时兼容 proxy-providers 外部节点池订阅
     let all_proxies: Vec<String> = map
-        .get(&serde_yaml::Value::String("proxies".into()))
+        .get(serde_yaml::Value::String("proxies".into()))
         .and_then(|v| v.as_sequence())
         .map(|seq| {
             seq.iter()
@@ -6071,7 +6267,7 @@ pub fn inject_claude_fixed_into_yaml_value_with_options(
         .unwrap_or_default();
 
     let provider_names: Vec<String> = map
-        .get(&serde_yaml::Value::String("proxy-providers".into()))
+        .get(serde_yaml::Value::String("proxy-providers".into()))
         .and_then(|v| v.as_mapping())
         .map(|m| {
             m.keys()
@@ -6142,7 +6338,7 @@ pub fn inject_claude_fixed_into_yaml_value_with_options(
 
     // 若订阅关闭了 find-process-mode，恢复为 strict 保证 PROCESS-NAME,Claude.exe 规则有效
     if map
-        .get(&serde_yaml::Value::String("find-process-mode".into()))
+        .get(serde_yaml::Value::String("find-process-mode".into()))
         .and_then(|v| v.as_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("off"))
     {
@@ -6175,10 +6371,14 @@ pub fn inject_claude_fixed_into_yaml_value_with_options(
         .and_then(|v| v.as_sequence())
         .cloned()
         .unwrap_or_default();
-    let desired_rules = build_claude_fixed_rules(lock_cf_and_stripe);
+    let desired_rules = build_claude_fixed_rules_with_custom(
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+    );
     let desired_set: std::collections::HashSet<&str> =
         desired_rules.iter().map(String::as_str).collect();
-    let removable_optional: std::collections::HashSet<String> = if lock_cf_and_stripe {
+    let mut removable_rules: std::collections::HashSet<String> = if lock_cf_and_stripe {
         std::collections::HashSet::new()
     } else {
         CF_STRIPE_OPTIONAL_DOMAINS
@@ -6186,13 +6386,16 @@ pub fn inject_claude_fixed_into_yaml_value_with_options(
             .map(|d| format!("DOMAIN-SUFFIX,{d},Claude-Fixed"))
             .collect()
     };
+    for rr in removed_rules {
+        removable_rules.insert(rr.clone());
+    }
     let mut new_rules: Vec<serde_yaml::Value> = desired_rules
         .iter()
         .map(|r| serde_yaml::Value::String(r.clone()))
         .collect();
     for r in existing_rules {
         if let Some(s) = r.as_str() {
-            if desired_set.contains(s) || removable_optional.contains(s) {
+            if desired_set.contains(s) || removable_rules.contains(s) {
                 continue;
             }
         }
@@ -6200,7 +6403,7 @@ pub fn inject_claude_fixed_into_yaml_value_with_options(
     }
     map.insert(rules_key, serde_yaml::Value::Sequence(new_rules));
 
-    // 4. 强制关闭 Clash 内核 IPv6 与 DNS 侧 IPv6 防泄漏
+    // 4. 强制关闭 Clash 内核 IPv6 与 DNS 侧 IPv6 防泄漏，并自动排雷旧版注入的海外 DoH fallback DNS 死锁
     map.insert(
         serde_yaml::Value::String("ipv6".into()),
         serde_yaml::Value::Bool(false),
@@ -6212,6 +6415,7 @@ pub fn inject_claude_fixed_into_yaml_value_with_options(
             serde_yaml::Value::Bool(false),
         );
     }
+    let _ = sanitize_clash_dns_deadlock_in_yaml_value(doc, true);
 
     Ok(safe_count)
 }
@@ -6411,21 +6615,32 @@ pub async fn sync_clash_selection_everywhere(
     synced_groups
 }
 
-/// 一键直接将策略组与 Claude 全家桶规则写入 Clash 生效配置并热重载 Mihomo（0 手动重载、毫秒级生效 + 持久保留）
-async fn apply_clash_rules_directly_and_reload(endpoint: &MihomoEndpoint) -> Result<String, String> {
-    apply_clash_rules_directly_and_reload_with_options(endpoint, true).await
-}
-
-/// 可配置版热注入：根据守卫配置 `lock_cf_and_stripe` 同步无损更新 Script.js 并热重载 clash-verge.yaml
+/// 可配置版热注入：根据守卫配置 `lock_cf_and_stripe` 与自定义域同步无损更新 Script.js 并热重载 clash-verge.yaml
+#[cfg(test)]
 async fn apply_clash_rules_directly_and_reload_with_options(
     endpoint: &MihomoEndpoint,
     lock_cf_and_stripe: bool,
+) -> Result<String, String> {
+    apply_clash_rules_directly_and_reload_with_custom(endpoint, lock_cf_and_stripe, &[], &[], &[])
+        .await
+}
+
+async fn apply_clash_rules_directly_and_reload_with_custom(
+    endpoint: &MihomoEndpoint,
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+    removed_rules: &[String],
 ) -> Result<String, String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
 
     // 1. 持久化全局 Script.js（标记块无损更新，完整保留用户自定义 AGY / Google 扩展段）
-    let script_note = write_clash_override_script_with_options(lock_cf_and_stripe)?;
+    let script_note = write_clash_override_script_with_custom(
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+    )?;
 
     // 2. 自动排查并修复当前订阅损坏的空扩展脚本（如缺 return config 的脚本会吞掉全局 Script.js）
     let (repaired_note, saved_profile_node) = repair_broken_active_profile_script(&dir);
@@ -6450,7 +6665,13 @@ async fn apply_clash_rules_directly_and_reload_with_options(
         .map_err(|e| format!("读取 clash-verge.yaml 失败: {e}"))?;
     let mut doc: serde_yaml::Value = serde_yaml::from_str(&raw_yaml)
         .map_err(|e| format!("解析 clash-verge.yaml 失败: {e}"))?;
-    let safe_count = inject_claude_fixed_into_yaml_value_with_options(&mut doc, lock_cf_and_stripe)?;
+    let safe_count = inject_claude_fixed_into_yaml_value_with_custom(
+        &mut doc,
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+        removed_rules,
+    )?;
 
     let bak_yaml = dir.join("clash-verge.yaml.fd-bak");
     if !bak_yaml.exists() {
@@ -6508,12 +6729,23 @@ async fn apply_clash_rules_directly_and_reload_with_options(
 /// - Clash 在线且已有 `Claude-Fixed` 策略组：立即同步无损更新 `Script.js` 并热重载 `clash-verge.yaml`；
 /// - Clash 离线但本地存在含 `Claude-Fixed` 的 `Script.js`：同步无损更新 `Script.js`。
 pub async fn sync_clash_rules_for_config(cfg: &AppConfig) -> Result<Option<String>, String> {
+    sync_clash_rules_for_config_with_removed(cfg, &[]).await
+}
+
+/// ND-05：同步自定义域名变更到 Script.js 与 clash-verge.yaml，并支持显式移除被撤出的旧规则行
+pub async fn sync_clash_rules_for_config_with_removed(
+    cfg: &AppConfig,
+    removed_rules: &[String],
+) -> Result<Option<String>, String> {
     if let Some(ep) = discover_endpoint().await {
         if let Ok(proxies) = fetch_proxies_raw(&ep).await {
             if extract_proxy_group(&proxies, "Claude-Fixed").is_some() {
-                let msg = apply_clash_rules_directly_and_reload_with_options(
+                let msg = apply_clash_rules_directly_and_reload_with_custom(
                     &ep,
                     cfg.lock_cf_and_stripe_to_claude,
+                    &cfg.custom_claude_domains,
+                    &cfg.custom_reject_domains,
+                    removed_rules,
                 )
                 .await?;
                 return Ok(Some(msg));
@@ -6527,14 +6759,121 @@ pub async fn sync_clash_rules_for_config(cfg: &AppConfig) -> Result<Option<Strin
                 .map(|s| s.contains("Claude-Fixed"))
                 .unwrap_or(false)
         {
-            let note = write_clash_override_script_with_options(cfg.lock_cf_and_stripe_to_claude)?;
+            let note = write_clash_override_script_with_custom(
+                cfg.lock_cf_and_stripe_to_claude,
+                &cfg.custom_claude_domains,
+                &cfg.custom_reject_domains,
+            )?;
             return Ok(Some(note));
         }
     }
     Ok(None)
 }
 
-/// 纯函数（BUG-P0-11 + E3 加固）：将 Fake-IP DNS 段安全写入 Clash 配置 YAML，关闭 `dns.ipv6`、保留用户原有 `nameserver` / `fallback` / `fake-ip-filter`
+/// 判断 `dns.fallback` 是否精确命中旧版 FDtools 默认强行注入的海外 DoH 死锁指纹
+pub fn is_legacy_guard_injected_fallback(seq: &[serde_yaml::Value]) -> bool {
+    if seq.len() != 2 {
+        return false;
+    }
+    let items: Vec<&str> = seq.iter().filter_map(|v| v.as_str()).map(str::trim).collect();
+    items.len() == 2
+        && items.contains(&"https://1.1.1.1/dns-query")
+        && items.contains(&"https://8.8.8.8/dns-query")
+}
+
+/// 纯函数：检测 `clash-verge.yaml` 是否存在 DNS 鸡生蛋死锁风险（旧版注入的海外 DoH `fallback` 且缺少 `proxy-server-nameserver`）
+pub fn detect_clash_yaml_dns_deadlock(raw_yaml: &str) -> bool {
+    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(raw_yaml.trim_start_matches('\u{feff}'))
+    else {
+        return false;
+    };
+    let Some(dns_map) = doc.get("dns").and_then(|v| v.as_mapping()) else {
+        return false;
+    };
+    let has_legacy_fb = dns_map
+        .get(serde_yaml::Value::String("fallback".into()))
+        .and_then(|v| v.as_sequence())
+        .map(|s| is_legacy_guard_injected_fallback(s))
+        .unwrap_or(false);
+    if !has_legacy_fb {
+        return false;
+    }
+    let has_psn = dns_map
+        .get(serde_yaml::Value::String("proxy-server-nameserver".into()))
+        .and_then(|v| v.as_sequence())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    !has_psn
+}
+
+/// 纯函数：检测持久化 `Script.js` 是否含旧版强注海外 DoH `fallback` 的死锁代码（仅扫非注释行）
+pub fn detect_script_js_dns_deadlock(script_raw: &str) -> bool {
+    script_raw.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with("//")
+            && !trimmed.starts_with('*')
+            && !trimmed.starts_with("/*")
+            && trimmed.contains("config.dns.fallback")
+            && trimmed.contains("1.1.1.1/dns-query")
+            && trimmed.contains("8.8.8.8/dns-query")
+    })
+}
+
+/// 纯函数：排雷 Clash 配置中的 DNS 死锁隐患
+/// - 若 `remove_legacy_guard_fallback == true` 且 `dns.fallback` 精确命中旧版默认强注的 `1.1.1.1/8.8.8.8` DoH（且未配 `proxy-server-nameserver`），直接剥离；
+/// - 若保留了用户/机场自有 `dns.fallback` 但缺少 `proxy-server-nameserver`，自动补齐国内直连 DNS 解析节点域名防止鸡生蛋死锁。
+pub fn sanitize_clash_dns_deadlock_in_yaml_value(
+    doc: &mut serde_yaml::Value,
+    remove_legacy_guard_fallback: bool,
+) -> bool {
+    let Some(map) = doc.as_mapping_mut() else {
+        return false;
+    };
+    let dns_key = serde_yaml::Value::String("dns".into());
+    let Some(dns_map) = map.get_mut(&dns_key).and_then(|v| v.as_mapping_mut()) else {
+        return false;
+    };
+    let mut changed = false;
+    let fb_key = serde_yaml::Value::String("fallback".into());
+    let psn_key = serde_yaml::Value::String("proxy-server-nameserver".into());
+    let has_psn = dns_map
+        .get(&psn_key)
+        .and_then(|v| v.as_sequence())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+
+    if remove_legacy_guard_fallback && !has_psn {
+        let is_legacy = dns_map
+            .get(&fb_key)
+            .and_then(|v| v.as_sequence())
+            .map(|s| is_legacy_guard_injected_fallback(s))
+            .unwrap_or(false);
+        if is_legacy {
+            dns_map.remove(&fb_key);
+            changed = true;
+        }
+    }
+
+    let still_has_fb = dns_map
+        .get(&fb_key)
+        .and_then(|v| v.as_sequence())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    if still_has_fb && !has_psn {
+        dns_map.insert(
+            psn_key,
+            serde_yaml::Value::Sequence(vec![
+                serde_yaml::Value::String("223.5.5.5".into()),
+                serde_yaml::Value::String("119.29.29.29".into()),
+            ]),
+        );
+        changed = true;
+    }
+    changed
+}
+
+/// 纯函数（BUG-P0-11 + E3 + DNS 死锁根治）：将 Fake-IP DNS 段安全写入 Clash 配置 YAML，
+/// 关闭 `dns.ipv6`、保留用户原有 `nameserver`/`fallback`/`fake-ip-filter`，绝不强行注入海外 DoH `fallback` 触发 DNS 死锁。
 pub fn inject_fake_ip_dns_into_yaml_value(doc: &mut serde_yaml::Value) -> Result<(), String> {
     let map = doc
         .as_mapping_mut()
@@ -6584,38 +6923,6 @@ pub fn inject_fake_ip_dns_into_yaml_value(doc: &mut serde_yaml::Value) -> Result
             ]),
         );
     }
-    let fb_key = serde_yaml::Value::String("fallback".into());
-    let has_fb = dns_map
-        .get(&fb_key)
-        .and_then(|v| v.as_sequence())
-        .map(|s| !s.is_empty())
-        .unwrap_or(false);
-    if !has_fb {
-        dns_map.insert(
-            fb_key,
-            serde_yaml::Value::Sequence(vec![
-                serde_yaml::Value::String("https://1.1.1.1/dns-query".into()),
-                serde_yaml::Value::String("https://8.8.8.8/dns-query".into()),
-            ]),
-        );
-        let fbf_key = serde_yaml::Value::String("fallback-filter".into());
-        if !dns_map.contains_key(&fbf_key) {
-            let mut fbf = serde_yaml::Mapping::new();
-            fbf.insert(
-                serde_yaml::Value::String("geoip".into()),
-                serde_yaml::Value::Bool(true),
-            );
-            fbf.insert(
-                serde_yaml::Value::String("geoip-code".into()),
-                serde_yaml::Value::String("CN".into()),
-            );
-            fbf.insert(
-                serde_yaml::Value::String("ipcidr".into()),
-                serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("240.0.0.0/4".into())]),
-            );
-            dns_map.insert(fbf_key, serde_yaml::Value::Mapping(fbf));
-        }
-    }
     let fip_filter_key = serde_yaml::Value::String("fake-ip-filter".into());
     let has_fip_filter = dns_map
         .get(&fip_filter_key)
@@ -6641,6 +6948,7 @@ pub fn inject_fake_ip_dns_into_yaml_value(doc: &mut serde_yaml::Value) -> Result
         );
     }
     map.insert(dns_key, serde_yaml::Value::Mapping(dns_map));
+    let _ = sanitize_clash_dns_deadlock_in_yaml_value(doc, true);
     Ok(())
 }
 
@@ -6651,7 +6959,12 @@ async fn apply_fake_ip_dns_and_reload_with_options(
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
     crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
-    let _ = write_clash_override_script_with_options(lock_cf_and_stripe);
+    let saved_cfg = crate::config::load_config(&crate::config::default_config_path());
+    let _ = write_clash_override_script_with_custom(
+        lock_cf_and_stripe,
+        &saved_cfg.custom_claude_domains,
+        &saved_cfg.custom_reject_domains,
+    );
 
     let runtime_yaml = dir.join("clash-verge.yaml");
     if !runtime_yaml.exists() {
@@ -6707,8 +7020,8 @@ fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
         })
 }
 
-/// 同步更新 Clash Verge 磁盘配置中的 mode 字段（config.yaml / clash-verge.yaml），剥离 UTF-8 BOM 并原子落盘
-fn sync_clash_mode_to_disk(mode: &str) -> Result<(), String> {
+/// 同步更新 Clash Verge 磁盘配置中的 mode 字段（config.yaml / clash-verge.yaml），剥离 UTF-8 BOM 并原子落盘（不触发基线写入，供撤回与急救复用）
+pub fn sync_clash_mode_to_disk_without_baseline(mode: &str) -> Result<(), String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
     for file_name in ["config.yaml", "clash-verge.yaml"] {
@@ -6734,6 +7047,14 @@ fn sync_clash_mode_to_disk(mode: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 同步更新 Clash Verge 磁盘配置中的 mode 字段（先执行 First-Write-Wins 基线捕获，防止覆盖原始 mode）
+fn sync_clash_mode_to_disk(mode: &str) -> Result<(), String> {
+    let dir = clash_verge_config_dir()
+        .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
+    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
+    sync_clash_mode_to_disk_without_baseline(mode)
 }
 
 /// 同步更新 Clash Verge 磁盘配置（config.yaml / clash-verge.yaml）顶层 ipv6 字段：
@@ -6786,19 +7107,23 @@ pub fn patch_verge_yaml_tun_and_sysproxy(
     out.join("\n") + "\n"
 }
 
-/// 关闭 Windows WinINET 系统代理开关（开启纯 TUN 模式前防系统代理与 TUN 双开残留）
+/// 关闭 Windows WinINET 系统代理开关（开启纯 TUN 模式前防系统代理与 TUN 双开残留；先记录原始 ProxyEnable 基线并立即广播刷新）
 fn disable_windows_system_proxy_registry() {
     #[cfg(windows)]
     {
-        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
         use winreg::RegKey;
-        if let Ok(inet) = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey_with_flags(
-                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-                winreg::enums::KEY_SET_VALUE,
-            )
-        {
-            let _ = inet.set_value("ProxyEnable", &0u32);
+        if let Ok(inet) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            KEY_READ | KEY_WRITE,
+        ) {
+            let orig_enable: u32 = inet.get_value("ProxyEnable").unwrap_or(0);
+            if orig_enable != 0 {
+                crate::rollback::capture_clash_wininet_proxy_enable_if_needed(orig_enable);
+                if inet.set_value("ProxyEnable", &0u32).is_ok() {
+                    crate::rollback::notify_windows_env_and_inet_refresh();
+                }
+            }
         }
     }
 }
@@ -6840,7 +7165,17 @@ async fn ensure_claude_group_locked_after_restart(preferred_node: Option<&str>) 
         .is_some();
 
     if !has_group {
-        if apply_clash_rules_directly_and_reload(&ep).await.is_ok() {
+        let saved_cfg = crate::config::load_config(&crate::config::default_config_path());
+        if apply_clash_rules_directly_and_reload_with_custom(
+            &ep,
+            saved_cfg.lock_cf_and_stripe_to_claude,
+            &saved_cfg.custom_claude_domains,
+            &saved_cfg.custom_reject_domains,
+            &[],
+        )
+        .await
+        .is_ok()
+        {
             proxies_opt = fetch_proxies_raw(&ep).await.ok();
         }
     }
@@ -6871,14 +7206,13 @@ async fn ensure_claude_group_locked_after_restart(preferred_node: Option<&str>) 
                 let global_now = extract_proxy_group(&proxies, "GLOBAL")
                     .map(|gg| gg.now)
                     .unwrap_or_default();
-                if !global_now.eq_ignore_ascii_case("Claude-Fixed") {
-                    if select_proxy_in_group(&ep, "GLOBAL", "Claude-Fixed")
+                if !global_now.eq_ignore_ascii_case("Claude-Fixed")
+                    && select_proxy_in_group(&ep, "GLOBAL", "Claude-Fixed")
                         .await
                         .is_ok()
                     {
                         notes.push("已自动将 GLOBAL 锁回 Claude-Fixed".to_string());
                     }
-                }
             }
         }
     }
@@ -7016,11 +7350,10 @@ fn bring_clash_verge_to_front() -> bool {
 
         // 先尝试从已安装的固定路径直接拉起（Clash Verge 单实例会自动把已有窗口提到前台！）
         for path in candidates {
-            if path.exists() {
-                if Command::new(&path).spawn().is_ok() {
+            if path.exists()
+                && Command::new(&path).spawn().is_ok() {
                     return true;
                 }
-            }
         }
 
         // 兜底：从正在运行的 clash-verge 进程路径启动唤起前台
@@ -7358,7 +7691,8 @@ rules:
             .iter()
             .filter_map(|r| r.as_str())
             .collect();
-        assert_eq!(rules[0], "DOMAIN-SUFFIX,sentry.io,REJECT");
+        assert_eq!(rules[0], QUIC_REJECT_RULES[0]);
+        assert!(rules.contains(&"DOMAIN-SUFFIX,sentry.io,REJECT"));
         let claude_rule_idx = rules
             .iter()
             .position(|r| *r == "DOMAIN-SUFFIX,claude.ai,Claude-Fixed")
@@ -7396,7 +7730,7 @@ rules:
     #[ignore = "真机一键直接写入策略组并热重载验收（直接把本机缺失的 Claude-Fixed 注入并验证立刻变绿）"]
     async fn live_direct_clash_rule_injection_audit() {
         let ep = discover_endpoint().await.expect("Clash Verge Mihomo must be online");
-        let res = apply_clash_rules_directly_and_reload(&ep)
+        let res = apply_clash_rules_directly_and_reload_with_options(&ep, true)
             .await
             .expect("direct rule injection & reload must succeed");
         println!("=== [DIRECT INJECT RESULT] {res} ===");
@@ -8009,18 +8343,133 @@ rules:
         assert!(rules_off.contains(&"DOMAIN-SUFFIX,challenges.cloudflare.com,天悦云"));
         assert!(rules_off.contains(&"DOMAIN-SUFFIX,withpersona.com,Claude-Fixed"));
 
-        // DNS 深度加固：保留用户原有 nameserver，补全 dns.ipv6:false、fallback/fallback-filter 与 fake-ip-filter
+        // DNS 深度加固：保留用户原有 nameserver，补全 dns.ipv6:false 与 fake-ip-filter，绝不强行注入海外 DoH fallback 导致 DNS 死锁
         inject_fake_ip_dns_into_yaml_value(&mut doc).unwrap();
         assert_eq!(doc["dns"]["ipv6"].as_bool(), Some(false));
         assert_eq!(doc["dns"]["nameserver"][0].as_str(), Some("223.5.5.5"));
-        assert!(doc["dns"]["fallback"].as_sequence().is_some_and(|s| !s.is_empty()));
-        assert_eq!(doc["dns"]["fallback-filter"]["geoip-code"].as_str(), Some("CN"));
+        assert!(
+            doc["dns"].get("fallback").is_none(),
+            "原订阅无 fallback 时绝不得强行注入海外 DoH fallback"
+        );
         assert!(doc["dns"]["fake-ip-filter"].as_sequence().is_some_and(|s| s.iter().any(|x| x.as_str() == Some("time.windows.com"))));
+    }
+
+    #[test]
+    fn v047_dns_deadlock_root_fix_sanitizes_legacy_fallback_and_upgrades_v2_script() {
+        // 1) 真实机场订阅形态（带 fallback-filter: CN 但刻意不配 fallback）：注入 Claude-Fixed 与 Fake-IP 后绝不能凭空塞入 fallback
+        let clean_sub = r#"
+mode: rule
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://dns.alidns.com/dns-query
+    - https://doh.pub/dns-query
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+proxies:
+  - name: 🇺🇸美国1|流媒体AI
+    type: vless
+  - name: 🇸🇬中国移动|广电专用 新加坡|流媒体AI
+    type: hysteria2
+  - name: 🇺🇸中国移动|广电专用 美国|流媒体AI
+    type: hysteria2
+  - name: 🇨🇳台湾1|流媒体AI
+    type: anytls
+  - name: 🇭🇰香港1|流媒体AI
+    type: vless
+proxy-groups:
+  - name: 天悦云
+    type: select
+    proxies: [🇺🇸美国1|流媒体AI, 🇭🇰香港1|流媒体AI]
+rules:
+  - MATCH,天悦云
+"#;
+        let mut clean_doc: serde_yaml::Value = serde_yaml::from_str(clean_sub).unwrap();
+        let cnt = inject_claude_fixed_into_yaml_value_with_options(&mut clean_doc, true).unwrap();
+        assert_eq!(cnt, 4, "应纳入 US + 2 个移动海外专线 + TW 共 4 节点，仅剔除 HK");
+        assert!(clean_doc["dns"].get("fallback").is_none());
+        inject_fake_ip_dns_into_yaml_value(&mut clean_doc).unwrap();
+        assert!(clean_doc["dns"].get("fallback").is_none());
+
+        // 2) 模拟旧版 v0.4.5 已污染的 clash-verge.yaml（带 1.1.1.1/8.8.8.8 DoH fallback 且无 proxy-server-nameserver）
+        let poisoned_yaml = r#"
+mode: rule
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  nameserver:
+    - https://dns.alidns.com/dns-query
+  fallback:
+    - https://1.1.1.1/dns-query
+    - https://8.8.8.8/dns-query
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+proxies:
+  - name: 🇺🇸美国1|流媒体AI
+    type: vless
+proxy-groups: []
+rules:
+  - MATCH,DIRECT
+"#;
+        assert!(
+            detect_clash_yaml_dns_deadlock(poisoned_yaml),
+            "必须精准检出旧版毒瘤海外 DoH fallback 死锁"
+        );
+        let mut poisoned_doc: serde_yaml::Value = serde_yaml::from_str(poisoned_yaml).unwrap();
+        let _ = inject_claude_fixed_into_yaml_value_with_options(&mut poisoned_doc, true).unwrap();
+        assert!(
+            poisoned_doc["dns"].get("fallback").is_none(),
+            "热重载注入时必须自动排雷旧版毒瘤 fallback"
+        );
+        let sanitized_str = serde_yaml::to_string(&poisoned_doc).unwrap();
+        assert!(!detect_clash_yaml_dns_deadlock(&sanitized_str));
+
+        // 3) 若用户/机场自己配置了自定义 fallback 但漏配 proxy-server-nameserver：保留自定义 fallback 并自动补齐国内直连 proxy-server-nameserver
+        let custom_fb_yaml = r#"
+dns:
+  enable: true
+  nameserver:
+    - 223.5.5.5
+  fallback:
+    - tls://dns.quad9.net
+"#;
+        let mut custom_doc: serde_yaml::Value = serde_yaml::from_str(custom_fb_yaml).unwrap();
+        assert!(sanitize_clash_dns_deadlock_in_yaml_value(&mut custom_doc, true));
+        assert_eq!(custom_doc["dns"]["fallback"][0].as_str(), Some("tls://dns.quad9.net"));
+        assert_eq!(
+            custom_doc["dns"]["proxy-server-nameserver"][0].as_str(),
+            Some("223.5.5.5"),
+            "自有 fallback 必须自动补齐 proxy-server-nameserver 防节点域名解析死锁"
+        );
+
+        // 4) 旧版 v2 标准 Script.js 含海外 DoH fallback 注入：必须检出漂移与死锁，并自动整模板升级到 v3
+        let legacy_v2_script = format!(
+            "/**\n * // FD-CLAUDE-GUARD-SCHEMA: v2\n */\n{}\n{}\nfunction main(config) {{\n  if (!Array.isArray(config.dns.fallback) || config.dns.fallback.length === 0) {{\n    config.dns.fallback = [\"https://1.1.1.1/dns-query\", \"https://8.8.8.8/dns-query\"];\n  }}\n  return config;\n}}\n",
+            render_blocked_region_js_block(),
+            render_claude_rules_js_block(true)
+        );
+        assert!(detect_script_js_dns_deadlock(&legacy_v2_script));
+        assert!(detect_script_js_drift(Some(&legacy_v2_script), true).is_some());
+        let (upgraded, mode) = merge_clash_override_script(Some(&legacy_v2_script), true);
+        assert_eq!(mode, ScriptMergeMode::FallbackReplaced);
+        assert!(!detect_script_js_dns_deadlock(&upgraded));
+        assert_eq!(detect_script_js_drift(Some(&upgraded), true), None);
     }
 
     #[tokio::test]
     #[ignore = "Gate 2 真机双向闭环实测：旧规则态检出异常 -> 一键无损升级并验证保留 AGY/Google 自定义段 -> 开关热同步 -> 反向撤回 100% 干净还原"]
     async fn live_v035_bidirectional_clash_hardening_and_rollback_audit() {
+        let running_claude = crate::process::list_claude_processes();
+        assert!(
+            running_claude.is_empty(),
+            "安全守卫拦截：检测到本机仍有 {} 个运行中的 Claude 进程，严禁在 Claude 运行时执行真机 Clash 双向闭环测试，以免触发宿主热熔断。",
+            running_claude.len()
+        );
         let dir = clash_verge_config_dir().expect("必须能定位本机 Clash Verge 配置目录");
         let ep = discover_endpoint().await.expect("本机 Clash Verge Mihomo 必须在线");
         let script_path = dir.join("profiles").join("Script.js");
@@ -8028,11 +8477,25 @@ rules:
         let profiles_yaml_path = dir.join("profiles.yaml");
         let baseline_path = crate::rollback::baseline_file_path();
 
-        // 完整记录测试前原始状态，测试结束确保零副作用还原
+        // 完整记录测试前原始状态，并注册 RAII Drop 守卫确保即使中途断言失败也无条件还原宿主机文件
         let orig_script = fs::read_to_string(&script_path).ok();
         let orig_runtime_yaml = fs::read_to_string(&runtime_yaml_path).expect("read clash-verge.yaml");
         let orig_profiles_yaml = fs::read_to_string(&profiles_yaml_path).ok();
         let orig_baseline = fs::read_to_string(&baseline_path).ok();
+        // 记录测试前运行态策略组选择，收尾热重载后精准恢复 GLOBAL 与 Claude-Fixed 指针，避免测试留尾脱离保护
+        let orig_proxies_snapshot = fetch_proxies_raw(&ep).await.ok();
+        let orig_global_now = orig_proxies_snapshot
+            .as_ref()
+            .and_then(|p| p.get("GLOBAL"))
+            .and_then(|g| g.get("now"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let orig_claude_fixed_now = orig_proxies_snapshot
+            .as_ref()
+            .and_then(|p| p.get("Claude-Fixed"))
+            .and_then(|g| g.get("now"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let profiles_dir = dir.join("profiles");
         let before_baks: std::collections::HashSet<String> = fs::read_dir(&profiles_dir)
             .ok()
@@ -8042,12 +8505,89 @@ rules:
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
 
-        // 清空历史 clash_rules 基线，确保本次正向注入严格捕获“测试前原始 Script.js”作为 First-Write-Wins 基线
+        struct HostClashRestoreGuard {
+            script_path: std::path::PathBuf,
+            runtime_yaml_path: std::path::PathBuf,
+            profiles_yaml_path: std::path::PathBuf,
+            baseline_path: std::path::PathBuf,
+            profiles_dir: std::path::PathBuf,
+            orig_script: Option<String>,
+            orig_runtime_yaml: String,
+            orig_profiles_yaml: Option<String>,
+            orig_baseline: Option<String>,
+            before_baks: std::collections::HashSet<String>,
+        }
+        impl Drop for HostClashRestoreGuard {
+            fn drop(&mut self) {
+                match &self.orig_script {
+                    Some(s) => {
+                        let _ = fs::write(&self.script_path, s);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&self.script_path);
+                    }
+                }
+                let _ = fs::write(&self.runtime_yaml_path, &self.orig_runtime_yaml);
+                if let Some(orig_p) = &self.orig_profiles_yaml {
+                    let _ = fs::write(&self.profiles_yaml_path, orig_p);
+                }
+                match &self.orig_baseline {
+                    Some(b) => {
+                        let _ = fs::write(&self.baseline_path, b);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&self.baseline_path);
+                    }
+                }
+                if let Ok(entries) = fs::read_dir(&self.profiles_dir) {
+                    for e in entries.flatten() {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if name.starts_with("Script.js.bak-") && !self.before_baks.contains(&name) {
+                            let _ = fs::remove_file(e.path());
+                        }
+                    }
+                }
+            }
+        }
+        let _restore_guard = HostClashRestoreGuard {
+            script_path: script_path.clone(),
+            runtime_yaml_path: runtime_yaml_path.clone(),
+            profiles_yaml_path: profiles_yaml_path.clone(),
+            baseline_path: baseline_path.clone(),
+            profiles_dir: profiles_dir.clone(),
+            orig_script: orig_script.clone(),
+            orig_runtime_yaml: orig_runtime_yaml.clone(),
+            orig_profiles_yaml: orig_profiles_yaml.clone(),
+            orig_baseline: orig_baseline.clone(),
+            before_baks: before_baks.clone(),
+        };
+
+        // 清空历史 clash_rules 基线，确保本次正向注入严格捕获“阶段 1A 写入的 v2 样本”作为 First-Write-Wins 基线
         let mut bl_clean = crate::rollback::load_baseline_from(&baseline_path);
         bl_clean.clash_rules = None;
         let _ = crate::rollback::save_baseline_to(&baseline_path, &bl_clean);
 
-        // 阶段 1A：先对本机真实原态跑一次预检（验证能精准检出持久化旧版 Script.js 漂移，绝不报假绿灯）
+        // 阶段 1A：先主动写入一份 v2 旧版 Script.js 样本（不依赖宿主机当前是否已升至 v3），验证必检出脚本漂移
+        let has_custom_agy = orig_script
+            .as_deref()
+            .map(|s| s.contains("AGY_TELEMETRY_RULES"))
+            .unwrap_or(false);
+        let seeded_v2_script = if has_custom_agy {
+            format!(
+                "/**\n * // FD-CLAUDE-GUARD-SCHEMA: v2\n */\nconst AGY_TELEMETRY_RULES = [];\nfunction resolveMainProxyGroup(config) {{ return \"PROXY\"; }}\n{}\n{}\nconst CLAUDE_RULES = [\n  \"DOMAIN-SUFFIX,claude.ai,Claude-Fixed\",\n];\n{}\nfunction main(config) {{\n  return config;\n}}\n",
+                render_blocked_region_js_block(),
+                SCRIPT_RULES_BEGIN,
+                SCRIPT_RULES_END
+            )
+        } else {
+            format!(
+                "/**\n * // FD-CLAUDE-GUARD-SCHEMA: v2\n */\n{}\n{}\nfunction main(config) {{\n  if (!Array.isArray(config.dns?.fallback) || config.dns.fallback.length === 0) {{\n    config.dns = config.dns || {{}};\n    config.dns.fallback = [\"https://1.1.1.1/dns-query\", \"https://8.8.8.8/dns-query\"];\n  }}\n  return config;\n}}\n",
+                render_blocked_region_js_block(),
+                render_claude_rules_js_block(true)
+            )
+        };
+        fs::write(&script_path, &seeded_v2_script).expect("write seeded v2 Script.js");
+
         let cfg_on = AppConfig::default();
         let real_before_bundle = run_all_preflight_checks(&cfg_on, 0).await;
         let real_before_group = real_before_bundle
@@ -8057,7 +8597,7 @@ rules:
             .find(|i| i.id == "node_group")
             .unwrap();
         println!(
-            "[LIVE-1A 本机真实原态] status={:?} summary={} | script_drift={:?}",
+            "[LIVE-1A 写入 v2 旧样本] status={:?} summary={} | script_drift={:?}",
             real_before_group.status,
             real_before_group.summary,
             real_before_bundle.rule_audit.script_drift_reason
@@ -8065,11 +8605,11 @@ rules:
         assert_ne!(
             real_before_group.status,
             CheckStatus::Ok,
-            "持久化 Script.js 为旧版时，node_group 必须检出脚本漂移预警"
+            "持久化 Script.js 为 v2 旧版时，node_group 必须检出脚本漂移预警"
         );
         assert!(
             real_before_bundle.rule_audit.script_drift_reason.is_some(),
-            "必须精准识别本机旧版 Script.js 漂移"
+            "必须精准识别 v2 旧版 Script.js 漂移"
         );
 
         // 阶段 1B：将运行态 clash-verge.yaml 模拟回退为旧规则（剥离新遥测/KYC/CF盾规则）并热重载，验证运行态体检同样精准抓出逃逸
@@ -8170,8 +8710,10 @@ rules:
         );
 
         // 阶段 3：测试守卫配置关闭 CF/Stripe 开关后的热同步
-        let mut cfg_off = AppConfig::default();
-        cfg_off.lock_cf_and_stripe_to_claude = false;
+        let cfg_off = AppConfig {
+            lock_cf_and_stripe_to_claude: false,
+            ..Default::default()
+        };
         let sync_note = sync_clash_rules_for_config(&cfg_off)
             .await
             .expect("sync off must succeed")
@@ -8186,17 +8728,15 @@ rules:
             "关闭开关热同步后 challenges.cloudflare.com 不应再强锁 Claude-Fixed"
         );
 
-        // 阶段 4：反向撤回并验证 100% 干净还原（含 E1 遥测 REJECT 清理 + 原 Script.js 字节级一致）
+        // 阶段 4：反向撤回并验证 100% 干净还原（含 E1 遥测 REJECT 清理 + 阶段 1A 样本 Script.js 字节级一致）
         let rb = crate::rollback::rollback_single_item("clash_rules").await;
         println!("[LIVE-4 反向撤回] ok={} msg={}", rb.ok, rb.message);
         assert!(rb.ok, "撤回必须成功: {}", rb.message);
-        if let Some(ref expected_orig_script) = orig_script {
-            let restored_script = fs::read_to_string(&script_path).expect("read restored Script.js");
-            assert_eq!(
-                &restored_script, expected_orig_script,
-                "撤回后 Script.js 必须 100% 字节级还原至测试前原样"
-            );
-        }
+        let restored_script = fs::read_to_string(&script_path).expect("read restored Script.js");
+        assert_eq!(
+            restored_script, seeded_v2_script,
+            "撤回后 Script.js 必须 100% 字节级还原至注入前基线样本"
+        );
         let yaml_after_rb = fs::read_to_string(&runtime_yaml_path).expect("read yaml after rollback");
         assert!(!yaml_after_rb.contains("Claude-Fixed"), "撤回后 clash-verge.yaml 不得残留 Claude-Fixed");
         assert!(
@@ -8204,29 +8744,16 @@ rules:
             "E1 回归：撤回后 clash-verge.yaml 不得残留本工具注入的 REJECT 遥测规则"
         );
 
-        // 收尾：把测试前用户原本生效的 clash-verge.yaml / profiles.yaml / system-baseline.json 原样恢复，不打扰用户当前日常环境
+        // 收尾：先同步恢复运行态配置并热重载，再精准还原测试前 GLOBAL 与 Claude-Fixed 运行态指针，最后由 _restore_guard 还原文件
         let _ = fs::write(&runtime_yaml_path, &orig_runtime_yaml);
         let _ = reload_config_via_payload(&ep, &orig_runtime_yaml).await;
-        if let Some(orig_p) = orig_profiles_yaml {
-            let _ = fs::write(&profiles_yaml_path, orig_p);
+        if let Some(ref orig_cf) = orig_claude_fixed_now {
+            let _ = crate::mihomo::select_proxy_in_group(&ep, "Claude-Fixed", orig_cf).await;
         }
-        match orig_baseline {
-            Some(b) => {
-                let _ = fs::write(&baseline_path, b);
-            }
-            None => {
-                let _ = fs::remove_file(&baseline_path);
-            }
+        if let Some(ref orig_gl) = orig_global_now {
+            let _ = crate::mihomo::select_proxy_in_group(&ep, "GLOBAL", orig_gl).await;
         }
-        // 清理本次测试期间生成的临时 Script.js.bak-* 副本
-        if let Ok(entries) = fs::read_dir(&profiles_dir) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("Script.js.bak-") && !before_baks.contains(&name) {
-                    let _ = fs::remove_file(e.path());
-                }
-            }
-        }
+        drop(_restore_guard);
     }
 
     #[test]
@@ -8401,5 +8928,61 @@ rules:
             .read()
             .expect("read session")
             .launched_clean_empty_in_session);
+    }
+
+    #[test]
+    fn nd01_nd05_custom_domains_inject_and_remove_cleanly() {
+        let base_yaml = r#"
+proxies:
+  - name: "🇺🇸美国1|原生"
+    type: vless
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - "🇺🇸美国1|原生"
+rules:
+  - MATCH,PROXY
+"#;
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(base_yaml).unwrap();
+        let custom_c = vec!["relay.new-claude.dev".to_string()];
+        let custom_r = vec!["fp.thirdparty-telemetry.net".to_string()];
+        inject_claude_fixed_into_yaml_value_with_custom(&mut doc, true, &custom_c, &custom_r, &[])
+            .unwrap();
+        let rules: Vec<String> = doc
+            .get("rules")
+            .and_then(|v| v.as_sequence())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert!(
+            rules.iter().any(|r| r == "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT"),
+            "必须前置注入 ND-01 QUIC UDP 443 禁用规则"
+        );
+        assert!(rules.iter().any(|r| r == "DOMAIN-SUFFIX,relay.new-claude.dev,Claude-Fixed"));
+        assert!(rules.iter().any(|r| r == "DOMAIN-SUFFIX,fp.thirdparty-telemetry.net,REJECT"));
+
+        // 移除自定义域后应同步从 YAML 清理，无残留
+        inject_claude_fixed_into_yaml_value_with_custom(
+            &mut doc,
+            true,
+            &[],
+            &[],
+            &[
+                "DOMAIN-SUFFIX,relay.new-claude.dev,Claude-Fixed".into(),
+                "DOMAIN-SUFFIX,fp.thirdparty-telemetry.net,REJECT".into(),
+            ],
+        )
+        .unwrap();
+        let rules_after: Vec<String> = doc
+            .get("rules")
+            .and_then(|v| v.as_sequence())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert!(!rules_after.iter().any(|r| r.contains("relay.new-claude.dev")));
+        assert!(!rules_after.iter().any(|r| r.contains("fp.thirdparty-telemetry.net")));
     }
 }

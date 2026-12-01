@@ -149,10 +149,10 @@
 
 .audit-acct-pane {
   /* 与左侧主侧栏底边距 12px 严格一致，让底部虚线提示框稳落底部区域并与「系统设置」区块完全对齐 */
-  padding: 14px 12px 12px;
+  padding: var(--space-pane-top) var(--space-pane-x) 12px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--space-section-gap);
   flex: 1;
   min-height: 100%;
   box-sizing: border-box;
@@ -161,8 +161,14 @@
 .audit-acct-top {
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: var(--space-section-gap);
   flex-shrink: 0;
+}
+
+.audit-acct-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-card-gap);
 }
 
 .audit-pane-hd {
@@ -183,10 +189,10 @@
   border: 1px solid var(--border-card);
   box-shadow: var(--shadow-card);
   border-radius: var(--r-card);
-  padding: 13px 14px;
+  padding: var(--pad-card);
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
   cursor: pointer;
   transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease);
 }
@@ -203,15 +209,14 @@
 .audit-history-section {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  margin-top: 2px;
+  gap: var(--space-card-gap);
 }
 
 .audit-history-card {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--r-card);
-  padding: 10px 12px;
+  padding: var(--pad-card-compact);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -367,15 +372,20 @@
   border: 1px solid var(--border-card);
   box-shadow: var(--shadow-card);
   border-radius: var(--r-card);
-  padding: 12px 13px;
+  padding: var(--pad-card);
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 6px;
   cursor: pointer;
   transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease);
   text-align: left;
   width: 100%;
   font-family: var(--font-sans);
+}
+
+.audit-live-pulse > div {
+  width: 100%;
 }
 
 .audit-live-pulse:hover {
@@ -399,12 +409,12 @@
   box-sizing: border-box;
 }
 
-/* 右栏主工作区（与左侧栏 12px 边距严格对齐） */
+/* 右栏主工作区（与左侧栏 12px 边距及全站 12px 区块间距严格对齐） */
 .audit-detail-pane {
-  padding: 14px 12px 20px;
+  padding: var(--space-pane-top) var(--space-pane-x) var(--space-pane-bottom);
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: var(--space-section-gap);
 }
 
 .audit-detail-pane > * {
@@ -716,22 +726,29 @@
 }
 
 .audit-group.is-open {
-  margin: 5px 6px;
+  margin: 4px;
   border: 1px solid var(--border-row-open);
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--bg-row-open);
-  box-shadow: 0 2px 10px -4px rgba(15, 23, 42, 0.08);
   overflow: hidden;
 }
 
+.audit-group:first-child.is-open {
+  border-top-color: var(--border-row-open);
+}
+
+.audit-group:last-child.is-open {
+  border-bottom-color: var(--border-row-open);
+}
+
 .audit-group.is-open .audit-row {
-  padding-left: 11px;
-  padding-right: 11px;
+  padding-left: 12px;
+  padding-right: 12px;
 }
 
 .audit-group.is-open .audit-detail {
-  padding-left: 11px;
-  padding-right: 11px;
+  padding-left: 52px;
+  padding-right: 12px;
 }
 
 .audit-group.is-open .guard-icon-box:not(.is-warn):not(.is-fail) {
@@ -1209,6 +1226,50 @@
   display: flex;
   flex-direction: column;
   gap: 13px;
+  scroll-margin-top: 12px;
+  border-radius: 8px;
+}
+
+.audit-doc-section.is-flash {
+  animation: audit-doc-flash 1.5s var(--ease);
+}
+
+@keyframes audit-doc-flash {
+  0% {
+    background: var(--primary-soft);
+  }
+  100% {
+    background: transparent;
+  }
+}
+
+.audit-manual-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5.5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 400;
+  color: var(--text-3);
+  background: var(--bg-subtle);
+  border: 1px solid var(--divider);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.audit-metric-k-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.audit-advice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .audit-doc-section:first-of-type {

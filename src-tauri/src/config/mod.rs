@@ -87,6 +87,15 @@ pub struct AppConfig {
     /// 将 Cloudflare 人机盾 (challenges.cloudflare.com) 与 Stripe 支付 (stripe.com / stripe.network) 同步锁至 Claude-Fixed（默认开启，可按需关闭）
     #[serde(default = "default_true")]
     pub lock_cf_and_stripe_to_claude: bool,
+    /// ND-05：用户从「未收录新域雷达」一键锁入 Claude-Fixed 的自定义扩展域名列表
+    #[serde(default)]
+    pub custom_claude_domains: Vec<String>,
+    /// ND-05：用户从「未收录新域雷达」一键加入 REJECT 拦截的自定义遥测/风控域名列表
+    #[serde(default)]
+    pub custom_reject_domains: Vec<String>,
+    /// CLI 实时额度 statusLine 桥接是否已完成首次自动初始化（避免用户在「清理恢复」主动撤回后下次重启被静默重注入）
+    #[serde(default)]
+    pub statusline_bridge_auto_init_done: bool,
 }
 
 fn default_true() -> bool {
@@ -126,6 +135,9 @@ impl Default for AppConfig {
             telemetry_tool_diag_enabled: true,
             telemetry_claude_summary_enabled: true,
             lock_cf_and_stripe_to_claude: true,
+            custom_claude_domains: Vec::new(),
+            custom_reject_domains: Vec::new(),
+            statusline_bridge_auto_init_done: false,
         }
     }
 }
@@ -382,8 +394,10 @@ mod tests {
         ));
         assert!(!should_start_hud_only(&["fd-claude-guard.exe".into()], &cfg));
 
-        let mut cfg_show_main = AppConfig::default();
-        cfg_show_main.boot_hud_only = false;
+        let cfg_show_main = AppConfig {
+            boot_hud_only: false,
+            ..Default::default()
+        };
         assert!(!should_start_hud_only(
             &["fd-claude-guard.exe".into(), "--autostart".into()],
             &cfg_show_main

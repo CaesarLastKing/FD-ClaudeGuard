@@ -134,11 +134,10 @@ fn persist_dedup_store_to(path: &Path, store: &TelemetryDedupStore) {
     }
     if let Ok(json_str) = serde_json::to_string_pretty(store) {
         let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json_str).is_ok() {
-            if fs::rename(&tmp, path).is_err() {
+        if fs::write(&tmp, json_str).is_ok()
+            && fs::rename(&tmp, path).is_err() {
                 let _ = fs::remove_file(&tmp);
             }
-        }
     }
 }
 
@@ -163,7 +162,7 @@ fn prune_and_roll_day(store: &mut TelemetryDedupStore, today: &str, now_unix: i6
     if store.reported.len() > DEDUP_MAX_ENTRIES {
         let mut pairs: Vec<(String, i64)> =
             store.reported.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        pairs.sort_by_key(|a| std::cmp::Reverse(a.1));
         pairs.truncate(DEDUP_MAX_ENTRIES);
         store.reported = pairs.into_iter().collect();
     }
@@ -194,11 +193,10 @@ fn filter_events_with_quota(
             .unwrap_or("")
             .trim()
             .to_string();
-        if !cid.is_empty() {
-            if store.reported.contains_key(&cid) || !batch_seen.insert(cid) {
+        if !cid.is_empty()
+            && (store.reported.contains_key(&cid) || !batch_seen.insert(cid)) {
                 continue;
             }
-        }
         selected.push(ev);
     }
     selected

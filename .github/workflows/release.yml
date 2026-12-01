@@ -41,8 +41,13 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run frontend typecheck and unit tests
-        run: npm run build && npm test
+      - name: Run frontend contracts, typecheck and unit tests
+        run: npm run check:contracts && npm run build && npm test
+
+      - name: Run Rust backend and sidecar unit tests
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --manifest-path src-tauri/quota-bridge/Cargo.toml
 
       - name: Build non-UAC quota bridge sidecar
         run: |
@@ -62,10 +67,10 @@ jobs:
           releaseBody: |
             ## [重要] FD Claude Guard v__VERSION__
 
-            - **[重要] 桌面悬浮窗多屏外缘自动贴边收起与紧凑重构（`250×116`）**：精准识别单/多显示器最外侧边缘并避开双屏接缝误吸附，支持拖至屏幕左右外缘自动停靠、悬停平滑滑出与离开自动收回。
-            - **[重要] 安全启动降权拉起 Claude（MSIX AppX 激活 + 经典 exe）**：动态解析微软商店 MSIX `AppUserModelId` 并通过普通权限桌面外壳 `explorer.exe` 安全拉起，根治管理员态拉起权限拦截；纯净 0 号态启动后新登唯一健康单号自动确认。
-            - **[重要] Free 套餐背景 OAuth 403 / `auth_error` 统一安全降噪**：后台日志监控与账户审计页口径 100% 对齐，消除安全 Free 账号背景误报红点，同时对 Pro/Max、KYC 异常与封号实锤保持零放水。
-            - **[重要] 根治冷启动 `FD_ERR_3562` 规则脚本漂移误报**：修复 `Script.js` 漂移检测误扫头部注释说明导致新装一键注入后卡 `Warn` 的真机缺陷，撤回/重注入双向闭环一次变绿。
+            - **[重要] 「AI 工具箱」上线并根治 Tauri 生产 CSP 与切页闪黑**：上线「封号骑士传」三章防封试炼与「功能祈愿池」（严格单选提交、跨午夜额度重置与代理兜底上报）；彻底抽离零内联脚本/零内联事件委托并引入首帧主题同步脚本与常驻挂载，杜绝真机点击拦截与冷启动闪黑。
+            - **[重要] 根治 Clash DNS 死锁、运营商海外专线误杀与 5 步一键网络急救闭环**：升级 `Script.js` 至 `SCHEMA v3`，彻底消除向无 `fallback` 订阅注入海外 DoH 导致的死锁断流；安全纳入台湾及移动/联通/电信/广电海外专线节点；升级 5 步一键网络急救自动自愈 DNS 死锁与 `GLOBAL→DIRECT` 跌落陷阱，撤回 100% 精准可逆。
+            - **[重要] 节点纵深防线全面加固（`ND-01 ~ ND-07`）**：新增 QUIC (`UDP 443`) 禁用漂移必检、运行中基线防击穿保护、未收录新域一键锁入/拦截雷达、单节点动态多 IP 池与远程 IPv6 逃逸轻验伤、关机/注销前纯 Win32 毫秒级强杀守望与自定义域名全链路同步。
+            - **[重要] 四页商业级 UI 统一与发布前人机验收精修**：统一设置页版本更新 3 卡 6 按钮严格齐平与代理依赖行镜像对称、账户审计 9 项标准分级标签与 0px 零跳动手风琴展开、侧边栏「节点流量」`OK`/异常计数精准角标，以及 HUD 代理离线态「流量」磁贴语义与控制台详情卡排版优化。
             - 详见仓库 [CHANGELOG.md](https://github.com/CaesarLastKing/FD-ClaudeGuard/blob/main/CHANGELOG.md)
             - 本发布包含 `latest.json` 与 Ed25519 签名文件（`.sig`），客户端可在顶栏更新提示或「系统设置 → 版本更新」一键验证升级。
           releaseDraft: false

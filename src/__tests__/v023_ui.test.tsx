@@ -119,6 +119,7 @@ describe("v0.2.3 UI 核心回归门禁", () => {
           initialConfig={{ ...DEFAULT_CONFIG }}
           initialSnapshot={{
             ...FALLBACK_SNAPSHOT,
+            clashOnline: true,
             killSwitchActive: false,
             nodeDown: false,
             nodeDriftWarn: false,

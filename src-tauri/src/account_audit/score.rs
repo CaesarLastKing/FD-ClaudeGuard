@@ -1,34 +1,38 @@
 //! 100 分制纯函数安全评分引擎（无状态、零 I/O、桌面端与外部 `POST /v1/audit/check-sk` 共用）。
 //!
-//! 严格权重总和（8 项总分 = 100 分）：
-//! 1. 归属地 × 出口 IP 一致性：24 分
-//! 2. 官方 API 端点纯净度（防反代）：16 分
-//! 3. 多号隔离与设备指纹防连坐：16 分
-//! 4. 官方警告与静默监控标：12 分
-//! 5. 高敏观察窗（新号/支付/过 KYC）：10 分
-//! 6. 人机节律与 429 并发安全：10 分
-//! 7. Clash 断连回传 Cookie 403 防护：8 分
-//! 8. 本机隐私遥测与待传缓存：4 分
-//! 合计 = 24 + 16 + 16 + 12 + 10 + 10 + 8 + 4 = 100 分。
+//! 严格权重总和（6 项可实测总分 = 100 分）：
+//! 1. 出口属地与 IP 质量/漂移：26 分
+//! 2. 多号连坐与额度用尽接替：24 分
+//! 3. 官方 API 端点防反代：18 分
+//! 4. 云端本体状态与风控标：16 分
+//! 5. 人机节律与断连防漏：10 分
+//! 6. 高敏观察窗与隐私降噪：6 分
 //!
-//! 附加规则：
-//! - 致命熔断：`account_banned` 或 `portal_hold` → 总分直接锁死 `<= 15`；
-//! - 实名护城河：`persona_kyc_verified_over_72h` → `+5`（总分封顶 100，熔断态不加分）；
-//! - 信息盲区诚实封顶：`LocalOnly`（未核验 `sk` 或超 7 天衰减）→ 上限封顶 `85`。
+//! 合计 = 26 + 24 + 18 + 16 + 10 + 6 = 100 分。
+//!
+//! 附加硬封顶与护城河规则：
+//! - 致命熔断：`account_banned` / `portal_hold` / `chat_restricted` → 总分一票触底 `<= 15`；
+//! - 严重限制标：`cloud_severe_flag_active` → 硬封顶 `<= 50`；
+//! - 封号残留 / 跨 Org 连坐：`ban_residue_or_cross_org_404` → 硬封顶 `<= 55`；
+//! - 非官方反代 / Persona KYC 待验或过期 → 硬封顶 `<= 60`；
+//! - 实名护城河：`persona_kyc_verified_over_72h` → `+5`（总分封顶 100，不突破硬封顶，致命态不加分）；
+//! - 信息盲区诚实封顶：`LocalOnly`（未核验 `sk`）或 `Stale7d`（超 7 天衰减）→ 上限封顶 `76`。
 
 use serde::{Deserialize, Serialize};
 
-pub const WEIGHT_GEO: i32 = 24;
-pub const WEIGHT_ENDPOINT: i32 = 16;
-pub const WEIGHT_MULTI_ACCT: i32 = 16;
-pub const WEIGHT_CLOUD_WARN: i32 = 12;
-pub const WEIGHT_HIGH_RISK_WINDOW: i32 = 10;
-pub const WEIGHT_RHYTHM_429: i32 = 10;
-pub const WEIGHT_DISCONNECT_403: i32 = 8;
-pub const WEIGHT_PRIVACY_TELEMETRY: i32 = 4;
+pub const WEIGHT_GEO_AND_IP: i32 = 26;
+pub const WEIGHT_MULTI_ACCT: i32 = 24;
+pub const WEIGHT_ENDPOINT: i32 = 18;
+pub const WEIGHT_CLOUD_STATUS: i32 = 16;
+pub const WEIGHT_RHYTHM_AND_DISCONNECT: i32 = 10;
+pub const WEIGHT_WINDOW_AND_PRIVACY: i32 = 6;
+
 pub const KYC_BUFFER_BONUS: i32 = 5;
-pub const LOCAL_BLIND_SPOT_CAP: i32 = 85;
+pub const LOCAL_BLIND_SPOT_CAP: i32 = 76;
 pub const FATAL_MELTDOWN_CAP: i32 = 15;
+pub const SEVERE_FLAG_CAP: i32 = 50;
+pub const BAN_RESIDUE_CAP: i32 = 55;
+pub const PROXY_OR_KYC_CAP: i32 = 60;
 
 /// 评估置信度模式（桌面端本地估 / 桌面端云端超 7 天衰减 / 桌面端完整综合 / 外部纯云端 API）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,56 +51,71 @@ pub struct RiskScoreInput {
     pub confidence_mode: Option<ScoreConfidenceMode>,
     pub stale_days: Option<u64>,
 
-    // 致命熔断信号
+    // 致命熔断信号（硬封顶 <= 15）
     pub account_banned: bool,
     pub portal_hold: bool,
     /// 对话域明确受限（能拉组织但 chat_conversations 返回 403/400，典型半封号/待验证拦截）
     #[serde(default)]
     pub chat_restricted: bool,
 
-    // 维度 1（24 分）：归属地 × 出口 IP 一致性
+    // 维度 1（26 分）：出口属地与 IP 质量/漂移
     pub geo_cross_continent_mismatch: bool,
     pub geo_mismatch_detail: Option<String>,
+    /// 出口 IP 风险等级：`"hosting"`（常规机房 -4）/ `"proxy"`（共享代理 -10）/ `"abuser"`（高危滥用 -16）
+    #[serde(default)]
+    pub exit_ip_risk_level: Option<String>,
+    /// 近 24h 落地 IP 频繁漂移（>=2 次，-6）
+    #[serde(default)]
+    pub ip_frequent_hop: bool,
+    /// 兼容旧字段：当未传入 `exit_ip_risk_level` 与 `ip_frequent_hop` 时按常规机房兜底处理
+    #[serde(default)]
     pub datacenter_or_frequent_hop: bool,
     pub datacenter_or_hop_detail: Option<String>,
 
-    // 维度 2（16 分）：官方 API 端点纯净度
-    pub non_official_endpoint: bool,
-    pub non_official_endpoint_detail: Option<String>,
-
-    // 维度 3（16 分）：多号隔离与设备指纹防连坐
+    // 维度 2（24 分）：多号连坐与额度用尽接替
     pub ban_residue_or_cross_org_404: bool,
+    /// 本机多号额度用尽高频接替痕迹（-16）
+    #[serde(default)]
+    pub multi_acct_quota_relay: bool,
+    #[serde(default)]
+    pub multi_acct_quota_relay_detail: Option<String>,
     pub cross_client_or_multi_org_mix: bool,
-    /// 单端存在失效凭据 / 同文件跨号交叉污染 / 旧号会话目录残留（轻度预警 -6 分，绝不假绿）
+    /// 单端存在失效凭据 / 同文件跨号交叉污染 / 旧号会话目录残留（-8）
     #[serde(default)]
     pub stale_or_polluted_cli_residue: bool,
     pub multi_acct_detail: Option<String>,
 
-    // 维度 4（12 分）：官方警告与静默监控标
+    // 维度 3（18 分）：官方 API 端点防反代
+    pub non_official_endpoint: bool,
+    pub non_official_endpoint_detail: Option<String>,
+
+    // 维度 4（16 分）：云端本体状态与风控标
+    /// 严重限制 / 账单冻结 / 欺诈拒付等官方高危标（-16，且硬封顶 <= 50）
+    #[serde(default)]
+    pub cloud_severe_flag_active: bool,
     pub cloud_warning_active: bool,
     pub cloud_warning_detail: Option<String>,
+    /// Persona KYC 待验证或已过期（-10，且硬封顶 <= 60）
+    #[serde(default)]
+    pub persona_kyc_pending_or_expired: bool,
 
-    // 维度 5（10 分）：高敏观察窗
-    pub in_high_risk_window: bool,
-    pub high_risk_window_detail: Option<String>,
-
-    // 维度 6（10 分）：人机节律与 429 并发安全
+    // 维度 5（10 分）：人机节律与断连防漏
     pub severe_automation_or_429: bool,
     pub mild_rate_limit_429: bool,
     #[serde(default)]
     pub mild_scheduled_tasks: bool,
     pub rhythm_detail: Option<String>,
-
-    // 维度 7（8 分）：Clash 断连回传 Cookie 403 防护
     pub quit_cookie_403_hit: bool,
     pub proxy_or_hold_unready: bool,
     pub disconnect_detail: Option<String>,
 
-    // 维度 8（4 分）：本机隐私遥测与待传缓存
+    // 维度 6（6 分）：高敏观察窗与隐私降噪
+    pub in_high_risk_window: bool,
+    pub high_risk_window_detail: Option<String>,
     pub telemetry_env_missing_count: usize,
     pub telemetry_dir_bytes: u64,
 
-    // 实名护城河缓冲（+5 分）
+    // 实名护城河缓冲（+5 分，封顶 100 且不突破硬封顶）
     pub persona_kyc_verified_over_72h: bool,
 }
 
@@ -107,7 +126,7 @@ pub struct ScoreDeductionItem {
     pub id: String,
     pub weight_max: i32,
     pub delta: i32,
-    /// 前端展示文案标签（例如 "-24" / "+5" / "封顶 85" / "锁死 ≤15"）
+    /// 前端展示文案标签（例如 "-20" / "+5" / "封顶 76" / "锁死 ≤15"）
     pub delta_label: String,
     /// "danger" | "warn" | "muted" | "ok"
     pub tone: String,
@@ -134,16 +153,31 @@ pub struct ScoreResult {
     pub deductions: Vec<ScoreDeductionItem>,
 }
 
-/// 校验 8 项总权重严格为 100 分
+/// 校验 6 项可实测总权重严格为 100 分
 pub const fn total_dimension_weight() -> i32 {
-    WEIGHT_GEO
-        + WEIGHT_ENDPOINT
+    WEIGHT_GEO_AND_IP
         + WEIGHT_MULTI_ACCT
-        + WEIGHT_CLOUD_WARN
-        + WEIGHT_HIGH_RISK_WINDOW
-        + WEIGHT_RHYTHM_429
-        + WEIGHT_DISCONNECT_403
-        + WEIGHT_PRIVACY_TELEMETRY
+        + WEIGHT_ENDPOINT
+        + WEIGHT_CLOUD_STATUS
+        + WEIGHT_RHYTHM_AND_DISCONNECT
+        + WEIGHT_WINDOW_AND_PRIVACY
+}
+
+/// 判定云端活跃风控标是否命中严重限制/账单异常类别（触发硬封顶 <= 50）
+pub fn has_severe_cloud_flag(flag_types: &[String]) -> bool {
+    flag_types.iter().any(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        lower.contains("access_block")
+            || lower.contains("subscription_pause")
+            || lower.contains("billing_issue")
+            || lower.contains("billable_usage_paused")
+            || lower.contains("api_disabled")
+            || lower.contains("chargeback")
+            || lower.contains("fraud")
+            || lower.contains("payment_failed")
+            || lower.contains("suspension")
+            || lower.contains("restricted")
+    })
 }
 
 /// 纯函数：计算 100 分制防御参考分
@@ -154,36 +188,170 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
     let mut score: i32 = 100;
     let mut deductions: Vec<ScoreDeductionItem> = Vec::new();
 
-    // 1. 归属地 × 出口 IP 一致性（24 分）
+    // =========================================================================
+    // 1. 出口属地与 IP 质量/漂移（权重 26 分）
+    //    关键原则：机房/共享/滥用分级扣分与跨洲错配独立累加，绝不 else if 互斥吞分
+    // =========================================================================
+    let mut geo_deducted: i32 = 0;
     if input.geo_cross_continent_mismatch {
-        score -= WEIGHT_GEO;
+        geo_deducted += 20;
         deductions.push(ScoreDeductionItem {
             id: "geo_mismatch".into(),
-            weight_max: WEIGHT_GEO,
-            delta: -WEIGHT_GEO,
-            delta_label: format!("-{WEIGHT_GEO}"),
+            weight_max: WEIGHT_GEO_AND_IP,
+            delta: -20,
+            delta_label: "-20".into(),
             tone: "danger".into(),
-            title: "归属地与出口跨洲错配（权重 24 分）".into(),
+            title: "归属地与出口跨洲错配（属地与 IP · 26 分）".into(),
             desc: input.geo_mismatch_detail.clone().unwrap_or_else(|| {
                 "账号属地与当前代理出口跨洲，强烈建议切回同区稳定节点".into()
             }),
         });
-    } else if input.datacenter_or_frequent_hop {
-        score -= 8;
+    }
+
+    let normalized_ip_risk = input
+        .exit_ip_risk_level
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let ip_quality_penalty: Option<(&'static str, i32, &'static str, &'static str, &'static str)> =
+        match normalized_ip_risk.as_deref() {
+            Some("abuser") => Some((
+                "geo_ip_abuser",
+                16,
+                "danger",
+                "出口 IP 命中高危滥用段（abuser）",
+                "当前出口 IP 处于公开黑名单或高危滥用 ASN，极易触发弹盾或连坐风控，请立即更换干净节点",
+            )),
+            Some("proxy") => Some((
+                "geo_ip_proxy",
+                10,
+                "warn",
+                "出口 IP 属共享代理段（proxy）",
+                "当前出口 IP 标记为公共共享代理/匿名节点，同出口并发用户偏多，建议换更纯净的独享或住宅节点",
+            )),
+            Some("hosting") => Some((
+                "geo_ip_hosting",
+                4,
+                "warn",
+                "出口 IP 属常规机房段（hosting）",
+                "当前出口为常见云机房 ASN（如常规 VPS/机场段），日常可用但抗抽检能力弱于住宅 IP",
+            )),
+            _ if input.datacenter_or_frequent_hop && !input.ip_frequent_hop => Some((
+                "geo_ip_hosting",
+                4,
+                "warn",
+                "出口 IP 属常规机房段（hosting）",
+                "当前出口标记为机房段，抗抽检能力弱于住宅 IP，建议锁定低噪稳定节点",
+            )),
+            _ => None,
+        };
+
+    if let Some((id, pts, tone, title, default_desc)) = ip_quality_penalty {
+        geo_deducted += pts;
         deductions.push(ScoreDeductionItem {
-            id: "geo_ip_hop".into(),
-            weight_max: WEIGHT_GEO,
-            delta: -8,
-            delta_label: "-8".into(),
-            tone: "warn".into(),
-            title: "出口机房段或高频跨区跳变（权重 24 分）".into(),
-            desc: input.datacenter_or_hop_detail.clone().unwrap_or_else(|| {
-                "近期存在出口跳区或机房 IP 风险，建议锁死单一稳定节点".into()
-            }),
+            id: id.into(),
+            weight_max: WEIGHT_GEO_AND_IP,
+            delta: -pts,
+            delta_label: format!("-{pts}"),
+            tone: tone.into(),
+            title: title.into(),
+            desc: if !input.ip_frequent_hop {
+                input
+                    .datacenter_or_hop_detail
+                    .clone()
+                    .unwrap_or_else(|| default_desc.into())
+            } else {
+                default_desc.into()
+            },
         });
     }
 
-    // 2. 官方 API 端点纯净度（16 分，仅桌面端评估）
+    if input.ip_frequent_hop {
+        geo_deducted += 6;
+        deductions.push(ScoreDeductionItem {
+            id: "geo_ip_hop".into(),
+            weight_max: WEIGHT_GEO_AND_IP,
+            delta: -6,
+            delta_label: "-6".into(),
+            tone: "warn".into(),
+            title: "近 24h 落地 IP 频繁漂移".into(),
+            desc: input.datacenter_or_hop_detail.clone().unwrap_or_else(|| {
+                "近期检测到多次出口落地 IP 跳变，建议锁死单一稳定节点并避免自动测速切换".into()
+            }),
+        });
+    }
+    score -= geo_deducted.min(WEIGHT_GEO_AND_IP);
+
+    // =========================================================================
+    // 2. 多号连坐与额度用尽接替（权重 24 分，仅桌面端评估）
+    // =========================================================================
+    if !is_cloud_only {
+        let mut multi_deducted: i32 = 0;
+        if input.ban_residue_or_cross_org_404 {
+            multi_deducted += 24;
+            deductions.push(ScoreDeductionItem {
+                id: "ban_residue_or_cross_org".into(),
+                weight_max: WEIGHT_MULTI_ACCT,
+                delta: -24,
+                delta_label: "-24".into(),
+                tone: "danger".into(),
+                title: "存在封禁残留或跨组织 404 竞态（多号连坐 · 24 分）".into(),
+                desc: input.multi_acct_detail.clone().unwrap_or_else(|| {
+                    "本机残留旧号封禁或跨组织竞态记录，触发硬封顶 ≤55，请先原子备份并彻底清理残留"
+                        .into()
+                }),
+            });
+        } else if input.cross_client_or_multi_org_mix {
+            multi_deducted += 16;
+            deductions.push(ScoreDeductionItem {
+                id: "multi_account_mix".into(),
+                weight_max: WEIGHT_MULTI_ACCT,
+                delta: -16,
+                delta_label: "-16".into(),
+                tone: "warn".into(),
+                title: "CLI 与桌面端混登不同组织（多号连坐 · 24 分）".into(),
+                desc: input.multi_acct_detail.clone().unwrap_or_else(|| {
+                    "本机检测到多个不同组织混登，存在跨端残留连坐风险".into()
+                }),
+            });
+        } else if input.stale_or_polluted_cli_residue {
+            multi_deducted += 8;
+            deductions.push(ScoreDeductionItem {
+                id: "cli_stale_or_cross_residue".into(),
+                weight_max: WEIGHT_MULTI_ACCT,
+                delta: -8,
+                delta_label: "-8".into(),
+                tone: "warn".into(),
+                title: "CLI 残留失效凭据或旧号会话目录".into(),
+                desc: input.multi_acct_detail.clone().unwrap_or_else(|| {
+                    "检测到 CLI 旧号失效凭据或同文件跨号残留，登录新号前建议一键备份清理防连坐"
+                        .into()
+                }),
+            });
+        }
+
+        if input.multi_acct_quota_relay {
+            multi_deducted += 16;
+            deductions.push(ScoreDeductionItem {
+                id: "multi_acct_quota_relay".into(),
+                weight_max: WEIGHT_MULTI_ACCT,
+                delta: -16,
+                delta_label: "-16".into(),
+                tone: "danger".into(),
+                title: "检测到本机多号额度用尽高频接替痕迹".into(),
+                desc: input.multi_acct_quota_relay_detail.clone().unwrap_or_else(|| {
+                    "近 7 天内同设备在前号 5h/7d 额度耗尽或软锁后切换其他组织继续使用，属典型多号接力高敏特征"
+                        .into()
+                }),
+            });
+        }
+        score -= multi_deducted.min(WEIGHT_MULTI_ACCT);
+    }
+
+    // =========================================================================
+    // 3. 官方 API 端点防反代（权重 18 分，仅桌面端评估）
+    // =========================================================================
     if !is_cloud_only && input.non_official_endpoint {
         score -= WEIGHT_ENDPOINT;
         deductions.push(ScoreDeductionItem {
@@ -192,131 +360,107 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
             delta: -WEIGHT_ENDPOINT,
             delta_label: format!("-{WEIGHT_ENDPOINT}"),
             tone: "danger".into(),
-            title: "检出非官方 API 端点反代改写（权重 16 分）".into(),
+            title: "检出非官方 API 端点反代改写（防反代 · 18 分）".into(),
             desc: input.non_official_endpoint_detail.clone().unwrap_or_else(|| {
-                "消费级订阅叠加第三方共享反代易引发连坐，强烈建议还原官方原生端点".into()
+                "消费级订阅叠加第三方共享反代易引发连坐，触发硬封顶 ≤60，强烈建议还原官方原生端点"
+                    .into()
             }),
         });
     }
 
-    // 3. 多号隔离与设备指纹防连坐（16 分，仅桌面端评估）
-    if !is_cloud_only {
-        if input.ban_residue_or_cross_org_404 {
-            score -= WEIGHT_MULTI_ACCT;
-            deductions.push(ScoreDeductionItem {
-                id: "ban_residue_or_cross_org".into(),
-                weight_max: WEIGHT_MULTI_ACCT,
-                delta: -WEIGHT_MULTI_ACCT,
-                delta_label: format!("-{WEIGHT_MULTI_ACCT}"),
-                tone: "danger".into(),
-                title: "存在封禁残留或跨组织 404 竞态（权重 16 分）".into(),
-                desc: input.multi_acct_detail.clone().unwrap_or_else(|| {
-                    "本机残留旧号封禁或跨组织竞态记录，建议先原子备份并彻底清理残留".into()
-                }),
-            });
-        } else if input.cross_client_or_multi_org_mix {
-            score -= 10;
-            deductions.push(ScoreDeductionItem {
-                id: "multi_account_mix".into(),
-                weight_max: WEIGHT_MULTI_ACCT,
-                delta: -10,
-                delta_label: "-10".into(),
-                tone: "warn".into(),
-                title: "CLI 与桌面端混登不同组织（权重 16 分）".into(),
-                desc: input.multi_acct_detail.clone().unwrap_or_else(|| {
-                    "本机检测到多个不同组织记录，存在跨端残留连坐风险".into()
-                }),
-            });
-        } else if input.stale_or_polluted_cli_residue {
-            score -= 6;
-            deductions.push(ScoreDeductionItem {
-                id: "cli_stale_or_cross_residue".into(),
-                weight_max: WEIGHT_MULTI_ACCT,
-                delta: -6,
-                delta_label: "-6".into(),
-                tone: "warn".into(),
-                title: "CLI 残留失效凭据或跨号缓存（权重 16 分）".into(),
-                desc: input.multi_acct_detail.clone().unwrap_or_else(|| {
-                    "检测到 CLI 旧号失效凭据或文件内双账号交叉缓存，登录新号前建议一键备份清理防连坐"
-                        .into()
-                }),
-            });
-        }
-    }
-
-    // 4. 官方警告与静默监控标（12 分）
-    if input.cloud_warning_active {
-        score -= WEIGHT_CLOUD_WARN;
+    // =========================================================================
+    // 4. 云端本体状态与风控标（权重 16 分）
+    // =========================================================================
+    let mut cloud_deducted: i32 = 0;
+    if input.cloud_severe_flag_active {
+        cloud_deducted += 16;
+        deductions.push(ScoreDeductionItem {
+            id: "cloud_severe_flag".into(),
+            weight_max: WEIGHT_CLOUD_STATUS,
+            delta: -16,
+            delta_label: "-16".into(),
+            tone: "danger".into(),
+            title: "云端命中严重限制或账单异常标（云端风控 · 16 分）".into(),
+            desc: input.cloud_warning_detail.clone().unwrap_or_else(|| {
+                "账号命中官方严重限制或账单冻结标记，触发硬封顶 ≤50，请先停止高频操作并排查账单与风控状态"
+                    .into()
+            }),
+        });
+    } else if input.cloud_warning_active {
+        cloud_deducted += 10;
         deductions.push(ScoreDeductionItem {
             id: "monitoring_notice".into(),
-            weight_max: WEIGHT_CLOUD_WARN,
-            delta: -WEIGHT_CLOUD_WARN,
-            delta_label: format!("-{WEIGHT_CLOUD_WARN}"),
+            weight_max: WEIGHT_CLOUD_STATUS,
+            delta: -10,
+            delta_label: "-10".into(),
             tone: "warn".into(),
-            title: "云端命中后台观察标或账单警告（权重 12 分）".into(),
+            title: "云端命中后台静默观察标（云端风控 · 16 分）".into(),
             desc: input.cloud_warning_detail.clone().unwrap_or_else(|| {
-                "对话仍可用，但账号已进观察队列，容错率下降".into()
+                "对话仍可用，但账号已进官方观察队列，容错率下降".into()
             }),
         });
     }
 
-    // 5. 高敏观察窗（10 分）
-    if input.in_high_risk_window {
-        score -= WEIGHT_HIGH_RISK_WINDOW;
+    if input.persona_kyc_pending_or_expired {
+        cloud_deducted += 10;
         deductions.push(ScoreDeductionItem {
-            id: "high_risk_window".into(),
-            weight_max: WEIGHT_HIGH_RISK_WINDOW,
-            delta: -WEIGHT_HIGH_RISK_WINDOW,
-            delta_label: format!("-{WEIGHT_HIGH_RISK_WINDOW}"),
-            tone: "warn".into(),
-            title: "处于高敏观察窗（权重 10 分）".into(),
-            desc: input.high_risk_window_detail.clone().unwrap_or_else(|| {
-                "新号(<7天)、支付/升级(<=24h)或过 KYC 前 72h 容错率偏低，建议稳健低频使用".into()
-            }),
+            id: "persona_kyc_pending_or_expired".into(),
+            weight_max: WEIGHT_CLOUD_STATUS,
+            delta: -10,
+            delta_label: "-10".into(),
+            tone: "danger".into(),
+            title: "Persona 实名 KYC 待核验或已过期".into(),
+            desc: "检测到实名核验未完成或链接已过期，触发硬封顶 ≤60，请尽快按官方指引完成核验"
+                .into(),
         });
     }
+    score -= cloud_deducted.min(WEIGHT_CLOUD_STATUS);
 
-    // 6. 人机节律与 429 并发安全（10 分，仅桌面端评估）
+    // =========================================================================
+    // 5. 人机节律与断连防漏（权重 10 分，仅桌面端评估）
+    // =========================================================================
     if !is_cloud_only {
+        let mut rhythm_disc_deducted: i32 = 0;
         if input.severe_automation_or_429 {
-            score -= WEIGHT_RHYTHM_429;
+            rhythm_disc_deducted += 8;
             deductions.push(ScoreDeductionItem {
                 id: "automation_rhythm".into(),
-                weight_max: WEIGHT_RHYTHM_429,
-                delta: -WEIGHT_RHYTHM_429,
-                delta_label: format!("-{WEIGHT_RHYTHM_429}"),
+                weight_max: WEIGHT_RHYTHM_AND_DISCONNECT,
+                delta: -8,
+                delta_label: "-8".into(),
                 tone: "danger".into(),
-                title: "自动化脚本机刷或高频 429 限流（权重 10 分）".into(),
+                title: "自动化脚本机刷或高频 429 限流（节律与防漏 · 10 分）".into(),
                 desc: input.rhythm_detail.clone().unwrap_or_else(|| {
                     "检测到定时脚本、跨夜连续循环或高频 429 并发，建议恢复常规人工节奏".into()
                 }),
             });
         } else if input.mild_rate_limit_429 || input.mild_scheduled_tasks {
-            score -= 5;
-            let (id, title, default_desc) = if input.mild_rate_limit_429 && input.mild_scheduled_tasks {
-                (
-                    "mild_rhythm_and_tasks",
-                    "近期偶发 429 且活跃定时任务较多（权重 10 分）",
-                    "日志存在偶发 429 限流且活跃定时任务达 6 个及以上，建议适当错峰并降低并发",
-                )
-            } else if input.mild_scheduled_tasks {
-                (
-                    "mild_scheduled_tasks",
-                    "活跃定时任务偏多（≥6 个 · 轻微提醒，权重 10 分）",
-                    "检测到较多近期活跃定时任务，建议控制执行频率与并发，避免压线触发限流",
-                )
-            } else {
-                (
-                    "mild_429",
-                    "近期偶发 429 限流提醒（权重 10 分）",
-                    "近期日志捕获偶发 429 限流，建议适当降低并发会话数",
-                )
-            };
+            rhythm_disc_deducted += 3;
+            let (id, title, default_desc) =
+                if input.mild_rate_limit_429 && input.mild_scheduled_tasks {
+                    (
+                        "mild_rhythm_and_tasks",
+                        "近期偶发 429 且活跃定时任务较多",
+                        "日志存在偶发 429 限流且活跃定时任务达 6 个及以上，建议适当错峰并降低并发",
+                    )
+                } else if input.mild_scheduled_tasks {
+                    (
+                        "mild_scheduled_tasks",
+                        "活跃定时任务偏多（≥6 个 · 轻微提醒）",
+                        "检测到较多近期活跃定时任务，建议控制执行频率与并发，避免压线触发限流",
+                    )
+                } else {
+                    (
+                        "mild_429",
+                        "近期偶发 429 限流提醒",
+                        "近期日志捕获偶发 429 限流，建议适当降低并发会话数",
+                    )
+                };
             deductions.push(ScoreDeductionItem {
                 id: id.into(),
-                weight_max: WEIGHT_RHYTHM_429,
-                delta: -5,
-                delta_label: "-5".into(),
+                weight_max: WEIGHT_RHYTHM_AND_DISCONNECT,
+                delta: -3,
+                delta_label: "-3".into(),
                 tone: "warn".into(),
                 title: title.into(),
                 desc: input
@@ -325,65 +469,107 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
                     .unwrap_or_else(|| default_desc.into()),
             });
         }
-    }
 
-    // 7. Clash 断连回传 Cookie 403 防护（8 分，仅桌面端评估）
-    if !is_cloud_only {
         if input.quit_cookie_403_hit {
-            score -= WEIGHT_DISCONNECT_403;
+            rhythm_disc_deducted += 8;
             deductions.push(ScoreDeductionItem {
                 id: "disconnect_cookie_403".into(),
-                weight_max: WEIGHT_DISCONNECT_403,
-                delta: -WEIGHT_DISCONNECT_403,
-                delta_label: format!("-{WEIGHT_DISCONNECT_403}"),
+                weight_max: WEIGHT_RHYTHM_AND_DISCONNECT,
+                delta: -8,
+                delta_label: "-8".into(),
                 tone: "danger".into(),
-                title: "断连退出回传 Cookie 403 风险（权重 8 分）".into(),
+                title: "断连退出回传 Cookie 403 风险".into(),
                 desc: input.disconnect_detail.clone().unwrap_or_else(|| {
                     "日志命中退出回传 Cookie 403 前兆，切代理前建议先开启 45s 防复活盯防".into()
                 }),
             });
         } else if input.proxy_or_hold_unready {
-            score -= 5;
+            rhythm_disc_deducted += 5;
             deductions.push(ScoreDeductionItem {
                 id: "disconnect_guard_unready".into(),
-                weight_max: WEIGHT_DISCONNECT_403,
+                weight_max: WEIGHT_RHYTHM_AND_DISCONNECT,
                 delta: -5,
                 delta_label: "-5".into(),
                 tone: "warn".into(),
-                title: "断连防漏链保护存在缺口（权重 8 分）".into(),
+                title: "断连防漏链保护存在缺口".into(),
                 desc: input.disconnect_detail.clone().unwrap_or_else(|| {
-                    "TUN 代理、规则锁死、Fake-IP DNS 或运行中自动热熔断未完整就绪，存在断连回传隐患".into()
+                    "TUN 代理、规则锁死、Fake-IP DNS 或运行中自动热熔断未完整就绪，存在断连回传隐患"
+                        .into()
                 }),
             });
         }
+        score -= rhythm_disc_deducted.min(WEIGHT_RHYTHM_AND_DISCONNECT);
     }
 
-    // 8. 本机隐私遥测与待传缓存（4 分，仅桌面端评估）
+    // =========================================================================
+    // 6. 高敏观察窗与隐私降噪（权重 6 分）
+    // =========================================================================
+    let mut win_priv_deducted: i32 = 0;
+    if input.in_high_risk_window {
+        win_priv_deducted += 4;
+        deductions.push(ScoreDeductionItem {
+            id: "high_risk_window".into(),
+            weight_max: WEIGHT_WINDOW_AND_PRIVACY,
+            delta: -4,
+            delta_label: "-4".into(),
+            tone: "warn".into(),
+            title: "处于高敏观察窗（观察窗与降噪 · 6 分）".into(),
+            desc: input.high_risk_window_detail.clone().unwrap_or_else(|| {
+                "新号(<7天)、支付/升级(≤24h)或过 KYC 前 72h 容错率偏低，建议稳健低频使用".into()
+            }),
+        });
+    }
+
     if !is_cloud_only {
-        if input.telemetry_env_missing_count > 0 {
-            score -= 3;
+        if input.telemetry_env_missing_count > 0 && input.telemetry_dir_bytes > 0 {
+            win_priv_deducted += 2;
             deductions.push(ScoreDeductionItem {
                 id: "telemetry_env_missing".into(),
-                weight_max: WEIGHT_PRIVACY_TELEMETRY,
-                delta: -3,
-                delta_label: "-3".into(),
+                weight_max: WEIGHT_WINDOW_AND_PRIVACY,
+                delta: -1,
+                delta_label: "-1".into(),
                 tone: "muted".into(),
-                title: "隐私遥测降噪开关未补齐（权重 4 分）".into(),
+                title: "隐私遥测降噪开关未补齐".into(),
                 desc: format!(
                     "settings.json 缺少 {} 项降噪变量，可一键补齐并支持撤回",
                     input.telemetry_env_missing_count
                 ),
             });
-        }
-        if input.telemetry_dir_bytes > 0 {
-            score -= 1;
             deductions.push(ScoreDeductionItem {
                 id: "telemetry_dir_nonempty".into(),
-                weight_max: WEIGHT_PRIVACY_TELEMETRY,
+                weight_max: WEIGHT_WINDOW_AND_PRIVACY,
                 delta: -1,
                 delta_label: "-1".into(),
                 tone: "muted".into(),
-                title: "待传遥测目录有残留（权重 4 分）".into(),
+                title: "待传遥测目录有残留".into(),
+                desc: format!(
+                    "telemetry 目录含 {} B 待传文件，可一键清空",
+                    input.telemetry_dir_bytes
+                ),
+            });
+        } else if input.telemetry_env_missing_count > 0 {
+            win_priv_deducted += 2;
+            deductions.push(ScoreDeductionItem {
+                id: "telemetry_env_missing".into(),
+                weight_max: WEIGHT_WINDOW_AND_PRIVACY,
+                delta: -2,
+                delta_label: "-2".into(),
+                tone: "muted".into(),
+                title: "隐私遥测降噪开关未补齐".into(),
+                desc: format!(
+                    "settings.json 缺少 {} 项降噪变量，可一键补齐并支持撤回",
+                    input.telemetry_env_missing_count
+                ),
+            });
+        } else if input.telemetry_dir_bytes > 0 {
+            win_priv_deducted += 1;
+            deductions.push(ScoreDeductionItem {
+                id: "telemetry_dir_nonempty".into(),
+                weight_max: WEIGHT_WINDOW_AND_PRIVACY,
+                delta: -1,
+                delta_label: "-1".into(),
+                tone: "muted".into(),
+                title: "待传遥测目录有残留".into(),
                 desc: format!(
                     "telemetry 目录含 {} B 待传文件，可一键清空",
                     input.telemetry_dir_bytes
@@ -391,8 +577,11 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
             });
         }
     }
+    score -= win_priv_deducted.min(WEIGHT_WINDOW_AND_PRIVACY);
 
-    // 致命熔断检查（一票触底 <= 15）
+    // =========================================================================
+    // 致命熔断与实名护城河 / 硬封顶
+    // =========================================================================
     let fatal = input.account_banned || input.portal_hold || input.chat_restricted;
     if fatal {
         score = score.min(FATAL_MELTDOWN_CAP);
@@ -421,21 +610,67 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
                     .into(),
             },
         );
-    } else if input.persona_kyc_verified_over_72h {
-        // Persona 实名护城河缓冲（+5 分，总分封顶 100）
-        score = (score + KYC_BUFFER_BONUS).min(100);
-        deductions.push(ScoreDeductionItem {
-            id: "persona_kyc_buffer".into(),
-            weight_max: KYC_BUFFER_BONUS,
-            delta: KYC_BUFFER_BONUS,
-            delta_label: "+5".into(),
-            tone: "ok".into(),
-            title: "已通过 Persona 实名认证（护城河缓冲）".into(),
-            desc: "已过 72h 稳定期，账号抗误杀能力显著高于白号".into(),
-        });
+    } else {
+        if input.persona_kyc_verified_over_72h {
+            // Persona 实名护城河缓冲（+5 分，总分封顶 100，后续仍受硬封顶约束）
+            score = (score + KYC_BUFFER_BONUS).min(100);
+            deductions.push(ScoreDeductionItem {
+                id: "persona_kyc_buffer".into(),
+                weight_max: KYC_BUFFER_BONUS,
+                delta: KYC_BUFFER_BONUS,
+                delta_label: "+5".into(),
+                tone: "ok".into(),
+                title: "已通过 Persona 实名认证（护城河缓冲）".into(),
+                desc: "已过 72h 稳定期，账号抗误杀能力显著高于白号".into(),
+            });
+        }
+
+        // 硬封顶：严重限制标 <= 50
+        if input.cloud_severe_flag_active && score > SEVERE_FLAG_CAP {
+            score = SEVERE_FLAG_CAP;
+            deductions.push(ScoreDeductionItem {
+                id: "hard_cap_severe_flag".into(),
+                weight_max: SEVERE_FLAG_CAP,
+                delta: 0,
+                delta_label: format!("封顶 ≤{SEVERE_FLAG_CAP}"),
+                tone: "danger".into(),
+                title: "严重限制标硬封顶".into(),
+                desc: "云端存在严重限制或账单异常标，评分硬封顶 ≤50".into(),
+            });
+        }
+
+        // 硬封顶：封号残留 / 跨 Org 连坐 <= 55
+        if !is_cloud_only && input.ban_residue_or_cross_org_404 && score > BAN_RESIDUE_CAP {
+            score = BAN_RESIDUE_CAP;
+            deductions.push(ScoreDeductionItem {
+                id: "hard_cap_ban_residue".into(),
+                weight_max: BAN_RESIDUE_CAP,
+                delta: 0,
+                delta_label: format!("封顶 ≤{BAN_RESIDUE_CAP}"),
+                tone: "danger".into(),
+                title: "封号残留 / 跨组织连坐硬封顶".into(),
+                desc: "本机存在封禁残留或跨 Org 404 连坐痕迹，评分硬封顶 ≤55".into(),
+            });
+        }
+
+        // 硬封顶：非官方反代 / Persona KYC 待验或过期 <= 60
+        let hit_proxy_or_kyc_cap = (!is_cloud_only && input.non_official_endpoint)
+            || input.persona_kyc_pending_or_expired;
+        if hit_proxy_or_kyc_cap && score > PROXY_OR_KYC_CAP {
+            score = PROXY_OR_KYC_CAP;
+            deductions.push(ScoreDeductionItem {
+                id: "hard_cap_proxy_or_kyc".into(),
+                weight_max: PROXY_OR_KYC_CAP,
+                delta: 0,
+                delta_label: format!("封顶 ≤{PROXY_OR_KYC_CAP}"),
+                tone: "danger".into(),
+                title: "反代端点或 KYC 待核验硬封顶".into(),
+                desc: "存在非官方 API 反代改写或 Persona 实名核验待处理，评分硬封顶 ≤60".into(),
+            });
+        }
     }
 
-    // 信息盲区诚实封顶（未核验 sk 或超 7 天衰减，上限 85）
+    // 信息盲区诚实封顶（未核验 sk 或超 7 天衰减，上限 76）
     let mut blind_spot_note = None;
     if !fatal {
         match mode {
@@ -443,16 +678,16 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
                 if score > LOCAL_BLIND_SPOT_CAP {
                     score = LOCAL_BLIND_SPOT_CAP;
                 }
-                let note = "当前仅基于本地数据评估（封顶 85）；云端核验后可补全官方警告、KYC 与真实属地，评分更真实完整".to_string();
+                let note = "当前仅基于本地数据评估（封顶 76）；云端核验后可补全官方警告、KYC 与真实属地，评分更真实完整".to_string();
                 blind_spot_note = Some(note);
                 deductions.push(ScoreDeductionItem {
                     id: "local_blind_spot_cap".into(),
                     weight_max: LOCAL_BLIND_SPOT_CAP,
                     delta: 0,
-                    delta_label: "封顶 85".into(),
+                    delta_label: format!("封顶 {LOCAL_BLIND_SPOT_CAP}"),
                     tone: "muted".into(),
                     title: "尚未完成云端核验（存在云端盲区）".into(),
-                    desc: "暂无法读取官方静默标、KYC 与隐藏属地，本地评估上限封顶 85 分".into(),
+                    desc: "暂无法读取官方静默标、KYC 与隐藏属地，本地评估上限诚实封顶 76 分".into(),
                 });
             }
             ScoreConfidenceMode::Stale7d => {
@@ -468,7 +703,7 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
                     id: "stale_cloud_cap".into(),
                     weight_max: LOCAL_BLIND_SPOT_CAP,
                     delta: 0,
-                    delta_label: "封顶 85".into(),
+                    delta_label: format!("封顶 {LOCAL_BLIND_SPOT_CAP}"),
                     tone: "muted".into(),
                     title: "云端核验已超 7 天时效".into(),
                     desc: format!(
@@ -536,32 +771,146 @@ mod tests {
     #[test]
     fn dimension_weights_strictly_sum_to_100() {
         assert_eq!(total_dimension_weight(), 100);
+        assert_eq!(WEIGHT_GEO_AND_IP, 26);
+        assert_eq!(WEIGHT_MULTI_ACCT, 24);
+        assert_eq!(WEIGHT_ENDPOINT, 18);
+        assert_eq!(WEIGHT_CLOUD_STATUS, 16);
+        assert_eq!(WEIGHT_RHYTHM_AND_DISCONNECT, 10);
+        assert_eq!(WEIGHT_WINDOW_AND_PRIVACY, 6);
     }
 
     #[test]
-    fn local_only_caps_at_85_and_applies_local_deductions() {
-        // 纯净本地环境：满分 100 但受云端盲区诚实封顶 85
+    fn local_only_caps_at_76_and_applies_local_deductions() {
+        // 纯净本地环境：满分 100 但受云端盲区诚实封顶 76
         let clean_local = compute_risk_score(&RiskScoreInput {
             confidence_mode: Some(ScoreConfidenceMode::LocalOnly),
             ..Default::default()
         });
-        assert_eq!(clean_local.score, 85);
-        assert_eq!(clean_local.level, "safe");
+        assert_eq!(clean_local.score, 76);
+        assert_eq!(clean_local.level, "watch");
 
-        // 本机实测态：跨端混登(-10) + 缺 2 项降噪(-3) = 87 -> 封顶 85
+        // 本机实测态：跨端混登(-16) + 缺 2 项降噪(-2) = 82 -> 诚实封顶 76
         let real_local = compute_risk_score(&RiskScoreInput {
             confidence_mode: Some(ScoreConfidenceMode::LocalOnly),
             cross_client_or_multi_org_mix: true,
             telemetry_env_missing_count: 2,
             ..Default::default()
         });
-        assert_eq!(real_local.score, 85);
+        assert_eq!(real_local.score, 76);
         assert!(real_local.blind_spot_note.is_some());
     }
 
     #[test]
-    fn cloud_only_matches_handoff_contract_example() {
-        // 对齐 docs/handoff-v030-account-audit.md 5.3 节示例：100 - 24 - 12 + 5 = 69 (mid_high / orange)
+    fn ip_quality_tiers_do_not_get_swallowed_by_cross_continent() {
+        // 常规机房 -4、共享代理 -10、高危滥用 -16
+        let hosting = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            exit_ip_risk_level: Some("hosting".into()),
+            ..Default::default()
+        });
+        assert_eq!(hosting.score, 96);
+
+        let proxy = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            exit_ip_risk_level: Some("proxy".into()),
+            ..Default::default()
+        });
+        assert_eq!(proxy.score, 90);
+
+        let abuser = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            exit_ip_risk_level: Some("abuser".into()),
+            ..Default::default()
+        });
+        assert_eq!(abuser.score, 84);
+
+        // 跨洲错配(-20) + 常规机房(-4) = 独立累加 -24（不再 else if 吞分），总分 76
+        let cross_plus_hosting = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            geo_cross_continent_mismatch: true,
+            exit_ip_risk_level: Some("hosting".into()),
+            ..Default::default()
+        });
+        assert_eq!(cross_plus_hosting.score, 76);
+        assert!(cross_plus_hosting
+            .deductions
+            .iter()
+            .any(|d| d.id == "geo_mismatch"));
+        assert!(cross_plus_hosting
+            .deductions
+            .iter()
+            .any(|d| d.id == "geo_ip_hosting"));
+
+        // 跨洲(-20) + 高危滥用(-16) + 漂移(-6) -> 单维度封顶扣 26 -> 总分 74
+        let capped_geo = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            geo_cross_continent_mismatch: true,
+            exit_ip_risk_level: Some("abuser".into()),
+            ip_frequent_hop: true,
+            ..Default::default()
+        });
+        assert_eq!(capped_geo.score, 74);
+    }
+
+    #[test]
+    fn hard_caps_enforce_upper_bounds_even_with_kyc_buffer() {
+        // 严重限制标：硬封顶 <= 50（即使有 +5 KYC 护城河也不突破）
+        let severe_flag = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            cloud_severe_flag_active: true,
+            persona_kyc_verified_over_72h: true,
+            ..Default::default()
+        });
+        assert!(severe_flag.score <= 50);
+        assert_eq!(severe_flag.score, 50);
+
+        // 封号残留 / 跨 Org 连坐：硬封顶 <= 55
+        let ban_residue = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            ban_residue_or_cross_org_404: true,
+            persona_kyc_verified_over_72h: true,
+            ..Default::default()
+        });
+        assert!(ban_residue.score <= 55);
+        assert_eq!(ban_residue.score, 55);
+
+        // 非官方反代：硬封顶 <= 60
+        let proxy_endpoint = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            non_official_endpoint: true,
+            persona_kyc_verified_over_72h: true,
+            ..Default::default()
+        });
+        assert!(proxy_endpoint.score <= 60);
+        assert_eq!(proxy_endpoint.score, 60);
+
+        // Persona KYC 待验或过期：硬封顶 <= 60
+        let kyc_expired = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            persona_kyc_pending_or_expired: true,
+            ..Default::default()
+        });
+        assert!(kyc_expired.score <= 60);
+        assert_eq!(kyc_expired.score, 60);
+    }
+
+    #[test]
+    fn multi_account_quota_relay_deducts_16_points() {
+        let res = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            multi_acct_quota_relay: true,
+            ..Default::default()
+        });
+        assert_eq!(res.score, 84);
+        assert!(res
+            .deductions
+            .iter()
+            .any(|d| d.id == "multi_acct_quota_relay" && d.delta == -16));
+    }
+
+    #[test]
+    fn cloud_only_ignores_local_dimensions_and_applies_kyc_buffer() {
+        // 100 - 20(跨洲) - 10(静默观察标) + 5(过KYC>72h) = 75 (watch / amber)
         let res = compute_risk_score(&RiskScoreInput {
             confidence_mode: Some(ScoreConfidenceMode::CloudOnly),
             geo_cross_continent_mismatch: true,
@@ -569,13 +918,12 @@ mod tests {
             persona_kyc_verified_over_72h: true,
             // 外部 API 不扣本地项
             cross_client_or_multi_org_mix: true,
+            multi_acct_quota_relay: true,
             telemetry_env_missing_count: 4,
             ..Default::default()
         });
-        assert_eq!(res.score, 69);
-        assert_eq!(res.level, "mid_high");
-        assert_eq!(res.level_label, "中高风险");
-        assert_eq!(res.color_token, "orange");
+        assert_eq!(res.score, 75);
+        assert_eq!(res.level, "watch");
         assert_eq!(res.confidence, "cloud_only");
     }
 
@@ -611,14 +959,14 @@ mod tests {
     }
 
     #[test]
-    fn stale_7d_caps_score_at_85() {
+    fn stale_7d_caps_score_at_76() {
         let res = compute_risk_score(&RiskScoreInput {
             confidence_mode: Some(ScoreConfidenceMode::Stale7d),
             stale_days: Some(12),
             persona_kyc_verified_over_72h: true,
             ..Default::default()
         });
-        assert_eq!(res.score, 85);
+        assert_eq!(res.score, 76);
         assert_eq!(res.confidence, "stale_7d");
         assert!(res.blind_spot_note.unwrap().contains("12 天前"));
     }

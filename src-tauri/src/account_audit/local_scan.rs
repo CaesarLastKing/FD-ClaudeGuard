@@ -769,7 +769,7 @@ pub fn scan_credentials_meta(cli_dir: Option<&Path>, now_ms: i64) -> Credentials
         }
     });
     let expires_at = expires_ms
-        .and_then(|ms| DateTime::<Utc>::from_timestamp_millis(ms))
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
         .map(|dt| dt.to_rfc3339());
     let is_expired = expires_ms.map(|ms| ms <= now_ms);
 
@@ -1383,11 +1383,9 @@ pub fn scan_offline_jsonl_behavior_with_desktop(
     }
 
     summary.active_hours_24h = active_hours_24h.len();
-    summary.subagent_ratio_24h_pct = if summary.last_24h.assistant_turns > 0 {
-        ((summary.last_24h.sidechain_turns * 100) / summary.last_24h.assistant_turns) as u32
-    } else {
-        0
-    };
+    summary.subagent_ratio_24h_pct = (summary.last_24h.sidechain_turns * 100)
+        .checked_div(summary.last_24h.assistant_turns)
+        .unwrap_or(0) as u32;
     // 判定跨夜 24×7 机刷节律：过去 24h 内覆盖 >= 16 个不同小时且总轮次 >= 120 轮
     summary.overnight_bot_rhythm_suspected =
         summary.active_hours_24h >= 16 && summary.last_24h.assistant_turns >= 120;
@@ -1475,11 +1473,10 @@ pub fn scan_desktop_plan_usage_for_org(
                 cached_extra_usage_disabled_reason: None,
             };
             if let Some(ref want) = pref_low {
-                if sample_org.as_deref() == Some(want.as_str()) {
-                    if best_match.as_ref().map(|(bt, _)| t >= *bt).unwrap_or(true) {
+                if sample_org.as_deref() == Some(want.as_str())
+                    && best_match.as_ref().map(|(bt, _)| t >= *bt).unwrap_or(true) {
                         best_match = Some((t, cand.clone()));
                     }
-                }
             }
             if best_any.as_ref().map(|(bt, _)| t >= *bt).unwrap_or(true) {
                 best_any = Some((t, cand));

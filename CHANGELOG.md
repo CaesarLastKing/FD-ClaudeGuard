@@ -7,6 +7,95 @@
 
 ---
 
+## [0.4.12] - 2026-12-01
+
+### [重要] 发布前严格人机验收收口：HUD 离线态语义统一、控制台 KV 防折行、发布工作流与安全审计文档校准
+- **桌面悬浮窗（HUD）代理离线态「流量」磁贴语义修复**：
+  - 修复 Clash 代理离线（`!clashOnline`）时，卡片底部「流量」磁贴出现「琥珀告警框 + 绿色状态点 + 橙字『纯净』」三处语义冲突的缺陷；现统一展示为琥珀告警圆点 + 简洁文案「离线」，并补齐前端精准回归单测。
+- **控制台详情卡 KV 列表排版优化**：
+  - 优化 `.c-kv-k` 键名列布局（`flex: 0 0 auto; max-width: 56%; white-space: nowrap`），消除「环境变量与系统代理」等 9 字键名末字孤字折行问题。
+- **发布管线与开源安全审计文档同步校准**：
+  - 全面更新 `.github/workflows/release.yml` 的 `releaseBody`，完整覆盖 `v0.4.7 ~ v0.4.12` 全部核心功能与防封加固亮点，确保 GitHub Release 与客户端自动更新弹窗展示准确版本摘要；
+  - 修正 `SECURITY-AUDIT.md` 中 First-Write-Wins 首次基线快照路径为实际落盘位置 `%USERPROFILE%\.fd-claude-guard\system-baseline.json`；
+  - 新增并沉淀《产品发布上线前最后一次严格人机验收审查提示词》（`docs/prompts/final-release-human-machine-uat-prompt.md`）。
+- **真机测试守卫加固**：
+  - 为 `live_v035_bidirectional_clash_hardening_and_rollback_audit` 补齐测试前后 `GLOBAL` 与 `Claude-Fixed` 运行态策略组指针无条件还原，防止真机测试结束后遗留 `GLOBAL` 脱离 `Claude-Fixed`；
+  - 为 `live_m2_real_machine_settings_and_audit_bidirectional` 补齐 RAII `Drop` 还原守卫并兼容本机已开启 `statusLine` 桥接场景；优化 `live_full_node_report_probe` 对真实超时断流节点的容错断言。
+
+## [0.4.11] - 2026-12-01
+
+### [重要] 设置页代理依赖行精修齐平、账户审计展开选中态同心圆角修复与下半段简约排版统一
+- **设置页「代理核心依赖 · Clash Verge Rev」视觉对齐优化**：
+  - 标题行拆分为纯版本号灰胶囊（去除冗余 `Mihomo` 前缀）+ 绿色 `已运行` 徽章，与下方 `FD Claude 安全启动器` 保持 100% 镜像对称；
+  - 在线运行态右侧补齐柔和禁用状态按钮 `已安装`，恢复版本更新页 3 张卡片 6 按钮严格两列齐平。
+- **账户审计展开选中样式修复（边缘 + 颜色 + 零跳动）**：
+  - 恢复设计稿 `4px` 呼吸边距与 `8px` 同心圆角，通过展开态左右 `padding` 精准补偿（`16px → 12px` / `56px → 52px`）实现 **0px 零水平跳动**；
+  - 浅色主题展开态底色与边框调优为克制柔和的 `#f7f9fc` / `rgba(37, 99, 235, 0.14)`，彻底消除贴边生硬发蓝感。
+- **账户审计上下两段标签规范与简约排版全面统一**：
+  - 严格恢复并统一全页 9 项前置分级标签为标准三类（`官方红线` / `社区经验` / `隐私降噪`），消除上下段混用自造分类词的问题；
+  - 将下半段「二、工具可介入防御与修复」5 项标题精炼对齐新版简约风格（`归属地与出口一致`、`单号与设备纯净`、`官方原生 API 端点`、`断连防漏与 403 防护`、`CLI 隐私降噪与缓存`）。
+
+## [0.4.10] - 2026-12-01
+
+### [重要] 发布前 3 遍全链路交叉审查修复、节点纵深防线加固、AI 工具箱卡片比例优化与节点 Tab 状态角标补齐
+- **界面协调性与状态标识完善**：
+  - 优化「AI 工具箱」双入口卡片比例为精致 16:10 横向画幅（`268~312px × 196px`，`11px` 圆角），收紧内部空白与字号层级，与全站四页视觉比例协调统一；
+  - 侧边栏「节点流量」Tab 补齐正常态绿色 `OK` 标识与严密异常计数（区分 `liveFlowAnomalies` 与 `nodeDown` / `nodeDriftWarn` / `clashOnline` / `killSwitchActive` / 预检失败，杜绝假绿与重复计数）。
+- **节点纵深防线（`ND-01 ~ ND-07`）交叉耦合根治与可逆性收口**：
+  - **ND-01 漂移闭环**：`detect_script_js_drift` 新增 QUIC (`UDP 443`) 禁用规则必检项，防止老版本升级或订阅刷新后静默丢失防双出口分裂规则；
+  - **ND-02 运行中基线防击穿**：修复运行中非预期换节点 `WarnAndAudit` 分支紧随其后被 `persist_baseline_if_needed` 静默覆写基线的严重漏洞，补齐进程存活态基线保护与告警降级；
+  - **ND-03 / ND-04 / ND-05 / ND-06 / ND-07 全面加固**：修复 5 处 Clash 覆写/修复/急救路径漏传自定义域名问题、消除 `chrome-native-host.exe` 重复 slot 防火墙规则互相覆盖、改用纯 Win32 原生 `TerminateProcess`（<2ms 零子进程）保障关机前先杀 Claude、修复空闲态消耗 45s 探活冷却与全量核验覆盖单节点轻验伤结果；
+  - **撤回可逆性闭环**：CLI `statusLine` 额度桥接改为仅首次自动初始化一次，用户在「清理恢复」主动撤回后重启绝不再静默写回。
+- **AI 工具箱安全通信与跨日重置**：
+  - 宿主页与嵌入式 iframe 双向 `postMessage` 收紧同源 `targetOrigin` 与 `ev.source === window.parent` 校验，消除极速切走竞态；
+  - 常驻挂载态下祈愿池「每日 3 次自定义额度」在打开弹窗与提交时自动校验日期跨午夜归零。
+- **深度验收清单（`QA-01 ~ QA-09` + `ENG-01 ~ ENG-03`）与 10 维静态契约全量收口**：
+  - 同步登记 `cloudflare.com`（ND-06 轻验伤）至 `SECURITY-AUDIT.md` 与 `ALLOWED_RUST_OUTBOUND_HOSTS`，并将 `quota-bridge/Cargo.toml` 纳入版本真源自动校验；前后端全量测试 0 失败、Rust Clippy 0 警告。
+
+## [0.4.9] - 2026-11-30
+
+### [重要] 根治真机 CSP 点击封杀与页面闪黑、修复祈愿池全链路并统一四页商业级 UI 标准
+- **彻底解决真机「AI 工具箱」两个入口无法点击的 CSP 致命故障**：
+  - 根因：Tauri 2 打包会对 HTML 内联 `<script>` 自动追加 `sha256` 哈希至 `script-src`，从而使 `'unsafe-inline'` 失效并封杀全部 67 处内联 `onclick=` / `oninput=` / `onkeydown=`；
+  - 根治：构建管线（`scripts/build-aitools-game.mjs`）彻底抽离外部 `theme-init.js` 与 `game.js`，并将全部 51 处静态 + 16 处动态内联事件编译为零 `eval` 白名单事件委托，构建期强断言 0 内联脚本与 0 内联事件属性。
+- **彻底根治冷启动与切页「闪回黑」**：
+  - 新增外置首帧同步脚本 `public/theme-boot.js` 与 `public/aitools-game/theme-init.js`，在首帧绘制前同步对齐用户主题；
+  - `App.tsx` 保持 `AiToolsPage` 首次进入后常驻挂载（切走自动隐藏并暂停游戏，切回 0ms 瞬切绝不重载闪黑）。
+- **重构并修复「功能祈愿池」交互与上报全链路**：
+  - 改为严格单选提交机制：点选预设项仅作高亮待提交（绝不立即投票），聚焦下方输入框自动清除上方选中态，仅在有选中选项或输入有效心愿时才启用「提交祈愿」按钮，每次仅提交 1 个祈愿，且任何情况下均可通过「取消祈愿」丢弃草稿安全关闭；
+  - 修复桥接映射变量名与字段名错误（`WISH_HEROES.service` → `HUB_WISH_SERVICES.name`），确保 D1 落库为准确中文服务名，并按日持久化 `wishCustomQuotaUsed`；
+  - `submit_wishlist_vote` 补齐结构化诊断日志、本地 Clash 混合端口代理兜底重试与 `fd-wishlist-ack` 回执。
+- **四页 UI 设计标准像素级统一与细节修复**：
+  - 彻底清除 AI 工具箱 `.preview-stage` 残余外边距缝隙（顶部 9px / 左侧 18px），统一四页 `58px` 页头与 `14px / 12px` 主内容区边距（修复「节点流量」左侧 24px 过宽留白与「AI 工具箱」左侧 42px 错位）；
+  - 100% 保留定稿全画幅沉浸渐隐双入口卡，修复浅色模式下右卡左上角「生态需求投票」在深色云雾底图上文字隐身问题；
+  - 上移小游戏暂停浮条避免遮挡底部 `Clash护甲` 进度条，修复圆形悬浮球离线态文案截断为简洁 `离线`；
+  - 给修改真实 Clash 状态的 `#[ignore]` 真机测试补齐「运行中 Claude 进程前置保护守卫」，防止误触发宿主热熔断。
+
+## [0.4.8] - 2026-11-30
+
+### [重要] 根治 Clash DNS 死锁断流、运营商海外专线误杀与全链路「一键网络急救」联动闭环
+- **彻底根治节点/策略组修复引发的全节点不可用与 `tls handshake eof` 断流故障**：
+  - `Script.js`（升级至 `SCHEMA v3`）与 `inject_fake_ip_dns_into_yaml_value()` 彻底移除强行向原无 `fallback` 订阅注入 `1.1.1.1/8.8.8.8` 海外 DoH 的缺陷，避免激活机场原有 `fallback-filter` 触发 DNS 鸡生蛋死锁；
+  - 注入与撤回均自动排雷历史残留的毒瘤海外 DoH `fallback`，并为自有 `fallback` 订阅自动兜底国内直连 `proxy-server-nameserver`。
+- **修复国内运营商前缀的海外专线节点误杀（TW / 移动 / 联通 / 电信 / 广电海外专线）**：
+  - Rust 端与 JS 覆写脚本同步升级无状态 `CARRIER_PREFIX_RE` 判定，安全纳入 `🇨🇳台湾` 与 `🇸🇬/🇺🇸中国移动|广电专用` 等海外专线节点，同时继续严拦截 `HK/MO/CN/RU` 与回国/大陆硬禁区节点。
+- **举一反三补齐全部修复与撤回不对称漏洞**：
+  - 撤回 `clash_rules` 同步按 First-Write-Wins 基线还原 `dns.fallback` / `dns.ipv6` / `dns.enhanced-mode` / `find-process-mode`、热还原 TUN 与 WinINET `ProxyEnable`，并在移除 `Claude-Fixed` 后自动防止 `GLOBAL` 跌落为 `DIRECT`；
+  - 修复 `sys_ipv6` / `sys_location` / `opt_webrtc` 取消 UAC 产生幽灵基线、`sys_env` 提权失败误写 HKLM 脏基线及 `sync_clash_mode_to_disk` 写盘前漏捕基线问题。
+- **「一键网络急救」升级为 5 步并与主控制台 / 侧边栏全面联动**：
+  - 新增步骤 4「自愈 Clash DNS 死锁与 `GLOBAL→DIRECT` 跌落陷阱」（绝不触碰用户订阅）；
+  - 命中 Clash DNS 死锁、模式跌落或热重载后出口探测失败时，侧边栏、设置清理恢复页与控制台详情区联动高亮并一键直达自愈。
+
+## [0.4.7] - 2026-11-30
+
+### [重要] 「AI 工具箱」嵌入式双沉浸大厅上线与发布质检全链路收口
+- **「AI 工具箱」正式上线（「封号骑士传」三章防封试炼 + 「功能祈愿池」）**：
+  - 支持与主应用深/浅双主题实时联动、切页自动挂起暂停，并支持祈愿投票静默上报；
+  - 精准适配 Tauri 生产 CSP（`script-src 'self' 'unsafe-inline'`），保障打包后嵌入式页面内联脚本与交互 100% 可用。
+- **发布前全链路质量与 CI 门禁加固**：
+  - CI 发布流水线补齐 9 维静态契约校验（`check:contracts`）与前后端全量 `cargo test`；
+  - 清理主包与 `fd-quota-bridge` 42 处 Rust Clippy 警告并消除前端测试 `act(...)` 警告，完成 Gate 2 真机双向热重载与 MSIX 降权目标实测。
+
 ## [0.4.6] - 2026-11-30
 
 ### [重要] 悬浮窗多屏智能贴边、安全启动降权拉起 MSIX、Free 套餐 403 统一降噪与规则漂移误判根治

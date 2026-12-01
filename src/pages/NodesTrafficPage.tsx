@@ -10,7 +10,7 @@ import {
   isSameRegionSwitch,
 } from "@/lib/protocol";
 import { useGuardStore } from "@/stores/guardStore";
-import type { ClaudeConn, NodeItem } from "@/types/guard";
+import type { ClaudeConn, CustomDomainAction, NodeItem } from "@/types/guard";
 
 type NodeFilterTab = "usable" | "same" | "quarantine";
 type FlowFilterTab = "all" | "client" | "web" | "anomaly" | "rejected" | "unlisted";
@@ -235,6 +235,8 @@ export function NodesTrafficPage() {
   const [refreshingNodes, setRefreshingNodes] = useState(false);
   const [loadingConns, setLoadingConns] = useState(false);
   const [closingConnId, setClosingConnId] = useState<string | null>(null);
+  const [customDrawerOpen, setCustomDrawerOpen] = useState(false);
+  const [mutatingDomain, setMutatingDomain] = useState<string | null>(null);
   const { tip, showTip, hideTip } = useHoverTooltip();
 
   const snapshot = useGuardStore((s) => s.snapshot);
@@ -301,6 +303,31 @@ export function NodesTrafficPage() {
       pushToast("掐断连接失败", String(err), "danger");
     } finally {
       setClosingConnId(null);
+    }
+  };
+
+  /** ND-05：从「未收录新域雷达」一键锁入 Claude-Fixed、加入 REJECT 拦截，或移出自定义域名 */
+  const handleCustomDomainAction = async (rawHost: string, action: CustomDomainAction) => {
+    const clean = formatDisplayHost(rawHost).trim();
+    if (!clean || mutatingDomain) return;
+    setMutatingDomain(clean);
+    try {
+      const res = await ipc.manageCustomClaudeDomain(clean, action);
+      useGuardStore.setState({ config: res.config });
+      pushToast(
+        action === "claude_fixed"
+          ? "已锁入 Claude-Fixed"
+          : action === "reject"
+          ? "已加入遥测拦截"
+          : "已移出自定义规则",
+        res.message,
+        "ok"
+      );
+      await loadConns();
+    } catch (err) {
+      pushToast("更新自定义域名规则失败", String(err), "danger");
+    } finally {
+      setMutatingDomain(null);
     }
   };
 
@@ -466,6 +493,9 @@ export function NodesTrafficPage() {
   const rejectedCount = conns.filter(isConnRejected).length;
   const safeCount = conns.filter((c) => !c.anomaly && !isConnRejected(c)).length;
   const unlistedDomainCount = conns.filter((c) => c.isUnlistedDomain).length;
+  const customClaudeDomains = config.customClaudeDomains ?? [];
+  const customRejectDomains = config.customRejectDomains ?? [];
+  const customDomainTotal = customClaudeDomains.length + customRejectDomains.length;
 
   // 客户端（桌面客户端 + CLI）与网页端实时拆分统计
   const desktopConnsCount = conns.filter((c) => resolveConnClientSurface(c).kind === "desktop").length;
@@ -559,28 +589,40 @@ export function NodesTrafficPage() {
         : isQ
         ? "落地禁区"
         : "待验 IP");
+    const multiIpPool = Boolean(n.multiIpPool);
+    const multiIpCount = n.multiIpSampleCount && n.multiIpSampleCount >= 2 ? n.multiIpSampleCount : 2;
+    const ipv6LeakRisk = Boolean(n.ipv6LeakRisk);
+    const ipv6LeakDetail = (n.ipv6LeakDetail || "").trim();
+
     const riskDetail =
-      n.riskDetail ??
-      (riskLevel === "abuser"
-        ? "命中滥用黑名单"
-        : riskLevel === "proxy"
-        ? "公共 VPN / 代理段"
-        : riskLevel === "isp"
-        ? "无代理标记"
-        : riskLevel === "hosting"
-        ? "0 滥用记录"
-        : isQ
-        ? "已隔离"
-        : "切入后实测 IP");
-    const nodeTypeTip = getNodeTypeTip(riskLevel, asnShort);
+      !isQ && ipv6LeakRisk
+        ? "远程 IPv6 逃逸"
+        : n.riskDetail ??
+          (riskLevel === "abuser"
+            ? "命中滥用黑名单"
+            : riskLevel === "proxy"
+            ? "公共 VPN / 代理段"
+            : riskLevel === "isp"
+            ? "无代理标记"
+            : riskLevel === "hosting"
+            ? "0 滥用记录"
+            : isQ
+            ? "已隔离"
+            : "切入后实测 IP");
+    const nodeTypeTip =
+      !isQ && ipv6LeakRisk
+        ? `${ipv6LeakDetail || "远程节点自带异常 IPv6 出口"}\n说明：虽然本机已禁用 IPv6，但该远程节点服务器自带双栈 IPv6 出口且归属地异常，建议更换纯净单栈或同国出口节点。`
+        : getNodeTypeTip(riskLevel, asnShort);
     const isTypeWarn = !isQ && riskLevel === "proxy";
 
     const driftCount = n.driftCount24h ?? 0;
     const dropFail = n.dropRatePct >= DROP_RATE_REDLINE;
     const dropWarn = !isQ && !dropFail && n.dropRatePct > 0.5;
-    const stabWarn = !isQ && (driftCount > 0 || n.jitterMs >= 25);
+    const stabWarn = !isQ && (multiIpPool || driftCount > 0 || n.jitterMs >= 25);
     const stabilityTip =
-      driftCount > 0
+      !isQ && multiIpPool
+        ? `3 次独立连接采样命中 ${multiIpCount} 个不同出口 IP，属于机场动态轮询池；长期对话易触发出口漂移风控，不建议作为固定主力。`
+        : driftCount > 0
         ? `最近 24 小时检测到该节点落地 IP 静默切换 ${driftCount} 次（抖动 ±${n.jitterMs} ms），会话中途变 IP 易触发风控。`
         : `多轮实测延迟抖动 ±${n.jitterMs} ms，最近 24 小时落地 IP 稳定（0 次漂移）。`;
 
@@ -588,16 +630,22 @@ export function NodesTrafficPage() {
       ? "is-bad"
       : n.isCurrent
       ? "is-cur"
-      : claudeIsWarn || isTypeWarn
+      : ipv6LeakRisk
+      ? "is-bad"
+      : claudeIsWarn || isTypeWarn || multiIpPool
       ? "is-warn"
       : "";
-    const scoreWarn = !isQ && (n.score < 75 || claudeIsWarn || driftCount > 0 || isTypeWarn);
+    const scoreBad = !isQ && ipv6LeakRisk;
+    const scoreWarn =
+      !isQ && !scoreBad && (n.score < 75 || claudeIsWarn || driftCount > 0 || isTypeWarn || multiIpPool);
     const scoreColor = isQ
       ? "var(--text-3)"
+      : scoreBad
+      ? "var(--bad-fg)"
       : scoreWarn
       ? "var(--warning-fg)"
       : "var(--text-strong)";
-    const barColor = isQ
+    const barColor = isQ || scoreBad
       ? "var(--bad-dot)"
       : scoreWarn
       ? "var(--warning-dot)"
@@ -744,7 +792,12 @@ export function NodesTrafficPage() {
             </div>
             <div
               className="row-sub"
-              style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              style={{
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                color: !isQ && ipv6LeakRisk ? "var(--bad-fg)" : "var(--text-3)",
+              }}
             >
               {riskDetail}
             </div>
@@ -790,7 +843,9 @@ export function NodesTrafficPage() {
             onMouseEnter={(e) => showTip(e, stabilityTip)}
             onMouseLeave={hideTip}
           >
-            抖动 ±{n.jitterMs} ms · {driftCount > 0 ? `漂移 ${driftCount} 次` : "0 漂移"}
+            {!isQ && multiIpPool
+              ? `抖动 ±${n.jitterMs} ms · 动态池 (${multiIpCount} IP)`
+              : `抖动 ±${n.jitterMs} ms · ${driftCount > 0 ? `漂移 ${driftCount} 次` : "0 漂移"}`}
           </div>
         </div>
 
@@ -817,7 +872,11 @@ export function NodesTrafficPage() {
               overflow: "hidden",
               textOverflow: "ellipsis",
               whiteSpace: "nowrap",
-              color: scoreWarn ? "var(--warning-fg)" : "var(--text-3)",
+              color: scoreBad
+                ? "var(--bad-fg)"
+                : scoreWarn
+                ? "var(--warning-fg)"
+                : "var(--text-3)",
             }}
           >
             {n.recommendation || (isQ ? "不可用" : "可用")}
@@ -973,14 +1032,14 @@ export function NodesTrafficPage() {
         </div>
       </div>
 
-      {/* 主滚动区（单列全宽通透布局 + ThinScrollArea） */}
+      {/* 主滚动区（单列全宽通透布局 + ThinScrollArea，边距对齐控制台与账户审计 14px/12px 标准） */}
       <ThinScrollArea onScrollCapture={hideTip}>
         <div
           style={{
-            padding: "16px 24px 24px",
+            padding: "14px 12px 20px",
             display: "flex",
             flexDirection: "column",
-            gap: 14,
+            gap: 12,
           }}
         >
           {subTab === "quality" ? (
@@ -1193,7 +1252,7 @@ export function NodesTrafficPage() {
                     {deepAudit.running ? (
                       <Loader2 size={11} strokeWidth={1.9} className="guard-spin" />
                     ) : (
-                      <RefreshCw size={11} strokeWidth={1.5} style={{ color: "var(--text-2)" }} />
+                      <RefreshCw size={11} strokeWidth={1.5} style={{ opacity: 0.88 }} />
                     )}
                     <span>{deepAudit.running ? "重测中..." : scopeRetestLabel}</span>
                   </button>
@@ -1376,23 +1435,96 @@ export function NodesTrafficPage() {
                   )}
                 </div>
 
-                <span
-                  style={{
-                    fontSize: 11,
-                    color: "var(--text-3)",
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    minWidth: 0,
-                  }}
-                  title={`监控桌面端、CLI 与浏览器网页端全部 Claude 流量 · 默认省略 :443 与 ${nodeReport.groupName}`}
-                >
-                  默认省略 :443 与 {nodeReport.groupName}
-                </span>
+                {customDomainTotal > 0 ? (
+                  <button
+                    type="button"
+                    data-testid="btn-toggle-custom-domains"
+                    className={`custom-dom-pill ${customDrawerOpen ? "is-open" : ""}`}
+                    onClick={() => setCustomDrawerOpen((v) => !v)}
+                    title={`查看或移出已收编的自定义域名（监控桌面端、CLI 与网页端 · 默认省略 :443 与 ${nodeReport.groupName}）`}
+                  >
+                    <span>已收编域</span>
+                    <span className="tabular" style={{ color: "var(--text-3)" }}>
+                      {customDomainTotal}
+                    </span>
+                    <span className="chev" aria-hidden="true">
+                      ▾
+                    </span>
+                  </button>
+                ) : (
+                  <span
+                    style={{
+                      fontSize: 11,
+                      color: "var(--text-3)",
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      minWidth: 0,
+                    }}
+                    title={`监控桌面端、CLI 与浏览器网页端全部 Claude 流量 · 默认省略 :443 与 ${nodeReport.groupName}`}
+                  >
+                    默认省略 :443 与 {nodeReport.groupName}
+                  </span>
+                )}
               </div>
 
               {/* 7 列实宽紧贴 + space-between 绝对均分实时连接表 */}
               <div className="guard-card">
+                {customDrawerOpen && customDomainTotal > 0 && (
+                  <div className="custom-dom-drawer" data-testid="custom-domains-drawer">
+                    <div className="custom-dom-chips">
+                      <span style={{ fontSize: 11, color: "var(--text-3)", marginRight: 2 }}>
+                        已收编规则：
+                      </span>
+                      {customClaudeDomains.map((d) => (
+                        <span key={`c-${d}`} className="custom-dom-chip">
+                          <span className="tag-dot" style={{ background: "var(--primary)" }} />
+                          <span>{d}</span>
+                          <span style={{ fontSize: 10, color: "var(--text-3)" }}>专用组</span>
+                          <button
+                            type="button"
+                            className="rm-btn"
+                            disabled={mutatingDomain !== null}
+                            data-testid={`btn-rm-custom-domain-${d}`}
+                            title="移出自定义规则"
+                            onClick={() => void handleCustomDomainAction(d, "remove")}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                      {customRejectDomains.map((d) => (
+                        <span key={`r-${d}`} className="custom-dom-chip">
+                          <span className="tag-dot" style={{ background: "var(--bad-dot)" }} />
+                          <span>{d}</span>
+                          <span style={{ fontSize: 10, color: "var(--text-3)" }}>已拦截</span>
+                          <button
+                            type="button"
+                            className="rm-btn"
+                            disabled={mutatingDomain !== null}
+                            data-testid={`btn-rm-custom-domain-${d}`}
+                            title="移出自定义规则"
+                            onClick={() => void handleCustomDomainAction(d, "remove")}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                    <span
+                      style={{ fontSize: 10.5, color: "var(--text-3)", cursor: "help" }}
+                      onMouseEnter={(e) =>
+                        showTip(
+                          e,
+                          "所有自定义域名规则均同步持久化至 Script.js 与生效配置，撤回时一键清空。"
+                        )
+                      }
+                      onMouseLeave={hideTip}
+                    >
+                      已同步规则
+                    </span>
+                  </div>
+                )}
                 <div className="table-scroll-x" data-testid="live-conns-table">
                   <div className="conn-col-head">
                     <span>目标 / 进程</span>
@@ -1515,17 +1647,41 @@ export function NodesTrafficPage() {
                                 >
                                   {purposeLabel}
                                 </div>
-                                <div
-                                  className="row-sub"
-                                  style={{
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {purposeDetail}
-                                </div>
+                                {!c.isUnlistedDomain && (
+                                  <div
+                                    className="row-sub"
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {purposeDetail}
+                                  </div>
+                                )}
                               </div>
+                              {c.isUnlistedDomain && (
+                                <div className="conn-domain-actions">
+                                  <button
+                                    type="button"
+                                    disabled={mutatingDomain !== null}
+                                    data-testid={`btn-lock-domain-${c.id}`}
+                                    className="conn-domain-act is-lock"
+                                    onClick={() => void handleCustomDomainAction(c.host, "claude_fixed")}
+                                  >
+                                    + 锁入专用组
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={mutatingDomain !== null}
+                                    data-testid={`btn-reject-domain-${c.id}`}
+                                    className="conn-domain-act is-reject"
+                                    onClick={() => void handleCustomDomainAction(c.host, "reject")}
+                                  >
+                                    × 加入拦截
+                                  </button>
+                                </div>
+                              )}
                             </div>
 
                             {/* 列 3：状态 */}

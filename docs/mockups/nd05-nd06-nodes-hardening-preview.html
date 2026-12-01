@@ -1,0 +1,1004 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FD Claude 安全启动器 · 节点流量（ND-05 新域收编 + ND-06 轻验伤增量预览）</title>
+  <style>
+    @font-face {
+      font-family: "FD-Fine";
+      src:
+        local("SF Pro Text Light"),
+        local("Segoe UI Variable Text Semilight"),
+        local("Noto Sans SC DemiLight"),
+        local("HarmonyOS Sans SC Light"),
+        local("HarmonyOS Sans SC");
+      font-weight: 400;
+      font-style: normal;
+    }
+    @font-face {
+      font-family: "FD-Fine";
+      src:
+        local("SF Pro Text"),
+        local("Segoe UI Variable Text"),
+        local("Noto Sans SC"),
+        local("HarmonyOS Sans SC");
+      font-weight: 500;
+      font-style: normal;
+    }
+
+    :root {
+      --font-sans: "FD-Fine", "SF Pro Text", "Segoe UI Variable Text", "Noto Sans SC", "HarmonyOS Sans SC", -apple-system, sans-serif;
+      --r-win: 11px;
+      --r-card: 10px;
+      --r-btn: 7px;
+      --r-chip: 5px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    [data-theme="light"] {
+      --page-backdrop: #e6e8ee;
+      --bg-chrome: #ffffff;
+      --bg-sidebar: #ffffff;
+      --bg-header: #ffffff;
+      --bg-canvas: #f3f4f8;
+      --bg-card: #ffffff;
+      --bg-card-band: #f8f9fc;
+      --bg-subtle: #eff1f5;
+      --bg-nav-active: #ebf3ff;
+      --nav-active-fg: #1d4ed8;
+      --bg-row-hover: #f5f9ff;
+      --sel-bar-bg: #f5f9ff;
+      --sel-bar-color: #2563eb;
+      --border-card: rgba(15, 23, 42, 0.075);
+      --border-card-hover: rgba(15, 23, 42, 0.13);
+      --divider: rgba(15, 23, 42, 0.056);
+      --divider-strong: rgba(15, 23, 42, 0.105);
+      --icon-border: rgba(15, 23, 42, 0.055);
+      --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.022), 0 4px 10px -2px rgba(15, 23, 42, 0.026);
+      --shadow-btn: 0 1px 1.5px rgba(15, 23, 42, 0.032);
+      --shadow-window: 0 0 0 1px rgba(15, 23, 42, 0.08), 0 24px 60px -14px rgba(15, 23, 42, 0.14);
+      --seg-track: rgba(15, 23, 42, 0.065);
+      --seg-thumb: #ffffff;
+      --seg-thumb-shadow: 0 1px 2px rgba(15, 23, 42, 0.08), 0 0 0 0.5px rgba(15, 23, 42, 0.04);
+      --text-strong: #2b303b;
+      --text-1: #3d4350;
+      --text-2: #727a8a;
+      --text-3: #8991a2;
+      --text-4: #b4bcc9;
+      --primary: #006ce0;
+      --primary-soft: rgba(0, 108, 224, 0.068);
+      --primary-border: rgba(0, 108, 224, 0.18);
+      --ok-dot: #4c9e6e;
+      --ok-fg: #3e8c60;
+      --ok-bg: rgba(76, 158, 110, 0.065);
+      --ok-border: rgba(76, 158, 110, 0.18);
+      --bad-dot: #ce5a5a;
+      --bad-fg: #c04d4d;
+      --bad-bg: rgba(206, 90, 90, 0.062);
+      --bad-border: rgba(206, 90, 90, 0.185);
+      --warning-dot: #df952e;
+      --warning-fg: #b87419;
+      --warning-soft: rgba(223, 149, 46, 0.075);
+      --warning-border: rgba(223, 149, 46, 0.20);
+      --tooltip-bg: #262b35;
+      --tooltip-fg: #eef1f6;
+      --toast-bg: #262b35;
+      --toast-fg: #f5f7fa;
+    }
+
+    [data-theme="dark"] {
+      --page-backdrop: #070709;
+      --bg-chrome: #111115;
+      --bg-sidebar: #111115;
+      --bg-header: #0f0f13;
+      --bg-canvas: #0c0c0f;
+      --bg-card: #15151a;
+      --bg-card-band: #121217;
+      --bg-subtle: #1d1d24;
+      --bg-nav-active: #1b1b22;
+      --nav-active-fg: #c9ced8;
+      --bg-row-hover: #191a21;
+      --sel-bar-bg: #191a21;
+      --sel-bar-color: #6b7384;
+      --border-card: rgba(255, 255, 255, 0.082);
+      --border-card-hover: rgba(255, 255, 255, 0.13);
+      --divider: rgba(255, 255, 255, 0.056);
+      --divider-strong: rgba(255, 255, 255, 0.105);
+      --icon-border: rgba(255, 255, 255, 0.065);
+      --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.24);
+      --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.22);
+      --shadow-window: 0 0 0 1px rgba(255, 255, 255, 0.09), 0 28px 72px -12px rgba(0, 0, 0, 0.85);
+      --seg-track: rgba(255, 255, 255, 0.065);
+      --seg-thumb: #22222a;
+      --seg-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+      --text-strong: #c9ced8;
+      --text-1: #b4bac6;
+      --text-2: #7d8494;
+      --text-3: #646c7c;
+      --text-4: #4a5160;
+      --primary: #3b93fa;
+      --primary-soft: rgba(59, 147, 250, 0.105);
+      --primary-border: rgba(59, 147, 250, 0.23);
+      --ok-dot: #449c69;
+      --ok-fg: #4f9b70;
+      --ok-bg: rgba(74, 158, 108, 0.062);
+      --ok-border: rgba(74, 158, 108, 0.145);
+      --bad-dot: #bd5f5a;
+      --bad-fg: #c56b66;
+      --bad-bg: rgba(196, 102, 97, 0.075);
+      --bad-border: rgba(196, 102, 97, 0.175);
+      --warning-dot: #c28f3e;
+      --warning-fg: #bf9148;
+      --warning-soft: rgba(194, 143, 62, 0.075);
+      --warning-border: rgba(194, 143, 62, 0.175);
+      --tooltip-bg: #22232b;
+      --tooltip-fg: #d5d9e2;
+      --toast-bg: #22222a;
+      --toast-fg: #d5d9e2;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      min-height: 100vh;
+      background: var(--page-backdrop);
+      color: var(--text-1);
+      font-family: var(--font-sans);
+      font-weight: 400;
+      font-synthesis: none;
+      -webkit-font-smoothing: antialiased;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+    .tabular { font-variant-numeric: tabular-nums; }
+
+    .fd-window {
+      width: 1248px;
+      height: 768px;
+      border-radius: var(--r-win);
+      background: var(--bg-canvas);
+      box-shadow: var(--shadow-window);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      user-select: none;
+      position: relative;
+    }
+
+    /* 38px 自定义顶栏 */
+    .chrome {
+      height: 38px;
+      flex-shrink: 0;
+      padding-left: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--divider);
+    }
+    .chrome-brand { display: flex; align-items: center; gap: 8px; }
+    .chrome-icon {
+      width: 17px; height: 17px; border-radius: 4.5px;
+      background: linear-gradient(135deg, #2563eb 0%, #3b93fa 100%);
+      display: grid; place-items: center; color: #fff; font-size: 9px; font-weight: 500;
+    }
+    .chrome-right { display: flex; align-items: center; height: 100%; }
+    .chrome-btn {
+      width: 28px; height: 25px; border: none; border-radius: 6px;
+      background: transparent; color: var(--text-2);
+      display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+    }
+    .chrome-btn:hover { background: var(--bg-subtle); color: var(--text-strong); }
+    .win-btn {
+      width: 38px; height: 100%; border: none; background: transparent;
+      color: var(--text-2); display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+    }
+    .win-btn:hover { background: var(--bg-subtle); color: var(--text-strong); }
+    .win-btn.close:hover { background: #dc2626; color: #fff; }
+
+    .body-shell { flex: 1; min-height: 0; display: flex; }
+
+    /* 左侧导航栏（4 项 + 底部系统设置） */
+    .sidebar {
+      width: 224px;
+      flex-shrink: 0;
+      padding: 12px 10px 10px;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--divider);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .nav-list { display: flex; flex-direction: column; gap: 3px; }
+    .nav-item {
+      height: 33px; padding: 0 10px; border: none; border-radius: var(--r-btn);
+      background: transparent; color: var(--text-2); font-family: var(--font-sans); font-size: 12.5px;
+      display: flex; align-items: center; justify-content: space-between; width: 100%; cursor: pointer;
+    }
+    .nav-item:hover { background: var(--bg-row-hover); color: var(--text-1); }
+    .nav-item.active { background: var(--bg-nav-active); color: var(--nav-active-fg); font-weight: 500; }
+    .nav-left { display: flex; align-items: center; gap: 9px; }
+    .nav-badge {
+      font-size: 10px; height: 17px; min-width: 17px; padding: 0 5px; border-radius: 4.5px;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+
+    .sidebar-bottom { display: flex; flex-direction: column; gap: 7px; }
+    .status-card {
+      background: var(--bg-card); border: 1px solid var(--border-card); border-radius: var(--r-card);
+      padding: 9px 11px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .status-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
+    .hold-chip {
+      height: 20px; padding: 0 7px; border-radius: 5px;
+      background: var(--primary-soft); color: var(--primary); border: 1px solid var(--primary-border);
+      font-size: 10.5px; display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+    }
+    .settings-trigger {
+      margin-top: 2px; padding-top: 8px; border-top: 1px solid var(--divider);
+      display: flex; align-items: center; justify-content: space-between;
+      height: 34px; padding-left: 8px; padding-right: 8px; border-radius: 7px;
+      color: var(--text-2); font-size: 12px; cursor: pointer;
+    }
+    .settings-trigger:hover { background: var(--bg-row-hover); color: var(--text-strong); }
+
+    /* 主工作区 */
+    .main-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg-canvas); }
+    .page-hd {
+      height: 58px; padding: 0 20px; background: var(--bg-header);
+      border-bottom: 1px solid var(--divider);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+    }
+    .page-hd-left { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+    .page-title { margin: 0; font-size: 16.5px; font-weight: 500; color: var(--text-strong); letter-spacing: -0.015em; white-space: nowrap; }
+    .page-sub { font-size: 11.5px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .hd-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .guard-btn {
+      height: 31px; padding: 0 11px; border: 1px solid var(--divider-strong); border-radius: var(--r-btn);
+      background: var(--bg-card); color: var(--text-1); box-shadow: var(--shadow-btn);
+      font-family: var(--font-sans); font-size: 12px; font-weight: 400;
+      display: inline-flex; align-items: center; justify-content: center; gap: 5.5px;
+      cursor: pointer; white-space: nowrap; flex-shrink: 0;
+      transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+    }
+    .guard-btn:hover { background: var(--bg-row-hover); color: var(--text-strong); border-color: var(--border-card-hover); }
+    .guard-btn-xs { height: 25px; padding: 0 9px; font-size: 11px; border-radius: 6px; }
+    .guard-btn-danger-xs {
+      height: 25px; padding: 0 9px; font-size: 11px; border-radius: 6px;
+      background: var(--bad-bg); color: var(--bad-fg); border: 1px solid var(--bad-border);
+      font-family: var(--font-sans); display: inline-flex; align-items: center; justify-content: center;
+      cursor: pointer; white-space: nowrap;
+    }
+
+    .in-seg {
+      height: 31px; display: inline-flex; align-items: center; padding: 2.5px; border-radius: 8px;
+      background: var(--seg-track); gap: 2px;
+    }
+    .in-seg-btn {
+      height: 100%; padding: 0 11px; border: none; border-radius: 6px; background: transparent;
+      color: var(--text-2); font-family: var(--font-sans); font-size: 12px; cursor: pointer; white-space: nowrap;
+    }
+    .in-seg-btn.active { background: var(--seg-thumb); color: var(--text-strong); font-weight: 500; box-shadow: var(--seg-thumb-shadow); }
+
+    .scroll-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 12px 20px; display: flex; flex-direction: column; gap: 12px; }
+    .scroll-body::-webkit-scrollbar { display: none; }
+
+    .guard-card {
+      background: var(--bg-card); border: 1px solid var(--border-card);
+      border-radius: var(--r-card); box-shadow: var(--shadow-card); overflow: hidden;
+    }
+
+    /* 顶部统计条 */
+    .metric-strip-nodes { display: grid; grid-template-columns: 1.32fr 0.86fr 0.96fr 1.06fr; }
+    .metric-strip-equal { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .metric-cell { padding: 12px 16px; position: relative; min-width: 0; }
+    .metric-cell + .metric-cell::before { content: ""; position: absolute; left: 0; top: 14px; bottom: 14px; width: 1px; background: var(--divider); }
+    .m-lbl { font-size: 11px; color: var(--text-3); }
+    .m-val-row { margin-top: 4px; display: flex; align-items: baseline; gap: 4px; min-width: 0; }
+    .m-val { font-size: 15px; font-weight: 500; color: var(--text-strong); line-height: 1.2; }
+    .m-sub { margin-top: 3px; font-size: 10.5px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* 中段过滤胶囊条 */
+    .filter-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 2px; }
+    .filter-tabs { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+    .filter-tab {
+      height: 27px; padding: 0 10px; border-radius: 7px; border: 1px solid transparent;
+      background: transparent; color: var(--text-2); font-family: var(--font-sans); font-size: 12px;
+      display: inline-flex; align-items: center; gap: 5px; cursor: pointer; white-space: nowrap;
+    }
+    .filter-tab:hover:not(.active) { background: var(--bg-row-hover); color: var(--text-strong); }
+    .filter-tab.active { background: var(--bg-card); color: var(--text-strong); font-weight: 500; border-color: var(--border-card); box-shadow: var(--shadow-btn); }
+
+    /* ND-05 新增：已收编自定义域极简微入口与折叠抽屉带（严守克制中性低噪，绝不染蓝抢主焦点） */
+    .custom-dom-pill {
+      height: 25px; padding: 0 8.5px; border-radius: 6px;
+      border: 1px solid var(--divider-strong); background: var(--bg-card);
+      color: var(--text-2); font-family: var(--font-sans); font-size: 11px;
+      display: inline-flex; align-items: center; gap: 5px; cursor: pointer; white-space: nowrap;
+      box-shadow: var(--shadow-btn);
+      transition: all 130ms var(--ease);
+    }
+    .custom-dom-pill:hover, .custom-dom-pill.is-open {
+      color: var(--text-strong); border-color: var(--border-card-hover); background: var(--bg-row-hover);
+    }
+    .custom-dom-pill .chev {
+      display: inline-block; font-size: 9px; color: var(--text-3);
+      transition: transform 140ms var(--ease);
+    }
+    .custom-dom-pill.is-open .chev { transform: rotate(180deg); }
+    .custom-dom-drawer {
+      background: var(--bg-card-band);
+      border-bottom: 1px solid var(--divider);
+      padding: 8px 16px;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .custom-dom-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .custom-dom-chip {
+      height: 22px; padding: 0 6px 0 8px; border-radius: 5px; font-size: 11px;
+      display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--divider);
+      background: var(--bg-card); color: var(--text-1);
+    }
+    .custom-dom-chip .tag-dot { width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0; }
+    .custom-dom-chip .rm-btn {
+      width: 14px; height: 14px; border: none; border-radius: 3px; background: transparent;
+      color: var(--text-3); display: inline-flex; align-items: center; justify-content: center;
+      cursor: pointer; padding: 0; font-size: 11px; line-height: 1;
+    }
+    .custom-dom-chip .rm-btn:hover { background: var(--bad-bg); color: var(--bad-fg); }
+
+    /* 严格复用现网 theme.css 6 列 & 7 列宽 */
+    .node-col-head, .node-row-grid {
+      display: grid;
+      grid-template-columns: 186px 142px 92px 138px 114px 76px;
+      justify-content: space-between;
+      align-items: center;
+      column-gap: 12px;
+      min-width: 820px;
+    }
+    .conn-col-head, .conn-row-grid {
+      display: grid;
+      grid-template-columns: 206px 172px 66px 76px 108px 68px 48px;
+      justify-content: space-between;
+      align-items: center;
+      column-gap: 12px;
+      min-width: 820px;
+    }
+    .node-col-head, .conn-col-head {
+      padding: 8px 16px; background: var(--bg-card-band);
+      border-bottom: 1px solid var(--divider); font-size: 11px; color: var(--text-3);
+    }
+    .node-row-grid { position: relative; padding: 11.5px 16px; border-bottom: 1px solid var(--divider); }
+    .conn-row-grid { position: relative; padding: 11px 16px; border-bottom: 1px solid var(--divider); }
+    .node-row-grid:last-child, .conn-row-grid:last-child { border-bottom: none; }
+    .node-row-grid:hover, .conn-row-grid:hover { background: var(--bg-row-hover); }
+    .node-row-grid.is-cur { background: var(--sel-bar-bg); }
+    .node-row-grid.is-cur::before {
+      content: ""; position: absolute; left: 4.5px; top: 50%; transform: translateY(-50%);
+      width: 2.5px; height: 20px; border-radius: 99px; background: var(--sel-bar-color);
+    }
+
+    .row-main { font-size: 12.5px; font-weight: 400; line-height: 1.38; color: var(--text-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .row-sub { margin-top: 2.5px; font-size: 11px; font-weight: 400; line-height: 1.4; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .conn-surface-row { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0; }
+    .conn-surface-tag {
+      display: inline-flex; align-items: center; justify-content: center;
+      height: 16px; padding: 0 5px; border-radius: 4px; font-size: 10px; line-height: 1; white-space: nowrap;
+      background: var(--bg-subtle); border: 1px solid var(--divider-strong); color: var(--text-2); flex-shrink: 0;
+    }
+
+    /* ND-05 新增：未收录新域行内微动作胶囊（列 2 副行，与 conn-surface-tag 同设计语言，零挤占列 7） */
+    .conn-domain-actions { display: inline-flex; align-items: center; gap: 5px; margin-top: 3px; }
+    .conn-domain-act {
+      height: 18px; padding: 0 6px; border-radius: 4px;
+      border: 1px solid var(--divider-strong); background: var(--bg-card);
+      color: var(--text-2); font-family: var(--font-sans); font-size: 10px; line-height: 1;
+      display: inline-flex; align-items: center; gap: 2.5px; cursor: pointer; white-space: nowrap;
+      transition: all 130ms var(--ease);
+    }
+    .conn-domain-act.is-lock:hover { color: var(--primary); border-color: var(--primary-border); background: var(--primary-soft); }
+    .conn-domain-act.is-reject:hover { color: var(--bad-fg); border-color: var(--bad-border); background: var(--bad-bg); }
+
+    .guard-chip {
+      height: 21px; padding: 0 7.5px; border-radius: var(--r-chip);
+      font-size: 11px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; gap: 3.5px; white-space: nowrap;
+    }
+    .guard-chip-ok { color: var(--ok-fg); background: var(--ok-bg); border: 1px solid var(--ok-border); }
+    .guard-chip-fail { color: var(--bad-fg); background: var(--bad-bg); border: 1px solid var(--bad-border); }
+    .guard-chip-warn { color: var(--warning-fg); background: var(--warning-soft); border: 1px solid var(--warning-border); }
+    .guard-chip-neutral { color: var(--text-2); background: var(--bg-subtle); border: 1px solid var(--divider); }
+
+    .region-box {
+      width: 30px; height: 30px; border-radius: 7.5px;
+      background: var(--bg-subtle); color: var(--text-2); border: 1px solid var(--icon-border);
+      font-size: 10.5px; font-weight: 500; display: grid; place-items: center; flex-shrink: 0;
+    }
+    .region-box.is-cur { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-border); }
+    .region-box.is-warn { background: var(--warning-soft); color: var(--warning-fg); border-color: var(--warning-border); }
+    .region-box.is-bad { background: var(--bad-bg); color: var(--bad-fg); border-color: var(--bad-border); }
+
+    .node-inline-tag {
+      display: inline-flex; align-items: center; height: 17px; padding: 0 5px; border-radius: 4px;
+      font-size: 10px; line-height: 1; flex-shrink: 0; border: 1px solid transparent;
+    }
+    .node-inline-tag.is-current { background: var(--primary-soft); border-color: var(--primary-border); color: var(--primary); }
+    .node-inline-tag.is-same { background: var(--bg-subtle); border-color: var(--divider); color: var(--text-2); }
+
+    .plat-ok { font-size: 11.5px; color: var(--text-2); display: inline-flex; align-items: center; gap: 3px; cursor: help; }
+    .plat-ok svg { width: 11px; height: 11px; color: var(--ok-fg); opacity: 0.88; }
+    .mini-bar-track { width: 42px; height: 3.5px; border-radius: 99px; background: var(--bg-subtle); overflow: hidden; }
+    .mini-bar-fill { height: 100%; border-radius: 99px; }
+
+    #hover-tooltip {
+      position: fixed; max-width: 288px; padding: 7.5px 10.5px; border-radius: 8px;
+      background: var(--tooltip-bg); color: var(--tooltip-fg); border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 11px; line-height: 1.55; white-space: pre-line;
+      box-shadow: 0 12px 30px -6px rgba(0, 0, 0, 0.36); pointer-events: none; z-index: 9999; display: none;
+    }
+    #toast-anchor { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 60; pointer-events: none; }
+    .fd-toast {
+      padding: 6px 14px; border-radius: 999px; font-size: 11.5px;
+      background: var(--toast-bg); color: var(--toast-fg); border: 1px solid var(--divider-strong);
+      box-shadow: 0 8px 22px -6px rgba(0, 0, 0, 0.38); white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="fd-window">
+    <header class="chrome">
+      <div class="chrome-brand">
+        <span class="chrome-icon">FD</span>
+        <span style="font-size: 12.5px; color: var(--text-1);">FD Claude 安全启动器</span>
+        <span style="font-size: 11px; color: var(--text-3);">Fuck Dario！！！</span>
+      </div>
+      <div class="chrome-right">
+        <div style="display: flex; align-items: center; gap: 2px; padding-right: 8px;">
+          <button type="button" class="chrome-btn" title="联系作者 (X)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></svg>
+          </button>
+          <button type="button" class="chrome-btn" title="桌面悬浮窗">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2.8"/><rect x="12" y="8" width="6" height="4.5" rx="1"/></svg>
+          </button>
+          <button type="button" class="chrome-btn" title="桌面消息提醒">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          </button>
+          <button id="btn-theme" type="button" class="chrome-btn" title="切换深浅主题">
+            <svg id="theme-svg" width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
+        </div>
+        <span style="width: 1px; height: 13px; background: var(--divider-strong); margin-right: 4px;"></span>
+        <button type="button" class="win-btn"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+        <button type="button" class="win-btn"><svg width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55"><rect x="4" y="4" width="16" height="16" rx="2"/></svg></button>
+        <button type="button" class="win-btn close"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg></button>
+      </div>
+    </header>
+
+    <div class="body-shell">
+      <aside class="sidebar">
+        <nav class="nav-list">
+          <button type="button" class="nav-item">
+            <span class="nav-left"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45"><path d="M3.5 10.5 12 3.8l8.5 6.7V19a1.8 1.8 0 0 1-1.8 1.8h-4.5v-5.2a1.2 1.2 0 0 0-1.2-1.2h-2a1.2 1.2 0 0 0-1.2 1.2v5.2H5.3A1.8 1.8 0 0 1 3.5 19v-8.5Z"/></svg><span>控制台</span></span>
+            <span class="nav-badge tabular" style="background: var(--ok-bg); color: var(--ok-fg);">OK</span>
+          </button>
+          <button type="button" class="nav-item">
+            <span class="nav-left"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45"><path d="M12 3l7.5 3v5.4c0 4.8-3.2 8.5-7.5 10-4.3-1.5-7.5-5.2-7.5-10V6L12 3Z"/><path d="m9.2 12.2 2 2 3.8-4"/></svg><span>账户审计</span></span>
+          </button>
+          <button type="button" class="nav-item active">
+            <span class="nav-left"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="9"/><path d="M12 3a13.5 13.5 0 0 0 0 18 13.5 13.5 0 0 0 0-18"/><path d="M3.2 12h17.6"/></svg><span>节点流量</span></span>
+            <span id="nav-badge" class="nav-badge tabular" style="background: var(--warning-soft); color: var(--warning-fg);">2</span>
+          </button>
+          <button type="button" class="nav-item">
+            <span class="nav-left"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45"><path d="m12 3 1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7L12 3Z"/></svg><span>AI 工具箱</span></span>
+          </button>
+        </nav>
+
+        <div class="sidebar-bottom">
+          <div class="status-card">
+            <div class="status-row">
+              <span style="display: flex; align-items: center; gap: 7px; color: var(--text-1);"><span style="width: 5.5px; height: 5.5px; border-radius: 50%; background: var(--ok-dot);"></span>Claude 进程</span>
+              <span class="tabular" style="font-size: 11px; color: var(--text-3);">3 进程</span>
+            </div>
+            <div class="status-row">
+              <span style="font-size: 11px; color: var(--text-3);">运行中</span>
+              <span class="hold-chip tabular">盯防 45s</span>
+            </div>
+          </div>
+
+          <div class="status-card">
+            <div class="status-row">
+              <span style="display: flex; align-items: center; gap: 7px; color: var(--text-1);"><span style="width: 5.5px; height: 5.5px; border-radius: 50%; background: var(--ok-dot);"></span>Clash Verge</span>
+              <span class="tabular" style="font-size: 11px; color: var(--text-3);">:7897</span>
+            </div>
+            <div class="status-row">
+              <span class="tabular" style="font-size: 11px; color: var(--text-3);">Mihomo v1.19.33</span>
+              <span style="font-size: 11px; color: var(--ok-fg);">在线</span>
+            </div>
+          </div>
+
+          <div class="settings-trigger">
+            <span style="display: flex; align-items: center; gap: 8px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg>系统设置</span>
+            <span class="tabular" style="font-size: 11px; color: var(--text-3);">v0.4.9</span>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-pane">
+        <div class="page-hd">
+          <div class="page-hd-left">
+            <h1 class="page-title">节点流量</h1>
+            <span class="page-sub">Claude + AGY 双平台评估 · 同区容灾 · 12h 流量监控</span>
+          </div>
+          <div class="hd-actions">
+            <div id="hd-extra" style="display: flex; align-items: center; gap: 8px;"></div>
+            <span style="width: 1px; height: 16px; background: var(--divider-strong); margin: 0 2px;"></span>
+            <div class="in-seg" role="tablist">
+              <button id="seg-quality" type="button" class="in-seg-btn">节点质量</button>
+              <button id="seg-traffic" type="button" class="in-seg-btn active">实时连接</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="scroll-body" class="scroll-body"></div>
+      </main>
+    </div>
+
+    <div id="toast-anchor"></div>
+  </div>
+  <div id="hover-tooltip" role="tooltip"></div>
+
+  <script>
+    const CHECK_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+
+    const state = {
+      theme: "light",
+      subTab: "traffic",
+      nodeFilter: "usable",
+      flowFilter: "all",
+      customDrawerOpen: true,
+      customClaudeDomains: ["relay-edge.anthropic-labs.dev"],
+      customRejectDomains: ["fp-beacon.risk-sdk.io"],
+      nodes: [
+        {
+          id: "n1", group: "usable", same: true, cur: true, code: "US",
+          name: "🇺🇸美国1|原生住宅", proto: "VLESS", ip: "140.235.xx.xx",
+          claudeOk: true, agyOk: true, asnShort: "ISP 住宅", riskDetail: "无代理标记",
+          delayMs: 141, dropRate: 0.0, jitterMs: 6, drift: 0,
+          multiIpPool: false, multiIpCount: 1, ipv6LeakRisk: false, ipv6LeakDetail: "",
+          score: 96, rec: "推荐主节点"
+        },
+        {
+          id: "n2", group: "usable", same: true, cur: false, code: "US",
+          name: "🇺🇸美国2|洛杉矶多线", proto: "Trojan", ip: "104.28.xx.xx",
+          claudeOk: true, agyOk: true, asnShort: "常规机房", riskDetail: "0 滥用记录",
+          delayMs: 156, dropRate: 0.0, jitterMs: 11, drift: 0,
+          multiIpPool: true, multiIpCount: 3, ipv6LeakRisk: false, ipv6LeakDetail: "",
+          score: 72, rec: "动态轮询池 · 慎选"
+        },
+        {
+          id: "n3", group: "usable", same: false, cur: false, code: "JP",
+          name: "🇯🇵日本1|东京双栈线路", proto: "VLESS", ip: "45.76.xx.xx",
+          claudeOk: true, agyOk: true, asnShort: "常规机房", riskDetail: "远程 IPv6 逃逸",
+          delayMs: 78, dropRate: 0.0, jitterMs: 5, drift: 0,
+          multiIpPool: false, multiIpCount: 1, ipv6LeakRisk: true, ipv6LeakDetail: "远程 IPv6 出口落入禁区 HK（IPv4 为 JP）",
+          score: 64, rec: "远程 IPv6 风险"
+        },
+        {
+          id: "n4", group: "usable", same: true, cur: false, code: "US",
+          name: "🇺🇸美国3|硅谷静态热备", proto: "AnyTLS", ip: "38.146.xx.xx",
+          claudeOk: true, agyOk: true, asnShort: "ISP 住宅", riskDetail: "无代理标记",
+          delayMs: 162, dropRate: 0.0, jitterMs: 8, drift: 0,
+          multiIpPool: false, multiIpCount: 1, ipv6LeakRisk: false, ipv6LeakDetail: "",
+          score: 93, rec: "稳定可用"
+        }
+      ],
+      conns: [
+        {
+          id: "c1", host: "new-agent-relay.anthropic-labs.dev:443", surface: "客户端", proc: "Claude.exe",
+          purposeLabel: "未收录新域", purposeDetail: "Claude 进程访问的新外部域名，已由进程规则兜底走 Claude-Fixed",
+          isUnlisted: true, anomaly: false, rejected: false,
+          ruleLabel: "进程兜底", ruleCode: "ProcessName",
+          exitNode: "🇺🇸美国1|原生住宅", exitSub: "", dur: "1m 14s", bytes: "24.8 KB"
+        },
+        {
+          id: "c2", host: "telemetry-v3.thirdparty-fp.net:443", surface: "客户端", proc: "Claude.exe",
+          purposeLabel: "未收录新域", purposeDetail: "Claude 进程访问的新外部域名，已由进程规则兜底走 Claude-Fixed",
+          isUnlisted: true, anomaly: false, rejected: false,
+          ruleLabel: "进程兜底", ruleCode: "ProcessName",
+          exitNode: "🇺🇸美国1|原生住宅", exitSub: "", dur: "32s", bytes: "4.2 KB"
+        },
+        {
+          id: "c3", host: "api.anthropic.com:443", surface: "CLI", proc: "claude.exe",
+          purposeLabel: "核心 API", purposeDetail: "Anthropic 官方模型推理、桌面端与 Claude Code 核心接口",
+          isUnlisted: false, anomaly: false, rejected: false,
+          ruleLabel: "域名规则", ruleCode: "DomainSuffix",
+          exitNode: "🇺🇸美国1|原生住宅", exitSub: "", dur: "14m 22s", bytes: "2.18 MB"
+        },
+        {
+          id: "c4", host: "claude.ai:443", surface: "网页端", proc: "chrome.exe",
+          purposeLabel: "主站与会话", purposeDetail: "Claude 网页端 / 桌面端主界面、账号鉴权与对话通信",
+          isUnlisted: false, anomaly: false, rejected: false,
+          ruleLabel: "域名规则", ruleCode: "DomainSuffix",
+          exitNode: "🇺🇸美国1|原生住宅", exitSub: "", dur: "26m 08s", bytes: "1.06 MB"
+        },
+        {
+          id: "c5", host: "browser-intake-datadoghq.com:443", surface: "客户端", proc: "Claude.exe",
+          purposeLabel: "遥测 · 行为监控", purposeDetail: "Datadog 客户端/网页指纹与性能事件上报（已拦截）",
+          isUnlisted: false, anomaly: false, rejected: true,
+          ruleLabel: "防回传拦截", ruleCode: "DomainSuffix",
+          exitNode: "REJECT", exitSub: "防回传已阻断", dur: "已阻断", bytes: "0 B"
+        }
+      ]
+    };
+
+    let toastTimer = null;
+    function toast(msg) {
+      const box = document.getElementById("toast-anchor");
+      box.innerHTML = `<div class="fd-toast">${msg}</div>`;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { box.innerHTML = ""; }, 2400);
+    }
+
+    const tipEl = document.getElementById("hover-tooltip");
+    function bindTips() {
+      document.querySelectorAll("[data-tip]").forEach(el => {
+        el.addEventListener("mouseenter", () => {
+          const rect = el.getBoundingClientRect();
+          tipEl.textContent = decodeURIComponent(el.dataset.tip);
+          tipEl.style.left = `${Math.max(150, Math.min(window.innerWidth - 150, rect.left + rect.width / 2))}px`;
+          const below = rect.top < 140;
+          tipEl.style.top = `${below ? rect.bottom + 8 : rect.top - 8}px`;
+          tipEl.style.transform = below ? "translate(-50%, 0)" : "translate(-50%, -100%)";
+          tipEl.style.display = "block";
+        });
+        el.addEventListener("mouseleave", () => { tipEl.style.display = "none"; });
+      });
+    }
+
+    function cleanHost(h) { return h.endsWith(":443") ? h.slice(0, -4) : h; }
+
+    function renderHeaderExtra() {
+      const el = document.getElementById("hd-extra");
+      if (state.subTab === "quality") {
+        el.innerHTML = `
+          <button type="button" class="guard-btn">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" style="color: var(--text-2);"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><polyline points="20.5 3.5 20.5 9 15 9"/></svg>
+            <span>刷新列表</span>
+          </button>
+          <button type="button" class="guard-btn">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" style="color: var(--text-2);"><path d="M19.07 4.93A10 10 0 0 0 6.99 3.34"/><path d="M4 6h.01"/><path d="M2.29 9.62A10 10 0 1 0 21.31 8.35"/><path d="M16.24 7.76A6 6 0 1 0 8.23 16.67"/><path d="M12 18h.01"/><path d="M17.99 11.66A6 6 0 0 1 15.77 16.67"/><circle cx="12" cy="12" r="2"/><path d="m13.41 10.59 5.66-5.66"/></svg>
+            <span>重新核验</span>
+          </button>
+        `;
+      } else {
+        el.innerHTML = `
+          <button type="button" class="guard-btn">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.45" style="color: var(--text-2);"><path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><polyline points="20.5 3.5 20.5 9 15 9"/></svg>
+            <span>刷新连接</span>
+          </button>
+        `;
+      }
+    }
+
+    function renderTraffic() {
+      const unlistedCount = state.conns.filter(c => c.isUnlisted).length;
+      const customTotal = state.customClaudeDomains.length + state.customRejectDomains.length;
+      const shown = state.flowFilter === "unlisted" ? state.conns.filter(c => c.isUnlisted) : state.conns;
+
+      const customDrawerHtml = state.customDrawerOpen && customTotal > 0 ? `
+        <div class="custom-dom-drawer">
+          <div class="custom-dom-chips">
+            <span style="font-size: 11px; color: var(--text-3); margin-right: 2px;">已收编规则：</span>
+            ${state.customClaudeDomains.map(d => `
+              <span class="custom-dom-chip">
+                <span class="tag-dot" style="background: var(--primary);"></span>
+                <span>${d}</span>
+                <span style="font-size: 10px; color: var(--text-3);">专用组</span>
+                <button type="button" class="rm-btn" data-rm-dom="${d}" title="移出自定义规则">×</button>
+              </span>
+            `).join("")}
+            ${state.customRejectDomains.map(d => `
+              <span class="custom-dom-chip">
+                <span class="tag-dot" style="background: var(--bad-dot);"></span>
+                <span>${d}</span>
+                <span style="font-size: 10px; color: var(--text-3);">已拦截</span>
+                <button type="button" class="rm-btn" data-rm-dom="${d}" title="移出自定义规则">×</button>
+              </span>
+            `).join("")}
+          </div>
+          <span style="font-size: 10.5px; color: var(--text-3); cursor: help;" data-tip="${encodeURIComponent("所有自定义域名规则均同步持久化至 Script.js 与生效配置，撤回时一键清空。")}">已同步规则</span>
+        </div>
+      ` : "";
+
+      const rowsHtml = shown.map(c => {
+        const hostName = cleanHost(c.host);
+        const pillCls = c.rejected ? "guard-chip-neutral" : "guard-chip-ok";
+        const pillTxt = c.rejected ? "已拦截" : "安全放行";
+        return `
+          <div class="conn-row-grid tabular">
+            <div style="min-width: 0;">
+              <div class="row-main" style="color: var(--text-strong);">${hostName}</div>
+              <div class="row-sub conn-surface-row">
+                <span class="conn-surface-tag">${c.surface}</span>
+                <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${c.proc}</span>
+              </div>
+            </div>
+
+            <div style="min-width: 0;">
+              <div class="row-main" style="color: ${c.isUnlisted ? "var(--warning-fg)" : c.rejected ? "var(--text-2)" : "var(--text-1)"}; cursor: help;"
+                   data-tip="${encodeURIComponent(c.purposeLabel + "\n" + c.purposeDetail)}">
+                ${c.purposeLabel}
+              </div>
+              ${c.isUnlisted ? `
+                <div class="conn-domain-actions">
+                  <button type="button" class="conn-domain-act is-lock" data-act="claude_fixed" data-host="${hostName}">+ 锁入专用组</button>
+                  <button type="button" class="conn-domain-act is-reject" data-act="reject" data-host="${hostName}">× 加入拦截</button>
+                </div>
+              ` : `
+                <div class="row-sub">${c.purposeDetail}</div>
+              `}
+            </div>
+
+            <div><span class="guard-chip ${pillCls}">${pillTxt}</span></div>
+
+            <div style="min-width: 0;">
+              <div class="row-main">${c.ruleLabel}</div>
+              <div class="row-sub">${c.ruleCode}</div>
+            </div>
+
+            <div style="min-width: 0;">
+              <div class="row-main" style="color: ${c.rejected ? "var(--text-2)" : "var(--text-1)"};">${c.exitNode}</div>
+              ${c.exitSub ? `<div class="row-sub">${c.exitSub}</div>` : ""}
+            </div>
+
+            <div style="min-width: 0;">
+              <div class="row-main" style="color: ${c.rejected ? "var(--text-3)" : "var(--text-1)"};">${c.dur}</div>
+              <div class="row-sub">${c.bytes}</div>
+            </div>
+
+            <div style="display: flex; justify-content: flex-end;">
+              <button type="button" class="guard-btn guard-btn-xs">掐断</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      return `
+        <div class="guard-card metric-strip-equal tabular">
+          <div class="metric-cell">
+            <div class="m-lbl">12h 未确认异常</div>
+            <div class="m-val-row"><span class="m-val" style="color: var(--ok-fg);">0</span><span style="font-size: 11px; color: var(--text-3);">条</span></div>
+            <div class="m-sub">含防回传拦截 1 条</div>
+          </div>
+          <div class="metric-cell">
+            <div class="m-lbl">活跃安全连接</div>
+            <div class="m-val-row"><span class="m-val" style="color: var(--ok-fg);">4</span><span style="font-size: 11px; color: var(--text-3);">条</span></div>
+            <div class="m-sub">均经锁定出口稳定放行</div>
+          </div>
+          <div class="metric-cell">
+            <div class="m-lbl">Claude 总连接</div>
+            <div class="m-val-row"><span class="m-val">${state.conns.length}</span><span style="font-size: 11px; color: var(--text-3);">条</span></div>
+            <div class="m-sub">客户端 3 · CLI 1 · 网页端 1</div>
+          </div>
+          <div class="metric-cell">
+            <div class="m-lbl">锁定策略组</div>
+            <div class="m-val-row"><span style="font-size: 13.5px; font-weight: 500; color: var(--text-strong);">Claude-Fixed</span></div>
+            <div class="m-sub">常规连接已省略此组名前缀</div>
+          </div>
+        </div>
+
+        <div class="filter-bar">
+          <div class="filter-tabs">
+            <button type="button" data-ff="all" class="filter-tab ${state.flowFilter === "all" ? "active" : ""}">全部连接 <span class="tabular" style="font-size: 11px; color: var(--text-3);">${state.conns.length}</span></button>
+            <button type="button" class="filter-tab">客户端 <span class="tabular" style="font-size: 11px; color: var(--text-3);">4</span></button>
+            <button type="button" class="filter-tab">网页端 <span class="tabular" style="font-size: 11px; color: var(--text-3);">1</span></button>
+            <button type="button" class="filter-tab">仅看异常 <span class="tabular" style="font-size: 11px; color: var(--text-3);">0</span></button>
+            <button type="button" class="filter-tab">遥测拦截 <span class="tabular" style="font-size: 11px; color: var(--text-3);">1</span></button>
+            ${unlistedCount > 0 ? `<button type="button" data-ff="unlisted" class="filter-tab ${state.flowFilter === "unlisted" ? "active" : ""}">未收录新域 <span class="tabular" style="font-size: 11px; color: var(--text-3);">${unlistedCount}</span></button>` : ""}
+          </div>
+
+          <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
+            ${customTotal > 0 ? `<button id="btn-toggle-custom" type="button" class="custom-dom-pill ${state.customDrawerOpen ? "is-open" : ""}"><span>已收编域</span><span class="tabular" style="color: var(--text-3);">${customTotal}</span><span class="chev">▾</span></button>` : `<span style="font-size: 11px; color: var(--text-3); white-space: nowrap;">默认省略 :443 与 Claude-Fixed</span>`}
+          </div>
+        </div>
+
+        <div class="guard-card">
+          ${customDrawerHtml}
+          <div class="conn-col-head">
+            <span>目标 / 进程</span>
+            <span>链路意图</span>
+            <span>状态</span>
+            <span>命中规则</span>
+            <span>出口 / 异常链路</span>
+            <span>时长 / 流量</span>
+            <span style="text-align: right;">操作</span>
+          </div>
+          <div>${rowsHtml}</div>
+        </div>
+      `;
+    }
+
+    function renderQuality() {
+      const rowsHtml = state.nodes.map(n => {
+        const boxCls = n.cur ? "is-cur" : n.ipv6LeakRisk ? "is-bad" : n.multiIpPool ? "is-warn" : "";
+        const scoreColor = n.ipv6LeakRisk ? "var(--bad-fg)" : n.score < 75 ? "var(--warning-fg)" : "var(--text-strong)";
+        const barColor = n.ipv6LeakRisk ? "var(--bad-dot)" : n.score < 75 ? "var(--warning-dot)" : "var(--ok-dot)";
+        const stabText = n.multiIpPool
+          ? `抖动 ±${n.jitterMs} ms · 动态池 (${n.multiIpCount} IP)`
+          : `抖动 ±${n.jitterMs} ms · ${n.drift > 0 ? `漂移 ${n.drift} 次` : "0 漂移"}`;
+        const stabTip = n.multiIpPool
+          ? `3 次独立连接采样命中 ${n.multiIpCount} 个不同出口 IP，属于机场动态轮询池；长期对话易触发出口漂移风控，不建议作为固定主力。`
+          : `多轮实测抖动 ±${n.jitterMs} ms，最近 24 小时落地 IP 稳定（0 漂移）。`;
+        const typeTip = n.ipv6LeakRisk
+          ? `${n.ipv6LeakDetail}\n说明：虽然本机已禁用 IPv6，但该远程节点服务器自带双栈 IPv6 出口且归属地异常，建议更换纯净单栈或同国出口节点。`
+          : `${n.asnShort}：${n.riskDetail}`;
+        return `
+          <div class="node-row-grid ${n.cur ? "is-cur" : ""} tabular">
+            <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+              <div class="region-box ${boxCls}">${n.code}</div>
+              <div style="min-width: 0; flex: 1;">
+                <div class="row-main" style="display: flex; align-items: center; gap: 5px;">
+                  <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: ${n.cur ? "var(--text-strong)" : "var(--text-1)"};">${n.name}</span>
+                  ${n.cur ? `<span class="node-inline-tag is-current">当前</span>` : n.same ? `<span class="node-inline-tag is-same">同区</span>` : ""}
+                </div>
+                <div class="row-sub">${n.proto} · ${n.ip}</div>
+              </div>
+            </div>
+
+            <div style="display: flex; align-items: center; gap: 9px;">
+              <span class="plat-ok">${CHECK_SVG}<span>Claude</span></span>
+              <span class="plat-ok">${CHECK_SVG}<span>AGY</span></span>
+            </div>
+
+            <div style="min-width: 0;">
+              <div style="cursor: help;" data-tip="${encodeURIComponent(typeTip)}">
+                <div class="row-main" style="color: var(--text-1);">${n.asnShort}</div>
+                <div class="row-sub" style="color: ${n.ipv6LeakRisk ? "var(--bad-fg)" : "var(--text-3)"};">${n.riskDetail}</div>
+              </div>
+            </div>
+
+            <div style="min-width: 0;">
+              <div class="row-main">${n.delayMs} ms <span style="color: var(--text-4);">·</span> <span style="color: var(--text-2);">${n.dropRate.toFixed(1)}% 断连</span></div>
+              <div class="row-sub" style="cursor: help; color: ${n.multiIpPool ? "var(--warning-fg)" : "var(--text-3)"};" data-tip="${encodeURIComponent(stabTip)}">${stabText}</div>
+            </div>
+
+            <div style="min-width: 0;">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="font-size: 12.5px; font-weight: 500; color: ${scoreColor};">${n.score} <span style="font-size: 10.5px; font-weight: 400; color: var(--text-3);">分</span></span>
+                <div class="mini-bar-track"><div class="mini-bar-fill" style="width: ${n.score}%; background: ${barColor};"></div></div>
+              </div>
+              <div class="row-sub" style="color: ${n.ipv6LeakRisk ? "var(--bad-fg)" : n.multiIpPool ? "var(--warning-fg)" : "var(--text-3)"};">${n.rec}</div>
+            </div>
+
+            <div style="display: flex; justify-content: flex-end;">
+              ${n.cur ? `<span class="guard-chip guard-chip-ok">当前锁定</span>` : `<button type="button" class="guard-btn guard-btn-xs">切换锁定</button>`}
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      return `
+        <div class="guard-card metric-strip-nodes tabular">
+          <div class="metric-cell">
+            <div class="m-lbl">当前锁定节点</div>
+            <div class="m-val-row" style="align-items: center; gap: 6px;">
+              <span style="font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--ok-bg); color: var(--ok-fg); border: 1px solid var(--ok-border);">US</span>
+              <span style="font-size: 13.5px; font-weight: 500; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">🇺🇸美国1|原生住宅</span>
+            </div>
+            <div class="m-sub">140.235.xx.xx · ISP 住宅 · 141 ms</div>
+          </div>
+          <div class="metric-cell">
+            <div class="m-lbl">可用节点</div>
+            <div class="m-val-row"><span class="m-val">4</span><span style="font-size: 11px; color: var(--text-3);">/ 订阅 18</span></div>
+            <div class="m-sub">含 2 个同区热备</div>
+          </div>
+          <div class="metric-cell">
+            <div class="m-lbl">隔离与禁区</div>
+            <div class="m-val-row"><span class="m-val" style="color: var(--text-1);">2</span><span style="font-size: 11px; color: var(--text-3);">· 名称禁区 9</span></div>
+            <div class="m-sub">落地禁区 1 · 拉黑/超时 1</div>
+          </div>
+          <div class="metric-cell">
+            <div class="m-lbl">Mihomo 管道</div>
+            <div class="m-val-row" style="align-items: center; gap: 6px;">
+              <span style="width: 5.5px; height: 5.5px; border-radius: 50%; background: var(--ok-dot);"></span>
+              <span style="font-size: 13.5px; font-weight: 500; color: var(--ok-fg);">管道已连接</span>
+            </div>
+            <div class="m-sub">Claude-Fixed · Mihomo v1.19.33 · :7897</div>
+          </div>
+        </div>
+
+        <div class="filter-bar">
+          <div class="filter-tabs">
+            <button type="button" class="filter-tab active">可用节点 <span class="tabular" style="font-size: 11px; color: var(--text-3);">4</span></button>
+            <button type="button" class="filter-tab">同区热备 <span class="tabular" style="font-size: 11px; color: var(--text-3);">2</span></button>
+            <button type="button" class="filter-tab">隔离区 <span class="tabular" style="font-size: 11px; color: var(--text-3);">2</span></button>
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px;">
+            <span style="font-size: 11px; color: var(--text-3);">悬停标签可看说明 · 性质缓存 72h</span>
+            <button type="button" class="guard-btn guard-btn-xs">重测可用节点</button>
+          </div>
+        </div>
+
+        <div class="guard-card">
+          <div class="node-col-head">
+            <span>节点 / 出口 IP</span>
+            <span>平台支持</span>
+            <span>节点类型</span>
+            <span>延迟 / 断连 / 稳定性</span>
+            <span>质量评分</span>
+            <span style="text-align: right;">操作</span>
+          </div>
+          <div>${rowsHtml}</div>
+        </div>
+      `;
+    }
+
+    function render() {
+      renderHeaderExtra();
+      document.getElementById("seg-quality").classList.toggle("active", state.subTab === "quality");
+      document.getElementById("seg-traffic").classList.toggle("active", state.subTab === "traffic");
+      document.getElementById("scroll-body").innerHTML = state.subTab === "quality" ? renderQuality() : renderTraffic();
+      bindTips();
+
+      document.querySelectorAll("[data-ff]").forEach(btn => {
+        btn.addEventListener("click", () => { state.flowFilter = btn.dataset.ff; render(); });
+      });
+      document.getElementById("btn-toggle-custom")?.addEventListener("click", () => {
+        state.customDrawerOpen = !state.customDrawerOpen;
+        render();
+      });
+      document.querySelectorAll("[data-act]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const host = btn.dataset.host;
+          const act = btn.dataset.act;
+          const conn = state.conns.find(c => cleanHost(c.host) === host);
+          if (conn) {
+            conn.isUnlisted = false;
+            if (act === "claude_fixed") {
+              conn.purposeLabel = "已收编业务";
+              conn.purposeDetail = "已由你从新域雷达锁入 Claude-Fixed 专用组";
+              conn.ruleLabel = "域名规则";
+              conn.ruleCode = "DomainSuffix";
+              if (!state.customClaudeDomains.includes(host)) state.customClaudeDomains.push(host);
+              toast(`已将「${host}」锁入 Claude-Fixed 并即时同步 Clash 规则`);
+            } else {
+              conn.purposeLabel = "自定义拦截";
+              conn.purposeDetail = "已由你从新域雷达加入 REJECT 拦截清单";
+              conn.rejected = true;
+              conn.ruleLabel = "防回传拦截";
+              conn.ruleCode = "DomainSuffix";
+              conn.exitNode = "REJECT";
+              conn.exitSub = "防回传已阻断";
+              conn.dur = "已阻断";
+              if (!state.customRejectDomains.includes(host)) state.customRejectDomains.push(host);
+              toast(`已将「${host}」加入 REJECT 拦截清单并同步生效`);
+            }
+          }
+          render();
+        });
+      });
+      document.querySelectorAll("[data-rm-dom]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const d = btn.dataset.rmDom;
+          state.customClaudeDomains = state.customClaudeDomains.filter(x => x !== d);
+          state.customRejectDomains = state.customRejectDomains.filter(x => x !== d);
+          toast(`已将「${d}」移出自定义规则并同步 Clash`);
+          render();
+        });
+      });
+    }
+
+    document.getElementById("seg-quality").addEventListener("click", () => { state.subTab = "quality"; render(); });
+    document.getElementById("seg-traffic").addEventListener("click", () => { state.subTab = "traffic"; render(); });
+    document.getElementById("btn-theme").addEventListener("click", () => {
+      state.theme = state.theme === "light" ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", state.theme);
+    });
+
+    render();
+  </script>
+</body>
+</html>

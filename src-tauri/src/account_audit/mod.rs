@@ -23,7 +23,9 @@ use local_scan::{
     scan_local_profile, LocalAccountAudit, ProfileContext, ACTIVE_SCHEDULED_TASKS_WARN_THRESHOLD,
     API_ENDPOINT_ENV_KEYS, PRIVACY_ENV_KEYS,
 };
-use score::{compute_risk_score, RiskScoreInput, ScoreConfidenceMode, ScoreResult};
+use score::{
+    compute_risk_score, has_severe_cloud_flag, RiskScoreInput, ScoreConfidenceMode, ScoreResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -657,13 +659,15 @@ fn synthesize_legacy_history_report(
     cloud_cache: Option<&ProfileCloudCache>,
     known: Option<&KnownAccountMeta>,
 ) -> AccountAuditReport {
-    let mut local = LocalAccountAudit::default();
-    local.profile_id = format!("history:{org_key}");
     let now_ms = cloud_cache
         .and_then(|c| c.last_verified_at_ms)
         .or_else(|| known.map(|k| k.updated_at_ms))
         .unwrap_or_else(|| Utc::now().timestamp_millis());
-    local.scanned_at_ms = now_ms;
+    let mut local = LocalAccountAudit {
+        profile_id: format!("history:{org_key}"),
+        scanned_at_ms: now_ms,
+        ..Default::default()
+    };
     local.desktop.latest_active_org_prefix = Some(org_key.to_string());
     local.desktop.org_id_prefixes = vec![org_key.to_string()];
 
@@ -1351,8 +1355,13 @@ pub struct RuntimeGuardContext {
     pub exit_country: Option<String>,
     pub exit_colo: Option<String>,
     pub exit_ip_purity: Option<String>,
+    /// 出口 IP 风险等级：`"hosting"`（常规机房）/ `"proxy"`（共享代理）/ `"abuser"`（高危滥用）/ `"clean"`
+    pub exit_ip_risk_level: Option<String>,
     pub exit_is_datacenter: bool,
     pub drift_count_24h: u32,
+    /// 本机近 7 天是否检测到多号额度用尽高频接替痕迹
+    pub multi_acct_quota_relay_suspected: bool,
+    pub multi_acct_quota_relay_detail: Option<String>,
     pub bg_claude_procs: u32,
     pub kill_hold_active: bool,
     pub kill_hold_remaining_secs: u32,
@@ -1430,6 +1439,9 @@ pub struct AccountAuditReport {
     pub exit_country: Option<String>,
     pub exit_colo: Option<String>,
     pub exit_ip_purity: Option<String>,
+    /// 出口 IP 风险等级：`"hosting"` / `"proxy"` / `"abuser"` / `"clean"`
+    #[serde(default)]
+    pub exit_ip_risk_level: Option<String>,
     pub geo_consistency: GeoConsistency,
 
     pub cloud_verified: bool,
@@ -1466,6 +1478,11 @@ pub struct AccountAuditReport {
     /// 单一真源：本机多端账号拓扑与 6 态卫生结论
     #[serde(default)]
     pub topology: LocalAccountTopology,
+    /// 本机多号额度用尽高频接替检测结果
+    #[serde(default)]
+    pub multi_acct_quota_relay_suspected: bool,
+    #[serde(default)]
+    pub multi_acct_quota_relay_detail: Option<String>,
     /// 持久化的其他历史已审计账号摘要清单（用于左栏多历史账号点击切换与删除）
     #[serde(default)]
     pub archived_accounts: Vec<ArchivedAccountSummary>,
@@ -1513,6 +1530,85 @@ fn estimate_next_renew_mmdd(sub_created_iso: Option<&str>, now_ms: i64) -> Optio
     let _ = y;
     let clamped_day = day.min(28);
     Some(format!("预计续费 ~{:02}-{:02}", m, clamped_day))
+}
+
+/// 纯函数：检测本机近 7 天是否存在「多号额度用尽高频接替」特征
+///
+/// 判定准则：
+/// - 扫描近 7 天内已审计/归档的其他组织（与当前活跃 `org_prefix8` 不同）；
+/// - 若存在任意历史组织 5h 或 7d 额度占用 >= 90%，说明前号接近耗尽后在本机切号接力；
+/// - 或近 7 天内本机切过 >= 2 个其他组织（含当前共 >= 3 个组织）且其中存在 >= 85% 高占用记录。
+pub fn detect_multi_account_quota_relay(
+    archived: &[ArchivedAccountSummary],
+    current_org_prefix8: Option<&str>,
+    now_ms: i64,
+) -> (bool, Option<String>) {
+    const SEVEN_DAYS_MS: i64 = 7 * 86_400_000;
+    let cur_lower = current_org_prefix8
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let recent_others: Vec<&ArchivedAccountSummary> = archived
+        .iter()
+        .filter(|item| {
+            let key = item.org_prefix8.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                return false;
+            }
+            if cur_lower.as_deref() == Some(key.as_str()) {
+                return false;
+            }
+            now_ms.saturating_sub(item.audited_at_ms) <= SEVEN_DAYS_MS
+        })
+        .collect();
+
+    if recent_others.is_empty() {
+        return (false, None);
+    }
+
+    let exhausted: Vec<&ArchivedAccountSummary> = recent_others
+        .iter()
+        .copied()
+        .filter(|item| {
+            item.five_hour_pct.unwrap_or(0) >= 90 || item.seven_day_pct.unwrap_or(0) >= 90
+        })
+        .collect();
+
+    if !exhausted.is_empty() {
+        let samples: Vec<String> = exhausted
+            .iter()
+            .take(2)
+            .map(|a| {
+                let pct = a.five_hour_pct.max(a.seven_day_pct).unwrap_or(90);
+                format!("组织 {} ({}%)", a.org_prefix8, pct)
+            })
+            .collect();
+        return (
+            true,
+            Some(format!(
+                "近 7 天本机检测到前号额度接近耗尽后切号接替（{}），多号接力易触发同设备连坐风控",
+                samples.join("、")
+            )),
+        );
+    }
+
+    let high_usage_cnt = recent_others
+        .iter()
+        .filter(|item| {
+            item.five_hour_pct.unwrap_or(0) >= 85 || item.seven_day_pct.unwrap_or(0) >= 85
+        })
+        .count();
+    if recent_others.len() >= 2 && high_usage_cnt > 0 {
+        return (
+            true,
+            Some(format!(
+                "近 7 天同设备出现 {} 个其他组织记录且含高额度占用（≥85%），建议避免高频轮换切号",
+                recent_others.len()
+            )),
+        );
+    }
+
+    (false, None)
 }
 
 /// 汇总本地扫描 + 脱敏云端缓存 + 运行时代理态 → 生成桌面端完整 `AccountAuditReport`
@@ -1950,7 +2046,7 @@ pub fn build_account_audit_report_with_known(
         is_banned: cloud_snap
             .as_ref()
             .map(|s| s.is_banned)
-            .or_else(|| {
+            .or({
                 if local.desktop.account_banned_hits > 0 {
                     Some(true)
                 } else {
@@ -2142,6 +2238,21 @@ pub fn build_account_audit_report_with_known(
         None
     };
 
+    let cloud_severe_flag_active = cloud_snap
+        .as_ref()
+        .map(|s| has_severe_cloud_flag(&s.active_flag_types))
+        .unwrap_or(false);
+    let persona_kyc_pending_or_expired = cloud_snap
+        .as_ref()
+        .and_then(|s| s.persona_kyc_status.as_deref())
+        .map(|st| matches!(st, "pending" | "expired" | "failed" | "needs_review"))
+        .unwrap_or(false);
+    let ip_risk_lower = runtime
+        .exit_ip_risk_level
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase());
+    let severe_ip_risk = matches!(ip_risk_lower.as_deref(), Some("abuser" | "proxy"));
+
     let score_input = RiskScoreInput {
         confidence_mode: Some(confidence_mode),
         stale_days: cloud_age_days,
@@ -2162,6 +2273,8 @@ pub fn build_account_audit_report_with_known(
         } else {
             None
         },
+        exit_ip_risk_level: runtime.exit_ip_risk_level.clone(),
+        ip_frequent_hop: runtime.drift_count_24h >= 2,
         datacenter_or_frequent_hop: runtime.exit_is_datacenter || runtime.drift_count_24h >= 2,
         datacenter_or_hop_detail: if runtime.drift_count_24h >= 2 {
             Some(format!(
@@ -2178,9 +2291,12 @@ pub fn build_account_audit_report_with_known(
             .clone()
             .or_else(|| local.hygiene.system_env_endpoint_conflicts.first().cloned()),
         ban_residue_or_cross_org_404,
+        multi_acct_quota_relay: runtime.multi_acct_quota_relay_suspected,
+        multi_acct_quota_relay_detail: runtime.multi_acct_quota_relay_detail.clone(),
         cross_client_or_multi_org_mix,
         stale_or_polluted_cli_residue,
         multi_acct_detail,
+        cloud_severe_flag_active,
         cloud_warning_active: cloud_snap
             .as_ref()
             .map(|s| s.has_monitoring_notice)
@@ -2188,6 +2304,7 @@ pub fn build_account_audit_report_with_known(
         cloud_warning_detail: cloud_snap
             .as_ref()
             .and_then(|s| s.warning_summary_zh.clone()),
+        persona_kyc_pending_or_expired,
         in_high_risk_window,
         high_risk_window_detail: None,
         severe_automation_or_429,
@@ -2215,21 +2332,29 @@ pub fn build_account_audit_report_with_known(
 
     let score_result = compute_risk_score(&score_input);
 
-    // 计算 7 个分组中存在 warn/danger 的待处理计数（用于左侧徽章）
+    // 计算体检分组中存在 warn/danger 的待处理计数（用于左侧徽章）
     let mut pending_issue_count = 0usize;
     let mut has_danger_issue = false;
     if in_high_risk_window {
         pending_issue_count += 1;
     }
-    if severe_automation_or_429 || mild_rate_limit_429 || mild_scheduled_tasks {
+    if severe_automation_or_429
+        || mild_rate_limit_429
+        || mild_scheduled_tasks
+        || runtime.multi_acct_quota_relay_suspected
+    {
         pending_issue_count += 1;
-        if severe_automation_or_429 {
+        if severe_automation_or_429 || runtime.multi_acct_quota_relay_suspected {
             has_danger_issue = true;
         }
     }
-    if geo_consistency == GeoConsistency::CrossContinentMismatch {
+    if geo_consistency == GeoConsistency::CrossContinentMismatch || severe_ip_risk {
         pending_issue_count += 1;
-        has_danger_issue = true;
+        if geo_consistency == GeoConsistency::CrossContinentMismatch
+            || ip_risk_lower.as_deref() == Some("abuser")
+        {
+            has_danger_issue = true;
+        }
     }
     if ban_residue_or_cross_org_404 || cross_client_or_multi_org_mix || stale_or_polluted_cli_residue {
         pending_issue_count += 1;
@@ -2257,7 +2382,12 @@ pub fn build_account_audit_report_with_known(
     {
         pending_issue_count += 1;
     }
-    if account_banned || portal_hold || chat_restricted {
+    if account_banned
+        || portal_hold
+        || chat_restricted
+        || cloud_severe_flag_active
+        || persona_kyc_pending_or_expired
+    {
         has_danger_issue = true;
     }
 
@@ -2277,6 +2407,7 @@ pub fn build_account_audit_report_with_known(
         exit_country,
         exit_colo,
         exit_ip_purity: runtime.exit_ip_purity.clone(),
+        exit_ip_risk_level: runtime.exit_ip_risk_level.clone(),
         geo_consistency,
         cloud_verified,
         cloud_stale,
@@ -2300,6 +2431,8 @@ pub fn build_account_audit_report_with_known(
         primary_source,
         detected_accounts,
         topology,
+        multi_acct_quota_relay_suspected: runtime.multi_acct_quota_relay_suspected,
+        multi_acct_quota_relay_detail: runtime.multi_acct_quota_relay_detail.clone(),
         archived_accounts: Vec::new(),
     }
 }
@@ -2959,9 +3092,11 @@ pub fn persist_cloud_snapshot_and_history_for_org(
         }
         Some(org_key) => {
             // 当本机桌面端正登着另一号 A、而用户核验号 B 的 sk 时，构造以号 B 为主视角的独立扫描镜像，确保号 B 云端快照不被 A 覆盖置空
-            let mut mirror = LocalAccountAudit::default();
-            mirror.profile_id = format!("cloud:{org_key}");
-            mirror.scanned_at_ms = snap.verified_at_ms.max(local.scanned_at_ms);
+            let mut mirror = LocalAccountAudit {
+                profile_id: format!("cloud:{org_key}"),
+                scanned_at_ms: snap.verified_at_ms.max(local.scanned_at_ms),
+                ..Default::default()
+            };
             mirror.desktop.latest_active_org_prefix = Some(org_key.to_string());
             mirror.desktop.org_id_prefixes = vec![org_key.to_string()];
             mirror.hygiene.cli_installed = local.hygiene.cli_installed;
@@ -3007,11 +3142,7 @@ pub async fn run_desktop_cloud_verify(
 
     let proxy_url = if runtime.clash_online && runtime.clash_port > 0 {
         Some(format!("http://127.0.0.1:{}", runtime.clash_port))
-    } else if let Some(p) = ctx.bound_proxy_port {
-        Some(format!("http://127.0.0.1:{p}"))
-    } else {
-        None
-    };
+    } else { ctx.bound_proxy_port.map(|p| format!("http://127.0.0.1:{p}")) };
 
     if proxy_url.is_none() {
         return Err(CloudProbeError {
@@ -3104,12 +3235,22 @@ pub async fn run_desktop_cloud_verify(
         }
     }
 
+    let archived_before = load_archived_account_summaries(cache_path, snap.org_id_prefix8.as_deref());
+    let (relay_suspected, relay_detail) = detect_multi_account_quota_relay(
+        &archived_before,
+        snap.org_id_prefix8.as_deref(),
+        local.scanned_at_ms,
+    );
+    let mut runtime_with_relay = runtime.clone();
+    runtime_with_relay.multi_acct_quota_relay_suspected = relay_suspected;
+    runtime_with_relay.multi_acct_quota_relay_detail = relay_detail;
+
     let (_, mut report) = persist_cloud_snapshot_and_history_for_org(
         cache_path,
         &ctx.profile_id,
         &snap,
         &local,
-        runtime,
+        &runtime_with_relay,
         true,
     );
     report.archived_accounts =
@@ -3202,6 +3343,13 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
     let persona_kyc_verified_over_72h = snap.persona_kyc_status.as_deref() == Some("verified")
         && snap.persona_kyc_age_hours.map(|h| h > 72).unwrap_or(true);
 
+    let cloud_severe_flag_active = has_severe_cloud_flag(&snap.active_flag_types);
+    let persona_kyc_pending_or_expired = snap
+        .persona_kyc_status
+        .as_deref()
+        .map(|st| matches!(st, "pending" | "expired" | "failed" | "needs_review"))
+        .unwrap_or(false);
+
     let score_result = compute_risk_score(&RiskScoreInput {
         confidence_mode: Some(ScoreConfidenceMode::CloudOnly),
         account_banned: snap.is_banned,
@@ -3221,8 +3369,10 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
         } else {
             None
         },
+        cloud_severe_flag_active,
         cloud_warning_active: snap.has_monitoring_notice,
         cloud_warning_detail: snap.warning_summary_zh.clone(),
+        persona_kyc_pending_or_expired,
         in_high_risk_window,
         persona_kyc_verified_over_72h,
         ..Default::default()
@@ -3402,8 +3552,8 @@ mod tests {
         assert_eq!(resp.account.org_id_prefix.as_deref(), Some("7aacf131"));
         assert_eq!(resp.usage.five_hour_pct, Some(34));
         assert_eq!(resp.usage.seven_day_pct, Some(64));
-        assert_eq!(resp.score_result.score, 69);
-        assert_eq!(resp.score_result.level, "mid_high");
+        assert_eq!(resp.score_result.score, 75);
+        assert_eq!(resp.score_result.level, "watch");
         assert_eq!(resp.score_result.confidence, "cloud_only");
     }
 
@@ -3521,8 +3671,10 @@ mod tests {
             tun_online: true,
             ..Default::default()
         };
-        let mut local = LocalAccountAudit::default();
-        local.scanned_at_ms = 1_795_600_000_000;
+        let mut local = LocalAccountAudit {
+            scanned_at_ms: 1_795_600_000_000,
+            ..Default::default()
+        };
 
         // 场景 A：0 个活跃 + 10 个历史旧脚本(>72h) => 0 扣分、不进 severe 也不进 mild
         local.hygiene.active_scheduled_tasks_count = 0;
@@ -3552,7 +3704,7 @@ mod tests {
             "5 个活跃定时任务应为绿灯正常"
         );
 
-        // 场景 C：6 个活跃定时任务 => 轻微风险黄灯 (-5)，绝不判红灯机刷 (-10)
+        // 场景 C：6 个活跃定时任务 => 轻微风险黄灯 (-3，按 6 维权重比例)，绝不判红灯机刷
         local.hygiene.active_scheduled_tasks_count = 6;
         local.hygiene.scheduled_tasks_count = 6;
         let rep_6 = build_account_audit_report_with_known(local, None, &rt, &HashMap::new());
@@ -3562,7 +3714,7 @@ mod tests {
             .iter()
             .find(|d| d.id == "mild_scheduled_tasks")
             .expect("6 个活跃定时任务应触发 mild_scheduled_tasks 黄灯");
-        assert_eq!(item.delta, -5);
+        assert_eq!(item.delta, -3);
         assert_eq!(item.tone, "warn");
     }
 
@@ -3575,8 +3727,10 @@ mod tests {
             exit_country: Some("US".into()),
             ..Default::default()
         };
-        let mut local = LocalAccountAudit::default();
-        local.scanned_at_ms = 1_795_600_000_000;
+        let mut local = LocalAccountAudit {
+            scanned_at_ms: 1_795_600_000_000,
+            ..Default::default()
+        };
         local.claude_json.exists = true;
         local.claude_json.email_masked = Some("star***t4@gmail.com".into());
         local.claude_json.org_uuid_prefix8 = Some("7aacf131".into());
@@ -3799,6 +3953,40 @@ mod tests {
         let orig_settings_raw = fs::read_to_string(&settings_path).ok();
         let orig_baseline_raw = fs::read_to_string(&baseline_path).ok();
 
+        // 注册 RAII Drop 守卫：即使中途断言失败也 100% 无条件还原宿主机 ~/.claude/settings.json 与基线文件
+        struct HostSettingsRestoreGuard {
+            settings_path: PathBuf,
+            baseline_path: PathBuf,
+            orig_settings_raw: Option<String>,
+            orig_baseline_raw: Option<String>,
+        }
+        impl Drop for HostSettingsRestoreGuard {
+            fn drop(&mut self) {
+                match &self.orig_settings_raw {
+                    Some(s) => {
+                        let _ = fs::write(&self.settings_path, s);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&self.settings_path);
+                    }
+                }
+                match &self.orig_baseline_raw {
+                    Some(b) => {
+                        let _ = fs::write(&self.baseline_path, b);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&self.baseline_path);
+                    }
+                }
+            }
+        }
+        let _host_restore_guard = HostSettingsRestoreGuard {
+            settings_path: settings_path.clone(),
+            baseline_path: baseline_path.clone(),
+            orig_settings_raw: orig_settings_raw.clone(),
+            orig_baseline_raw: orig_baseline_raw.clone(),
+        };
+
         // 1. 初始态真机只读扫描（同步验证控制台与账户审计 100% 同源）
         let ctx = ProfileContext::default_local(None, None, None);
         let before_local = scan_local_profile(&ctx);
@@ -3891,17 +4079,20 @@ mod tests {
             "撤回后缺失键列表必须 100% 恢复原状"
         );
 
-        // 校验 JSON 语义 100% 等价（含自定义 hooks / permissions 丝毫无损），并恢复原始格式/基线
+        // 校验 JSON 语义等价（含自定义 hooks / permissions 丝毫无损；若宿主机原本已安装 statusLine 桥接则撤回后移除 statusLine 属于预期行为）
         if let Some(orig) = orig_settings_raw {
-            let v_orig: Value = serde_json::from_str(&orig).unwrap();
-            let v_after: Value =
+            let mut v_orig: Value = serde_json::from_str(&orig).unwrap();
+            let mut v_after: Value =
                 serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
-            assert_eq!(v_orig, v_after, "撤回后 settings.json 必须与修改前 100% 语义一致");
-            let _ = fs::write(&settings_path, orig);
+            if let Some(obj) = v_orig.as_object_mut() {
+                obj.remove("statusLine");
+            }
+            if let Some(obj) = v_after.as_object_mut() {
+                obj.remove("statusLine");
+            }
+            assert_eq!(v_orig, v_after, "撤回后 settings.json 非 statusLine 语义必须与修改前 100% 一致");
         }
-        if let Some(orig_bl) = orig_baseline_raw {
-            let _ = fs::write(&baseline_path, orig_bl);
-        }
+        drop(_host_restore_guard);
         println!("[M2-Gate2] BIDIRECTIONAL CLOSED-LOOP PASSED 100%!");
     }
 
@@ -3924,8 +4115,10 @@ mod tests {
             "5 重防护全绿时运行 8 个 Claude 进程绝不应判为存在漏链"
         );
 
-        let mut local = LocalAccountAudit::default();
-        local.scanned_at_ms = 1_795_650_000_000;
+        let local = LocalAccountAudit {
+            scanned_at_ms: 1_795_650_000_000,
+            ..Default::default()
+        };
         let rep_ok = build_account_audit_report_with_known(local.clone(), None, &base_running, &HashMap::new());
         assert!(rep_ok.runtime_disconnect_guard_ok);
         assert!(rep_ok.runtime_disconnect_gaps.is_empty());
@@ -4047,8 +4240,10 @@ mod tests {
         };
 
         // 场景 A：本地日志明确捕获 portal.anthropic.com/verify?org=bce33885，且当前云端核验也是 bce33885（portal_state = unknown）
-        let mut local_same = LocalAccountAudit::default();
-        local_same.scanned_at_ms = now_ms;
+        let mut local_same = LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
         local_same.desktop.org_id_prefixes = vec!["bce33885".into()];
         local_same.desktop.portal_verify_hits = 6;
         local_same.desktop.portal_org_prefixes = vec!["bce33885".into()];
@@ -4199,8 +4394,10 @@ mod tests {
         };
 
         // 1. 同一老号在 3 天后刷新：天数/KYC 必须动态推进，且 Free 不再显示订阅 40 天
-        let mut local_old = LocalAccountAudit::default();
-        local_old.scanned_at_ms = later_ms;
+        let mut local_old = LocalAccountAudit {
+            scanned_at_ms: later_ms,
+            ..Default::default()
+        };
         local_old.desktop.org_id_prefixes = vec!["a4722ea6".into()];
         local_old.desktop.latest_active_org_prefix = Some("a4722ea6".into());
         let loaded_old = load_profile_cloud_cache_for_local(&cache_path, "default", &local_old);
@@ -4222,8 +4419,10 @@ mod tests {
         assert_eq!(rep_old.exit_country.as_deref(), Some("US"), "出口必须跟随实时运行态同步刷新为 US");
 
         // 2. 客户端新登录账号 ce65bc28（且旧号 a4722ea6 仍在日志中）：绝不被老号缓存锁死！
-        let mut local_new = LocalAccountAudit::default();
-        local_new.scanned_at_ms = later_ms;
+        let mut local_new = LocalAccountAudit {
+            scanned_at_ms: later_ms,
+            ..Default::default()
+        };
         local_new.desktop.org_id_prefixes = vec!["a4722ea6".into(), "ce65bc28".into()];
         local_new.desktop.latest_active_org_prefix = Some("ce65bc28".into());
         local_new.all_observed_org_prefixes = vec!["a4722ea6".into(), "ce65bc28".into()];
@@ -4336,8 +4535,10 @@ mod tests {
         };
         save_profile_cloud_cache(&cache_path, &old_cache).expect("save old");
 
-        let mut old_local = LocalAccountAudit::default();
-        old_local.scanned_at_ms = 1_795_720_097_668;
+        let mut old_local = LocalAccountAudit {
+            scanned_at_ms: 1_795_720_097_668,
+            ..Default::default()
+        };
         old_local.desktop.latest_active_org_prefix = Some("a4722ea6".into());
         old_local.desktop.org_id_prefixes = vec!["a4722ea6".into()];
         let rt = RuntimeGuardContext {
@@ -4408,8 +4609,10 @@ mod tests {
             last_snapshot: Some(new_snap),
         };
         save_profile_cloud_cache(&cache_path, &new_cache).expect("save new");
-        let mut new_local = LocalAccountAudit::default();
-        new_local.scanned_at_ms = 1_795_750_050_163;
+        let mut new_local = LocalAccountAudit {
+            scanned_at_ms: 1_795_750_050_163,
+            ..Default::default()
+        };
         new_local.desktop.latest_active_org_prefix = Some("0ffb0302".into());
         new_local.desktop.org_id_prefixes = vec!["0ffb0302".into()];
         let new_report = build_account_audit_report_with_known(
@@ -4511,11 +4714,13 @@ mod tests {
 
         assert!(load_archived_account_summaries(&cache_path, None).is_empty());
         assert!(load_account_history_report(&cache_path, "bad").is_none());
-        assert_eq!(delete_account_history_entry(&cache_path, "bad").expect("delete on corrupt"), false);
+        assert!(!delete_account_history_entry(&cache_path, "bad").expect("delete on corrupt"));
 
         // 写入有效新报告后应自动覆盖恢复合法 JSON
-        let mut local = LocalAccountAudit::default();
-        local.scanned_at_ms = 1_795_800_000_000;
+        let mut local = LocalAccountAudit {
+            scanned_at_ms: 1_795_800_000_000,
+            ..Default::default()
+        };
         local.desktop.latest_active_org_prefix = Some("cafe1234".into());
         local.desktop.org_id_prefixes = vec!["cafe1234".into()];
         let rep = build_account_audit_report_with_known(
@@ -4537,8 +4742,10 @@ mod tests {
 
         for i in 0..35u32 {
             let org = format!("org{:05}", i);
-            let mut local = LocalAccountAudit::default();
-            local.scanned_at_ms = 1_795_800_000_000 + (i as i64) * 1000;
+            let mut local = LocalAccountAudit {
+                scanned_at_ms: 1_795_800_000_000 + (i as i64) * 1000,
+                ..Default::default()
+            };
             local.desktop.latest_active_org_prefix = Some(org.clone());
             local.desktop.org_id_prefixes = vec![org];
             let rep = build_account_audit_report_with_known(
@@ -4566,8 +4773,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_path = dir.path().join("account-audit-cache.json");
 
-        let mut local = LocalAccountAudit::default();
-        local.scanned_at_ms = 1_795_800_000_000;
+        let mut local = LocalAccountAudit {
+            scanned_at_ms: 1_795_800_000_000,
+            ..Default::default()
+        };
         local.desktop.latest_active_org_prefix = Some("keep9999".into());
         local.desktop.org_id_prefixes = vec!["keep9999".into()];
         let rep = build_account_audit_report_with_known(
@@ -4581,8 +4790,8 @@ mod tests {
         assert!(load_account_history_report(&cache_path, "").is_none());
         assert!(load_account_history_report(&cache_path, "   ").is_none());
         assert!(load_account_history_report(&cache_path, "missing0").is_none());
-        assert_eq!(delete_account_history_entry(&cache_path, "").expect("del empty"), false);
-        assert_eq!(delete_account_history_entry(&cache_path, "missing0").expect("del missing"), false);
+        assert!(!delete_account_history_entry(&cache_path, "").expect("del empty"));
+        assert!(!delete_account_history_entry(&cache_path, "missing0").expect("del missing"));
         assert!(load_account_history_report(&cache_path, "keep9999").is_some(), "既有档案不得受损");
     }
 
@@ -4592,8 +4801,10 @@ mod tests {
         let cache_path = dir.path().join("account-audit-cache.json");
 
         // 1. 本机桌面端正登着号 A (0ffb0302)
-        let mut local_a = LocalAccountAudit::default();
-        local_a.scanned_at_ms = 1_795_800_000_000;
+        let mut local_a = LocalAccountAudit {
+            scanned_at_ms: 1_795_800_000_000,
+            ..Default::default()
+        };
         local_a.desktop.latest_active_org_prefix = Some("0ffb0302".into());
         local_a.desktop.org_id_prefixes = vec!["0ffb0302".into()];
 
@@ -4743,8 +4954,10 @@ mod tests {
         let org = "0ffb0302";
 
         // 1. 更新时间戳的 statusline_bridge 应覆盖过旧的 cloud_probe，并支持 Max 仅 7d（five_hour=None）
-        let mut local_max = LocalAccountAudit::default();
-        local_max.scanned_at_ms = now_ms;
+        let mut local_max = LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
         local_max.desktop.org_id_prefixes = vec![org.into()];
         local_max.desktop.latest_active_org_prefix = Some(org.into());
         local_max.statusline_usage = Some(local_scan::CachedUsageSummary {
@@ -4813,8 +5026,10 @@ mod tests {
         assert_eq!(rep_max.quota.source, DataSource::StatuslineBridge);
 
         // 2. 纯 Desktop 用户：缓存超过 5h，但 Desktop 日志在 30 分钟前刚活跃，绝不能误归零为 0%
-        let mut local_desktop = LocalAccountAudit::default();
-        local_desktop.scanned_at_ms = now_ms;
+        let mut local_desktop = LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
         local_desktop.desktop.org_id_prefixes = vec![org.into()];
         local_desktop.desktop.latest_active_org_prefix = Some(org.into());
         local_desktop.desktop.last_active_ms = Some(now_ms - 30 * 60_000);

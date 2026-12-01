@@ -1,0 +1,104 @@
+# FD ClaudeGuard 开源安全审计白皮书（SECURITY-AUDIT）
+
+> 本文档面向安全审计人员与开源社区用户，以**客观、可验证、可逐行回溯源码**的原则，公开 FD ClaudeGuard（FD Claude 安全启动器）的全部外连域名白名单、提权与系统写操作清单、First-Write-Wins 可逆恢复机制，以及 `sessionKey` / Cookie 零落盘与对话正文零读取的源码核查指引。
+
+---
+
+## 一、全部外连域名白名单（Rust 后端 + 前端）
+
+本软件的所有外部网络请求均受静态契约门禁 [`scripts/check-contracts.mjs`](./scripts/check-contracts.mjs)（第 10 维 `OutboundDomainAllowlist`）强制约束：任何未登记在白名单中的 Rust 生产源码 `http://` / `https://` 目标域名，都会在 `npm run check:contracts` 阶段直接阻断构建。
+
+### 1.1 Rust 后端生产代码外连白名单
+
+| 域名 / 主机 | 协议与用途 | 触发条件 | 源码位置 |
+|---|---|---|---|
+| `127.0.0.1` / `localhost` | 本机 Clash Verge / Mihomo 混合代理与外部控制 API（只读或用户触发热重载） | 常驻检测 / 代理请求 | `src-tauri/src/mihomo/mod.rs:826,1687`、`src-tauri/src/preflight/mod.rs:326` |
+| `claude.ai` | ① 无状态入口弹盾探测（`/login`，不带任何 Cookie）；② **仅在用户主动粘贴 `sessionKey` 点击「开始核验」时**经本机代理只读 `GET` 核验账号状态 | 预检无状态探测 / 用户手动核验 | `src-tauri/src/preflight/mod.rs:1855`、`src-tauri/src/mihomo/mod.rs:924`、`src-tauri/src/account_audit/cloud_probe.rs:23` |
+| `api.anthropic.com` | 无状态只读探测 `/v1/models`（不带任何 Cookie/Token），检验当前出口节点是否被 Cloudflare 403 拉黑 | 启动预检 / 节点测速 | `src-tauri/src/preflight/mod.rs:1796`、`src-tauri/src/mihomo/mod.rs:869` |
+| `status.anthropic.com` | 只读拉取官方故障状态摘要 `/api/v2/summary.json`，用于在控制台异常时提示「Claude官网异常」 | 预检轮询（可选降级） | `src-tauri/src/preflight/mod.rs:350` |
+| `api.ipapi.is` / `ipinfo.io` / `ip-api.com` / `api.country.is` | 经本机代理探测当前出口落地 IP 的国家、ASN 与机房/共享/滥用评级（多源按序降级） | 预检 / 节点体检 | `src-tauri/src/preflight/mod.rs:1882,1942,1989,2037` |
+| `cp.cloudflare.com` | 代理通路最小化连通探测（`generate_204`） | 代理探测 / 延迟测速 | `src-tauri/src/preflight/mod.rs:1392`、`src-tauri/src/mihomo/mod.rs:1059` |
+| `cloudflare.com` | 经本机代理只读请求无状态 `/cdn-cgi/trace`，用于单节点连续 3 次采样检测动态多 IP 池与远程 IPv6 逃逸（不带任何 Cookie/账号信息） | 仅在用户锁定/单行重测主力节点时 | `src-tauri/src/mihomo/mod.rs:1130` |
+| `1.1.1.1` / `8.8.8.8` | 写入 Clash Fake-IP DoH 上游配置（`https://1.1.1.1/dns-query` 等）与 DNS 防泄漏对照 | 仅写入本地 Clash 覆写配置 | `src-tauri/src/preflight/mod.rs:6775-6776`、`src-tauri/src/rollback/mod.rs:910-911` |
+| `www.google.com` / `generativelanguage.googleapis.com` / `daily-cloudcode-pa.sandbox.googleapis.com` | 节点页无状态只读探测 Gemini / Google 服务地区可用性（不带任何用户凭据） | 用户手动执行节点双平台测速 | `src-tauri/src/mihomo/mod.rs:959,978,981` |
+| `www.baidu.com` / `connect.rom.miui.com` | 「一键网络急救（提权）」后验证宿主本机网络恢复连通性 | 仅用户手动点击网络急救时 | `src-tauri/src/rollback/mod.rs:2592-2593` |
+| `github.com` | ① `tauri-plugin-updater` 检查并下载经 Ed25519 公钥验签（Key ID `524DD4CBF003E3FD`）的正式发行版；② 外部链接白名单 | 更新检查 / 用户手动打开仓库 | `src-tauri/tauri.conf.json`、`src-tauri/src/updater/mod.rs`、`src-tauri/src/lib.rs:3654-3655` |
+| `x.com` | 外部链接安全打开白名单（作者公开主页） | 仅用户主动点击外链 | `src-tauri/src/lib.rs:3656` |
+| `diag.rookiebird.org` | 脱敏诊断日志与排障单号接收服务（详见下方 1.2 节完整边界说明） | **仅在用户开启对应开关或手动点击「提交排障」时** | `src-tauri/src/telemetry/mod.rs:68-86` |
+
+> **NTP 对时说明**：时间偏差检测使用纯 UDP 123 只读查询 `time.cloudflare.com:123`、`pool.ntp.org:123`、`time.windows.com:123`（`src-tauri/src/preflight/mod.rs:4044`），不含任何本机身份字段。
+
+### 1.2 前端生产代码外连白名单
+
+前端不直接发起业务敏感外网请求，仅包含跳转外链与文档提示：
+- `https://status.anthropic.com`：控制台「Claude官网异常 ↗」外链（`src/pages/ConsolePage.tsx`）
+- `https://github.com/CaesarLastKing/FD-ClaudeGuard`（含 `/issues`、`/releases`、`/blob/main/SECURITY-AUDIT.md`）：设置页仓库、反馈与本审计白皮书外链（`src/lib/protocol.ts:45-49`）
+- `https://x.com/xujun879307`：作者主页外链（`src/lib/protocol.ts:44`）
+- `https://claude.ai`：账户审计 F12 复制 Cookie 指引展示文案（非请求）
+
+### 1.3 `diag.rookiebird.org` 透明边界与关闭方式
+
+- **服务架构与源码可查**：后端为本仓库开源的 Cloudflare Worker + D1 服务，完整服务端代码位于仓库 [`diag-worker/`](./diag-worker/) 目录，数据留存期 **14 天自动清理**。
+- **触发条件**：
+  1. **主动排障工单**：仅在用户手动点击「提交脱敏排障报告」后发送，返回脱敏工单号；
+  2. **高危日志静默遥测（可选）**：严格受用户设置开关控制，且仅采集非模拟的实锤高危事件（`level == "fail"`，详见 `src-tauri/src/telemetry/mod.rs:254-260`），绝不采集对话正文、凭据或普通 `warn`。
+- **强脱敏规则**：发送前经 [`src-tauri/src/maintenance/mod.rs:116-175`](./src-tauri/src/maintenance/mod.rs) 与 [`src-tauri/src/telemetry/mod.rs`](./src-tauri/src/telemetry/mod.rs) 执行二次正则强脱敏，自动抹除 JWT、`sk-ant-*`、`sk-*`、`sessionKey` / `oauth_token` / `cookie` / `cf_clearance`、代理账密、Windows 用户名路径、IPv4/IPv6 与订阅 Token。
+- **彻底禁发或自托管覆盖**：除在 UI 关闭开关外，启动前设置环境变量 `FD_TELEMETRY_API_URL=off`（或 `none` / `disabled`）可在代码层彻底阻断一切请求，或将其指向自托管 Worker 地址（`src-tauri/src/telemetry/mod.rs:73-86`）。
+
+---
+
+## 二、全部提权与系统写操作清单（可逆基线保障）
+
+本软件严格遵守 **First-Write-Wins（首次改写前自动落盘基线快照）** 原则：所有系统级或第三方配置改写均先捕获首次基线至 `%USERPROFILE%\.fd-claude-guard\system-baseline.json`，并可在「系统设置 → 清理恢复」中精准撤回。
+
+| 写入目标 / 操作 | 是否需要 UAC 提权 | 源码位置 | 首次基线捕获与撤回方式 |
+|---|---|---|---|
+| **Windows Defender 防火墙熔断规则**（`FD-ClaudeGuard-*`） | 是（4 层热熔断断网兜底 / 防火墙助推计划任务） | `src-tauri/src/killswitch/mod.rs:1085-1155`（注册提权助推任务）、`src-tauri/src/killswitch/mod.rs`（写入/清理规则） | 规则仅带固定前缀 `FD-ClaudeGuard-`，解除熔断或「系统设置 → 清理恢复 → 一键网络急救（提权）」可全量精准清除，绝不改动系统其他防火墙策略。 |
+| **物理网卡 DNS 修复与急救还原**（`Set-DnsClientServerAddress`） | 是（仅修复死 DNS / 网络急救） | `src-tauri/src/preflight/mod.rs:2588`、`src-tauri/src/rollback/mod.rs:2284` | 仅针对命中死回环 DNS 的物理网卡按 `InterfaceIndex` 精准恢复自动获取 DNS，严禁依赖中文网卡名。 |
+| **IPv6 防泄漏禁用**（`Disable-NetAdapterBinding ms_tcpip6` 与 `Tcpip6\Parameters\DisabledComponents`） | 是（仅用户点击修复 IPv6 时） | `src-tauri/src/preflight/mod.rs:4974-4978` | 改写前调用 `capture_ipv6_baseline_if_needed()`（`src-tauri/src/rollback/mod.rs:563`）记录原网卡绑定状态与注册表值；清理恢复页可一键精准还原。 |
+| **Windows 定位服务开关**（隐私防暴露） | 否 / 当前用户注册表 | `src-tauri/src/preflight/mod.rs:2848` | 改写前调用 `capture_location_baseline_if_needed()`（`src-tauri/src/rollback/mod.rs:618`）记录原值，可精准还原。 |
+| **Chrome / Edge WebRTC 防直连 UDP 策略** | 否 / HKCU 策略键 | `src-tauri/src/preflight/mod.rs:4243` | 改写前调用 `capture_webrtc_baseline_if_needed()`（`src-tauri/src/rollback/mod.rs:663`）记录原策略值，可精准还原。 |
+| **系统时间同步**（`w32tm /resync /force`） | 是（仅用户点击校准时间时） | `src-tauri/src/preflight/mod.rs:5020` | 仅触发 Windows 原生 `w32time` 同步，无持久化配置修改。 |
+| **Clash Verge 全局脚本与覆写规则**（`Script.js` / `profiles.yaml`） | 否（用户目录） | `src-tauri/src/preflight/mod.rs:6008,6956,7046,7125` | 改写前调用 `capture_clash_rules_baseline_if_needed()`（`src-tauri/src/rollback/mod.rs:859`）保留首次原文件快照，支持一键撤回；**严禁 `taskkill /F` 强杀 `clash-verge.exe`**（已受 `check-contracts.mjs` 第 8 维门禁强制锁定）。 |
+| **Claude Code CLI `settings.json` 降噪变量与 `statusLine` 实时额度桥接** | 否（`~/.claude/settings.json`） | `src-tauri/src/account_audit/mod.rs:2856,2910`、`src-tauri/src/account_audit/statusline_bridge.rs:395` | 改写前调用 `capture_claude_settings_env_baseline_if_needed()`（`rollback/mod.rs:1005`）与 `capture_claude_statusline_baseline_if_needed()`（`rollback/mod.rs:1034`）；且自动链式透传用户原有 `statusLine`，支持一键精准还原。 |
+| **系统环境变量冲突清理**（非官方 `ANTHROPIC_BASE_URL` 等） | 否（HKCU 环境变量） | `src-tauri/src/preflight/mod.rs:2629`、`src-tauri/src/account_audit/mod.rs:2994` | 改写前调用 `capture_sys_env_baseline_if_needed()`（`rollback/mod.rs:706`）备份原键值，可一键撤回。 |
+| **开机自启计划任务**（`schtasks`） | 否（当前用户登录触发） | `src-tauri/src/startup_audit/mod.rs:30-82` | 设置页开关或清理恢复页可随时删除对应计划任务。 |
+
+> **统一提权执行器审计**：所有提权 PowerShell 均经 `run_ps_elevated_checked`（`src-tauri/src/rollback/mod.rs:489`）采用 `-EncodedCommand` 与 `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` 执行，杜绝命令行注入与中文系统乱码。
+
+---
+
+## 三、敏感凭据零落盘与对话正文零读取核查指引
+
+欢迎审计人员直接检查以下关键源码位置：
+
+### 3.1 `sessionKey` / Cookie 仅驻内存、用完即清零、严禁裸连
+1. **严格强制走代理（防裸连泄漏本机真实 IP）**：
+   - `src-tauri/src/account_audit/cloud_probe.rs`：强制校验 `validated_proxy`，若代理缺失且非回环单测地址直接拒绝发包（受 `scripts/check-contracts.mjs` 第 7 维 `AntiNakedSk` 静态门禁锁定）。
+   - `src-tauri/src/account_audit/mod.rs`（`run_desktop_cloud_verify`）：无可用本地代理端口时直接中断并返回提示。
+2. **仅发送 HTTP `GET` 只读请求**：
+   - `src-tauri/src/account_audit/cloud_probe.rs:1-10` 注释及全部探针实现仅使用 `GET`，严禁调用任何写入、修改、吊销或刷新 KYC 接口。
+3. **明文用完即焚（原地内存覆零）**：
+   - `src-tauri/src/account_audit/cloud_probe.rs:1146,1158,1194,1218,1285` 在每次请求返回或出错分支均显式调用 `zeroize_string(&mut sk)`（定义见第 `1322` 行），确保 `sessionKey` 不落盘、不写入 `account-audit-cache.json`、不打印进日志。
+   - 60 秒内存冷却锁仅存储不可逆短时 SHA-256 指纹，不存储明文 `sk`。
+4. **本地缓存完全脱敏**：
+   - `%LOCALAPPDATA%\FDClaudeGuard\account-audit-cache.json` 仅保存脱敏邮箱（如 `jaso***11@gmail.com`）、组织 8 位前缀、套餐名称、属地代码、数值型 5h/7d 额度百分比与安全参考分。
+
+### 3.2 绝不读取、收集或上传用户对话正文
+1. **本地离线节律扫描边界**：
+   - [`src-tauri/src/account_audit/local_scan.rs`](./src-tauri/src/account_audit/local_scan.rs) 扫描 `~/.claude/projects/**/*.jsonl` 及桌面端会话索引时，**仅解析时间戳、消息角色计数（用于跨夜机刷节律统计）与子代理占比统计**，不提取、不缓存、不展示也不上传任何对话正文或代码内容。
+2. **桌面端日志消歧边界**：
+   - 仅读取客户端运行技术日志中的 HTTP 状态码（如 `403` / `429`）、断连标识与错误码关键字用于 7 类 403 消歧与防封提示；所有展示与导出的日志片段均强制经过脱敏管线处理。
+
+---
+
+## 四、如何自行复现安全核验
+
+在仓库根目录执行以下命令即可复现静态安全契约与代码校验：
+
+```bash
+# 运行 10 维跨界静态契约检查（含 Rust 外连域名白名单、防裸连 sk、禁强杀 clash-verge、原子写与 UTF-8 门禁）
+npm run check:contracts
+```
+
+如发现任何未登记的外连域名、潜在凭据泄露或越权写操作，欢迎通过 GitHub Issues 提交安全反馈。

@@ -1,0 +1,879 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>方案 B 专属 · 主角 4 阶手绘序列帧实机动作预览台</title>
+  <style>
+    :root {
+      --bg: #11141c;
+      --panel: #181d28;
+      --border: rgba(255, 255, 255, 0.10);
+      --text: #e5e7eb;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --warm: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 18px 20px 26px;
+      gap: 14px;
+      user-select: none;
+    }
+    .topbar {
+      width: min(1240px, 100%);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 14px;
+    }
+    .title-group h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .title-group p {
+      margin: 3px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .ctrl-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .seg {
+      display: inline-flex;
+      background: rgba(0, 0, 0, 0.28);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px;
+      gap: 3px;
+    }
+    button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    button:hover { color: #f8fafc; background: rgba(255, 255, 255, 0.06); }
+    button.active {
+      background: var(--accent);
+      color: #ffffff;
+    }
+    button.action-btn {
+      background: rgba(255, 255, 255, 0.08);
+      color: #f1f5f9;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+    }
+    button.action-btn:hover { background: rgba(255, 255, 255, 0.15); }
+    button.action-btn.is-warm {
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.42);
+      color: #fde68a;
+    }
+
+    .card {
+      width: min(1240px, 100%);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .card-hd {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+    }
+    .card-hd .badge {
+      font-size: 11px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+      border: 1px solid rgba(59, 130, 246, 0.35);
+    }
+    .stage-wrap {
+      position: relative;
+      width: 100%;
+      height: 480px;
+      background: #141923;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    .strip-wrap {
+      border-top: 1px solid var(--border);
+      background: rgba(0, 0, 0, 0.24);
+      padding: 10px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .strip-hd {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .strip-grid {
+      display: grid;
+      grid-template-columns: repeat(8, 1fr);
+      gap: 8px;
+    }
+    .thumb {
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 8px;
+      padding: 4px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      transition: border-color 0.12s ease, background 0.12s ease;
+    }
+    .thumb.is-active {
+      border-color: rgba(59, 130, 246, 0.85);
+      background: rgba(59, 130, 246, 0.14);
+    }
+    .thumb canvas {
+      width: 68px;
+      height: 68px;
+    }
+    .thumb span {
+      font-size: 10.5px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .thumb.is-active span { color: #dbeafe; }
+
+    .hint-bar {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+      background: rgba(0, 0, 0, 0.18);
+    }
+    kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: #f8fafc;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      margin: 0 2px;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title-group">
+      <h1>方案 B 专属 · 主角 4 阶手绘序列帧实机预览台</h1>
+      <p>纯 B 角色手绘序列帧（0~3 阶完整覆盖跑步 / 挥剑 / 举盾 / 待机，已彻底清除腋下白洞与杂边）</p>
+    </div>
+    <div class="ctrl-row">
+      <div class="seg" id="stage-seg">
+        <button data-stage="0">0阶 匕首</button>
+        <button data-stage="1">1阶 Clash轻甲</button>
+        <button data-stage="2" class="active">2阶 FD剑盾</button>
+        <button data-stage="3">3阶 红披风</button>
+      </div>
+      <div class="seg" id="mode-seg">
+        <button data-mode="all" class="active">全套循环</button>
+        <button data-mode="run">仅跑步</button>
+        <button data-mode="slash">仅挥剑</button>
+        <button data-mode="guard">举盾/待机</button>
+        <button data-mode="manual">手动操控</button>
+      </div>
+      <div class="seg" id="speed-seg">
+        <button data-speed="1" class="active">1.0x</button>
+        <button data-speed="0.4">0.4x 慢放</button>
+      </div>
+      <button class="action-btn is-warm" id="btn-hit">模拟受击弹反</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hd">
+      <strong id="stage-title">2 阶 · 实用剑盾（素灰轻甲 + 单手长剑 + 铆钉风筝盾）</strong>
+      <span class="badge" id="state-badge">全套循环 · 跑步</span>
+    </div>
+    <div class="stage-wrap">
+      <canvas id="cv-stage"></canvas>
+    </div>
+    <div class="strip-wrap">
+      <div class="strip-hd">
+        <span>当前阶位 8 帧透明精灵一览（实时高亮当前播放帧，可检查白洞/轮廓干净度）</span>
+        <span id="frame-info">帧索引：-</span>
+      </div>
+      <div class="strip-grid" id="thumb-grid"></div>
+    </div>
+    <div class="hint-bar">
+      <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 移动（自动切手动） · <kbd>左键</kbd> 或 <kbd>Space</kbd> 挥剑 · 按住 <kbd>右键</kbd> 或 <kbd>Shift</kbd> 举盾格挡</span>
+      <span>左半区：实战游戏尺寸 (1.0x) ｜ 右半区：2.3x 超大特写</span>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // 1. 资源加载（全部 4 阶 B 风格纯净透明 256×256 对齐精灵表）
+    // =========================================================================
+    const bgImg = new Image();
+    bgImg.src = "./sprites/bg_act1_wasteland.jpg";
+
+    function loadImg(src) {
+      const im = new Image();
+      im.src = src;
+      return im;
+    }
+    function isImgOk(im) { return im && im.complete && im.naturalWidth > 0; }
+
+    const STAGE_META = {
+      0: {
+        title: "0 阶 · 日常普通人（暖灰圆领卫衣 + 短匕首，无甲无盾）",
+        runImg: loadImg("./sprites/hero_b_stage0_2x4.png?v=3"),
+        actImg: loadImg("./sprites/hero_b_stage0_2x4.png?v=3"),
+        runRows: 1, // 第 1 行 4 帧四相跑步
+        hasShield: false,
+        isLongSword: false,
+        guardLabel: "待机戒备",
+      },
+      1: {
+        title: "1 阶 · Clash 轻甲（冷灰蓝铁皮轻甲 + 短匕首，无盾）",
+        runImg: loadImg("./sprites/hero_b_stage1_2x4.png?v=5"),
+        actImg: loadImg("./sprites/hero_b_stage1_2x4.png?v=5"),
+        runRows: 1,
+        hasShield: false,
+        isLongSword: false,
+        guardLabel: "轻甲戒备（无盾）",
+      },
+      2: {
+        title: "2 阶 · 实用剑盾（素灰轻甲 + 冷钢单手剑 + 暗灰铆钉风筝盾）",
+        runImg: loadImg("./sprites/hero_b_stage2_2x4.png?v=4"),
+        actImg: loadImg("./sprites/hero_b_stage2_2x4.png?v=4"),
+        runRows: 1,
+        hasShield: true,
+        isLongSword: true,
+        guardLabel: "举风筝盾格挡",
+      },
+      3: {
+        title: "3 阶 · 暗红披风觉醒（2 阶剑盾 + 飘逸暗红素布披风）",
+        runImg: loadImg("./sprites/hero_b_stage3_2x4.png?v=3"),
+        actImg: loadImg("./sprites/hero_b_stage3_2x4.png?v=3"),
+        runRows: 1,
+        hasShield: true,
+        isLongSword: true,
+        guardLabel: "披风举盾格挡",
+      },
+    };
+
+    const THUMB_LABELS = [
+      "跑1 · 落地", "跑2 · 缓冲", "跑3 · 抬膝", "跑4 · 腾空",
+      "挥1 · 蓄力", "挥2 · 斩出", "挥3 · 收招", "举盾 / 戒备",
+    ];
+
+    const thumbGrid = document.getElementById("thumb-grid");
+    const thumbEls = [];
+    for (let i = 0; i < 8; i++) {
+      const box = document.createElement("div");
+      box.className = "thumb";
+      const cv = document.createElement("canvas");
+      cv.width = 136;
+      cv.height = 136;
+      const sp = document.createElement("span");
+      sp.textContent = THUMB_LABELS[i];
+      box.appendChild(cv);
+      box.appendChild(sp);
+      thumbGrid.appendChild(box);
+      thumbEls.push({ box, cv, ctx: cv.getContext("2d"), sp });
+    }
+
+    function refreshThumbStrip() {
+      const meta = STAGE_META[st.stage];
+      document.getElementById("stage-title").textContent = meta.title;
+      thumbEls[7].sp.textContent = meta.guardLabel;
+      for (let i = 0; i < 8; i++) {
+        const { ctx, cv } = thumbEls[i];
+        ctx.clearRect(0, 0, cv.width, cv.height);
+        const isRunRow = i < 4;
+        const img = isRunRow ? meta.runImg : meta.actImg;
+        if (!isImgOk(img)) continue;
+        const cw = img.naturalWidth / 4;
+        const ch = img.naturalHeight / 2;
+        const sr = isRunRow ? 0 : 1;
+        const sc = i % 4;
+        ctx.drawImage(img, sc * cw, sr * ch, cw, ch, 4, 4, cv.width - 8, cv.height - 8);
+      }
+    }
+
+    // 任意图加载完成后刷新缩略条
+    Object.values(STAGE_META).forEach((m) => {
+      m.runImg.addEventListener("load", refreshThumbStrip);
+      m.actImg.addEventListener("load", refreshThumbStrip);
+    });
+
+    // =========================================================================
+    // 2. 状态与交互控制
+    // =========================================================================
+    const st = {
+      t: 0,
+      stage: 2,
+      demoMode: "all",   // "all" | "run" | "slash" | "guard" | "manual"
+      timeScale: 1.0,
+      demoClock: 0,
+      facing: 1,
+      x: 0, y: 0,
+      isMoving: false,
+      runBlend: 0,
+      walkPhase: 0,
+      groundScroll: 0,
+      prevDustIdx: -1,
+
+      slashAnim: 0,
+      slashDur: 0.34,
+      slashAngle: 0,
+      slashLungeX: 0,
+      slashes: [],
+
+      guardHeld: false,
+      guardAmt: 0,
+      blockImpact: 0,
+      hitstop: 0,
+      shake: 0,
+      particles: [],
+      sparks: [],
+      keys: { w: false, a: false, s: false, d: false, shift: false },
+    };
+
+    const cvStage = document.getElementById("cv-stage");
+    const ctx = cvStage.getContext("2d");
+
+    function resizeCanvas() {
+      const r = cvStage.parentElement.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      cvStage.width = Math.max(300, Math.floor(r.width * dpr));
+      cvStage.height = Math.max(300, Math.floor(r.height * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener("resize", resizeCanvas);
+    resizeCanvas();
+
+    function setStage(stageNum) {
+      st.stage = stageNum;
+      document.querySelectorAll("#stage-seg button").forEach((b) => {
+        b.classList.toggle("active", Number(b.dataset.stage) === stageNum);
+      });
+      refreshThumbStrip();
+    }
+    function setDemoMode(mode) {
+      st.demoMode = mode;
+      st.demoClock = 0;
+      demoSlashFired = [false, false];
+      demoImpactFired = false;
+      document.querySelectorAll("#mode-seg button").forEach((b) => {
+        b.classList.toggle("active", b.dataset.mode === mode);
+      });
+      if (mode === "manual") { st.guardHeld = false; st.isMoving = false; }
+    }
+    document.querySelectorAll("#stage-seg button").forEach((b) => {
+      b.addEventListener("click", () => setStage(Number(b.dataset.stage)));
+    });
+    document.querySelectorAll("#mode-seg button").forEach((b) => {
+      b.addEventListener("click", () => setDemoMode(b.dataset.mode));
+    });
+    document.querySelectorAll("#speed-seg button").forEach((b) => {
+      b.addEventListener("click", () => {
+        st.timeScale = Number(b.dataset.speed);
+        document.querySelectorAll("#speed-seg button").forEach((x) => x.classList.toggle("active", x === b));
+      });
+    });
+    document.getElementById("btn-hit").addEventListener("click", () => triggerBlockImpact());
+
+    function disableAuto() {
+      if (st.demoMode !== "manual") setDemoMode("manual");
+    }
+
+    function triggerSlash(aimAngle = 0) {
+      if (st.slashAnim > st.slashDur * 0.22) return;
+      const meta = STAGE_META[st.stage];
+      st.slashDur = meta.isLongSword ? 0.34 : 0.28;
+      st.slashAnim = st.slashDur;
+      st.slashAngle = aimAngle;
+      if (Math.abs(Math.cos(aimAngle)) > 0.12) st.facing = Math.cos(aimAngle) > 0 ? 1 : -1;
+      st.slashLungeX = st.facing * (meta.isLongSword ? 13 : 9);
+
+      st.slashes.push({
+        angle: st.facing > 0 ? 0.04 : Math.PI - 0.04,
+        sign: 1,
+        r: meta.isLongSword ? 72 : 52,
+        t: -0.065, // 蓄力帧之后、斩出帧同步爆发刀光
+        dur: 0.18,
+        weak: !meta.isLongSword,
+      });
+    }
+
+    function triggerBlockImpact() {
+      if (!STAGE_META[st.stage].hasShield) setStage(2);
+      st.guardAmt = 1.0;
+      st.blockImpact = 1.0;
+      st.hitstop = 0.032;
+      st.shake = 4.2;
+      const bx = st.x + st.facing * 26;
+      const by = st.y - 26;
+      st.sparks.push({ x: bx, y: by, angle: (Math.random() - 0.5) * 0.6, r: 22, t: 0, dur: 0.16 });
+      for (let i = 0; i < 10; i++) {
+        const a = (st.facing > 0 ? 0 : Math.PI) + (Math.random() - 0.5) * 1.4;
+        const spd = 75 + Math.random() * 120;
+        st.particles.push({
+          x: bx, y: by,
+          vx: Math.cos(a) * spd, vy: Math.sin(a) * spd - 16,
+          r: 2.0 + Math.random() * 1.5,
+          color: i % 2 === 0 ? "#f8fafc" : "#fbbf24",
+          life: 0.28, maxLife: 0.28,
+          isDust: false,
+        });
+      }
+    }
+
+    window.addEventListener("keydown", (e) => {
+      const k = e.key.toLowerCase();
+      if (["w", "a", "s", "d"].includes(k)) { st.keys[k] = true; disableAuto(); }
+      if (e.key === "Shift") { st.keys.shift = true; st.guardHeld = true; disableAuto(); }
+      if (k === " ") { e.preventDefault(); disableAuto(); triggerSlash(st.facing > 0 ? 0 : Math.PI); }
+    });
+    window.addEventListener("keyup", (e) => {
+      const k = e.key.toLowerCase();
+      if (["w", "a", "s", "d"].includes(k)) st.keys[k] = false;
+      if (e.key === "Shift") { st.keys.shift = false; st.guardHeld = false; }
+    });
+    cvStage.addEventListener("mousedown", (e) => {
+      disableAuto();
+      if (e.button === 0) {
+        const r = cvStage.getBoundingClientRect();
+        const mx = e.clientX - r.left;
+        const cx = r.width * 0.25 + st.x;
+        triggerSlash(mx >= cx ? 0 : Math.PI);
+      } else if (e.button === 2) {
+        e.preventDefault();
+        st.guardHeld = true;
+      }
+    });
+    window.addEventListener("mouseup", (e) => { if (e.button === 2) st.guardHeld = false; });
+    cvStage.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    // =========================================================================
+    // 3. 辅助绘制：背景、1:1 锁地跑道、清爽物理刀光
+    // =========================================================================
+    function drawBgArena(w, h) {
+      ctx.fillStyle = "#141923";
+      ctx.fillRect(0, 0, w, h);
+      if (isImgOk(bgImg)) {
+        const sc = Math.max(w / bgImg.naturalWidth, h / bgImg.naturalHeight);
+        const dw = bgImg.naturalWidth * sc, dh = bgImg.naturalHeight * sc;
+        ctx.save();
+        ctx.globalAlpha = 0.62;
+        ctx.drawImage(bgImg, (w - dw) * 0.5, (h - dh) * 0.5, dw, dh);
+        ctx.restore();
+      }
+    }
+
+    function drawGroundTrack(x0, x1, y, scale, scrollLocal) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x0, y - 4, x1 - x0, 26);
+      ctx.clip();
+
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.14)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x0, y); ctx.lineTo(x1, y);
+      ctx.stroke();
+
+      const stepPx = 30 * scale;
+      const offset = -((scrollLocal * scale) % stepPx + stepPx) % stepPx;
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.24)";
+      ctx.lineWidth = Math.max(1, 1.2 * scale * 0.55);
+      for (let gx = x0 + offset - stepPx; gx <= x1 + stepPx; gx += stepPx) {
+        ctx.beginPath();
+        ctx.moveTo(gx, y);
+        ctx.lineTo(gx - 5 * scale * 0.55, y + 6 * scale * 0.55);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawCleanSlashes(ox, oy, scale) {
+      st.slashes.forEach((s) => {
+        if (s.t < 0) return;
+        const u = Math.min(1, s.t / s.dur);
+        const alpha = Math.pow(Math.max(0, 1 - u), 1.35);
+        const dir = s.sign || 1;
+        const span = s.weak ? 0.92 : 1.18;
+        const leadProg = 1 - Math.pow(1 - Math.min(1, u * 1.55), 3);
+        const tailProg = Math.pow(u, 1.28);
+        const aLead = s.angle + (-span + 2.0 * span * leadProg) * dir;
+        const aTail = s.angle + (-span + 1.68 * span * tailProg) * dir;
+        const outerR = s.r * scale * (0.74 + leadProg * 0.20);
+        const maxThick = (s.weak ? 11 : 17) * scale * (1 - u * 0.45);
+
+        ctx.save();
+        ctx.translate(ox, oy - 36 * scale);
+        ctx.globalAlpha = alpha;
+        const steps = 16;
+        const outP = [], inP = [];
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const a = aTail + (aLead - aTail) * t;
+          const env = Math.sin(Math.pow(t, 0.72) * Math.PI);
+          outP.push([Math.cos(a) * (outerR + env * 2 * scale), Math.sin(a) * (outerR + env * 2 * scale)]);
+          inP.push([Math.cos(a) * Math.max(8, outerR - env * maxThick), Math.sin(a) * Math.max(8, outerR - env * maxThick)]);
+        }
+        ctx.beginPath();
+        ctx.moveTo(outP[0][0], outP[0][1]);
+        for (let i = 1; i <= steps; i++) ctx.lineTo(outP[i][0], outP[i][1]);
+        for (let i = steps - 1; i >= 0; i--) ctx.lineTo(inP[i][0], inP[i][1]);
+        ctx.closePath();
+
+        const g = ctx.createLinearGradient(outP[0][0], outP[0][1], outP[steps][0], outP[steps][1]);
+        g.addColorStop(0, "rgba(203, 213, 225, 0.04)");
+        g.addColorStop(0.55, "rgba(226, 232, 240, 0.48)");
+        g.addColorStop(0.88, "rgba(248, 250, 252, 0.85)");
+        g.addColorStop(1, "rgba(255, 255, 255, 0.96)");
+        ctx.fillStyle = g;
+        ctx.fill();
+        ctx.restore();
+      });
+    }
+
+    // =========================================================================
+    // 4. 主循环（支持全套 / 仅跑步 / 仅挥剑 / 举盾待机 / 手动）
+    // =========================================================================
+    let lastTs = performance.now();
+    let demoSlashFired = [false, false];
+    let demoImpactFired = false;
+
+    function tick(now) {
+      const rawDt = Math.min(0.05, (now - lastTs) / 1000);
+      lastTs = now;
+      const dt = rawDt * st.timeScale;
+
+      if (st.hitstop > 0) {
+        st.hitstop = Math.max(0, st.hitstop - rawDt);
+        render();
+        requestAnimationFrame(tick);
+        return;
+      }
+
+      st.t += dt;
+      if (st.shake > 0) st.shake = Math.max(0, st.shake - dt * 24);
+
+      const meta = STAGE_META[st.stage];
+      let mx = 0, my = 0;
+      let statusTxt = "待机";
+      const isAuto = st.demoMode !== "manual";
+
+      if (st.demoMode === "run") {
+        st.guardHeld = false;
+        mx = 1;
+        st.facing = 1;
+        statusTxt = "仅跑步 · 四相手绘流畅循环";
+      } else if (st.demoMode === "slash") {
+        st.guardHeld = false;
+        const prev = st.demoClock;
+        st.demoClock = (st.demoClock + dt) % 1.05;
+        if (st.demoClock < prev) demoSlashFired[0] = false;
+        if (st.demoClock >= 0.14 && !demoSlashFired[0]) {
+          demoSlashFired[0] = true;
+          triggerSlash(0);
+        }
+        statusTxt = "仅挥剑 · 蓄力 → 斩出 → 收招";
+      } else if (st.demoMode === "guard") {
+        st.guardHeld = true;
+        const prev = st.demoClock;
+        st.demoClock = (st.demoClock + dt) % 2.4;
+        if (st.demoClock < prev) demoImpactFired = false;
+        if (meta.hasShield && st.demoClock >= 1.0 && !demoImpactFired) {
+          demoImpactFired = true;
+          triggerBlockImpact();
+        }
+        statusTxt = meta.hasShield ? "举盾格挡 + 定时弹反演示" : "0 阶待机戒备（无盾）";
+      } else if (st.demoMode === "all") {
+        const prev = st.demoClock;
+        st.demoClock = (st.demoClock + dt) % 6.2;
+        if (st.demoClock < prev) { demoSlashFired = [false, false]; demoImpactFired = false; }
+        if (st.demoClock < 2.6) {
+          st.guardHeld = false;
+          mx = 1;
+          st.facing = 1;
+          statusTxt = "全套演示 · 流畅跑步";
+        } else if (st.demoClock < 4.2) {
+          st.guardHeld = false;
+          mx = 0;
+          if (st.demoClock >= 2.75 && !demoSlashFired[0]) { demoSlashFired[0] = true; triggerSlash(0); }
+          if (st.demoClock >= 3.35 && !demoSlashFired[1]) { demoSlashFired[1] = true; triggerSlash(0); }
+          statusTxt = "全套演示 · 连续挥剑";
+        } else {
+          mx = 0;
+          st.guardHeld = st.demoClock < 5.8;
+          if (meta.hasShield && st.demoClock >= 4.85 && !demoImpactFired) {
+            demoImpactFired = true;
+            triggerBlockImpact();
+          }
+          statusTxt = meta.hasShield ? "全套演示 · 举盾格挡弹反" : "全套演示 · 待机戒备";
+        }
+      } else {
+        mx = (st.keys.d ? 1 : 0) - (st.keys.a ? 1 : 0);
+        my = (st.keys.s ? 1 : 0) - (st.keys.w ? 1 : 0);
+        if (mx !== 0 || my !== 0) { const l = Math.hypot(mx, my); mx /= l; my /= l; }
+        statusTxt = st.slashAnim > 0
+          ? "手动 · 挥剑"
+          : (st.guardHeld ? `手动 · ${meta.guardLabel}` : (Math.hypot(mx, my) > 0.05 ? "手动 · 跑步" : "手动 · 待机"));
+      }
+      document.getElementById("state-badge").textContent = statusTxt;
+
+      // 位移与平滑起停
+      const spd = st.guardHeld ? 105 : 185;
+      if (!isAuto) {
+        st.x = Math.max(-160, Math.min(160, st.x + mx * spd * dt));
+        st.y = Math.max(-90, Math.min(90, st.y + my * spd * dt));
+      } else {
+        st.x *= Math.pow(0.01, dt);
+        st.y *= Math.pow(0.01, dt);
+      }
+
+      st.isMoving = Math.abs(mx) > 0.05 || Math.abs(my) > 0.05;
+      if (st.isMoving && Math.abs(mx) > 0.05) st.facing = mx > 0 ? 1 : -1;
+      const blendTarget = st.isMoving ? 1 : 0;
+      st.runBlend += (blendTarget - st.runBlend) * Math.min(1, dt * (st.isMoving ? 15 : 12));
+      if (st.runBlend < 0.004) st.runBlend = 0;
+
+      if (st.runBlend > 0.02) {
+        // 舒适稳健的实机跑步节拍（~9.6 FPS，避免高频闪烁晃眼）
+        st.walkPhase += dt * (st.guardHeld ? 7.2 : 9.6);
+        if (isAuto) {
+          st.groundScroll += st.facing * 92 * st.runBlend * dt;
+        }
+        const runStep = Math.floor(st.walkPhase) % 4;
+        if (runStep === 0 && st.prevDustIdx !== 0 && st.runBlend > 0.4) {
+          for (let k = 0; k < 3; k++) {
+            st.particles.push({
+              x: st.x - st.facing * (12 + k * 2.5) + (Math.random() - 0.5) * 4,
+              y: st.y + 1 - Math.random() * 2,
+              vx: -st.facing * (34 + Math.random() * 24),
+              vy: -13 - Math.random() * 12,
+              r: 2.5 + Math.random() * 1.8,
+              color: k === 0 ? "rgba(226, 232, 240, 0.56)" : "rgba(148, 163, 184, 0.40)",
+              life: 0.36, maxLife: 0.36,
+              isDust: true,
+            });
+          }
+        }
+        st.prevDustIdx = runStep;
+      }
+
+      if (st.slashAnim > 0) st.slashAnim = Math.max(0, st.slashAnim - dt);
+      st.slashLungeX *= Math.pow(0.0008, dt);
+      const guardTarget = (st.guardHeld && st.slashAnim <= 0.03) ? 1 : 0;
+      st.guardAmt += (guardTarget - st.guardAmt) * Math.min(1, dt * 18);
+      if (st.blockImpact > 0) st.blockImpact = Math.max(0, st.blockImpact - dt * 3.8);
+
+      st.slashes.forEach((s) => { s.t += dt; });
+      st.slashes = st.slashes.filter((s) => s.t < s.dur);
+      st.sparks.forEach((s) => { s.t += dt; });
+      st.sparks = st.sparks.filter((s) => s.t < s.dur);
+      st.particles.forEach((p) => { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.92; p.vy *= 0.92; p.life -= dt; });
+      st.particles = st.particles.filter((p) => p.life > 0);
+
+      render();
+      requestAnimationFrame(tick);
+    }
+
+    function render() {
+      const w = cvStage.clientWidth, h = cvStage.clientHeight;
+      const meta = STAGE_META[st.stage];
+
+      ctx.save();
+      if (st.shake > 0.2) ctx.translate((Math.random() - 0.5) * st.shake, (Math.random() - 0.5) * st.shake);
+      drawBgArena(w, h);
+
+      // 决定当前使用的精灵表与行列
+      let img = meta.actImg;
+      let sr = 1, sc = 3;
+      let activeThumb = 7;
+      let phaseBobY = 0, phaseSqX = 1, phaseSqY = 1, shScale = 1;
+      let frameTxt = `${meta.guardLabel}（行2, 列4）`;
+
+      if (st.slashAnim > 0) {
+        const prog = 1 - st.slashAnim / st.slashDur;
+        img = meta.actImg;
+        sr = 1;
+        sc = prog < 0.24 ? 0 : (prog < 0.64 ? 1 : 2);
+        activeThumb = 4 + sc;
+        frameTxt = `挥剑 · ${["蓄力", "斩出", "收招"][sc]}（行2, 列${sc + 1}）`;
+        if (sc === 1) { phaseSqX = 1.04; phaseSqY = 0.97; }
+      } else if (st.guardAmt > 0.25) {
+        img = meta.actImg;
+        sr = 1; sc = 3;
+        activeThumb = 7;
+        const br = Math.sin(st.t * 3.0);
+        phaseSqY = 1 + br * 0.012;
+        frameTxt = `${meta.guardLabel}（行2, 列4）`;
+      } else if (st.runBlend > 0.08) {
+        img = meta.runImg;
+        const totalFrames = meta.runRows * 4;
+        const idx = ((Math.floor(st.walkPhase) % totalFrames) + totalFrames) % totalFrames;
+        sr = Math.floor(idx / 4);
+        sc = idx % 4;
+        activeThumb = sc;
+        const pNames = ["落地 Contact", "缓冲 Down", "抬膝 Passing", "腾空 Flight"];
+        frameTxt = `跑步 · ${pNames[sc]}（第 ${idx + 1}/${totalFrames} 帧）`;
+        // 稳头微补偿：取消二次放大弹跳，反相微调抵消 Down/Passing 帧头顶过度高低跳动
+        if (sc === 1) { phaseBobY = -2.4; shScale = 1.04; }
+        else if (sc === 2) { phaseBobY = 1.0; shScale = 0.96; }
+        else if (sc === 3) { phaseBobY = 0.0; shScale = 0.90; }
+      } else {
+        // 1~3 阶待机使用放松收剑站姿（列3），与举盾顶前帧（列4）明确拉开视觉区分；0 阶用戒备站姿（列4）
+        img = meta.actImg;
+        sr = 1;
+        sc = meta.hasShield ? 2 : 3;
+        activeThumb = 4 + sc;
+        const br = Math.sin(st.t * 2.6);
+        phaseSqY = 1 + br * 0.007;
+        phaseSqX = 1 - br * 0.004;
+        frameTxt = meta.hasShield ? "待机微呼吸（放松站姿 · 行2, 列3）" : "待机微呼吸（戒备站姿 · 行2, 列4）";
+      }
+
+      document.getElementById("frame-info").textContent = frameTxt;
+      thumbEls.forEach((t, i) => t.box.classList.toggle("is-active", i === activeThumb));
+
+      // 顶部标题与分隔线
+      ctx.fillStyle = "rgba(226, 232, 240, 0.78)";
+      ctx.font = "500 12.5px sans-serif";
+      ctx.fillText("实战游戏尺寸（1.0x）", 24, 28);
+      ctx.fillText("2.3x 超大特写（查轮廓 / 白洞 / 动作连贯度）", w * 0.44, 28);
+
+      ctx.strokeStyle = "rgba(255,255,255,0.10)";
+      ctx.setLineDash([5, 6]);
+      ctx.beginPath(); ctx.moveTo(w * 0.41, 16); ctx.lineTo(w * 0.41, h - 16); ctx.stroke();
+      ctx.setLineDash([]);
+
+      const drawStageView = (cx, groundY, drawH, trackX0, trackX1, viewScale, allowOffset) => {
+        drawGroundTrack(trackX0, trackX1, groundY + 3, viewScale, st.groundScroll);
+
+        const ox = cx + (allowOffset ? st.x : 0) + st.slashLungeX * viewScale - st.blockImpact * 6 * st.facing * viewScale;
+        const oy = groundY + (allowOffset ? st.y : 0);
+
+        // 尘土与受击火花粒子
+        st.particles.forEach((p) => {
+          ctx.save();
+          const k = Math.max(0, p.life / p.maxLife);
+          ctx.globalAlpha = k * 0.85;
+          ctx.fillStyle = p.color;
+          const rad = p.isDust ? p.r * viewScale * (1.35 - k * 0.45) : p.r * viewScale;
+          const px = cx + (allowOffset ? p.x : (p.x - st.x) * viewScale);
+          const py = groundY + (allowOffset ? p.y : (p.y - st.y) * viewScale);
+          ctx.beginPath();
+          ctx.arc(px, py, rad, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        });
+
+        // 动态地面投影
+        ctx.fillStyle = `rgba(0, 0, 0, ${(0.42 * (0.7 + 0.3 * shScale)).toFixed(2)})`;
+        ctx.beginPath();
+        ctx.ellipse(ox, oy + 2, drawH * 0.19 * shScale, drawH * 0.048 * shScale, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 物理清爽刀光
+        drawCleanSlashes(ox, oy, viewScale);
+
+        // 主角手绘序列帧
+        if (isImgOk(img)) {
+          const cw = img.naturalWidth / 4;
+          const ch = img.naturalHeight / 2;
+          const drawW = drawH * (cw / ch);
+          const footPad = drawH * (18 / 256);
+
+          ctx.save();
+          ctx.translate(ox, oy + phaseBobY * viewScale * 0.65);
+          if (st.facing < 0) ctx.scale(-1, 1);
+          ctx.scale(phaseSqX, phaseSqY);
+          ctx.drawImage(img, sc * cw, sr * ch, cw, ch, -drawW * 0.50, -drawH + footPad, drawW, drawH);
+
+          // 举盾弹反冲击弧
+          if (st.blockImpact > 0.12 && meta.hasShield) {
+            ctx.strokeStyle = `rgba(255, 255, 255, ${(st.blockImpact * 0.88).toFixed(2)})`;
+            ctx.lineWidth = 2.6 * viewScale;
+            ctx.beginPath();
+            ctx.arc(drawH * 0.22, -drawH * 0.34, drawH * (0.14 + (1 - st.blockImpact) * 0.08), -0.9, 0.9);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+
+        // 受击星芒火花
+        st.sparks.forEach((hs) => {
+          const u = hs.t / hs.dur;
+          ctx.save();
+          const sx0 = cx + (allowOffset ? hs.x : (hs.x - st.x) * viewScale);
+          const sy0 = groundY + (allowOffset ? hs.y : (hs.y - st.y) * viewScale);
+          ctx.translate(sx0, sy0);
+          ctx.rotate(hs.angle);
+          ctx.globalAlpha = 1 - u * u;
+          ctx.fillStyle = "#ffffff";
+          const len = hs.r * viewScale * (0.7 + u * 0.6), wid = 3.2 * viewScale * (1 - u);
+          for (let k = 0; k < 2; k++) {
+            ctx.beginPath(); ctx.moveTo(-len, 0); ctx.lineTo(0, -wid); ctx.lineTo(len, 0); ctx.lineTo(0, wid); ctx.closePath(); ctx.fill();
+            ctx.rotate(Math.PI / 2);
+          }
+          ctx.restore();
+        });
+      };
+
+      // 左半区 1.0x 实战尺寸 + 右半区 2.3x 超大特写
+      drawStageView(w * 0.21, h * 0.66, 96, 18, w * 0.39, 1.0, true);
+      drawStageView(w * 0.71, h * 0.74, 224, w * 0.44, w - 18, 2.3, false);
+
+      ctx.restore();
+    }
+
+    refreshThumbStrip();
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>

@@ -68,28 +68,28 @@ describe("v0.3.0 账户审计（v12 1:1 交互、单开互斥、云端核验与�
     expect(screen.getByText("Persona 实名 KYC")).toBeInTheDocument();
     expect(screen.getByText("Portal 风控门户")).toBeInTheDocument();
 
-    // 点击订阅周期原地切换预计到期/续费日（按月计费周期展示 Pro 订阅 · 第 X 天）
+    // 点击订阅周期原地切换预计到期/续费日（默认展示 订阅 X 天，点击切至预计续费）
     const subBtn = screen.getByTestId("btn-sub-toggle");
-    expect(subBtn.textContent).toContain("Pro 订阅 · 第 3 天");
+    expect(subBtn.textContent).toMatch(/订阅 \d+ 天/);
     fireEvent.click(subBtn);
     expect(subBtn.textContent).toContain("预计续费");
     fireEvent.click(subBtn);
-    expect(subBtn.textContent).toContain("Pro 订阅 · 第 3 天");
+    expect(subBtn.textContent).toMatch(/订阅 \d+ 天/);
 
     // 默认全部折叠，单开互斥展开：点第一项展开 1 项，再点另一项前一项自动收起，再点同一项收起
     expect(document.querySelectorAll(".audit-group.is-open").length).toBe(0);
 
-    fireEvent.click(screen.getByText("自动化机刷与人机节律监测"));
+    fireEvent.click(screen.getByText("自动化与多号接替"));
     const afterFirstClick = document.querySelectorAll(".audit-group.is-open");
     expect(afterFirstClick.length).toBe(1);
-    expect(afterFirstClick[0].textContent).toContain("自动化机刷与人机节律监测");
+    expect(afterFirstClick[0].textContent).toContain("自动化与多号接替");
 
-    fireEvent.click(screen.getByText("官方 API 端点防反代检测"));
+    fireEvent.click(screen.getByText("官方原生 API 端点"));
     const afterSecondClick = document.querySelectorAll(".audit-group.is-open");
     expect(afterSecondClick.length).toBe(1);
-    expect(afterSecondClick[0].textContent).toContain("官方 API 端点防反代检测");
+    expect(afterSecondClick[0].textContent).toContain("官方原生 API 端点");
 
-    fireEvent.click(screen.getByText("官方 API 端点防反代检测"));
+    fireEvent.click(screen.getByText("官方原生 API 端点"));
     expect(document.querySelectorAll(".audit-group.is-open").length).toBe(0);
   });
 
