@@ -151,6 +151,56 @@ for (const tm of schemaSql.matchAll(/CREATE TABLE IF NOT EXISTS\s+([a-z_]+)\s*\(
     .map((l) => l.split(/\s+/)[0]);
   tableCols.set(tm[1], new Set(cols));
 }
+const SQL_FN_KEYWORDS = new Set([
+  "COUNT",
+  "DISTINCT",
+  "SUM",
+  "AVG",
+  "ROUND",
+  "MIN",
+  "MAX",
+  "COALESCE",
+  "CASE",
+  "WHEN",
+  "THEN",
+  "ELSE",
+  "END",
+  "AS",
+]);
+
+function splitTopLevelSqlItems(selectClause) {
+  const items = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of selectClause) {
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) {
+      items.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) items.push(cur.trim());
+  return items;
+}
+
+function extractSqlColumnRefs(expr) {
+  const withoutAlias = expr.replace(/\s+AS\s+[a-z_][a-z0-9_]*\s*$/i, "").trim();
+  if (/^[a-z_][a-z0-9_]*$/i.test(withoutAlias)) {
+    return [withoutAlias];
+  }
+  const refs = [];
+  for (const m of withoutAlias.matchAll(/\b([a-z_][a-z0-9_]*)\b/gi)) {
+    const token = m[1];
+    if (!SQL_FN_KEYWORDS.has(token.toUpperCase())) {
+      refs.push(token);
+    }
+  }
+  return refs;
+}
+
 const workerJs = fs.readFileSync(path.join(ROOT, "diag-worker/src/index.js"), "utf8");
 for (const qm of workerJs.matchAll(/SELECT\s+([\s\S]+?)\s+FROM\s+([a-z_]+)/gi)) {
   const cols = tableCols.get(qm[2]);
@@ -158,9 +208,11 @@ for (const qm of workerJs.matchAll(/SELECT\s+([\s\S]+?)\s+FROM\s+([a-z_]+)/gi)) 
     errors.push(`[Worker SQL] 引用了 schema.sql 不存在的表: ${qm[2]}`);
     continue;
   }
-  for (const selCol of qm[1].split(",").map((s) => s.trim())) {
-    if (!cols.has(selCol)) {
-      errors.push(`[Worker SQL] 表 ${qm[2]} 中不存在列 "${selCol}"`);
+  for (const item of splitTopLevelSqlItems(qm[1])) {
+    for (const selCol of extractSqlColumnRefs(item)) {
+      if (!cols.has(selCol)) {
+        errors.push(`[Worker SQL] 表 ${qm[2]} 中不存在列 "${selCol}"`);
+      }
     }
   }
 }

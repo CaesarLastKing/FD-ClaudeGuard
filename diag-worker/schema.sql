@@ -54,3 +54,42 @@ CREATE TABLE IF NOT EXISTS wishlist_submissions (
 
 CREATE INDEX IF NOT EXISTS idx_wishlist_created ON wishlist_submissions(created_at_unix DESC);
 CREATE INDEX IF NOT EXISTS idx_wishlist_device ON wishlist_submissions(install_id_hash);
+
+-- 匿名设备总装机档案（永久留存，不落盘明文 IP，仅保留脱敏网段与国家码）
+CREATE TABLE IF NOT EXISTS device_installs (
+  install_id_hash TEXT PRIMARY KEY,
+  first_seen_unix INTEGER NOT NULL,
+  first_seen_iso TEXT NOT NULL,
+  last_seen_unix INTEGER NOT NULL,
+  last_seen_iso TEXT NOT NULL,
+  first_version TEXT NOT NULL,
+  last_version TEXT NOT NULL,
+  os_arch TEXT NOT NULL,
+  ip_masked TEXT,
+  client_country TEXT,
+  last_event TEXT NOT NULL,
+  total_heartbeats INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_installs_last_seen ON device_installs(last_seen_unix DESC);
+CREATE INDEX IF NOT EXISTS idx_installs_version ON device_installs(last_version);
+
+-- 匿名设备日活与双维度活跃时长（保留 180 天，按设备+UTC日期单行 UPSERT，极省写入）
+CREATE TABLE IF NOT EXISTS device_daily_activity (
+  install_id_hash TEXT NOT NULL,
+  day_utc TEXT NOT NULL,
+  app_version TEXT NOT NULL,
+  os_arch TEXT NOT NULL,
+  ip_masked TEXT,
+  client_country TEXT,
+  guard_minutes INTEGER NOT NULL DEFAULT 0,
+  claude_minutes INTEGER NOT NULL DEFAULT 0,
+  heartbeat_count INTEGER NOT NULL DEFAULT 1,
+  first_seen_unix INTEGER NOT NULL,
+  last_seen_unix INTEGER NOT NULL,
+  last_event TEXT NOT NULL,
+  PRIMARY KEY (install_id_hash, day_utc)
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_day ON device_daily_activity(day_utc DESC);
+CREATE INDEX IF NOT EXISTS idx_daily_last_seen ON device_daily_activity(last_seen_unix DESC);

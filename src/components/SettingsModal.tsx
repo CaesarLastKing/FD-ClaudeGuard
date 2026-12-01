@@ -217,7 +217,7 @@ export function SettingsModal() {
 
   const busy = busyKey !== null;
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.12";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.13";
 
   const showPopover = (el: HTMLElement, title: string, body: string) => {
     const rect = el.getBoundingClientRect();
@@ -984,11 +984,11 @@ export function SettingsModal() {
                                 <span className="s-row-title">允许自动上传脱敏诊断日志</span>
                                 {renderInfoBtn(
                                   "允许自动上传脱敏诊断日志",
-                                  "仅在发生真实故障（如 4 层热熔断、修复失败、封号实锤报错）时低频上传强脱敏摘要（每日上限 10 条、14 天自动销毁），绝不采集对话、代码、明文邮箱或 Token；可随时关闭。"
+                                  "包含两类匿名脱敏数据：① 真实故障（如 4 层热熔断、修复失败、封号实锤报错）低频强脱敏摘要（每日上限 10 条、14 天销毁）；② 启动/每 30 分钟/退出时的极简匿名活跃心跳（仅含 8 位匿名安装哈希、版本号、系统架构、常驻/护航时长分钟数，服务端仅保留网段脱敏 IP 与国家码）。绝不采集对话、代码、明文邮箱或 Token；可随时关闭。"
                                 )}
                               </div>
                               <div className="s-row-desc">
-                                仅遇严重异常时低频上报脱敏诊断摘要（14 天自动清理），协助定位兼容性问题
+                                遇严重异常时低频上报脱敏诊断（14 天清理）及启动/30 分钟匿名活跃计数，随时可关
                               </div>
                             </div>
                             <div className="s-row-ctrl">

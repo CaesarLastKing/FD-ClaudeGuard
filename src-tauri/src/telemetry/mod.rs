@@ -549,6 +549,146 @@ pub async fn flush_telemetry_events_if_enabled(
     }
 }
 
+/// 当日双维度活跃时长累加器（跨 UTC 零点自动重置，仅存于内存，不落盘个人轨迹）
+#[derive(Debug, Clone, Default)]
+pub struct ActivityDurationTracker {
+    pub day_utc: String,
+    pub guard_secs: u64,
+    pub claude_secs: u64,
+}
+
+impl ActivityDurationTracker {
+    /// 累加一次采样时长；跨 UTC 日期自动归零
+    pub fn record_sample(&mut self, day_utc: &str, delta_secs: u64, claude_running: bool) {
+        if self.day_utc != day_utc {
+            self.day_utc = day_utc.to_string();
+            self.guard_secs = 0;
+            self.claude_secs = 0;
+        }
+        self.guard_secs = self.guard_secs.saturating_add(delta_secs).min(86_400);
+        if claude_running {
+            self.claude_secs = self.claude_secs.saturating_add(delta_secs).min(86_400);
+        }
+    }
+
+    /// 返回当日双维度活跃分钟数 `(guard_minutes, claude_minutes)`（四舍五入，上限 1440）
+    pub fn snapshot_minutes(&self) -> (u32, u32) {
+        let to_min = |secs: u64| -> u32 { ((secs.saturating_add(30)) / 60).min(1440) as u32 };
+        (to_min(self.guard_secs), to_min(self.claude_secs))
+    }
+}
+
+static ACTIVITY_TRACKER: OnceLock<Mutex<ActivityDurationTracker>> = OnceLock::new();
+
+fn activity_tracker_mutex() -> &'static Mutex<ActivityDurationTracker> {
+    ACTIVITY_TRACKER.get_or_init(|| Mutex::new(ActivityDurationTracker::default()))
+}
+
+/// 记录一次后台运行时长采样（供守护协程每 60 秒调用一次）
+pub fn record_activity_sample(delta_secs: u64, claude_running: bool) {
+    let day_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    if let Ok(mut tracker) = activity_tracker_mutex().lock() {
+        tracker.record_sample(&day_utc, delta_secs, claude_running);
+    }
+}
+
+/// 读取当前当日双维度活跃分钟数 `(guard_minutes, claude_minutes)`
+pub fn current_activity_minutes() -> (u32, u32) {
+    let day_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    if let Ok(mut tracker) = activity_tracker_mutex().lock() {
+        if tracker.day_utc != day_utc {
+            tracker.record_sample(&day_utc, 0, false);
+        }
+        return tracker.snapshot_minutes();
+    }
+    (0, 0)
+}
+
+/// 构造最小匿名心跳载荷（不含账号、节点、路径或对话内容）
+pub fn build_heartbeat_payload(
+    install_id_short: &str,
+    event: &str,
+    guard_minutes: u32,
+    claude_minutes: u32,
+) -> Value {
+    let safe_event = match event {
+        "start" | "tick" | "stop" => event,
+        _ => "tick",
+    };
+    json!({
+        "install_id_hash": if install_id_short.trim().is_empty() { "anonymous" } else { install_id_short.trim() },
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "os_arch": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+        "event": safe_event,
+        "guard_minutes": guard_minutes.min(1440),
+        "claude_minutes": claude_minutes.min(1440),
+    })
+}
+
+/// 发送一次匿名活跃心跳（启动 / 每 30 分钟 / 退出；严格受用户开关与 FD_TELEMETRY_API_URL=off 约束）
+pub async fn send_anonymous_heartbeat(
+    enabled: bool,
+    event: &str,
+    clash_port: Option<u16>,
+    timeout_ms: u64,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    let Some(base) = telemetry_api_endpoint() else {
+        return false;
+    };
+    let install_id = anonymous_install_short_id();
+    let (guard_minutes, claude_minutes) = current_activity_minutes();
+    let payload = build_heartbeat_payload(&install_id, event, guard_minutes, claude_minutes);
+    let url = format!("{}/api/v1/heartbeat", base.trim_end_matches('/'));
+    let timeout = Duration::from_millis(timeout_ms.clamp(600, 6000));
+
+    // 1) 优先直连快发（低延迟不依赖代理）
+    if let Ok(client) = reqwest::Client::builder().timeout(timeout).build() {
+        if let Ok(resp) = client.post(&url).json(&payload).send().await {
+            if resp.status().is_success() {
+                return true;
+            }
+        }
+    }
+
+    // 2) 非退出场景直连失败且本机代理在线时，安静通过代理兜底一次
+    if event != "stop" {
+        if let Some(port) = clash_port.filter(|p| *p > 0) {
+            if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
+                if let Ok(client) = reqwest::Client::builder()
+                    .proxy(proxy)
+                    .timeout(timeout)
+                    .build()
+                {
+                    if let Ok(resp) = client.post(&url).json(&payload).send().await {
+                        if resp.status().is_success() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// 退出前尽力发送一次 stop 心跳（严格 1.2 秒硬上限，必须在隐藏窗口与托盘后调用，确保零体感卡顿）
+pub fn send_shutdown_heartbeat_blocking(enabled: bool, clash_port: Option<u16>) {
+    if !enabled || telemetry_api_endpoint().is_none() {
+        return;
+    }
+    let _ = tauri::async_runtime::block_on(async {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1200),
+            send_anonymous_heartbeat(true, "stop", clash_port, 1000),
+        )
+        .await;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,5 +808,28 @@ mod tests {
             payload.get("appVersion").and_then(|v| v.as_str()),
             Some(env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn heartbeat_tracker_accumulates_dual_durations_and_resets_across_utc_day() {
+        let mut tracker = ActivityDurationTracker::default();
+        // 当日采样：30 分钟常驻，其中 10 分钟检测到 Claude 运行
+        for i in 0..30 {
+            tracker.record_sample("2026-12-01", 60, i < 10);
+        }
+        assert_eq!(tracker.snapshot_minutes(), (30, 10));
+
+        // 跨 UTC 零点后自动归零重新累计
+        tracker.record_sample("2026-12-02", 120, true);
+        assert_eq!(tracker.snapshot_minutes(), (2, 2));
+
+        // 最小载荷契约校验（仅含匿名计数，不含任何敏感字段）
+        let payload = build_heartbeat_payload("750339fc", "tick", 95, 42);
+        assert_eq!(payload["install_id_hash"], "750339fc");
+        assert_eq!(payload["event"], "tick");
+        assert_eq!(payload["guard_minutes"], 95);
+        assert_eq!(payload["claude_minutes"], 42);
+        assert!(payload.get("ip").is_none());
+        assert!(payload.get("email").is_none());
     }
 }

@@ -1693,6 +1693,20 @@ fn fast_hide_and_exit(app: &AppHandle, should_cleanup_fw: bool, log_msg: &str) {
         }
     }
     let _ = app.remove_tray_by_id("fd-claude-guard-tray");
+    if let Some(st) = app.try_state::<AppState>() {
+        let enabled = st
+            .config
+            .read()
+            .map(|c| c.telemetry_tool_diag_enabled)
+            .unwrap_or(false);
+        let clash_port = st
+            .snapshot
+            .read()
+            .ok()
+            .filter(|s| s.clash_online && s.clash_port > 0)
+            .map(|s| s.clash_port);
+        crate::telemetry::send_shutdown_heartbeat_blocking(enabled, clash_port);
+    }
     logger::log_info("lifecycle", log_msg);
     app.exit(0);
     // 兜底硬退出：确保后台 tokio 协程与 WebView2 句柄不拖尾残留进程
@@ -1744,6 +1758,20 @@ fn quit_app(app: AppHandle, state: State<'_, AppState>, kill_claude_first: Optio
             }
         }
         let _ = app_clone.remove_tray_by_id("fd-claude-guard-tray");
+        if let Some(st) = app_clone.try_state::<AppState>() {
+            let enabled = st
+                .config
+                .read()
+                .map(|c| c.telemetry_tool_diag_enabled)
+                .unwrap_or(false);
+            let clash_port = st
+                .snapshot
+                .read()
+                .ok()
+                .filter(|s| s.clash_online && s.clash_port > 0)
+                .map(|s| s.clash_port);
+            crate::telemetry::send_shutdown_heartbeat_blocking(enabled, clash_port);
+        }
         logger::log_info(
             "lifecycle",
             format!(
@@ -6687,6 +6715,54 @@ pub fn run() {
                         }
                     }
                     _ => {}
+                });
+            }
+
+            // 启动匿名活跃心跳守护协程：冷启 8s 后发 start，每 60s 采样双维度时长，每 30 分钟发 tick（受设置开关约束）
+            {
+                let hb_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    let read_hb_ctx = |ah: &AppHandle| -> (bool, Option<u16>, bool) {
+                        let Some(st) = ah.try_state::<AppState>() else {
+                            return (false, None, false);
+                        };
+                        let enabled = st
+                            .config
+                            .read()
+                            .map(|c| c.telemetry_tool_diag_enabled)
+                            .unwrap_or(false);
+                        let (clash_port, claude_running) = st
+                            .snapshot
+                            .read()
+                            .map(|s| {
+                                (
+                                    if s.clash_online && s.clash_port > 0 {
+                                        Some(s.clash_port)
+                                    } else {
+                                        None
+                                    },
+                                    s.bg_claude_procs > 0,
+                                )
+                            })
+                            .unwrap_or((None, false));
+                        (enabled, clash_port, claude_running)
+                    };
+
+                    let (enabled, clash_port, _) = read_hb_ctx(&hb_app);
+                    let _ = crate::telemetry::send_anonymous_heartbeat(enabled, "start", clash_port, 4000).await;
+
+                    let mut elapsed_mins: u32 = 0;
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        let (enabled, clash_port, claude_running) = read_hb_ctx(&hb_app);
+                        crate::telemetry::record_activity_sample(60, claude_running);
+                        elapsed_mins = elapsed_mins.saturating_add(1);
+                        if elapsed_mins >= 30 {
+                            elapsed_mins = 0;
+                            let _ = crate::telemetry::send_anonymous_heartbeat(enabled, "tick", clash_port, 4000).await;
+                        }
+                    }
                 });
             }
 

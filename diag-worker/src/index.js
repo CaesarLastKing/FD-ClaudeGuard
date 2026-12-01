@@ -12,6 +12,27 @@ const MAX_FEEDBACK_BYTES = 512 * 1024; // 单次主动排障上报上限 512 KB
 const MAX_BATCH_BYTES = 128 * 1024; // 单次 L2 批量事件上限 128 KB
 const MAX_EVENTS_PER_BATCH = 15;
 const RETENTION_DAYS = 14;
+const ACTIVITY_RETENTION_DAYS = 180;
+
+/** 对客户端来源 IP 进行不可逆网段脱敏（IPv4 保留前三段 + .*；IPv6 保留前三组 + ::*） */
+function maskIpAddress(rawIp) {
+  const ip = String(rawIp || "").trim();
+  if (!ip || ip === "unknown") return "";
+  if (ip.includes(".")) {
+    const parts = ip.split(".");
+    if (parts.length === 4) {
+      return `${parts[0]}.${parts[1]}.${parts[2]}.*`;
+    }
+  }
+  if (ip.includes(":")) {
+    const groups = ip.split(":").filter(Boolean);
+    if (groups.length >= 3) {
+      return `${groups[0]}:${groups[1]}:${groups[2]}::*`;
+    }
+    return "ipv6::*";
+  }
+  return "";
+}
 
 function jsonResp(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -261,6 +282,131 @@ export default {
       return jsonResp({ ok: true, created_at: createdAtIso });
     }
 
+    // 2.6 匿名设备活跃心跳（启动 / 每 30 分钟 / 退出；不落盘明文 IP，仅保留脱敏网段与国家码）
+    if (request.method === "POST" && path === "/api/v1/heartbeat") {
+      const body = await readJsonWithLimit(request, 4 * 1024);
+      if (body.error) {
+        return jsonResp({ ok: false, message: body.error }, body.status);
+      }
+
+      const parsed = body.parsed || {};
+      const installHash = String(
+        parsed.install_id_hash || parsed.installIdHash || ""
+      )
+        .trim()
+        .slice(0, 32);
+      if (!installHash || installHash === "anonymous") {
+        return jsonResp({ ok: false, message: "缺少有效的匿名设备标识" }, 400);
+      }
+
+      const appVersion = String(
+        parsed.app_version || parsed.appVersion || "unknown"
+      )
+        .trim()
+        .slice(0, 32);
+      const osArch = String(parsed.os_arch || parsed.osArch || "windows/x86_64")
+        .trim()
+        .slice(0, 48);
+      const rawEvent = String(parsed.event || "tick").trim().toLowerCase();
+      const event = ["start", "tick", "stop"].includes(rawEvent) ? rawEvent : "tick";
+
+      const clampMins = (v) => {
+        const n = Math.floor(Number(v) || 0);
+        return Math.max(0, Math.min(1440, n));
+      };
+      const guardMinutes = clampMins(parsed.guard_minutes ?? parsed.guardMinutes);
+      const claudeMinutes = clampMins(parsed.claude_minutes ?? parsed.claudeMinutes);
+
+      const now = new Date();
+      const nowUnix = Math.floor(now.getTime() / 1000);
+      const nowIso = now.toISOString();
+      const dayUtc = nowIso.slice(0, 10);
+      const ipMasked = maskIpAddress(ip).slice(0, 48);
+      const countryCode = country.slice(0, 8);
+
+      // 写入极简优化：
+      // - device_daily_activity 每次仅 1 行 UPSERT（记录日活、实时在线、双维度时长）
+      // - device_installs 在 start/stop 更新最新态，tick 仅用 INSERT OR IGNORE 兜底防跨天/冷启漏记
+      const dailyStmt = env.DB.prepare(
+        `INSERT INTO device_daily_activity
+         (install_id_hash, day_utc, app_version, os_arch, ip_masked, client_country, guard_minutes, claude_minutes, heartbeat_count, first_seen_unix, last_seen_unix, last_event)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+         ON CONFLICT(install_id_hash, day_utc) DO UPDATE SET
+           app_version = excluded.app_version,
+           os_arch = excluded.os_arch,
+           ip_masked = CASE WHEN excluded.ip_masked != '' THEN excluded.ip_masked ELSE device_daily_activity.ip_masked END,
+           client_country = CASE WHEN excluded.client_country != '' THEN excluded.client_country ELSE device_daily_activity.client_country END,
+           guard_minutes = MAX(device_daily_activity.guard_minutes, excluded.guard_minutes),
+           claude_minutes = MAX(device_daily_activity.claude_minutes, excluded.claude_minutes),
+           heartbeat_count = device_daily_activity.heartbeat_count + 1,
+           last_seen_unix = excluded.last_seen_unix,
+           last_event = excluded.last_event`
+      ).bind(
+        installHash,
+        dayUtc,
+        appVersion,
+        osArch,
+        ipMasked,
+        countryCode,
+        guardMinutes,
+        claudeMinutes,
+        nowUnix,
+        nowUnix,
+        event
+      );
+
+      if (event === "start" || event === "stop") {
+        const installStmt = env.DB.prepare(
+          `INSERT INTO device_installs
+           (install_id_hash, first_seen_unix, first_seen_iso, last_seen_unix, last_seen_iso, first_version, last_version, os_arch, ip_masked, client_country, last_event, total_heartbeats)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+           ON CONFLICT(install_id_hash) DO UPDATE SET
+             last_seen_unix = excluded.last_seen_unix,
+             last_seen_iso = excluded.last_seen_iso,
+             last_version = excluded.last_version,
+             os_arch = excluded.os_arch,
+             ip_masked = CASE WHEN excluded.ip_masked != '' THEN excluded.ip_masked ELSE device_installs.ip_masked END,
+             client_country = CASE WHEN excluded.client_country != '' THEN excluded.client_country ELSE device_installs.client_country END,
+             last_event = excluded.last_event,
+             total_heartbeats = device_installs.total_heartbeats + 1`
+        ).bind(
+          installHash,
+          nowUnix,
+          nowIso,
+          nowUnix,
+          nowIso,
+          appVersion,
+          appVersion,
+          osArch,
+          ipMasked,
+          countryCode,
+          event
+        );
+        await env.DB.batch([dailyStmt, installStmt]);
+      } else {
+        const installEnsureStmt = env.DB.prepare(
+          `INSERT OR IGNORE INTO device_installs
+           (install_id_hash, first_seen_unix, first_seen_iso, last_seen_unix, last_seen_iso, first_version, last_version, os_arch, ip_masked, client_country, last_event, total_heartbeats)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        ).bind(
+          installHash,
+          nowUnix,
+          nowIso,
+          nowUnix,
+          nowIso,
+          appVersion,
+          appVersion,
+          osArch,
+          ipMasked,
+          countryCode,
+          event
+        );
+        await env.DB.batch([dailyStmt, installEnsureStmt]);
+      }
+
+      return jsonResp({ ok: true, server_unix: nowUnix });
+    }
+
     // 3. 作者私有查单接口（必须配置 wrangler secret ADMIN_QUERY_KEY）
     if (request.method === "GET" && path === "/api/v1/admin/ticket") {
       const adminKey = env.ADMIN_QUERY_KEY;
@@ -347,6 +493,59 @@ export default {
           })),
         });
       }
+      if (kind === "growth") {
+        const nowUnix = Math.floor(Date.now() / 1000);
+        const onlineCutoff = nowUnix - 35 * 60;
+        const todayUtc = new Date().toISOString().slice(0, 10);
+        const [totalRow, onlineRow, dauRow, wauRow, mauRow, versionRows, dailyRows] =
+          await Promise.all([
+            env.DB.prepare("SELECT COUNT(*) AS cnt FROM device_installs").first(),
+            env.DB.prepare(
+              "SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE last_seen_unix >= ?"
+            )
+              .bind(onlineCutoff)
+              .first(),
+            env.DB.prepare(
+              "SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE day_utc = ?"
+            )
+              .bind(todayUtc)
+              .first(),
+            env.DB.prepare(
+              "SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE day_utc >= date('now', '-6 days')"
+            ).first(),
+            env.DB.prepare(
+              "SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE day_utc >= date('now', '-29 days')"
+            ).first(),
+            env.DB.prepare(
+              "SELECT last_version AS version, COUNT(*) AS cnt FROM device_installs GROUP BY last_version ORDER BY cnt DESC"
+            ).all(),
+            env.DB.prepare(
+              `SELECT day_utc AS day,
+                      COUNT(DISTINCT install_id_hash) AS dau,
+                      ROUND(AVG(guard_minutes), 1) AS avg_guard_min,
+                      ROUND(AVG(claude_minutes), 1) AS avg_claude_min,
+                      SUM(guard_minutes) AS total_guard_min,
+                      SUM(claude_minutes) AS total_claude_min
+               FROM device_daily_activity
+               GROUP BY day_utc
+               ORDER BY day_utc DESC
+               LIMIT 30`
+            ).all(),
+          ]);
+
+        return jsonResp({
+          ok: true,
+          summary: {
+            total_installs: Number(totalRow?.cnt || 0),
+            online_35m: Number(onlineRow?.cnt || 0),
+            dau_today: Number(dauRow?.cnt || 0),
+            wau_7d: Number(wauRow?.cnt || 0),
+            mau_30d: Number(mauRow?.cnt || 0),
+          },
+          versions: versionRows.results || [],
+          daily: dailyRows.results || [],
+        });
+      }
       if (kind === "events") {
         const evList = await env.DB.prepare(
           "SELECT id, client_event_id, install_id_hash, app_version, category, event_type, level, tag, signature, created_at_unix FROM telemetry_events ORDER BY created_at_unix DESC LIMIT 30"
@@ -363,14 +562,18 @@ export default {
     return jsonResp({ ok: false, message: "Not Found" }, 404);
   },
 
-  /** 定时清理超过 14 天的旧记录与过期限流桶 */
+  /** 定时清理超过 14 天的诊断旧记录、过期限流桶及超过 180 天的日活明细（总装机表永久留存） */
   async scheduled(_event, env) {
     const cutoff = Math.floor(Date.now() / 1000) - RETENTION_DAYS * 86400;
+    const activityCutoffDay = new Date(Date.now() - ACTIVITY_RETENTION_DAYS * 86400 * 1000)
+      .toISOString()
+      .slice(0, 10);
     const now = Math.floor(Date.now() / 1000);
     await env.DB.batch([
       env.DB.prepare("DELETE FROM feedback_reports WHERE created_at_unix < ?").bind(cutoff),
       env.DB.prepare("DELETE FROM telemetry_events WHERE created_at_unix < ?").bind(cutoff),
       env.DB.prepare("DELETE FROM rate_limits WHERE expires_at_unix < ?").bind(now),
+      env.DB.prepare("DELETE FROM device_daily_activity WHERE day_utc < ?").bind(activityCutoffDay),
     ]);
   },
 };
