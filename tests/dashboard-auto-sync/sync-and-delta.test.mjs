@@ -444,4 +444,20 @@ describe("diag-dashboard 分源同步、4h 增量与调度单测", { skip: !HAS_
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("UT-15: buildWranglerInvocation 缺省本地 bin 时强制使用 npx --no-install 防交互阻塞", () => {
+    const invNoBin = mod.buildWranglerInvocation("SELECT 1;", {
+      platform: "win32",
+      existsSync: () => false,
+    });
+    assert.equal(invNoBin.cmd, "cmd.exe");
+    assert.ok(invNoBin.args.includes("--no-install"));
+    assert.ok(invNoBin.args.includes("wrangler"));
+
+    const invWithBin = mod.buildWranglerInvocation("SELECT 1;", {
+      platform: "win32",
+      existsSync: (p) => p.endsWith("wrangler.cmd"),
+    });
+    assert.equal(invWithBin.args.includes("npx"), false);
+  });
 });

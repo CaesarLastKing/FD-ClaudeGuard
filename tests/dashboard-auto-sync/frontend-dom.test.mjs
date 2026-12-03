@@ -335,4 +335,163 @@ describe("diag-template.html 前端 DOM、交互与 UI 规范测试", { skip: !H
     assert.match(offlineDom.window.document.getElementById("fd-toast").textContent, /离线快照/);
     offlineDom.window.close();
   });
+
+  it("BATCH-01: ops 故障聚类、设备追查跳转、状态/时间筛选与体检管道 chips", () => {
+    const payload = createSamplePayload({
+      clusters: [{ app_version: "0.4.16", level: "error", event_type: "proxy_fail", signature: "ECONNREFUSED", affected_users: 3, hits: 7, last_bj: "2026-12-03 14:00:00" }],
+      initialState: { ops: { "fb:TK-1001": { status: "in_progress", note: "排查中", updatedAt: "2026-12-03T06:00:00.000Z" } }, wish: {}, hideQa: true, activeWs: "ops", theme: "light" },
+    });
+    const dom = mountTemplate(payload);
+    const { document } = dom.window;
+
+    // 体检与 Clash 管道 chips 渲染
+    const fbHtml = document.getElementById("fb-tbody").innerHTML;
+    assert.match(fbHtml, /体检 7\/8/);
+    assert.match(fbHtml, /Clash 在线/);
+
+    // 状态与时间筛选
+    const stFilter = document.getElementById("ops-status-filter");
+    stFilter.value = "resolved";
+    stFilter.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    assert.match(document.getElementById("fb-tbody").textContent, /暂无工单/);
+    stFilter.value = "all";
+    stFilter.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+
+    // 故障聚类渲染
+    assert.match(document.getElementById("clusters-box").textContent, /ECONNREFUSED/);
+
+    // 展开工单并点击「追查该设备」跳转
+    document.querySelector('#fb-tbody tr[data-row-id="fb:TK-1001"]').click();
+    const jumpBtn = document.querySelector('[data-jump-device="dev-abc123"]');
+    assert.ok(jumpBtn);
+    jumpBtn.click();
+    assert.equal(document.getElementById("ops-panel-device").style.display, "");
+    assert.equal(document.getElementById("dev-hash-input").value, "dev-abc123");
+    assert.match(document.getElementById("device-timeline-box").textContent, /TK-1001/);
+    dom.window.close();
+  });
+
+  it("BATCH-02: wish 可交互排期下拉、备注落盘、QA过滤、复制排期JSON与自定义愿望排行", async () => {
+    let copiedJson = "";
+    const statePosts = [];
+    const payload = createSamplePayload();
+    payload.wishlist.submissions.push({
+      id: 2,
+      installIdHash: "qa-test-01",
+      deviceInfo: "qa-bot",
+      clientIp: "127.0.0.1",
+      clientCountry: "CN",
+      appVersion: "0.4.16",
+      selectedItems: ["QA专用项"],
+      customWishes: [],
+      isQaTest: true,
+      createdAtUnix: 1764741600,
+      createdAtBj: "2026-12-03 14:00:00",
+    });
+
+    const dom = mountTemplate(payload, {
+      writeText: async (txt) => {
+        copiedJson = txt;
+      },
+      fetch: async (url, init) => {
+        if (String(url).includes("/api/state") && init?.method === "POST") {
+          statePosts.push(JSON.parse(init.body));
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+    });
+    const { document } = dom.window;
+
+    // 自定义愿望在排行榜中可见
+    assert.match(document.getElementById("wish-rank-tbody").textContent, /支持多语言/);
+    assert.equal(document.getElementById("wish-rank-tbody").textContent.includes("QA专用项"), false);
+
+    // 取消过滤 QA 测试后显示 QA 项
+    const hideQa = document.getElementById("wish-hide-qa");
+    hideQa.checked = false;
+    hideQa.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    assert.match(document.getElementById("wish-rank-tbody").textContent, /QA专用项/);
+
+    // 排期下拉交互与落盘
+    const wishSel = document.querySelector('select[data-wish-status="item:导出配置备份"]');
+    assert.ok(wishSel);
+    wishSel.value = "planned";
+    wishSel.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    assert.ok(statePosts.some((p) => p.wish["item:导出配置备份"]?.status === "planned"));
+
+    // 备注自动落盘
+    const wishNote = document.querySelector('input[data-wish-note="item:导出配置备份"]');
+    wishNote.value = "v0.4.18";
+    wishNote.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 360));
+    assert.ok(statePosts.some((p) => p.wish["item:导出配置备份"]?.note === "v0.4.18"));
+
+    // 复制排期 JSON
+    document.getElementById("btn-copy-wish-json").click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.match(copiedJson, /导出配置备份/);
+    dom.window.close();
+  });
+
+  it("BATCH-03: growth SVG图/地区分布/Releases表、renderAll同步activeWs、updatedAt合并、刷新防连点与导出导入备份", async () => {
+    const payload = createSamplePayload({
+      initialState: {
+        ops: { "fb:TK-1001": { status: "resolved", note: "服务端较新", updatedAt: "2026-12-03T12:00:00.000Z" } },
+        wish: {},
+        hideQa: true,
+        activeWs: "growth",
+        theme: "light",
+      },
+    });
+    payload.growth.github.releases = [
+      { tag: "v0.4.16", prerelease: false, publishedAtBj: "2026-12-02 10:00:00", installerDownloads: 80, latestJsonDownloads: 40, totalAssetDownloads: 120 },
+    ];
+
+    let resolveRefresh;
+    const dom = mountTemplate(payload, {
+      fetch: (url) => {
+        if (String(url).includes("/api/refresh")) {
+          return new Promise((r) => {
+            resolveRefresh = () => r({ ok: true, status: 200, json: async () => ({ snapshot: payload, syncMeta: payload.syncMeta, deltas: payload.deltas }) });
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+      },
+    });
+    const { document } = dom.window;
+
+    // renderAll 同步 activeWs = growth
+    assert.equal(document.getElementById("ws-growth").classList.contains("active"), true);
+    assert.equal(document.querySelector('.fd-seg-btn[data-ws="growth"]').classList.contains("active"), true);
+
+    // growth SVG、地区分布卡、Releases 明细表
+    assert.ok(document.querySelector("#growth-chart-card svg"));
+    assert.match(document.getElementById("growth-country-card").textContent, /CN/);
+    assert.match(document.getElementById("growth-panel-github").textContent, /v0\.4\.16/);
+
+    // 刷新按钮防连点与旋转态
+    const refreshBtn = document.getElementById("btn-refresh-all");
+    const p = dom.window.__FD_DASHBOARD_API.triggerRefresh("all");
+    assert.equal(refreshBtn.disabled, true);
+    assert.equal(refreshBtn.classList.contains("is-spinning"), true);
+    resolveRefresh();
+    await p;
+    assert.equal(refreshBtn.disabled, false);
+    assert.equal(refreshBtn.classList.contains("is-spinning"), false);
+
+    // 导入状态备份按 updatedAt 合并（旧不覆盖新，新可覆盖旧）
+    dom.window.__FD_DASHBOARD_API.importBoardStateJson(
+      JSON.stringify({
+        ops: {
+          "fb:TK-1001": { status: "open", note: "旧备份不应覆盖", updatedAt: "2026-12-03T08:00:00.000Z" },
+          "fb:TK-NEW": { status: "in_progress", note: "新导入", updatedAt: "2026-12-03T13:00:00.000Z" },
+        },
+        wish: {},
+      })
+    );
+    const merged = dom.window.__FD_DASHBOARD_API.getBoardState();
+    assert.equal(merged.ops["fb:TK-1001"].status, "resolved");
+    assert.equal(merged.ops["fb:TK-NEW"].note, "新导入");
+    dom.window.close();
+  });
 });
