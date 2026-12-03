@@ -46,17 +46,17 @@ jobs:
       - name: Run frontend contracts, typecheck and unit tests
         run: npm run check:contracts && npm run build && npm test
 
-      - name: Run Rust backend, sidecar tests and Clippy gate
+      - name: Build and test non-UAC quota bridge sidecar
         run: |
-          cargo test --manifest-path src-tauri/Cargo.toml
           cargo test --manifest-path src-tauri/quota-bridge/Cargo.toml
-          cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D clippy::correctness -W clippy::suspicious -W clippy::perf -A clippy::style -A clippy::complexity
-
-      - name: Build non-UAC quota bridge sidecar
-        run: |
           cargo build --release --manifest-path src-tauri/quota-bridge/Cargo.toml
           New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
           Copy-Item -Force src-tauri/quota-bridge/target/release/fd-quota-bridge.exe src-tauri/binaries/fd-quota-bridge-x86_64-pc-windows-msvc.exe
+
+      - name: Run Rust backend tests and Clippy gate
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D clippy::correctness -W clippy::suspicious -W clippy::perf -A clippy::style -A clippy::complexity
 
       - name: Build and publish signed Tauri release
         uses: tauri-apps/tauri-action@v0
