@@ -28,7 +28,7 @@
 
 ## 二、核心原则 2：需求边界与防回归准则（开发基本准则）
 
-开发动手前必须先对照历史文档（`docs/archive/plans/task-ledger.md`、`docs/archive/audits/dev-issues-log.md`、`docs/standards/protocol-constants.md`）做**需求边界审查**，写清以下 3 条再改代码：
+开发动手前必须先对照历史文档（`docs/archive/audits/dev-issues-log.md`、`docs/standards/protocol-constants.md`）做**需求边界审查**，写清以下 3 条再改代码：
 
 1. **本次改动范围（In-Scope）**：明确要新增或修改的模块、页面、IPC 命令或配置项。
 2. **既有已完成边界（Protected / Out-of-Scope）**：明确哪些已完成能力**严禁被顺带改坏或回退**（例如：未激活 3 项公开/14 项隐藏边界、主窗副标题 `Fuck Dario！！！`、不碰 AGY 分流、不擅自跨洲切节点、悬浮窗自适应尺寸等）。
@@ -111,5 +111,5 @@
 
 ### Layer 4：清点任务表 + 用户确认门禁 → 最终打包与产物验真
 1. **铁律：严禁未经用户确认私自执行 `npm run tauri build`！**
-2. 每次完成 Layer 1~3 后，核对 [task-ledger.md](../archive/plans/task-ledger.md) 中全部未关闭项，向用户汇报实测证据，询问是否还有遗漏/顺手改项；
+2. 每次完成 Layer 1~3 后，核对 [docs/active/](../active/feature-backlog.md) 中全部未关闭项，向用户汇报实测证据，询问是否还有遗漏/顺手改项；
 3. 获用户明确同意后（确认版本号已递增且产物目录不覆盖旧包）再打包，并核验安装包版本号、大小、嵌入图标与覆盖升级行为，最后将任务表对应项更新为 `已发布关闭`。

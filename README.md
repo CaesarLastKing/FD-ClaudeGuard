@@ -30,7 +30,7 @@ npm run tauri build                                         # 构建 Windows Rel
 - **验收阶段标准化手册**：[`docs/standards/acceptance-checklist.md`](./docs/standards/acceptance-checklist.md)
 - **UI 设计规范**：[`docs/standards/ui-design-system.md`](./docs/standards/ui-design-system.md)
 - **当前待办与优化清单**：[`docs/active/feature-backlog.md`](./docs/active/feature-backlog.md) · [`docs/README.md`](./docs/README.md)
-- **历史任务台账与缺陷记录**：[`docs/archive/plans/task-ledger.md`](./docs/archive/plans/task-ledger.md) · [`docs/archive/audits/dev-issues-log.md`](./docs/archive/audits/dev-issues-log.md)
+- **历史任务台账与缺陷记录**：[`docs/archive/completed-tasks-v021-v040.md`](./docs/archive/completed-tasks-v021-v040.md) · [`docs/archive/audits/dev-issues-log.md`](./docs/archive/audits/dev-issues-log.md)
 
 ## 开源协议
 本项目采用 [**GNU General Public License v3.0 (GPL-3.0)**](./LICENSE) 开源发布，与同生态桌面工具保持一致。本工具按现状（AS IS）提供，仅供本地环境合规检测与网络排障使用。

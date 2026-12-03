@@ -1,7 +1,7 @@
 # Claude Desktop 运行时安全审计数据图谱与「账户风险 12 槽位」模型
 
 > **文档定位**：为 `FD Claude 安全启动器（FDtools）` 设计面向 **Windows Claude Desktop（MSIX / Electron）+ Claude Code CLI** 的全链路、纯只读、零侵入安全审计数据采集方案，并建立统一的「账户风险 12 槽位」评估模型。  
-> **关联文档**：[开源对标与并入规划](./account-analyzer-benchmark-and-integration.md) · [产品与架构设计](./architecture-and-design.md) · [防封实战守则](./anti-ban-playbook.md)
+> **关联文档**：[产品与架构设计](../../architecture/architecture-and-design.md) · [防封实战守则](../../architecture/anti-ban-playbook.md)
 
 ---
 

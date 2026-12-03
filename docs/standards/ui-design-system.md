@@ -37,7 +37,7 @@ flowchart LR
 2. **强制真实浏览器截图自检**：交付原型或验收前端改动前，必须在标准桌面宽（`1280px ~ 1360px`）下通过真实浏览器渲染截图并用肉眼核对列间距、字色对比、截断与折行，绝不可靠脑算 CSS `fr` 比例盲交。
 
 ### 阶段 3 · 防冲突交接与工程红线对齐
-1. **合入前必读问题日志与交接文档**：动工前必须核对 [`docs/archive/audits/dev-issues-log.md`](../archive/audits/dev-issues-log.md) 与当前批次交接文档（如 [`docs/archive/handoffs/handoff-ui-v3-upgrade.md`](../archive/handoffs/handoff-ui-v3-upgrade.md)），显式保护既有真机工程优化（高 DPI 物理尺寸缩放、动态窗口高度 `ResizeObserver`、Win32 原生进程枚举、`Loader2` 异步加载态、既有 `data-testid` 契约、未提交的功能分支代码等）。
+1. **合入前必读问题日志**：动工前必须核对 [`docs/archive/audits/dev-issues-log.md`](../archive/audits/dev-issues-log.md)，显式保护既有真机工程优化（高 DPI 物理尺寸缩放、动态窗口高度 `ResizeObserver`、Win32 原生进程枚举、`Loader2` 异步加载态、既有 `data-testid` 契约、未提交的功能分支代码等）。
 2. **单一事实源同步**：设计规范变更同步更新本文档，避免多份文档口径漂移。
 
 ### 阶段 4 · 工程实现与自动化回归

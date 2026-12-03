@@ -108,7 +108,7 @@ if ($ascii.Contains("function main(config)")) { throw "严重安全错误：Rele
   1. 所有 11 项必须 + 6 项建议均返回真实探针实测数据（无 `Initializing`、无硬编码假绿灯）；
   2. 全量节点探测完成后「待测」数量为 `0`（除非目标节点真实超时且明确标示 `超时`），耗时在预期预算内（如 16 节点 `< 15s`）；
   3. 外部手动切换 Clash 节点偏离基线后，探针能在 2 秒内识别偏移并给出预警，执行一键切回后恢复绿灯；
-  4. **运行中热熔断实机验收（详见 [`docs/archive/plans/optimization-plan-v023.md`](../archive/plans/optimization-plan-v023.md)）**：Claude 运行中直接退出 Clash Verge、切为 `direct` 或关闭 TUN 时，2.5 秒内自动写防火墙规则并强杀进程树归 `0`（`main.log` 末尾无 `onQuitCleanup` 带 Cookie 403）；Claude 为 `0` 进程时执行同操作绝不误熔断；解除熔断后 `netsh` 规则彻底清零。
+  4. **运行中热熔断实机验收**：Claude 运行中直接退出 Clash Verge、切为 `direct` 或关闭 TUN 时，2.5 秒内自动写防火墙规则并强杀进程树归 `0`（`main.log` 末尾无 `onQuitCleanup` 带 Cookie 403）；Claude 为 `0` 进程时执行同操作绝不误熔断；解除熔断后 `netsh` 规则彻底清零。
 
 ---
 
