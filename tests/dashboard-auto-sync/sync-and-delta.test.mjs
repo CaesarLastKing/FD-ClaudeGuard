@@ -382,24 +382,52 @@ describe("diag-dashboard 分源同步、4h 增量与调度单测", { skip: !HAS_
     );
   });
 
-  it("UT-09 & UT-10: Windows 计划任务安装/卸载/查询命令构造及 UTF-8 安全", () => {
+  it("UT-09 & UT-10: Windows 计划任务安装/卸载/查询命令构造及零黑窗常驻服务策略", () => {
+    const vbs = mod.buildHiddenServerVbs({
+      nodePath: "C:\\Program Files\\nodejs\\node.exe",
+      serverScriptPath: "C:\\repo\\.local-private\\diag-server.mjs",
+      workingDir: "C:\\repo",
+    });
+    assert.match(vbs, /CreateObject\("WScript\.Shell"\)/);
+    assert.match(vbs, /shell\.CurrentDirectory = "C:\\repo"/);
+    assert.match(vbs, /diag-server\.mjs""", 0, True/);
+
     const installCmd = mod.buildTaskSchedulerCommand("install", {
-      scriptPath: "C:\\test\\diag-dashboard.mjs",
+      scriptPath: "C:\\repo\\.local-private\\diag-dashboard.mjs",
+      serverScriptPath: "C:\\repo\\.local-private\\diag-server.mjs",
+      vbsPath: "C:\\repo\\.local-private\\run-diag-server-hidden.vbs",
+      repoDir: "C:\\repo",
       nodePath: "node.exe",
+      port: 47890,
     });
     assert.match(installCmd, /FDtools_DiagDashboard_AutoSync/);
+    assert.match(installCmd, /FDtools_DiagDashboard_Server/);
     assert.match(installCmd, /StartWhenAvailable/);
     assert.match(installCmd, /--sync-only/);
     assert.match(installCmd, /--no-open/);
+    assert.match(installCmd, /-AtLogOn/);
+    assert.match(installCmd, /-ExecutionTimeLimit \(New-TimeSpan -Seconds 0\)/);
+    assert.match(installCmd, /-MultipleInstances IgnoreNew/);
+    assert.match(installCmd, /-RestartCount 3/);
+    assert.match(installCmd, /wscript\.exe/);
+    assert.match(installCmd, /\/\/B \/\/Nologo/);
+    assert.match(installCmd, /Start-ScheduledTask -TaskName 'FDtools_DiagDashboard_Server'/);
     assert.match(installCmd, /OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8/);
 
-    const uninstallCmd = mod.buildTaskSchedulerCommand("uninstall");
+    const uninstallCmd = mod.buildTaskSchedulerCommand("uninstall", {
+      repoDir: "C:\\repo",
+    });
+    assert.match(uninstallCmd, /Stop-ScheduledTask -TaskName 'FDtools_DiagDashboard_Server'/);
+    assert.match(uninstallCmd, /FDtools_DiagDashboard_Server/);
     assert.match(uninstallCmd, /FDtools_DiagDashboard_AutoSync/);
     assert.match(uninstallCmd, /Unregister-ScheduledTask/);
 
-    const statusCmd = mod.buildTaskSchedulerCommand("status");
+    const statusCmd = mod.buildTaskSchedulerCommand("status", { port: 47890 });
     assert.match(statusCmd, /OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8/);
     assert.match(statusCmd, /Get-ScheduledTask/);
+    assert.match(statusCmd, /FDtools_DiagDashboard_AutoSync/);
+    assert.match(statusCmd, /FDtools_DiagDashboard_Server/);
+    assert.match(statusCmd, /47890/);
   });
 
   it("UT-14: 输出快照、syncMeta 与日志中绝不泄露任何密钥文件内容", async () => {
