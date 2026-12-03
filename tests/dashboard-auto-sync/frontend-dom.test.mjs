@@ -156,10 +156,19 @@ function mountTemplate(payload, options = {}) {
     url: options.url || "http://127.0.0.1:47890/",
     runScripts: "dangerously",
     beforeParse(window) {
+      if (options.seedStorage) {
+        for (const [k, v] of Object.entries(options.seedStorage)) {
+          window.localStorage.setItem(k, typeof v === "string" ? v : JSON.stringify(v));
+        }
+      }
       window.fetch = options.fetch || (async () => ({ ok: true, status: 200, json: async () => ({}) }));
-      window.navigator.clipboard = {
-        writeText: options.writeText || (async () => {}),
-      };
+      if (options.clipboardUnavailable) {
+        window.navigator.clipboard = undefined;
+      } else {
+        window.navigator.clipboard = {
+          writeText: options.writeText || (async () => {}),
+        };
+      }
     },
   });
   return dom;
@@ -492,6 +501,105 @@ describe("diag-template.html 前端 DOM、交互与 UI 规范测试", { skip: !H
     const merged = dom.window.__FD_DASHBOARD_API.getBoardState();
     assert.equal(merged.ops["fb:TK-1001"].status, "resolved");
     assert.equal(merged.ops["fb:TK-NEW"].note, "新导入");
+    dom.window.close();
+  });
+
+  it("P0-1~P0-4: Toast继承主题/body随主题变色、Asia/Shanghai时区与相对时间、v2存储键迁移、待办反向语义色与口径一致", () => {
+    const legacySeed = {
+      ops: { "fb:TK-1001": { status: "in_progress", note: "历史v1备注", updatedAt: "2026-12-03T11:00:00.000Z" } },
+      wish: {},
+    };
+    const payload = createSamplePayload({
+      deltas: {
+        ops: { todoDelta: 2, feedbackDelta: 1, telemetryDelta: 1 },
+        wish: { effectiveVotesDelta: 0, uniqueDevicesDelta: 0 },
+        growth: { onlineDelta: 0, installsDelta: 0, ghDownloadsDelta: 0 },
+      },
+    });
+    const dom = mountTemplate(payload, {
+      seedStorage: { fd_diag_board_state_v1: legacySeed },
+    });
+    const { document } = dom.window;
+
+    // P0-1: #fd-toast 位于 #fd-app 内部，暗色主题同步更新 body 背景
+    const app = document.getElementById("fd-app");
+    const toast = document.getElementById("fd-toast");
+    assert.equal(app.contains(toast), true);
+    document.getElementById("theme-toggle").click();
+    assert.equal(app.getAttribute("data-theme"), "dark");
+    assert.match(document.body.style.background, /#0C0C0F|rgb\(12,\s*12,\s*15\)/i);
+
+    // P0-2: 同步状态胶囊按 Asia/Shanghai 显示 14:00 与下次 18:00，含相对时间
+    const pillText = document.getElementById("sync-pill-text").textContent;
+    assert.match(pillText, /14:00 已同步（.+） · 下次 18:00/);
+
+    // P0-3: 存储键为 fd_diag_board_state_v2 且保留迁移的 v1 历史备注
+    const v2Raw = dom.window.localStorage.getItem("fd_diag_board_state_v2");
+    assert.ok(v2Raw);
+    assert.equal(JSON.parse(v2Raw).ops["fb:TK-1001"].note, "历史v1备注");
+
+    // P0-4: 待办增加标红 .is-bad，且待办口径 = 工单(1) + 遥测(1) = 2 待办
+    const opsStrip = document.getElementById("ops-stat-strip");
+    assert.ok(opsStrip.querySelector(".stat-delta.is-bad"));
+    assert.equal(document.getElementById("ws-ops-badge").textContent, "2 待办");
+
+    // 待办减少标绿 .is-good
+    const decDom = mountTemplate(createSamplePayload({
+      deltas: { ops: { todoDelta: -3, feedbackDelta: 0, telemetryDelta: 0 }, wish: {}, growth: {} },
+    }));
+    assert.ok(decDom.window.document.getElementById("ops-stat-strip").querySelector(".stat-delta.is-good"));
+    decDom.window.close();
+    dom.window.close();
+  });
+
+  it("P1-5~P1-6: 浮层外部点击关闭、离线诚实底栏、execCommand复制兜底、工单诊断明细、wish进度条、growth分布进度条与每日明细表", () => {
+    let execCopyCalled = false;
+    const payload = createSamplePayload();
+    payload.feedbackReports[0].summary.claudeErrors = ["429 rate limit"];
+    payload.feedbackReports[0].summary.recentToolErrors = ["proxy probe failed"];
+    const dom = mountTemplate(payload, {
+      url: "file:///C:/test/diag-report.html",
+      clipboardUnavailable: true,
+    });
+    const { document } = dom.window;
+    document.execCommand = (cmd) => {
+      if (cmd === "copy") execCopyCalled = true;
+      return true;
+    };
+
+    // P1-5: 离线模式底栏诚实文案
+    assert.equal(document.getElementById("footer-sync-info").textContent, "离线快照模式 · 仅浏览器本地存储");
+
+    // P1-5: #sync-popover 外部点击关闭
+    document.getElementById("sync-pill").click();
+    assert.equal(document.getElementById("sync-popover").classList.contains("open"), true);
+    document.querySelector(".fd-main").click();
+    assert.equal(document.getElementById("sync-popover").classList.contains("open"), false);
+
+    // P1-5 & P1-6: 工单展开明细 + execCommand 兜底复制 + buildCompactTicketBrief 完整字段
+    document.querySelector('#fb-tbody tr[data-row-id="fb:TK-1001"]').click();
+    const expandText = document.querySelector(".expand-row").textContent;
+    assert.match(expandText, /节点连通性/);
+    assert.match(expandText, /72h 归因统计/);
+    assert.match(expandText, /429 rate limit/);
+    assert.match(expandText, /proxy probe failed/);
+    document.querySelector("[data-copy-brief]").click();
+    assert.equal(execCopyCalled, true);
+
+    const brief = dom.window.__FD_DASHBOARD_API.buildCompactTicketBrief(payload.feedbackReports[0]);
+    assert.match(brief, /未通过体检项/);
+    assert.match(brief, /72h 归因/);
+    assert.match(brief, /Claude 异常日志/);
+    assert.match(brief, /工具报错/);
+    assert.match(brief, /用户留言/);
+
+    // P1-6: wish 排名列与热度进度条、growth 分布百分比与每日明细表、紧凑主题图标按钮
+    assert.ok(document.querySelector("#wish-rank-tbody .rank-badge"));
+    assert.ok(document.querySelector("#wish-rank-tbody .vote-cell .bar-fill"));
+    assert.match(document.getElementById("growth-dist-card").textContent, /100%/);
+    assert.match(document.getElementById("growth-chart-card").textContent, /DAU = 当日去重活跃设备数/);
+    assert.match(document.getElementById("growth-daily-table-card").textContent, /2026-12-03/);
+    assert.equal(document.getElementById("theme-toggle").classList.contains("btn-icon"), true);
     dom.window.close();
   });
 });
