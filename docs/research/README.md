@@ -20,8 +20,8 @@
 - **本地只读实测脚本（零网络、零解密）**：[local-audit-probe.mjs](../../session-analyzer-mvp/scripts/local-audit-probe.mjs)
 - **独立 7 维网页探测 MVP**：[session-analyzer-mvp](../../session-analyzer-mvp/README.md)
 - **重构效果图（待定稿）**：
-  - 合并版「账号与审计」：[account-audit-merged-preview.html](../mockups/account-audit-merged-preview.html)
-  - 清爽重构版「环境维护」：[maintenance-refactored-preview.html](../mockups/maintenance-refactored-preview.html)
+  - 合并版「账号与审计」：[account-audit-merged-preview.html](../archive/mockups-legacy/account-audit-merged-preview.html)
+  - 清爽重构版「环境维护」：[maintenance-refactored-preview.html](../archive/mockups-legacy/maintenance-refactored-preview.html)
 
 ---
 

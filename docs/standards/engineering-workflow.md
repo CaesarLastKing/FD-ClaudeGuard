@@ -7,15 +7,15 @@
 
 ## 一、核心原则 1：热冷分层台账、需求细节落盘与断点续传机制（`v3.0`）
 
-> **全仓文档地图**：[docs/README.md](README.md)。严禁将已发布关闭的历史记录堆积在活跃待办表中浪费上下文！
+> **全仓文档地图**：[docs/README.md](../README.md)。严禁将已发布关闭的历史记录堆积在活跃待办表中浪费上下文！
 
 1. **三表分流 + 严守热冷分层（有提必记、先记后做）**：
-   - **活跃需求表**（[docs/active/feature-backlog.md](active/feature-backlog.md)）：只登记未完成/进行中的新功能、产品重构、体验优化、技术调研与生态规划；
-   - **活跃 Bug 表**（[docs/active/bug-tracker.md](active/bug-tracker.md)）：只登记未发布关闭的缺陷、跨界契约问题与代码已完待真机验收项；
-   - **待拍板决策表**（[docs/active/decisions-open.md](active/decisions-open.md)）：统一收敛所有卡住推进的产品/设计二选一开放问题，拍板即移出；
-   - **冷归档区**（[docs/archive/](archive/README.md)）：任何需求或 Bug 一旦随正式版发布关闭，**必须立刻从 `docs/active/` 移出并归档至 `docs/archive/` 与 `CHANGELOG.md`**；AI 日常开工**严禁主动读取 `docs/archive/`**，将上下文占用压至最低。
-2. **需求方案与讨论细节防压缩失忆机制（[docs/specs/](specs/README.md)）**：
-   - 凡进入多轮讨论或含 3 个以上细节的复杂需求，**开工/深入讨论前必须复制 [`docs/specs/_TEMPLATE-spec.md`](specs/_TEMPLATE-spec.md) 创建专属 `SPEC-<编号>-<主题>.md`**；
+   - **活跃需求表**（[docs/active/feature-backlog.md](../active/feature-backlog.md)）：只登记未完成/进行中的新功能、产品重构、体验优化、技术调研与生态规划；
+   - **活跃 Bug 表**（[docs/active/bug-tracker.md](../active/bug-tracker.md)）：只登记未发布关闭的缺陷、跨界契约问题与代码已完待真机验收项；
+   - **待拍板决策表**（[docs/active/decisions-open.md](../active/decisions-open.md)）：统一收敛所有卡住推进的产品/设计二选一开放问题，拍板即移出；
+   - **冷归档区**（[docs/archive/](../archive/README.md)）：任何需求或 Bug 一旦随正式版发布关闭，**必须立刻从 `docs/active/` 移出并归档至 `docs/archive/` 与 `CHANGELOG.md`**；AI 日常开工**严禁主动读取 `docs/archive/`**，将上下文占用压至最低。
+2. **需求方案与讨论细节防压缩失忆机制（[docs/specs/](../specs/README.md)）**：
+   - 凡进入多轮讨论或含 3 个以上细节的复杂需求，**开工/深入讨论前必须复制 [`docs/specs/_TEMPLATE-spec.md`](../specs/_TEMPLATE-spec.md) 创建专属 `SPEC-<编号>-<主题>.md`**；
    - **边聊边落盘铁律**：每轮讨论中凡是新敲定的需求点/细节、明确不做的保护边界、已否决的备选方案与否决理由、以及未决问题，必须当轮原地更新进对应 `SPEC-*.md`；
    - **压缩与跨会话零损耗续传**：触发上下文压缩（`/compact`）前或结束长讨论前，务必同步 `SPEC-*.md`；恢复讨论或交接开发时，只需读取该份几 KB 的 `SPEC-*.md` + `docs/active/` 对应表，即可 100% 恢复细节、杜绝失忆返工。
 3. **标准状态流转（严禁跳步）**：
@@ -28,7 +28,7 @@
 
 ## 二、核心原则 2：需求边界与防回归准则（开发基本准则）
 
-开发动手前必须先对照历史文档（`docs/task-ledger.md`、`docs/dev-issues-log.md`、`docs/protocol-constants.md`）做**需求边界审查**，写清以下 3 条再改代码：
+开发动手前必须先对照历史文档（`docs/archive/plans/task-ledger.md`、`docs/archive/audits/dev-issues-log.md`、`docs/standards/protocol-constants.md`）做**需求边界审查**，写清以下 3 条再改代码：
 
 1. **本次改动范围（In-Scope）**：明确要新增或修改的模块、页面、IPC 命令或配置项。
 2. **既有已完成边界（Protected / Out-of-Scope）**：明确哪些已完成能力**严禁被顺带改坏或回退**（例如：未激活 3 项公开/14 项隐藏边界、主窗副标题 `Fuck Dario！！！`、不碰 AGY 分流、不擅自跨洲切节点、悬浮窗自适应尺寸等）。
@@ -71,7 +71,7 @@
    - 后台长任务（`node_audit` 深度核验、事务锁 `tx_locked`）必须与前台触发操作（`preflight`、250ms `kill_hold`）明确互斥，严禁核验试测节点污染主节点 `node_geo` 或事务锁期间误顺延盯防；
    - 运行日志启动版本号强制使用 `env!("CARGO_PKG_VERSION")`，长耗时操作必须输出「真实命中目录 / 识别形态 / 跳过保护项 / 阶段耗时」。
 5. **跨界静态防错与持久化安全门禁（`v2.2` 新增）**：
-   - **1 秒静态契约检查**：`npm run check:contracts`（[check-contracts.mjs](../scripts/check-contracts.mjs)）固化 9 维静态红线（Command/参数、Event 收发、Worker D1 SQL 列名、CSS 变量、多端版本/GPL-3.0 协议、废弃文案与死页面/归档隔离、防 `sk` 裸连代理、禁 `taskkill` 强杀 Clash、关键 JSON 原子写与 PowerShell UTF-8 编码头）；
+   - **1 秒静态契约检查**：`npm run check:contracts`（[check-contracts.mjs](../../scripts/check-contracts.mjs)）固化 9 维静态红线（Command/参数、Event 收发、Worker D1 SQL 列名、CSS 变量、多端版本/GPL-3.0 协议、废弃文案与死页面/归档隔离、防 `sk` 裸连代理、禁 `taskkill` 强杀 Clash、关键 JSON 原子写与 PowerShell UTF-8 编码头）；
    - **防 `sk` 裸连红线**：桌面端及后端核验真实外部域名（非本机回环测试地址）时，强制要求代理地址非空；无在线 Clash 代理端口时必须直接拦截报错，严禁直连暴露本机真实公网 IP；
    - **关键 JSON 唯一临时文件原子写 + 版本锁定**：写 `~/.claude/settings.json`、`~/.claude.json`、`account-audit-cache.json`、`update-state.json` 及节点缓存时，必须使用带 `pid/seq` 的唯一临时文件 + `rename` 原子替换；更新器代理失败回退直连重检时，必须校验版本号仍等于用户已确认目标版本。
 
@@ -111,5 +111,5 @@
 
 ### Layer 4：清点任务表 + 用户确认门禁 → 最终打包与产物验真
 1. **铁律：严禁未经用户确认私自执行 `npm run tauri build`！**
-2. 每次完成 Layer 1~3 后，核对 [task-ledger.md](task-ledger.md) 中全部未关闭项，向用户汇报实测证据，询问是否还有遗漏/顺手改项；
+2. 每次完成 Layer 1~3 后，核对 [task-ledger.md](../archive/plans/task-ledger.md) 中全部未关闭项，向用户汇报实测证据，询问是否还有遗漏/顺手改项；
 3. 获用户明确同意后（确认版本号已递增且产物目录不覆盖旧包）再打包，并核验安装包版本号、大小、嵌入图标与覆盖升级行为，最后将任务表对应项更新为 `已发布关闭`。

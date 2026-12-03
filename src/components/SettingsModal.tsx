@@ -119,7 +119,7 @@ export function resetManualDiagUploadCooldownForTest(): void {
 
 /**
  * 居中双栏「系统设置」模态弹窗（UI v3.0 精修终版）
- * 严格 1:1 对齐 docs/mockups/ui-v3-settings-modal-preview.html 与 docs/prompt-ui-v3-settings-modal.md
+ * 严格 1:1 对齐 docs/mockups/ui-v3-settings-modal-preview.html
  */
 export function SettingsModal() {
   const open = useGuardStore((s) => s.settingsModalOpen);

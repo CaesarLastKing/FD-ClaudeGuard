@@ -11,8 +11,9 @@ const outGameJsPath = path.join(outDir, "game.js");
 fs.mkdirSync(outDir, { recursive: true });
 let html = fs.readFileSync(srcHtmlPath, "utf8");
 
-// 1. 替换 3 张已压缩为 JPG 的大海报路径
+// 1. 将原型预览用的 ../../public/aitools-game/sprites/ 还原为生产同级 ./sprites/，并兜底替换 3 张已压缩为 JPG 的大海报路径
 html = html
+  .replaceAll("../../public/aitools-game/sprites/", "./sprites/")
   .replaceAll("ch1_clear_banner.png", "ch1_clear_banner.jpg")
   .replaceAll("ch2_finale_banner.png", "ch2_finale_banner.jpg")
   .replaceAll("death_first_step_banner.png", "death_first_step_banner.jpg");

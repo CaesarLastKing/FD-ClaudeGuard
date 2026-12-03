@@ -1,5 +1,5 @@
 /**
- * FD Claude Guard 前端内部协议常量（严格 100% 对齐 docs/protocol-constants.md）
+ * FD Claude Guard 前端内部协议常量（严格 100% 对齐 docs/standards/protocol-constants.md）
  * 严禁自行取整或改动下列常量，单测中全量断言覆盖。
  */
 

@@ -10,10 +10,10 @@
 
 在修改任何源码前，开发者必须完成以下 4 项检查：
 
-1. **必读防冲突台账**：快速查阅 [`docs/dev-issues-log.md`](../dev-issues-log.md) 中与本次改动相关的历史条目，严禁为了合入新需求而回退已有真机优化（如 Win32 原生进程树、单飞锁、高 DPI+文本缩放、NSIS `$UpdateMode` 保护、`ISS-009` 非 `ok` 项导出逻辑等）。
+1. **必读防冲突台账**：快速查阅 [`docs/archive/audits/dev-issues-log.md`](../archive/audits/dev-issues-log.md) 中与本次改动相关的历史条目，严禁为了合入新需求而回退已有真机优化（如 Win32 原生进程树、单飞锁、高 DPI+文本缩放、NSIS `$UpdateMode` 保护、`ISS-009` 非 `ok` 项导出逻辑等）。
 2. **锁定单一事实源**：
-   - 协议常量、错误码、时序、四维权重与脱敏占位符（`<REDACTED:2W>`）以 [`docs/protocol-constants.md`](../protocol-constants.md) 为唯一基准，**严禁自行取整或擅自改动**；
-   - 视觉令牌、间距、按钮高度与单一蓝色主 CTA 规则以 [`docs/ui-design-system.md`](../ui-design-system.md) 为准。
+   - 协议常量、错误码、时序、四维权重与脱敏占位符（`<REDACTED:2W>`）以 [`docs/standards/protocol-constants.md`](./protocol-constants.md) 为唯一基准，**严禁自行取整或擅自改动**；
+   - 视觉令牌、间距、按钮高度与单一蓝色主 CTA 规则以 [`docs/standards/ui-design-system.md`](./ui-design-system.md) 为准。
 3. **修改对象边界清晰**：所有体检项与修复动作严格按作用对象划分（改 Clash 配置 / 改 Windows 系统 / 改 Claude 本机目录），单一修复按钮不得越界误伤其他目录或配置。
 4. **状态穷举表先行**：改动任一功能或页面前，显式确认其 **8 种状态** 行为：初始化/加载态、空数据态、正常通过态、失败/报错态、极端多数据态、未激活体验态、已激活态、深/浅双主题态。
 
@@ -105,7 +105,7 @@
 ## 5. 代码提交前自检速查表（G1 出口卡）
 
 提交进入测试门禁前，逐条打勾：
-- [ ] 是否核对过 `docs/dev-issues-log.md`，确认未回退任何历史真机优化？
+- [ ] 是否核对过 `docs/archive/audits/dev-issues-log.md`，确认未回退任何历史真机优化？
 - [ ] Windows 子进程调用是否 100% 带 `CREATE_NO_WINDOW`？是否引入了高频外部进程调用？
 - [ ] 所有正则与状态判断是否有防误报边界（如禁区、429、假成功）？
 - [ ] `useEffect` 与异步按钮是否无“错误闪没 / 连点重复提交 / 假成功提示”隐患？

@@ -59,8 +59,8 @@ pub struct ProfileContext {
 ## 四、UI 合并与重构定稿方向（已出高保真效果图）
 
 - **侧边栏保持 5 项极简**：`控制台` → `节点流量` → **`账号与审计`（原「日志分析」合并升级）** → `环境维护` → `守卫配置`。
-- **`账号与审计`**（[account-audit-merged-preview.html](../../docs/mockups/account-audit-merged-preview.html)）：3 分段（`账号体检与门禁` | `客户端日志` | `SessionKey 核验`）+ 顶部渐进式账号切换栏（单号极简、多号可扩展）。
-- **`环境维护`**（[maintenance-refactored-preview.html](../../docs/mockups/maintenance-refactored-preview.html)）：彻底消灭 6 块文字墙，重构为 3 分段（`急救与撤回` | `备份与清理` | `紧急熔断与排障`），0 功能丢失，未激活态急救与撤回永久免费。
+- **`账号与审计`**（[account-audit-merged-preview.html](../archive/mockups-legacy/account-audit-merged-preview.html)）：3 分段（`账号体检与门禁` | `客户端日志` | `SessionKey 核验`）+ 顶部渐进式账号切换栏（单号极简、多号可扩展）。
+- **`环境维护`**（[maintenance-refactored-preview.html](../archive/mockups-legacy/maintenance-refactored-preview.html)）：彻底消灭 6 块文字墙，重构为 3 分段（`急救与撤回` | `备份与清理` | `紧急熔断与排障`），0 功能丢失，未激活态急救与撤回永久免费。
 
 ---
 

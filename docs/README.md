@@ -1,21 +1,24 @@
-# FD Claude Guard 文档体系导航总览（v3.0 · 热冷分层防失忆）
+# FD Claude Guard 文档体系导航总览（v3.1 · 热冷分层与目录规范）
 
 > **核心原则**：**热区极简（AI 每次开工只读 < 5 KB）、冷区隔离（已完成历史绝不混入活跃表）、方案落盘（讨论需求边聊边写 `specs/` 防上下文压缩失忆）**。
 
 ---
 
-## 一、全仓到底有哪些“表”与文档？（6 类职责划分）
+## 一、全仓目录与文档职责划分
 
 | 层级 | 目录 / 文件 | 职责定位 | 含已完成项？ | AI 日常读取规则 |
 | :--- | :--- | :--- | :---: | :--- |
 | **1. 活跃跟踪表（热区）** | [`docs/active/feature-backlog.md`](./active/feature-backlog.md) | **需求表**：只记录未完成的新功能、重构优化、专项调研与生态规划 | ❌ 否 | **必读**（开工/排期/同步进度） |
 | | [`docs/active/bug-tracker.md`](./active/bug-tracker.md) | **Bug 表**：只记录未发布关闭的缺陷与待验收/待打包确认项 | ❌ 否 | **必读**（修 Bug/验收/发版前） |
 | | [`docs/active/decisions-open.md`](./active/decisions-open.md) | **待拍板决策表**：只记录卡住开发的开放选择题（Q 池） | ❌ 否 | **按需必读**（拍板后即移出） |
-| **2. 需求方案细节库（防失忆区）** | [`docs/specs/`](./specs/README.md) | **需求方案与讨论细节库**：每讨论一个复杂需求建一份 `SPEC-xxx.md`，实时记录需求点、边界、否决方案与讨论增量，**彻底防上下文压缩失忆** | 仅进行中方案（上线后迁 `archive/`） | **讨论/开发该专题时必读必写** |
-| **3. 长期活规范（真源区）** | [`engineering-workflow.md`](./engineering-workflow.md) · [`ui-design-system.md`](./ui-design-system.md) · [`protocol-constants.md`](./protocol-constants.md) · [`standards/`](./standards/) | 研发/测试/验收规范、UI v3.0 视觉规范、协议常量、SOP | 长期有效 | 修改对应领域前按需读取 |
-| **4. 架构与产品背景** | [`architecture-and-design.md`](./architecture-and-design.md) · [`anti-ban-playbook.md`](./anti-ban-playbook.md) · [`reversible-safety-and-qa-plan.md`](./reversible-safety-and-qa-plan.md) | 架构原理、防封策略、可逆安全与质检总方案 | 长期有效 | 按需查阅 |
-| **5. 调研与视觉原型** | [`research/`](./research/README.md) · [`mockups/`](./mockups/) | 专题技术调研报告（如多账户隔离、403 消歧）与 1:1 交互原型 | 参考资料 | 做对应设计/研发时查阅 |
-| **6. 已完成冷归档（冷区）** | [`docs/archive/`](./archive/README.md) · [`CHANGELOG.md`](../CHANGELOG.md) | 全部已发布关闭的需求、Bug、历史版本台账、过期交接文档 | ✅ 是 | **日常禁止主动读取**（防占上下文），仅回溯查历史时翻阅 |
+| | [`docs/active/remaining-backlog-ranked.md`](./active/remaining-backlog-ranked.md) | **剩余待办排序总表**：`v0.4.16` 遗留项与优先级对照 | ❌ 否 | **按需参考** |
+| **2. 需求方案细节库（防失忆区）** | [`docs/specs/`](./specs/README.md) | **需求方案与讨论细节库**：进行中的复杂需求 `SPEC-<ID>-<slug>.md`，实时记录边界、否决项与增量 | 仅进行中方案（上线后迁 `archive/specs/`） | **讨论/开发该专题时必读必写** |
+| **3. 协作底座（预留区）** | `docs/sop/`（预留，暂不创建） | **多智能体协作 SOP 与状态**：为 `CaesarLastKing/sterlet` 分支合入预留的 `WORKFLOW.md` / `state.json` 空间 | — | **严禁手工占用或提前建目录** |
+| **4. 长期规范真源区** | [`docs/standards/`](./standards/) | **工程/UI/协议规范**：[`engineering-lifecycle-sop.md`](./standards/engineering-lifecycle-sop.md)、[`engineering-workflow.md`](./standards/engineering-workflow.md)、[`development-standard.md`](./standards/development-standard.md)、[`testing-standard.md`](./standards/testing-standard.md)、[`acceptance-checklist.md`](./standards/acceptance-checklist.md)、[`ui-design-system.md`](./standards/ui-design-system.md)、[`protocol-constants.md`](./standards/protocol-constants.md) | 长期有效 | 修改对应领域前按需读取 |
+| **5. 架构与核心知识** | [`docs/architecture/`](./architecture/) | **产品架构与防封知识库**：[`architecture-and-design.md`](./architecture/architecture-and-design.md)、[`anti-ban-playbook.md`](./architecture/anti-ban-playbook.md)、[`design-lessons-and-reflections.md`](./architecture/design-lessons-and-reflections.md)、[`reversible-safety-and-qa-plan.md`](./architecture/reversible-safety-and-qa-plan.md) | 长期有效 | 按需查阅 |
+| **6. 专题调研与远期 RFC** | [`docs/research/`](./research/README.md) · [`docs/plans/`](./plans/) | 外部生态对标、403 消歧契约、协议实测与未排期 RFC（[`node-defense-hardening-review.md`](./plans/node-defense-hardening-review.md)、[`04-phase4-exploratory-and-ecosystem-rfcs.md`](./plans/04-phase4-exploratory-and-ecosystem-rfcs.md)） | 参考/远期 | 做对应设计/研发时查阅 |
+| **7. 可复用 Prompt 与视觉原型** | [`docs/prompts/`](./prompts/) · [`docs/mockups/`](./mockups/) | 发版 3 遍审查与 UAT 验收 Prompt；定稿 `ui-v3-*-final.html` 及构建强依赖原型 `ui-v3-aitools-rf-arena-preview.html` | 现行真源 | 做 UI/发版验收时查阅 |
+| **8. 已完成冷归档（冷区）** | [`docs/archive/`](./archive/README.md) · [`CHANGELOG.md`](../CHANGELOG.md) | 全部已发布关闭的需求、Bug 分卷、历史台账、过期交接/审计报告与旧原型 | ✅ 是 | **日常禁止主动读取**（防占上下文），仅回溯查历史时翻阅 |
 
 ---
 
@@ -23,5 +26,34 @@
 
 1. **热表只减不增历史**：`docs/active/` 下任何条目一旦随版本发布关闭，**立刻从热表删除**，仅在 `CHANGELOG.md` 与 `docs/archive/` 追加一行归档索引。
 2. **需求与 Bug 严格分表**：新能力/重构/体验升级/调研进 `feature-backlog.md`；实机故障/逻辑错误/跨界契约缺陷进 `bug-tracker.md`；需要用户二选一拍板的统一汇入 `decisions-open.md`。
-3. **讨论需求先建 Spec**：凡涉及多轮讨论或 3 个以上细节的需求，先复制 [`docs/specs/_TEMPLATE-spec.md`](./specs/_TEMPLATE-spec.md) 创建 `SPEC-xxx-<主题>.md`，**每轮讨论结束或执行 `/compact` 前必须把新敲定的细节与否决项落盘**。
-4. **旧入口兼容保留**：原 `docs/task-ledger.md` 与 `docs/todo-master-roadmap.md` 已瘦身为轻量导航指针（历史 60 条记录已完整迁入 [`docs/archive/completed-tasks-v021-v040.md`](./archive/completed-tasks-v021-v040.md)），释放 36 KB+ 上下文。
+3. **讨论需求先建 Spec**：凡涉及多轮讨论或 3 个以上细节的需求，先复制 [`docs/specs/_TEMPLATE-spec.md`](./specs/_TEMPLATE-spec.md) 创建 `SPEC-<ID>-<slug>.md`，**每轮讨论结束或执行 `/compact` 前必须把新敲定的细节与否决项落盘**。
+4. **旧入口已归档收口**：原 `docs/task-ledger.md` 与 `docs/todo-master-roadmap.md` 已迁入 [`docs/archive/plans/`](./archive/plans/)，历史 60 条记录见 [`docs/archive/completed-tasks-v021-v040.md`](./archive/completed-tasks-v021-v040.md)。
+
+---
+
+## 三、后续文档存放与归档规范
+
+### 3.1 目录职责边界
+
+| 目录 | 职责边界（放什么） | 禁止放入 | 维护与读取原则 |
+| :--- | :--- | :--- | :--- |
+| **仓库根目录** | 仅放对外开源标准文件：`README.md`、`CHANGELOG.md`、`SECURITY-AUDIT.md`、`LICENSE` | 临时笔记、阶段 todo、Bug 清单、交接单 | 随发版同步更新 `CHANGELOG.md` 与 `SECURITY-AUDIT.md` |
+| `docs/active/` | **热区**：未完成需求、未关闭 Bug、待拍板问题 | 已发布关闭条目、长篇方案正文 | 每次开工必读；随版本发布即删，只减不增历史 |
+| `docs/specs/` | **防失忆区**：进行中的复杂需求方案 `SPEC-<ID>-<slug>.md` | 已上线需求 Spec、纯 Bug 修复记录 | 讨论期间边聊边写；上线后即刻迁入 `docs/archive/specs/` |
+| `docs/sop/` | **协作底座（预留）**：多智能体/自动化工作流状态与 SOP（`WORKFLOW.md`、`state.json`） | 手工开发业务文档 | 留待 `CaesarLastKing/sterlet` 分支合入，日常勿手动占用 |
+| `docs/standards/` | **长期规范真源**：研发/测试/验收 SOP、工作流、UI 设计规范、协议常量 | 一次性阶段计划、版本验收报告 | 长期有效，修改对应领域代码前按需读取 |
+| `docs/architecture/` | **架构与核心知识**：系统架构、防封守则、可逆安全方案、长期工程反思 | 阶段性待办、特定版本 Bug 清单 | 长期有效，重大架构演进时同步更新 |
+| `docs/research/` | **专题调研**：外部生态对标、协议逆向、可行性调研 | 具体版本排期与开发交接单 | 按 `01-`、`02-` 编号沉淀 |
+| `docs/plans/` | **中远期 RFC**：暂不排期的探索性方案与纵深防御复审清单 | 已落地执行的阶段计划 | 立项开发时转为 `docs/specs/SPEC-*.md` |
+| `docs/prompts/` | **可复用提示词**：发版 3 遍审查、UAT 验收等标准复用 Prompt | 一次性某版本开发交接 Prompt | 长期迭代复用 |
+| `docs/mockups/` | **现行原型真源**：定稿的 `ui-v3-*-final.html` 与构建依赖原型 | 废弃早期原型、文字类规划 `.md` | 废弃原型及时迁入 `docs/archive/mockups-legacy/` |
+| `docs/archive/` | **冷归档区**：已关闭台账、历史 Bug 分卷、过期交接/审计报告/旧原型 | 仍在推进中的活跃文档 | **AI 日常开工严禁主动读取** |
+
+### 3.2 文件命名规则与归档触发机制
+
+1. **命名规则**：统一使用 **全小写英文 + 短横线（`kebab-case`）**，如 `SPEC-F22-node-probe.md`、`v0417-qa-report.md`；禁止使用空格、中文文件名或无意义日期后缀堆砌在 `docs/` 根目录。
+2. **归档触发时机与责任人**：
+   - **版本发布时（Release 门禁 G6）**：由主程/发布负责人在推 Tag 前，将已随该版本关闭的 `docs/active/` 条目摘要写入 `CHANGELOG.md` 并从热表移除；对应的 `docs/specs/SPEC-*.md` 迁入 `docs/archive/specs/`。
+   - **专项审计/验收完结后**：临时产出的红队审计、实机 QA 报告在问题清零并发版后，立即移入 `docs/archive/audits/`，不得滞留 `docs/` 根目录。
+   - **原型迭代定稿后**：旧版探索 HTML 原型统一移入 `docs/archive/mockups-legacy/`，确保 `docs/mockups/` 中每页最多保留 1 份当前生效真源。
+3. **索引维护原则**：`docs/README.md` 仅维护热区与真源目录导航；`docs/archive/README.md` 仅按子目录/批次登记一行索引，禁止在索引中重复拷贝历史明细。

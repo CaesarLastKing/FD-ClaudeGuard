@@ -31,7 +31,7 @@ flowchart BT
   ```
 - **通过标准**：商业版与开源版均为 **0 failed、0 compiler warnings**。
 - **强制覆盖的 6 类用例（新增模块或修 Bug 必须补齐）**：
-  1. **协议常量锁定断言**：`docs/protocol-constants.md` 中错误码、魔数 `0x12708F87`、占位符 `<REDACTED:2W>`、时序 `60489 / 29121 / 904543`、四维权重 `0.37 / 0.25 / 0.24 / 0.14` 100% 精确断言。
+  1. **协议常量锁定断言**：`docs/standards/protocol-constants.md` 中错误码、魔数 `0x12708F87`、占位符 `<REDACTED:2W>`、时序 `60489 / 29121 / 904543`、四维权重 `0.37 / 0.25 / 0.24 / 0.14` 100% 精确断言。
   2. **反例与防误报用例（强制！）**：
      - 禁区正则必须显式断言**放行合法易混词**（如 `🇦🇺澳大利亚|原生` 不被「澳」误杀、`US-LA-Static-01` 不被误杀）；
      - 日志解析必须显式断言**不误报近似数字与无关噪音**（如 PID `14292` 不触发 429 限流、`custom3p-setup.log` 未登录 503 / `ERR_NETWORK_IO_SUSPENDED` 合盖休眠 / `sessiondata.vhdx` / `chrome-native-host` 未运行均不计入风控异常）；
@@ -108,7 +108,7 @@ if ($ascii.Contains("function main(config)")) { throw "严重安全错误：Rele
   1. 所有 11 项必须 + 6 项建议均返回真实探针实测数据（无 `Initializing`、无硬编码假绿灯）；
   2. 全量节点探测完成后「待测」数量为 `0`（除非目标节点真实超时且明确标示 `超时`），耗时在预期预算内（如 16 节点 `< 15s`）；
   3. 外部手动切换 Clash 节点偏离基线后，探针能在 2 秒内识别偏移并给出预警，执行一键切回后恢复绿灯；
-  4. **运行中热熔断实机验收（详见 [`docs/optimization-plan-v023.md`](../optimization-plan-v023.md)）**：Claude 运行中直接退出 Clash Verge、切为 `direct` 或关闭 TUN 时，2.5 秒内自动写防火墙规则并强杀进程树归 `0`（`main.log` 末尾无 `onQuitCleanup` 带 Cookie 403）；Claude 为 `0` 进程时执行同操作绝不误熔断；解除熔断后 `netsh` 规则彻底清零。
+  4. **运行中热熔断实机验收（详见 [`docs/archive/plans/optimization-plan-v023.md`](../archive/plans/optimization-plan-v023.md)）**：Claude 运行中直接退出 Clash Verge、切为 `direct` 或关闭 TUN 时，2.5 秒内自动写防火墙规则并强杀进程树归 `0`（`main.log` 末尾无 `onQuitCleanup` 带 Cookie 403）；Claude 为 `0` 进程时执行同操作绝不误熔断；解除熔断后 `netsh` 规则彻底清零。
 
 ---
 

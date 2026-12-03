@@ -1,5 +1,5 @@
 //! FD Claude Guard 内部协议常量、错误码、时序边界、节点评分权重与品牌盾牌 SVG 规格
-//! 严格 100% 对齐 docs/protocol-constants.md，严禁随意取整或修改。
+//! 严格 100% 对齐 docs/standards/protocol-constants.md，严禁随意取整或修改。
 
 /// 1. 内部错误码规范（IPC 与诊断日志统一）
 pub const FD_ERR_PROXY_OFFLINE: &str = "FD_ERR_2152";

@@ -41,7 +41,7 @@ afterEach(() => {
   cleanup();
 });
 
-describe("docs/protocol-constants.md 100% 协议常量与 v1.5 增量回归断言", () => {
+describe("docs/standards/protocol-constants.md 100% 协议常量与 v1.5 增量回归断言", () => {
   it("严格锁定全部错误码、魔数、占位符、毫秒时序、权重与品牌盾牌 SVG 路径", () => {
     expect(FD_ERRORS.PROXY_OFFLINE).toBe("FD_ERR_2152");
     expect(FD_ERRORS.RULE_DRIFT).toBe("FD_ERR_3562");

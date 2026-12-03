@@ -81,7 +81,7 @@
 
 ## 6. 标准发版验收签收单模板（Release Sign-off Template）
 
-每次发版时，将下表复制到发版说明或 [`docs/dev-issues-log.md`](../dev-issues-log.md) 底部填写归档：
+每次发版时，将下表复制到发版说明或 [`docs/archive/audits/dev-issues-log.md`](../archive/audits/dev-issues-log.md) 底部填写归档：
 
 ```markdown
 ### 发版验收签收单（vX.Y.Z · YYYY-MM-DD）

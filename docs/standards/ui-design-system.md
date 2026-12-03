@@ -3,10 +3,10 @@
 > **版本**：v3.2（2026-12-02 商业工业级 9.5+ 统一视觉体系 + 封闭字阶/色阶锚定与盒模型硬规范版）  
 > **覆盖范围**：全站双主题视觉令牌与交互基建，主导航 4 页面（**「控制台」**、**「账户审计」**、**「节点流量」**、**「AI 工具箱」**），以及居中双栏**「系统设置」**模态弹窗（收纳常规开关、安全策略、清理恢复、版本更新）与**「联系作者 (X)」**弹窗。  
 > **定稿可交互原型真源（1:1 参考）**：
-> - 账户审计：[docs/mockups/ui-v3-audit-final.html](./mockups/ui-v3-audit-final.html)（注：语义红绿色统一套用本文档 2.2 节莫兰迪/v5.7 色板，展开态采用中性微抬升表面 + 冷灰圆头短竖条）
-> - 控制台：[docs/mockups/ui-v3-console-final.html](./mockups/ui-v3-console-final.html)（注：右侧必须项汇总文案统一为 `通过 X/Y 后安全启动`；宽屏右栏收窄至 `clamp(292px, 27%, 340px)`）
-> - 节点流量：[docs/mockups/ui-v3-nodes-final.html](./mockups/ui-v3-nodes-final.html)（注：Mihomo 第 4 格状态文案为 `管道已连接`；分段名精简为 `节点质量` / `实时连接`；全量核验图标为雷达 `Radar`）
-> - 系统设置与联系作者弹窗：[docs/mockups/ui-v3-settings-modal-preview.html](./mockups/ui-v3-settings-modal-preview.html)（唯一 1:1 视觉与交互真源）
+> - 账户审计：[docs/mockups/ui-v3-audit-final.html](../mockups/ui-v3-audit-final.html)（注：语义红绿色统一套用本文档 2.2 节莫兰迪/v5.7 色板，展开态采用中性微抬升表面 + 冷灰圆头短竖条）
+> - 控制台：[docs/mockups/ui-v3-console-final.html](../mockups/ui-v3-console-final.html)（注：右侧必须项汇总文案统一为 `通过 X/Y 后安全启动`；宽屏右栏收窄至 `clamp(292px, 27%, 340px)`）
+> - 节点流量：[docs/mockups/ui-v3-nodes-final.html](../mockups/ui-v3-nodes-final.html)（注：Mihomo 第 4 格状态文案为 `管道已连接`；分段名精简为 `节点质量` / `实时连接`；全量核验图标为雷达 `Radar`）
+> - 系统设置与联系作者弹窗：[docs/mockups/ui-v3-settings-modal-preview.html](../mockups/ui-v3-settings-modal-preview.html)（唯一 1:1 视觉与交互真源）
 >
 > **适用技术栈**：React 19 + TypeScript + Tailwind CSS v4 + Lucide React + Tauri 2（WebView2）。  
 > **核心美学原则**：**克制留白、微色差层级、静默正常高亮异常、纤细字阶、一屏唯一主行动焦点、实宽紧贴等距排版、真实浏览器截图 1:1 终审。**
@@ -33,11 +33,11 @@ flowchart LR
 3. **零开发批注文案**：界面上的所有标题、副标题、提示与徽章必须面向最终用户，严禁出现“已按要求优化”“已并入”“同步自某文档”“T-058”等内部沟通批注。
 
 ### 阶段 2 · 高保真可交互原型定稿
-1. **逐页独立原型归档**：每个定稿页面在 [`docs/mockups/`](./mockups/) 中保留独立可交互 HTML 原型，支持浅/暗双主题切换、真实点击与悬停气泡。
+1. **逐页独立原型归档**：每个定稿页面在 [`docs/mockups/`](../mockups/) 中保留独立可交互 HTML 原型，支持浅/暗双主题切换、真实点击与悬停气泡。
 2. **强制真实浏览器截图自检**：交付原型或验收前端改动前，必须在标准桌面宽（`1280px ~ 1360px`）下通过真实浏览器渲染截图并用肉眼核对列间距、字色对比、截断与折行，绝不可靠脑算 CSS `fr` 比例盲交。
 
 ### 阶段 3 · 防冲突交接与工程红线对齐
-1. **合入前必读问题日志与交接文档**：动工前必须核对 [`docs/dev-issues-log.md`](./dev-issues-log.md) 与当前批次交接文档（如 [`docs/handoff-ui-v3-upgrade.md`](./handoff-ui-v3-upgrade.md)），显式保护既有真机工程优化（高 DPI 物理尺寸缩放、动态窗口高度 `ResizeObserver`、Win32 原生进程枚举、`Loader2` 异步加载态、既有 `data-testid` 契约、未提交的功能分支代码等）。
+1. **合入前必读问题日志与交接文档**：动工前必须核对 [`docs/archive/audits/dev-issues-log.md`](../archive/audits/dev-issues-log.md) 与当前批次交接文档（如 [`docs/archive/handoffs/handoff-ui-v3-upgrade.md`](../archive/handoffs/handoff-ui-v3-upgrade.md)），显式保护既有真机工程优化（高 DPI 物理尺寸缩放、动态窗口高度 `ResizeObserver`、Win32 原生进程枚举、`Loader2` 异步加载态、既有 `data-testid` 契约、未提交的功能分支代码等）。
 2. **单一事实源同步**：设计规范变更同步更新本文档，避免多份文档口径漂移。
 
 ### 阶段 4 · 工程实现与自动化回归

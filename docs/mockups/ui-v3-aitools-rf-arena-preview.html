@@ -1701,7 +1701,7 @@
           rgba(17, 19, 27, 0.98) 85%,
           #11131b 100%
         ),
-        url("./sprites/bg_wishlist_pool.jpg?v=2") center 28% / cover no-repeat;
+        url("../../public/aitools-game/sprites/bg_wishlist_pool.jpg?v=2") center 28% / cover no-repeat;
       transition: transform 480ms cubic-bezier(0.22, 1, 0.36, 1), opacity 320ms ease;
     }
     .card-a:hover .card-wish-bg { transform: scale(1.04); }
@@ -1715,7 +1715,7 @@
           rgba(255, 255, 255, 0.98) 84%,
           #ffffff 100%
         ),
-        url("./sprites/bg_wishlist_pool.jpg?v=2") center 28% / cover no-repeat;
+        url("../../public/aitools-game/sprites/bg_wishlist_pool.jpg?v=2") center 28% / cover no-repeat;
     }
     .card-imm-top {
       position: relative; z-index: 2;
@@ -2381,7 +2381,7 @@
               <!-- 入口 1：封号骑士传（大画幅暗渐隐沉浸卡 · 精简 3 项记录：通关 · 未KYC · 坟墓） -->
               <article class="card-a is-game-card" onclick="enterGameFromHub()" aria-label="封号骑士传">
                 <div class="card-imm-bg">
-                  <img src="./sprites/ch3_fable_banner.png" alt="封号骑士与暗黑恶龙" />
+                  <img src="../../public/aitools-game/sprites/ch3_fable_banner.png" alt="封号骑士与暗黑恶龙" />
                 </div>
                 <div class="card-imm-fade"></div>
 
@@ -2462,7 +2462,7 @@
               <div class="top-hud-stack">
                 <div class="mission-guide-bar" id="mission-guide-bar">
                   <div class="mission-guide-left">
-                    <img class="princess-cheer-avatar" id="princess-cheer-avatar" src="./sprites/claude_princess.png?v=6" alt="Claude公主加油" />
+                    <img class="princess-cheer-avatar" id="princess-cheer-avatar" src="../../public/aitools-game/sprites/claude_princess.png?v=6" alt="Claude公主加油" />
                     <span class="mission-step-dots" id="mission-step-dots" title="当前章节进度">
                       <i class="m-dot is-now"></i><i class="m-dot"></i><i class="m-dot"></i>
                     </span>
@@ -2528,20 +2528,20 @@
                   <!-- 步骤 1/3：3 枚 Clash 碎片 -> Clash 网络盾（无技能） -->
                   <div id="dock-shards-group" style="display:flex;align-items:center;gap:5px;">
                     <div class="mini-slot" id="shard-rule">
-                      <img class="mini-slot-ico" src="./sprites/shard_rule.png" alt="Clash安装" />
+                      <img class="mini-slot-ico" src="../../public/aitools-game/sprites/shard_rule.png" alt="Clash安装" />
                       <div class="mini-meta"><span class="mini-name">Clash安装</span><span class="mini-sub" id="shard-rule-sub">未拾</span></div>
                     </div>
                     <div class="mini-slot" id="shard-tun">
-                      <img class="mini-slot-ico" src="./sprites/shard_tun.png" alt="节点机场" />
+                      <img class="mini-slot-ico" src="../../public/aitools-game/sprites/shard_tun.png" alt="节点机场" />
                       <div class="mini-meta"><span class="mini-name">节点机场</span><span class="mini-sub" id="shard-tun-sub">未拾</span></div>
                     </div>
                     <div class="mini-slot" id="shard-dns">
-                      <img class="mini-slot-ico" src="./sprites/shard_dns.png" alt="TUN模式" />
+                      <img class="mini-slot-ico" src="../../public/aitools-game/sprites/shard_dns.png" alt="TUN模式" />
                       <div class="mini-meta"><span class="mini-name">TUN模式</span><span class="mini-sub" id="shard-dns-sub">未拾</span></div>
                     </div>
                     <span class="formula-op">→</span>
                     <div class="mini-slot is-target">
-                      <img class="mini-slot-ico" src="./sprites/clash_armor.png" alt="Clash网络护甲" />
+                      <img class="mini-slot-ico" src="../../public/aitools-game/sprites/clash_armor.png" alt="Clash网络护甲" />
                       <div class="mini-meta"><span class="mini-name">Clash护甲</span><span class="mini-sub tabular" id="shard-craft-sub">0/3</span></div>
                     </div>
                   </div>
@@ -2549,7 +2549,7 @@
                   <!-- 步骤 2/3：Clash 网络护甲 + FD 安全加护 === FD 加护剑盾 -->
                   <div id="dock-entity-group" style="display:none;align-items:center;gap:5px;">
                     <div class="mini-slot is-on" id="slot-entity-shield" title="Clash 网络护甲（+9甲）：每 15s 会因节点断流而脱落，击杀 1 只影怪领取 FD 加护剑盾防断流">
-                      <img class="mini-slot-ico" src="./sprites/clash_armor.png" alt="Clash网络护甲" />
+                      <img class="mini-slot-ico" src="../../public/aitools-game/sprites/clash_armor.png" alt="Clash网络护甲" />
                       <div class="mini-meta">
                         <span class="mini-name" id="entity-shield-name">Clash护甲</span>
                         <span class="mini-sub tabular" id="entity-shield-sub">+9甲·15.0s</span>
@@ -2558,12 +2558,12 @@
                     </div>
                     <span class="formula-op">+</span>
                     <div class="mini-slot is-dashed">
-                      <img class="mini-slot-ico" src="./sprites/fd_set_item.png" alt="FD加护剑盾" />
+                      <img class="mini-slot-ico" src="../../public/aitools-game/sprites/fd_set_item.png" alt="FD加护剑盾" />
                       <div class="mini-meta"><span class="mini-name" style="color:var(--warning-fg);">FD加护</span><span class="mini-sub">待领</span></div>
                     </div>
                     <span class="formula-op is-eq">=</span>
                     <div class="mini-slot is-target is-gold">
-                      <img class="mini-slot-ico" src="./sprites/fd_set_item.png" alt="FD加护剑盾" />
+                      <img class="mini-slot-ico" src="../../public/aitools-game/sprites/fd_set_item.png" alt="FD加护剑盾" />
                       <div class="mini-meta"><span class="mini-name">FD加护剑盾</span><span class="mini-sub">防断流·自动清</span></div>
                     </div>
                   </div>
@@ -2571,11 +2571,11 @@
                   <!-- 步骤 3/3 & 第二/三章：Clash护甲 + FD加护剑盾 | 分割线 | 3 被动技能 -->
                   <div id="dock-blessed-stack" style="display:none;align-items:center;gap:5px;">
                     <div class="mini-slot is-on" id="chip-clash-shield" title="Clash 网络代理护甲（+9甲）：单独使用会因节点断流脱落，配合 FD 加护剑盾锁住防线">
-                      <img class="mini-slot-ico" src="./sprites/clash_armor.png" alt="Clash护甲" />
+                      <img class="mini-slot-ico" src="../../public/aitools-game/sprites/clash_armor.png" alt="Clash护甲" />
                       <div class="mini-meta"><span class="mini-name" id="chip-clash-title">Clash护甲</span><span class="mini-sub">+9甲</span></div>
                     </div>
                     <div class="mini-slot is-blessed" id="chip-fd-set" title="FD 加护剑盾（+8甲 / 10攻）：防节点断流防回传，靠近自动清环境，解锁 3 大被动">
-                      <img class="mini-slot-ico" src="./sprites/fd_set_item.png" alt="FD加护剑盾" />
+                      <img class="mini-slot-ico" src="../../public/aitools-game/sprites/fd_set_item.png" alt="FD加护剑盾" />
                       <div class="mini-meta"><span class="mini-name" id="chip-fd-title">FD加护剑盾</span><span class="mini-sub" id="chip-fd-sub">防断流·自动清</span></div>
                     </div>
                   </div>
@@ -2668,7 +2668,7 @@
               <div class="arena-overlay" id="result-overlay">
                 <div class="result-card is-poster" id="result-card">
                   <div class="poster-hero" id="poster-hero">
-                    <img class="poster-hero-img" id="poster-hero-img" src="./sprites/ch3_fable_banner.png" alt="结算场景画面" />
+                    <img class="poster-hero-img" id="poster-hero-img" src="../../public/aitools-game/sprites/ch3_fable_banner.png" alt="结算场景画面" />
                     <div class="poster-hero-fade"></div>
                     <div class="poster-eyebrow" id="poster-eyebrow">FINAL CHAPTER · 契约结局</div>
                     <h2 class="poster-title" id="poster-title">古老的寓言结束了</h2>
@@ -2755,45 +2755,45 @@
     // 1. 全图鉴配置与 17 张透明底 PNG 精灵预加载（1:1 采用已定稿设定图）
     // =========================================================================
     const SPRITE_FILES = {
-      shard_rule: "./sprites/shard_rule.png",
-      shard_tun: "./sprites/shard_tun.png",
-      shard_dns: "./sprites/shard_dns.png",
-      clash_armor: "./sprites/clash_armor.png",
-      shield_entity: "./sprites/clash_armor.png",
-      shield_entity_drop: "./sprites/clash_armor.png",
-      shield_fd_drop: "./sprites/shield_fd_drop.png",
-      knight_stage0: "./sprites/hero_b_codex_0.png?v=1",
-      knight_stage1: "./sprites/hero_b_codex_1.png?v=2",
-      knight_fdset: "./sprites/hero_b_codex_2.png?v=1",
-      knight_stage3: "./sprites/hero_b_codex_3.png?v=1",
-      hero_b_stage0: "./sprites/hero_b_stage0_2x4.png?v=4",
-      hero_b_stage1: "./sprites/hero_b_stage1_2x4.png?v=5",
-      hero_b_stage2: "./sprites/hero_b_stage2_2x4.png?v=4",
-      hero_b_stage3: "./sprites/hero_b_stage3_2x4.png?v=4",
-      claude_princess: "./sprites/claude_princess.png?v=8",
-      dario_dragon: "./sprites/dario_dragon.png?v=8",
-      dario_dragonlord: "./sprites/dario_dragonlord.png?v=8",
-      dario_human: "./sprites/dario_human.png?v=8",
-      tombstone_403: "./sprites/tombstone_403.png",
-      tentacle_pollution: "./sprites/tentacle_pollution.png",
-      tentacle_proxy: "./sprites/tentacle_proxy.png",
-      tentacle_multi: "./sprites/tentacle_multi.png",
-      tentacle_pay: "./sprites/tentacle_pay.png",
-      goddess_fortune: "./sprites/goddess_fortune.png?v=5",
-      fd_set_item: "./sprites/fd_set_item.png",
-      mob_dns: "./sprites/mob_dns.png",
-      mob_webrtc: "./sprites/mob_webrtc.png",
-      mob_timezone: "./sprites/mob_timezone.png",
-      mob_proxy: "./sprites/mob_proxy.png",
-      mob_boot: "./sprites/mob_boot.png",
-      mob_ntp: "./sprites/mob_ntp.png",
-      mob_geo: "./sprites/mob_geo.png",
-      tower_location: "./sprites/tower_location.png",
-      tower_ipv6: "./sprites/tower_ipv6.png",
-      tower_env: "./sprites/tower_env.png",
-      bg_act1: "./sprites/bg_act1_wasteland.jpg",
-      bg_act2: "./sprites/bg_act2_altar.jpg",
-      bg_act3: "./sprites/bg_act3_lair.jpg?v=8",
+      shard_rule: "../../public/aitools-game/sprites/shard_rule.png",
+      shard_tun: "../../public/aitools-game/sprites/shard_tun.png",
+      shard_dns: "../../public/aitools-game/sprites/shard_dns.png",
+      clash_armor: "../../public/aitools-game/sprites/clash_armor.png",
+      shield_entity: "../../public/aitools-game/sprites/clash_armor.png",
+      shield_entity_drop: "../../public/aitools-game/sprites/clash_armor.png",
+      shield_fd_drop: "../../public/aitools-game/sprites/shield_fd_drop.png",
+      knight_stage0: "../../public/aitools-game/sprites/hero_b_codex_0.png?v=1",
+      knight_stage1: "../../public/aitools-game/sprites/hero_b_codex_1.png?v=2",
+      knight_fdset: "../../public/aitools-game/sprites/hero_b_codex_2.png?v=1",
+      knight_stage3: "../../public/aitools-game/sprites/hero_b_codex_3.png?v=1",
+      hero_b_stage0: "../../public/aitools-game/sprites/hero_b_stage0_2x4.png?v=4",
+      hero_b_stage1: "../../public/aitools-game/sprites/hero_b_stage1_2x4.png?v=5",
+      hero_b_stage2: "../../public/aitools-game/sprites/hero_b_stage2_2x4.png?v=4",
+      hero_b_stage3: "../../public/aitools-game/sprites/hero_b_stage3_2x4.png?v=4",
+      claude_princess: "../../public/aitools-game/sprites/claude_princess.png?v=8",
+      dario_dragon: "../../public/aitools-game/sprites/dario_dragon.png?v=8",
+      dario_dragonlord: "../../public/aitools-game/sprites/dario_dragonlord.png?v=8",
+      dario_human: "../../public/aitools-game/sprites/dario_human.png?v=8",
+      tombstone_403: "../../public/aitools-game/sprites/tombstone_403.png",
+      tentacle_pollution: "../../public/aitools-game/sprites/tentacle_pollution.png",
+      tentacle_proxy: "../../public/aitools-game/sprites/tentacle_proxy.png",
+      tentacle_multi: "../../public/aitools-game/sprites/tentacle_multi.png",
+      tentacle_pay: "../../public/aitools-game/sprites/tentacle_pay.png",
+      goddess_fortune: "../../public/aitools-game/sprites/goddess_fortune.png?v=5",
+      fd_set_item: "../../public/aitools-game/sprites/fd_set_item.png",
+      mob_dns: "../../public/aitools-game/sprites/mob_dns.png",
+      mob_webrtc: "../../public/aitools-game/sprites/mob_webrtc.png",
+      mob_timezone: "../../public/aitools-game/sprites/mob_timezone.png",
+      mob_proxy: "../../public/aitools-game/sprites/mob_proxy.png",
+      mob_boot: "../../public/aitools-game/sprites/mob_boot.png",
+      mob_ntp: "../../public/aitools-game/sprites/mob_ntp.png",
+      mob_geo: "../../public/aitools-game/sprites/mob_geo.png",
+      tower_location: "../../public/aitools-game/sprites/tower_location.png",
+      tower_ipv6: "../../public/aitools-game/sprites/tower_ipv6.png",
+      tower_env: "../../public/aitools-game/sprites/tower_env.png",
+      bg_act1: "../../public/aitools-game/sprites/bg_act1_wasteland.jpg",
+      bg_act2: "../../public/aitools-game/sprites/bg_act2_altar.jpg",
+      bg_act3: "../../public/aitools-game/sprites/bg_act3_lair.jpg?v=8",
     };
     const SPRITES = {};
     Object.entries(SPRITE_FILES).forEach(([key, src]) => {
@@ -3391,35 +3391,35 @@
     // =========================================================================
     const CODEX_ITEMS = [
       // 骑士与装备（hero）
-      { id: "knight_0", cat: "hero", name: "裸连普通用户（0 阶）", role: "初始主角", img: "./sprites/hero_b_codex_0.png?v=1", desc: "身着朴素暖灰长袖卫衣，手握防身短匕首，移速与攻速受限，需步步为营。", proj: "对应裸连访问环境：无代理无守护，任何常规探测都能直接重创账号。" },
-      { id: "clash_shards", cat: "hero", name: "Clash 三碎片", role: "基础组件", img: "./sprites/shard_tun.png", desc: "散落于战场的 Clash 安装、节点机场与 TUN 模式碎片，集齐合甲。", proj: "对应搭建安全代理链路的三道前置基建，缺一不可。" },
-      { id: "knight_1", cat: "hero", name: "Clash 轻甲用户（1 阶）", role: "网络护甲", img: "./sprites/hero_b_codex_1.png?v=2", desc: "身着冷灰蓝铁皮轻甲（+9甲，仍持短匕首、尚未获得剑盾），但每 15s 会因节点断流而脱落。", proj: "单靠代理节点仍有波动断流与漏流量风险，需要进一步领取 FD 加护剑盾锁定防线。" },
-      { id: "knight_2", cat: "hero", name: "FD 加护剑盾用户（2 阶）", role: "核心套装", img: "./sprites/hero_b_codex_2.png?v=1", desc: "装备素灰轻甲、冷钢单手剑与暗灰铆钉风筝盾（+8甲 / 10攻），靠近自动清怪并解锁 3 大被动。", proj: "对应 FD 安全启动器一键自动清理残留环境、锁死断流与异常遥测回传。" },
-      { id: "knight_3", cat: "hero", name: "绯红披风觉醒用户（3 阶）", role: "终极形态", img: "./sprites/hero_b_codex_3.png?v=1", desc: "献血救出 Claude 公主获赠暗红素布披风，移速攻速解放至全速，披风永不脱落。", proj: "完成全套防封基建与核心通道打通，迎战终极黑名单反扑。" },
-      { id: "fd_set", cat: "hero", name: "FD 加护剑盾", role: "安全神器", img: "./sprites/fd_set_item.png", desc: "击杀首只影怪并合甲后现身，提供自动熔断、FD 盾隐与净化反震。", proj: "集自动清环境、防断流回传、满甲弹消普通龙息探测球于一身。" },
-      { id: "clash_armor", cat: "hero", name: "Clash 网络护甲", role: "代理防具", img: "./sprites/clash_armor.png", desc: "三碎片合成的基础防具，提供 +9 护甲，节点断流时会掉落原地。", proj: "对应 TUN 全局代理护甲，稳定承载日常出口流量。" },
-      { id: "kyc_key", cat: "hero", name: "翠色 KYC 钥匙", role: "命脉凭证", img: "./sprites/shard_rule.png", desc: "生命 ≤70 时刷在远离魔王的安全区，拾取后停止失血并解锁唯一 1 次申诉。", proj: "对应实名 KYC 认证：血量 >70 安心用，触发后拿不到就无法申诉。" },
+      { id: "knight_0", cat: "hero", name: "裸连普通用户（0 阶）", role: "初始主角", img: "../../public/aitools-game/sprites/hero_b_codex_0.png?v=1", desc: "身着朴素暖灰长袖卫衣，手握防身短匕首，移速与攻速受限，需步步为营。", proj: "对应裸连访问环境：无代理无守护，任何常规探测都能直接重创账号。" },
+      { id: "clash_shards", cat: "hero", name: "Clash 三碎片", role: "基础组件", img: "../../public/aitools-game/sprites/shard_tun.png", desc: "散落于战场的 Clash 安装、节点机场与 TUN 模式碎片，集齐合甲。", proj: "对应搭建安全代理链路的三道前置基建，缺一不可。" },
+      { id: "knight_1", cat: "hero", name: "Clash 轻甲用户（1 阶）", role: "网络护甲", img: "../../public/aitools-game/sprites/hero_b_codex_1.png?v=2", desc: "身着冷灰蓝铁皮轻甲（+9甲，仍持短匕首、尚未获得剑盾），但每 15s 会因节点断流而脱落。", proj: "单靠代理节点仍有波动断流与漏流量风险，需要进一步领取 FD 加护剑盾锁定防线。" },
+      { id: "knight_2", cat: "hero", name: "FD 加护剑盾用户（2 阶）", role: "核心套装", img: "../../public/aitools-game/sprites/hero_b_codex_2.png?v=1", desc: "装备素灰轻甲、冷钢单手剑与暗灰铆钉风筝盾（+8甲 / 10攻），靠近自动清怪并解锁 3 大被动。", proj: "对应 FD 安全启动器一键自动清理残留环境、锁死断流与异常遥测回传。" },
+      { id: "knight_3", cat: "hero", name: "绯红披风觉醒用户（3 阶）", role: "终极形态", img: "../../public/aitools-game/sprites/hero_b_codex_3.png?v=1", desc: "献血救出 Claude 公主获赠暗红素布披风，移速攻速解放至全速，披风永不脱落。", proj: "完成全套防封基建与核心通道打通，迎战终极黑名单反扑。" },
+      { id: "fd_set", cat: "hero", name: "FD 加护剑盾", role: "安全神器", img: "../../public/aitools-game/sprites/fd_set_item.png", desc: "击杀首只影怪并合甲后现身，提供自动熔断、FD 盾隐与净化反震。", proj: "集自动清环境、防断流回传、满甲弹消普通龙息探测球于一身。" },
+      { id: "clash_armor", cat: "hero", name: "Clash 网络护甲", role: "代理防具", img: "../../public/aitools-game/sprites/clash_armor.png", desc: "三碎片合成的基础防具，提供 +9 护甲，节点断流时会掉落原地。", proj: "对应 TUN 全局代理护甲，稳定承载日常出口流量。" },
+      { id: "kyc_key", cat: "hero", name: "翠色 KYC 钥匙", role: "命脉凭证", img: "../../public/aitools-game/sprites/shard_rule.png", desc: "生命 ≤70 时刷在远离魔王的安全区，拾取后停止失血并解锁唯一 1 次申诉。", proj: "对应实名 KYC 认证：血量 >70 安心用，触发后拿不到就无法申诉。" },
 
       // 环境影怪与信号塔（env）
-      { id: "mob_dns", cat: "env", name: "DNS 泄露影怪", role: "环境泄露", img: "./sprites/mob_dns.png", desc: "首只现身的巡游影怪，击杀后 +1 护甲并解锁信号塔与 FD 加护剑盾。", proj: "对应本机 DNS 未走代理导致解析泄露，易暴露真实归属地。" },
-      { id: "mob_webrtc", cat: "env", name: "WebRTC 泄露影怪", role: "环境泄露", img: "./sprites/mob_webrtc.png", desc: "暗影巡游者，贴身撞击或激光偷袭，击杀后 +1 护甲。", proj: "对应浏览器 WebRTC 穿透代理暴露内网与真实出口 IP。" },
-      { id: "mob_timezone", cat: "env", name: "时区错位影怪", role: "环境泄露", img: "./sprites/mob_timezone.png", desc: "游走于荒原的时钟影怪，击杀后 +1 护甲。", proj: "对应系统时区与代理落地地区不一致触发环境异常评分。" },
-      { id: "mob_proxy", cat: "env", name: "代理冲突影怪", role: "环境泄露", img: "./sprites/mob_proxy.png", desc: "干扰代理通道的暗影怪，击杀后 +1 护甲。", proj: "对应多代理插件或残留端口抢占导致流量分流异常。" },
-      { id: "mob_boot", cat: "env", name: "残留进程影怪", role: "环境泄露", img: "./sprites/mob_boot.png", desc: "纠缠不散的后台幽灵，击杀后 +1 护甲。", proj: "对应旧账号客户端残留进程或缓存未清净引发关联风控。" },
-      { id: "mob_ntp", cat: "env", name: "时间漂移影怪", role: "环境泄露", img: "./sprites/mob_ntp.png", desc: "发射误差脉冲的巡游怪，击杀后 +1 护甲。", proj: "对应本机时钟偏移异常导致 TLS / 风控签名校验告警。" },
-      { id: "mob_geo", cat: "env", name: "语言地区影怪", role: "环境泄露", img: "./sprites/mob_geo.png", desc: "潜伏的定位追踪影怪，击杀后 +1 护甲。", proj: "对应系统区域与浏览器语言指纹与目标节点严重背离。" },
-      { id: "tower_location", cat: "env", name: "系统定位信号塔", role: "固定信号塔", img: "./sprites/tower_location.png", desc: "周期扫描并降下红圈激光，清塔 +2 护甲，清完 3 塔通关第一章。", proj: "对应 Windows 系统定位服务在后台悄悄回传真实坐标。" },
-      { id: "tower_ipv6", cat: "env", name: "IPv6 探测信号塔", role: "固定信号塔", img: "./sprites/tower_ipv6.png", desc: "发射高频穿透红圈，清塔 +2 护甲。", proj: "对应未关闭本机 IPv6 导致流量绕开代理直连暴露。" },
-      { id: "tower_env", cat: "env", name: "变量冲突信号塔", role: "固定信号塔", img: "./sprites/tower_env.png", desc: "释放高危信号干扰，清塔 +2 护甲。", proj: "对应系统环境变量残留脏代理地址引发异常遥测与回传。" },
+      { id: "mob_dns", cat: "env", name: "DNS 泄露影怪", role: "环境泄露", img: "../../public/aitools-game/sprites/mob_dns.png", desc: "首只现身的巡游影怪，击杀后 +1 护甲并解锁信号塔与 FD 加护剑盾。", proj: "对应本机 DNS 未走代理导致解析泄露，易暴露真实归属地。" },
+      { id: "mob_webrtc", cat: "env", name: "WebRTC 泄露影怪", role: "环境泄露", img: "../../public/aitools-game/sprites/mob_webrtc.png", desc: "暗影巡游者，贴身撞击或激光偷袭，击杀后 +1 护甲。", proj: "对应浏览器 WebRTC 穿透代理暴露内网与真实出口 IP。" },
+      { id: "mob_timezone", cat: "env", name: "时区错位影怪", role: "环境泄露", img: "../../public/aitools-game/sprites/mob_timezone.png", desc: "游走于荒原的时钟影怪，击杀后 +1 护甲。", proj: "对应系统时区与代理落地地区不一致触发环境异常评分。" },
+      { id: "mob_proxy", cat: "env", name: "代理冲突影怪", role: "环境泄露", img: "../../public/aitools-game/sprites/mob_proxy.png", desc: "干扰代理通道的暗影怪，击杀后 +1 护甲。", proj: "对应多代理插件或残留端口抢占导致流量分流异常。" },
+      { id: "mob_boot", cat: "env", name: "残留进程影怪", role: "环境泄露", img: "../../public/aitools-game/sprites/mob_boot.png", desc: "纠缠不散的后台幽灵，击杀后 +1 护甲。", proj: "对应旧账号客户端残留进程或缓存未清净引发关联风控。" },
+      { id: "mob_ntp", cat: "env", name: "时间漂移影怪", role: "环境泄露", img: "../../public/aitools-game/sprites/mob_ntp.png", desc: "发射误差脉冲的巡游怪，击杀后 +1 护甲。", proj: "对应本机时钟偏移异常导致 TLS / 风控签名校验告警。" },
+      { id: "mob_geo", cat: "env", name: "语言地区影怪", role: "环境泄露", img: "../../public/aitools-game/sprites/mob_geo.png", desc: "潜伏的定位追踪影怪，击杀后 +1 护甲。", proj: "对应系统区域与浏览器语言指纹与目标节点严重背离。" },
+      { id: "tower_location", cat: "env", name: "系统定位信号塔", role: "固定信号塔", img: "../../public/aitools-game/sprites/tower_location.png", desc: "周期扫描并降下红圈激光，清塔 +2 护甲，清完 3 塔通关第一章。", proj: "对应 Windows 系统定位服务在后台悄悄回传真实坐标。" },
+      { id: "tower_ipv6", cat: "env", name: "IPv6 探测信号塔", role: "固定信号塔", img: "../../public/aitools-game/sprites/tower_ipv6.png", desc: "发射高频穿透红圈，清塔 +2 护甲。", proj: "对应未关闭本机 IPv6 导致流量绕开代理直连暴露。" },
+      { id: "tower_env", cat: "env", name: "变量冲突信号塔", role: "固定信号塔", img: "../../public/aitools-game/sprites/tower_env.png", desc: "释放高危信号干扰，清塔 +2 护甲。", proj: "对应系统环境变量残留脏代理地址引发异常遥测与回传。" },
 
       // 魔王与圣坛（boss）
-      { id: "dario_dragon", cat: "boss", name: "骑龙魔王 Dario", role: "一二章领主", img: "./sprites/dario_dragon.png?v=6", desc: "盘踞天际喷吐 30 伤龙息探测球与 36 伤分裂球，受击或掉甲时紧盯狂射 20s。", proj: "象征 Claude 风控系统的常规巡检与实时异常紧盯机制。" },
-      { id: "tentacle_pay", cat: "boss", name: "四大红线触手", role: "第二章守卫", img: "./sprites/tentacle_pay.png", desc: "充值渠道、污染连坐、第三方反代、多号接替，每条斩断后 60s 复生。", proj: "对应黑卡充值、共享脏 IP、违规反代与高频切号四大致命红线。" },
-      { id: "claude_princess", cat: "boss", name: "Claude 公主", role: "圣坛目标", img: "./sprites/claude_princess.png?v=6", desc: "被四条触手囚于荒原圣坛，斩断四触并献祭鲜血后获救并赐予绯红披风。", proj: "象征每位开发者费尽心血守护、只为稳定使用的 Claude 服务本身。" },
-      { id: "goddess_fortune", cat: "boss", name: "幸运女神", role: "403 申诉圣殿", img: "./sprites/goddess_fortune.png?v=5", desc: "持 KYC 首次濒死时现身投掷命运圣骰：35% 申诉解封原地复活（每号仅 1 次）。", proj: "对应提交人工申诉工单的玄学概率：成了续命，败了彻底没号。" },
-      { id: "dario_dragonlord", cat: "boss", name: "高甲嗜血龙人 Dario", role: "第三章 Boss", img: "./sprites/dario_dragonlord.png?v=6", desc: "人龙合一，总血量 = 历史阵亡数 × 100；近战 70 伤并吸血（吸 10 回 20）。", proj: "象征历史违规与封号沉淀而成的黑名单权重——死过越多，对手越强。" },
-      { id: "tombstone_403", cat: "boss", name: "403 封号嘲讽墓碑", role: "第三章护盾", img: "./sprites/tombstone_403.png", desc: "龙人按历史阵亡数唤出护主无敌碑，AOE 横扫每刀扣 1/15 血，全碎震晕龙人。", proj: "每一座都是过往倒在 403 判决下的旧账号，唯有亲手劈碎方能破防。" },
-      { id: "dario_human", cat: "boss", name: "高速逃窜 · 人形 Dario", role: "第三章半血", img: "./sprites/dario_human.png?v=6", desc: "血量过半震碎龙鳞退化人形并极速绕场逃窜，追至 1 血触发终局交易抉择。", proj: "风控防线瓦解后的最后博弈：妥协达成共生交易，或坚持不死不休。" },
+      { id: "dario_dragon", cat: "boss", name: "骑龙魔王 Dario", role: "一二章领主", img: "../../public/aitools-game/sprites/dario_dragon.png?v=6", desc: "盘踞天际喷吐 30 伤龙息探测球与 36 伤分裂球，受击或掉甲时紧盯狂射 20s。", proj: "象征 Claude 风控系统的常规巡检与实时异常紧盯机制。" },
+      { id: "tentacle_pay", cat: "boss", name: "四大红线触手", role: "第二章守卫", img: "../../public/aitools-game/sprites/tentacle_pay.png", desc: "充值渠道、污染连坐、第三方反代、多号接替，每条斩断后 60s 复生。", proj: "对应黑卡充值、共享脏 IP、违规反代与高频切号四大致命红线。" },
+      { id: "claude_princess", cat: "boss", name: "Claude 公主", role: "圣坛目标", img: "../../public/aitools-game/sprites/claude_princess.png?v=6", desc: "被四条触手囚于荒原圣坛，斩断四触并献祭鲜血后获救并赐予绯红披风。", proj: "象征每位开发者费尽心血守护、只为稳定使用的 Claude 服务本身。" },
+      { id: "goddess_fortune", cat: "boss", name: "幸运女神", role: "403 申诉圣殿", img: "../../public/aitools-game/sprites/goddess_fortune.png?v=5", desc: "持 KYC 首次濒死时现身投掷命运圣骰：35% 申诉解封原地复活（每号仅 1 次）。", proj: "对应提交人工申诉工单的玄学概率：成了续命，败了彻底没号。" },
+      { id: "dario_dragonlord", cat: "boss", name: "高甲嗜血龙人 Dario", role: "第三章 Boss", img: "../../public/aitools-game/sprites/dario_dragonlord.png?v=6", desc: "人龙合一，总血量 = 历史阵亡数 × 100；近战 70 伤并吸血（吸 10 回 20）。", proj: "象征历史违规与封号沉淀而成的黑名单权重——死过越多，对手越强。" },
+      { id: "tombstone_403", cat: "boss", name: "403 封号嘲讽墓碑", role: "第三章护盾", img: "../../public/aitools-game/sprites/tombstone_403.png", desc: "龙人按历史阵亡数唤出护主无敌碑，AOE 横扫每刀扣 1/15 血，全碎震晕龙人。", proj: "每一座都是过往倒在 403 判决下的旧账号，唯有亲手劈碎方能破防。" },
+      { id: "dario_human", cat: "boss", name: "高速逃窜 · 人形 Dario", role: "第三章半血", img: "../../public/aitools-game/sprites/dario_human.png?v=6", desc: "血量过半震碎龙鳞退化人形并极速绕场逃窜，追至 1 血触发终局交易抉择。", proj: "风控防线瓦解后的最后博弈：妥协达成共生交易，或坚持不死不休。" },
     ];
 
     const unlockedCodex = new Set(["knight_0", "clash_shards", "mob_dns", "dario_dragon"]);
@@ -4600,7 +4600,7 @@
 
       showResultOverlaySmooth(() => {
         renderPosterModal({
-          heroImg: "./sprites/death_first_step_banner.png?v=5",
+          heroImg: "../../public/aitools-game/sprites/death_first_step_banner.jpg?v=5",
           eyebrow,
           eyebrowTone: "bad",
           title,
@@ -4922,7 +4922,7 @@
       const remainMobs = g.mobs.length + g.mobQueue.length;
       showResultOverlaySmooth(() => {
         renderPosterModal({
-          heroImg: "./sprites/ch1_clear_banner.png?v=5",
+          heroImg: "../../public/aitools-game/sprites/ch1_clear_banner.jpg?v=5",
           eyebrow: `CHAPTER 1 CLEAR · 第 ${getCurrentLifeNumber()} 世`,
           eyebrowTone: "ok",
           title: "荒原三塔已净",
@@ -5594,7 +5594,7 @@
             <div class="fate-dice-stage" style="width:100%;">
               <div class="fate-ceremony-row">
                 <div class="goddess-avatar-wrap">
-                  <img class="goddess-sprite" id="goddess-sprite" src="./sprites/goddess_fortune.png?v=5" alt="幸运女神" />
+                  <img class="goddess-sprite" id="goddess-sprite" src="../../public/aitools-game/sprites/goddess_fortune.png?v=5" alt="幸运女神" />
                 </div>
                 <div class="fate-dice-cube tabular" id="fate-dice-cube" aria-label="命运多面圣骰">
                   <svg width="34" height="34" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round">
@@ -5734,7 +5734,7 @@
       input.leftDown = false;
       showResultOverlaySmooth(() => {
         renderPosterModal({
-          heroImg: "./sprites/ch2_finale_banner.png?v=5",
+          heroImg: "../../public/aitools-game/sprites/ch2_finale_banner.jpg?v=5",
           eyebrow: `CHAPTER 2 FINALE · 绯红与龙影`,
           eyebrowTone: "bad",
           title: "公主已获救，真爱龙人降临",
@@ -6215,7 +6215,7 @@
 
       showResultOverlaySmooth(() => {
         renderPosterModal({
-          heroImg: "./sprites/ch3_fable_banner.png",
+          heroImg: "../../public/aitools-game/sprites/ch3_fable_banner.png",
           eyebrow: branch === "refuse" ? "FINAL CHAPTER · 宿敌结局（全图鉴已解锁）" : "FINAL CHAPTER · 契约结局（全图鉴已解锁）",
           title: "古老的寓言结束了",
           bodyHtml: `

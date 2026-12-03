@@ -95,7 +95,7 @@ pub struct DiagnosticBundleResult {
     pub manifest_magic: u32,
 }
 
-/// 严格正则脱敏引擎（100% 遵循 docs/protocol-constants.md 统一占位符 `<REDACTED:2W>`）
+/// 严格正则脱敏引擎（100% 遵循 docs/standards/protocol-constants.md 统一占位符 `<REDACTED:2W>`）
 /// 涵盖：邮箱、Bearer/OAuth/API/JWT Token、SessionKey/cf_clearance、完整公网 IPv4 & IPv6、Windows 用户名路径（含 JSON 双反斜杠）、订阅链接凭证
 pub fn sanitize_sensitive_text(input: &str) -> String {
     static RE_EMAIL: OnceLock<Regex> = OnceLock::new();

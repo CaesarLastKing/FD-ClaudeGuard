@@ -94,7 +94,7 @@
    - 日志已读游标（`ackedLogIds`）、403 降噪缓存、本地检测出的 `workspaceGeo` / `kyc_status`、离线用量统计缓存与历史时间线快照，**存储主键必须挂在 `profile_id` 下**（单号阶段固定用 `"default"`），绝不存成全局裸单例字段，避免以后加第 2 个账号时数据互相覆盖串账。
 3. **凭据读取采用「白名单反序列化结构体」（类型级防泄密）**
    - 解析 `.credentials.json` 时，Rust 结构体**只声明非敏感字段**（`subscription_type`、`rate_limit_tier`、`expires_at`、`scopes`），**根本不定义 `access_token` / `refresh_token` 字段**，从编译期杜绝明文凭据进入内存结构体、IPC 或诊断日志；
-   - 邮箱、UUID、`machineID` 等统一按 [protocol-constants.md](../protocol-constants.md) 规范脱敏（`<REDACTED:2W>` 或 8 位短前缀）。
+   - 邮箱、UUID、`machineID` 等统一按 [protocol-constants.md](../standards/protocol-constants.md) 规范脱敏（`<REDACTED:2W>` 或 8 位短前缀）。
 4. **Windows 共享只读打开 + `mtime/size` 增量缓存**
    - 读取正在被 Claude 写入的 `main.log`、`.claude.json`、`.jsonl` 时，仅以共享只读方式打开（不抢独占锁、不修改文件时间戳）；
    - `.jsonl` 与大日志文件必须做 `(path, mtime, size)` 缓存与尾部截断上限（如单 log 最多读尾 2MB），防止未来扩展到 3~5 个账号档案并行扫描时拖慢界面。

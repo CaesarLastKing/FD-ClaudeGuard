@@ -4,7 +4,7 @@
 > **版本**：v1.6（新增：落地 IP 静默漂移 + ASN 纯净度、Anthropic 真实可达探针、休眠唤醒 5 秒预阻断安全窗、全量 CLI/WinINET 代理与三端同 IP 审计、防火墙卸载/崩溃自愈安全阀）  
 > **技术栈**：Tauri v2（Rust + React 19 + TypeScript + Tailwind CSS v4 + **HeroUI (`@heroui/react`)** + Lucide 线性图标）  
 > **目标平台**：Windows 11（原生右上角窗口控制，适配 MSIX 版 Claude Desktop & Claude Code CLI + Clash Verge Rev）  
-> **UI 与视觉验收规范**：完整 Design Tokens、组件标准与 16 项 1:1 视觉 QA 门禁详见 [`docs/ui-design-system.md`](./ui-design-system.md)
+> **UI 与视觉验收规范**：完整 Design Tokens、组件标准与 16 项 1:1 视觉 QA 门禁详见 [`docs/standards/ui-design-system.md`](../standards/ui-design-system.md)
 
 ---
 
@@ -18,7 +18,7 @@
 | **环境维护** | **进程强杀 & 备份回滚 & 诊断** | Claude 后台进程树雷达与强杀清内存队列、污染目录原子 ZIP 备份管理与一键还原、导出脱敏诊断包 |
 | **守卫配置** | **全开关策略 & 启动项监测** | 所有守护功能均为可手动切换的 Toggle 开关（含显示桌面悬浮窗、开机自启与仅显悬浮窗、防裸奔接管、4 层紧急防回传开关、24h 冷静保护、安全退出防呆、Clash/Claude 开机自启风险只读监测） |
 
-- **主界面顶栏三纯图标快捷控制组（详看 `docs/ui-design-system.md` 第 3.1 节）**：在主窗口顶部标题栏右侧（Windows `─ □ ✕` 左侧 1px 细竖线旁）对称放置三枚 `32×28px` 精致纯图标按钮（`gap: 6px`，无冗余文字、严禁压线大圆点）：
+- **主界面顶栏三纯图标快捷控制组（详看 `docs/standards/ui-design-system.md` 第 3.1 节）**：在主窗口顶部标题栏右侧（Windows `─ □ ✕` 左侧 1px 细竖线旁）对称放置三枚 `32×28px` 精致纯图标按钮（`gap: 6px`，无冗余文字、严禁压线大圆点）：
   1. **官方售后支持（🎧 耳机图标）**：点击弹出标准三段式「售后与激活支持」弹窗，展示官方售后 **QQ `2568515327`**、一键复制与未激活快捷去激活入口；
   2. **桌面悬浮窗开关**：纯图标切换（开启态高亮实心、隐藏态低饱和描边），与「守卫配置 → 显示桌面悬浮状态窗」、悬浮窗 `✕` 及系统托盘四端实时双向同步；
   3. **消息提醒开关**：标准 Lucide `Bell / BellOff` 铃铛图标，一键开启/静音普通预警通知（与「守卫配置 → 桌面预警消息提醒」双向同步；**熔断与防裸奔等危急警报不可静音**）。

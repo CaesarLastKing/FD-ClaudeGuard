@@ -7,8 +7,8 @@
 > - 开发规范：[`docs/standards/development-standard.md`](./development-standard.md)
 > - 测试规范：[`docs/standards/testing-standard.md`](./testing-standard.md)
 > - 验收规范与签收表：[`docs/standards/acceptance-checklist.md`](./acceptance-checklist.md)
-> - UI 设计与视觉门禁：[`docs/ui-design-system.md`](../ui-design-system.md)
-> - 缺陷与决策追踪台账：[`docs/dev-issues-log.md`](../dev-issues-log.md)
+> - UI 设计与视觉门禁：[`docs/standards/ui-design-system.md`](./ui-design-system.md)
+> - 缺陷与决策追踪台账：[`docs/archive/audits/dev-issues-log.md`](../archive/audits/dev-issues-log.md)
 
 ---
 
@@ -51,10 +51,10 @@ flowchart TD
 | **`G0`** | 需求与防冲突评审 | 设计 / 主程 | 阅读最新设计文档、`protocol-constants.md` 与 `dev-issues-log.md` 历史红线；列出全部状态矩阵（正常/失败/加载/空态/极值/未激活/已激活/深浅主题） | 明确修改对象边界、确认不破坏任何历史 `ISS-*` 修复、无歧义大白话文案 |
 | **`G1`** | 标准化开发实现 | 开发（Rust / TS） | 严格遵循 [`development-standard.md`](./development-standard.md) 编码；新增或修改的常量/配置/NSIS 脚本同步自检 | `cargo check`（双 Feature）与 `tsc --noEmit` 0 错误 0 警告；编译期占位符断言通过 |
 | **`G2`** | 自动化测试门禁 | 开发 / 测试 | 执行 [`testing-standard.md`](./testing-standard.md) 中的 L1–L3 测试；新增功能与修 Bug 必须补齐**正向 + 失败态 + 反例防误报**回归单测 | `cargo test` 商业/开源双模全绿、`npm test` 全绿、`vite build` 0 sourcemap、二进制明文扫描为 `False` |
-| **`G3`** | Web 视觉与交互门禁 | QA / 前端 | 启动 `vite preview`，按 [`ui-design-system.md`](../ui-design-system.md) 与 [`acceptance-checklist.md`](./acceptance-checklist.md) 关卡 A 逐图审阅 1:1 局部特写与全弹窗 | 深浅双主题零瑕疵、无按钮折行/表格挤压、HUD 坐标零偏移、全程 `console.error === 0` |
+| **`G3`** | Web 视觉与交互门禁 | QA / 前端 | 启动 `vite preview`，按 [`ui-design-system.md`](./ui-design-system.md) 与 [`acceptance-checklist.md`](./acceptance-checklist.md) 关卡 A 逐图审阅 1:1 局部特写与全弹窗 | 深浅双主题零瑕疵、无按钮折行/表格挤压、HUD 坐标零偏移、全程 `console.error === 0` |
 | **`G4`** | 真机运行态与扰动门禁 | QA / 开发 | 安装或运行真实 Release EXE，按关卡 B/C 验证真实系统环境、高 DPI + 130% 文本缩放、外部切节点/关 TUN、封号日志写入、单实例防双开与退出速度 | 17 项探针全真测无假绿标、悬浮窗 130% 文本缩放零裁切、退出 `< 1s` 零残留、内存 `< 50MB` |
 | **`G5`** | 安装/升级/卸载与云端闭环 | 发布 / QA | 按关卡 D 验证 NSIS 安装包图标/中文向导/自动跳转、覆盖升级保留授权凭证、彻底卸载无卡顿且清空防火墙/任务/凭证、以及云端 Workers 真码核销与 409 重放拦截 | 安装/升级/卸载 100% 无报错、真码全链路闭环通过、无占位符或脏 Secret |
-| **`G6`** | 签收归档与缺陷反哺 | 主程 / 用户终验 | 更新 `docs/dev-issues-log.md`；填写发版验收签收表；任何新暴露缺陷必须反哺到单测与本规范检查项 | 签收表全项打勾、可执行安装包路径与校验结果清晰交付 |
+| **`G6`** | 签收归档与缺陷反哺 | 主程 / 用户终验 | 更新 `docs/archive/audits/dev-issues-log.md`；填写发版验收签收表；任何新暴露缺陷必须反哺到单测与本规范检查项 | 签收表全项打勾、可执行安装包路径与校验结果清晰交付 |
 
 ---
 
@@ -74,7 +74,7 @@ flowchart TD
 
 项目严禁“修完就算了”。任何测试、自审或用户真机验收发现的问题，必须完整走完以下 **4 步闭环**：
 
-1. **登记台账**：在 [`docs/dev-issues-log.md`](../dev-issues-log.md) 追加递增编号 `ISS-XXX`，写清：**发现阶段、复现条件与真机现象、根本原因、修复方案、实测证据**。
+1. **登记台账**：在 [`docs/archive/audits/dev-issues-log.md`](../archive/audits/dev-issues-log.md) 追加递增编号 `ISS-XXX`，写清：**发现阶段、复现条件与真机现象、根本原因、修复方案、实测证据**。
 2. **根因修复**：禁止只打表面补丁（例如只隐藏现象不修状态机、只改前端不改后端门禁）。
 3. **补自动化回归单测**：能写成 Rust 或 Vitest 断言的，必须新增回归用例（例如 `ISS-006` 澳大利亚正则单测、`ISS-019` PID `14292` 防误报单测、`ISS-027` 失败提示持久展示单测）。
 4. **反哺标准清单**：若该缺陷属于流程或验收盲区（如 `ISS-028` 文本缩放、`ISS-030` 覆盖升级保护、`ISS-032` Secret 换行符），必须同步补充到 `docs/standards/` 对应规范的检查清单中。
