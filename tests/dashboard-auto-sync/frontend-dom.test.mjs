@@ -197,6 +197,12 @@ describe("diag-template.html 前端 DOM、交互与 UI 规范测试", { skip: !H
     assert.match(styleText, /--fd-ok-dot:\s*#4C9E6E/);
     assert.match(styleText, /\[data-theme="dark"\]/);
     assert.equal(/font-weight:\s*(600|700)/.test(styleText), false);
+    const barTrackMatch = styleText.match(/\.bar-track\s*\{([^}]*)\}/);
+    assert.ok(barTrackMatch);
+    assert.equal(/flex:\s*1/.test(barTrackMatch[1]), false);
+    assert.match(barTrackMatch[1], /height:\s*6px/);
+    assert.match(barTrackMatch[1], /flex-shrink:\s*0/);
+    assert.match(barTrackMatch[1], /width:\s*100%/);
     dom.window.close();
   });
 
