@@ -5,10 +5,17 @@ use std::fs;
 /// Windows 管理员高权限登录自启计划任务名（突破 requireAdministrator 被 HKCU\Run UAC 静默拦截）
 pub const AUTOSTART_TASK_NAME: &str = "FDClaudeGuard_AutoStart";
 
-/// 安全解码 Windows 原生命令输出（优先 UTF-8，非法 UTF-8 时经 Win32 MultiByteToWideChar 按系统 CP_ACP/CP936 无损解码，彻底消除中文乱码）
+/// 安全解码 Windows 原生命令输出（兼容 UTF-16LE BOM、UTF-8 与系统 CP_ACP/CP936 无损解码，彻底消除中文乱码）
 pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
     }
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
@@ -287,7 +294,7 @@ fn detect_scheduled_task_match(exact_names: &[&str], keywords: &[&str]) -> bool 
             .output()
         {
             if out.status.success() {
-                let xml = String::from_utf8_lossy(&out.stdout);
+                let xml = decode_windows_cmd_output(&out.stdout);
                 if parse_schtasks_xml_autostart_enabled(&xml) {
                     return true;
                 }

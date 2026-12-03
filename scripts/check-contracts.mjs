@@ -289,8 +289,10 @@ for (const ent of fs.readdirSync(pageDir, { withFileTypes: true })) {
   }
 }
 
-// Helper: 截取 Rust 文件非测试代码段（#[cfg(test)] 之前）
-const stripRustTests = (txt) => txt.split(/#\[\s*cfg\s*\(\s*test\s*\)\s*\]/)[0];
+// Helper: 仅截取 Rust 文件测试模块（#[cfg(test)] mod ...）之前的生产代码段，
+// 避免文件头部项级 `#[cfg(test)] use ...;` 误截断后续全部生产代码导致静态扫描盲区。
+const stripRustTests = (txt) =>
+  txt.split(/#\[\s*cfg\s*\(\s*test\s*\)\s*\](?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?mod\s+/)[0];
 
 // 7. sk 云端核验防裸连红线
 const cloudProbeRs = stripRustTests(

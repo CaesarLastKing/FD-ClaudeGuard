@@ -7,6 +7,20 @@
 
 ---
 
+## [0.4.16] - 2026-12-03
+
+### 双栏像素级对齐精修、节点流量纯白表头、CI 门禁全量对齐与安全白皮书脱敏收口
+- **UI 双主题细节与像素级对齐优化**：
+  - **控制台与账户审计双栏首卡 `0px` 顶齐**：统一控制台左栏两级标题区（`partHd 20+8px` + 分类副头 `16+6px` = `50px`）与右栏无外框详情标题头（`minHeight 38px + gap 12px` = `50px`），以及账户审计左右 `.audit-pane-hd`（固定 `20px`）与首卡分组容器（`gap 8px`），浅/暗双主题下双栏首张卡片顶边实测 `Δtop = 0px` 严格对齐；
+  - **节点流量表头改纯白通透底色**：`.node-col-head` 与 `.conn-col-head` 背景统一为 `var(--bg-card)`（浅色 `#ffffff`、暗色 `#15151a`），消除表头一行发灰发暗的视觉断层；
+  - **精简清理恢复页冗余标签**：移除「系统设置 → 清理恢复 → 配置撤回」标题旁与右侧按钮重复的「已改动 N 项」胶囊，界面更清爽。
+- **工程质量、CI/CD 与开源卫生加固**：
+  - 拆分 `probe_group_and_rules_with_script` 显式注入 `Script.js`，根治干净 GitHub Actions `windows-latest` Runner 上 `ipv6_virtual_adapter_filter_and_group_boundary_rules` 因缺失宿主机 Clash 配置而误报失败的问题；
+  - 修复 `scripts/check-contracts.mjs` 的 `stripRustTests` 截断盲区（不再被文件头部 `#[cfg(test)] use ...` 截断），确保 10 维安全契约门禁 100% 扫描 `preflight/mod.rs` 等全部核心生产代码；
+  - 对齐 `.github/workflows/ci.yml` 与 `release.yml` 门禁（双向覆盖 `check:contracts`、`quota-bridge` 单测与 `cargo clippy`）；
+  - `startup_audit` 计划任务 XML 读取升级兼容 UTF-16LE BOM / CP_ACP 解码；
+  - 修正 `SECURITY-AUDIT.md` 作者外链与防火墙规则前缀口径，并彻底清理公开 `docs/` 中残留的本机绝对路径（全仓 `0` 处个人路径泄露）。
+
 ## [0.4.15] - 2026-12-02
 
 ### [重要] 全仓红队安全审计深度加固、Claude Desktop 商店直达与双主题视觉一致性修复

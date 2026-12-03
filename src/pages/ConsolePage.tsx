@@ -1138,6 +1138,8 @@ export function ConsolePage() {
                         style={{
                           fontSize: 11,
                           fontWeight: 400,
+                          height: 16,
+                          lineHeight: "16px",
                           color: "var(--text-3)",
                           marginBottom: 6,
                           paddingLeft: 2,
@@ -1175,11 +1177,11 @@ export function ConsolePage() {
           >
             {selectedItem && (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {/* 右侧顶部无外框标题头：与左侧「一、必须通过 + 分类标题」水平齐平，使下方内容卡片与左侧列表卡片顶齐 */}
+                {/* 右侧顶部无外框标题头：minHeight 38px + gap 12px = 50px，与左侧 partHd(20+8) + 分类头(16+6) = 50px 精确 0px 顶齐 */}
                 <div
                   style={{
-                    minHeight: 42,
-                    padding: "2px 2px 4px",
+                    minHeight: 38,
+                    padding: "1px 2px",
                     display: "flex",
                     alignItems: "center",
                     gap: 10,
@@ -1204,7 +1206,7 @@ export function ConsolePage() {
                       style={{
                         fontSize: 12.5,
                         fontWeight: 500,
-                        lineHeight: 1.38,
+                        lineHeight: "18px",
                         color: "var(--text-strong)",
                         margin: 0,
                         display: "-webkit-box",
@@ -1219,11 +1221,12 @@ export function ConsolePage() {
                     <div
                       className="tabular"
                       style={{
-                        marginTop: 3,
+                        marginTop: 2,
                         display: "flex",
                         alignItems: "center",
                         gap: 6,
                         fontSize: 11,
+                        lineHeight: "15px",
                         color: "var(--text-3)",
                         whiteSpace: "nowrap",
                         overflow: "hidden",
@@ -1727,7 +1730,9 @@ const partHdStyle: React.CSSProperties = {
   alignItems: "center",
   justifyContent: "space-between",
   gap: 10,
-  marginBottom: 10,
+  height: 20,
+  lineHeight: "20px",
+  marginBottom: 8,
   padding: "0 16px 0 2px",
 };
 

@@ -865,7 +865,7 @@ body.hud-window-body,
 .node-col-head,
 .conn-col-head {
   padding: 8px 16px;
-  background: var(--bg-card-band);
+  background: var(--bg-card);
   border-bottom: 1px solid var(--divider);
   font-size: 11px;
   color: var(--text-3);

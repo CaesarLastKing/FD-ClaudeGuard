@@ -34,7 +34,7 @@
 前端不直接发起业务敏感外网请求，仅包含跳转外链与文档提示：
 - `https://status.anthropic.com`：控制台「Claude官网异常 ↗」外链（`src/pages/ConsolePage.tsx`）
 - `https://github.com/CaesarLastKing/FD-ClaudeGuard`（含 `/issues`、`/releases`、`/blob/main/SECURITY-AUDIT.md`）：设置页仓库、反馈与本审计白皮书外链（`src/lib/protocol.ts:45-49`）
-- `https://x.com/xujun879307`：作者主页外链（`src/lib/protocol.ts:44`）
+- `https://x.com/Caesar_LastKing`：作者主页外链（`src/lib/protocol.ts:44`）
 - `https://claude.ai`：账户审计 F12 复制 Cookie 指引展示文案（非请求）
 
 ### 1.3 `diag.rookiebird.org` 透明边界与关闭方式
@@ -56,7 +56,7 @@
 
 | 写入目标 / 操作 | 是否需要 UAC 提权 | 源码位置 | 首次基线捕获与撤回方式 |
 |---|---|---|---|
-| **Windows Defender 防火墙熔断规则**（`FD-ClaudeGuard-*`） | 是（4 层热熔断断网兜底 / 防火墙助推计划任务） | `src-tauri/src/killswitch/mod.rs:1085-1155`（注册提权助推任务）、`src-tauri/src/killswitch/mod.rs`（写入/清理规则） | 规则仅带固定前缀 `FD-ClaudeGuard-`，解除熔断或「系统设置 → 清理恢复 → 一键网络急救（提权）」可全量精准清除，绝不改动系统其他防火墙策略。 |
+| **Windows Defender 防火墙熔断规则**（`FDClaudeGuard_KillSwitch_*`） | 是（4 层热熔断断网兜底 / 防火墙助推计划任务） | `src-tauri/src/killswitch/mod.rs:1085-1155`（注册提权助推任务）、`src-tauri/src/killswitch/mod.rs`（写入/清理规则） | 规则仅带固定前缀 `FDClaudeGuard_KillSwitch_`（卸载脚本同步清理历史 `FDGuard_Block_Claude_Out`），解除熔断或「系统设置 → 清理恢复 → 一键网络急救（提权）」可全量精准清除，绝不改动系统其他防火墙策略。 |
 | **物理网卡 DNS 修复与急救还原**（`Set-DnsClientServerAddress`） | 是（仅修复死 DNS / 网络急救） | `src-tauri/src/preflight/mod.rs:2588`、`src-tauri/src/rollback/mod.rs:2284` | 仅针对命中死回环 DNS 的物理网卡按 `InterfaceIndex` 精准恢复自动获取 DNS，严禁依赖中文网卡名。 |
 | **IPv6 防泄漏禁用**（`Disable-NetAdapterBinding ms_tcpip6` 与 `Tcpip6\Parameters\DisabledComponents`） | 是（仅用户点击修复 IPv6 时） | `src-tauri/src/preflight/mod.rs:4974-4978` | 改写前调用 `capture_ipv6_baseline_if_needed()`（`src-tauri/src/rollback/mod.rs:563`）记录原网卡绑定状态与注册表值；清理恢复页可一键精准还原。 |
 | **Windows 定位服务开关**（隐私防暴露） | 否 / 当前用户注册表 | `src-tauri/src/preflight/mod.rs:2848` | 改写前调用 `capture_location_baseline_if_needed()`（`src-tauri/src/rollback/mod.rs:618`）记录原值，可精准还原。 |

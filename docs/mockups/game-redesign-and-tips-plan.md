@@ -7,7 +7,7 @@
 
 ## 一、结算 & 申诉弹窗重做：横版宽幕「左画右文」极简卷轴
 
-**设计图**：[`knight_settlement_card_v1_1796004472310.jpg`](file:///C:/Users/xujun/.gemini/antigravity/brain/9f41bcf1-9c99-4f4c-9ffa-2d97511dd406/knight_settlement_card_v1_1796004472310.jpg)
+**设计图**：`knight_settlement_card_v1_1796004472310.jpg`
 
 ### 改了哪里 / 没动哪里
 - **改了哪里（彻底消灭竖版套娃报表感）**：

@@ -24,8 +24,8 @@
 
 ### 1. [`F-10`] 侧边栏左下角状态卡与「系统设置」间距微调
 - **现状核查**：
-  - [Sidebar.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/components/Sidebar.tsx#L262)：底栏外层容器 `gap: 12`（即「Claude 进程」卡与「Clash Verge」卡之间距 `12px`）。
-  - [Sidebar.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/components/Sidebar.tsx#L589)：「系统设置」外层容器 `marginTop: -2, paddingTop: 10`（即「Clash Verge」卡到底部分割线 `10px`，分割线到按钮 `10px`）。
+  - [Sidebar.tsx](../../../src/components/Sidebar.tsx#L262)：底栏外层容器 `gap: 12`（即「Claude 进程」卡与「Clash Verge」卡之间距 `12px`）。
+  - [Sidebar.tsx](../../../src/components/Sidebar.tsx#L589)：「系统设置」外层容器 `marginTop: -2, paddingTop: 10`（即「Clash Verge」卡到底部分割线 `10px`，分割线到按钮 `10px`）。
 - **拟定改动**：
   1. 两张状态卡之间间距由 `12px` 调大至 **`16px`**（通过给两卡单独包一层 `gap: 16` 或调整外层 `gap`）；
   2. 「Clash Verge」卡片到底部分割线的距离调小至 **`6px`**，分割线到「系统设置」按钮的 `paddingTop` 调小至 **`8px`**，让底栏「系统设置」视觉更贴近底部且与上方两卡形成清晰的呼吸节奏。
@@ -36,8 +36,8 @@
 
 ### 2. [`BUG-42-03`] Mihomo 命名管道瞬时重试 `os error 231` 告警噪音核销
 - **源码实证**：
-  - 已核查 [mihomo/mod.rs](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src-tauri/src/mihomo/mod.rs#L1758-L1774)：底层 `pipe_http_request()` **已经在 `v0.4.1` 实现 8 次 `ERROR_PIPE_BUSY (231)` 静默退避重试**，仅在全部 8 次重试仍失败时才输出一条 `WARN`。
-  - 同时核查了 [mihomo/mod.rs](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src-tauri/src/mihomo/mod.rs#L856-L915)：该处是 Anthropic API HTTP 5xx/超时的 2 次探测重试，非命名管道问题。
+  - 已核查 [mihomo/mod.rs](../../../src-tauri/src/mihomo/mod.rs#L1758-L1774)：底层 `pipe_http_request()` **已经在 `v0.4.1` 实现 8 次 `ERROR_PIPE_BUSY (231)` 静默退避重试**，仅在全部 8 次重试仍失败时才输出一条 `WARN`。
+  - 同时核查了 [mihomo/mod.rs](../../../src-tauri/src/mihomo/mod.rs#L856-L915)：该处是 Anthropic API HTTP 5xx/超时的 2 次探测重试，非命名管道问题。
 - **拟定动作**：
   - 无需改动业务代码；在 `v0.4.1` 实机验收期间复查 `%LOCALAPPDATA%\FDClaudeGuard\logs\guard-runtime-*.jsonl`，确认不再出现瞬时 `os error 231` 刷屏后，直接将 `BUG-42-03` 标记已修并随版本移出热表。
 
@@ -45,8 +45,8 @@
 
 ### 3. [`BUG-42-01`] 桌面悬浮窗（HUD）深色主题同步复核与防首帧闪白
 - **源码实证**：
-  - [HudCard.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/components/HudCard.tsx#L218) 与 [L250](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/components/HudCard.tsx#L250) 已在 `v0.4.1` 补上了初始化读取 `config.theme` 与配置事件变更时更新 `document.documentElement.setAttribute("data-theme", cfg.theme)`。
-  - 但 [hud.html](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/hud.html) 与 [hud.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/hud.tsx) 在异步拉取 `getConfig()` 返回前，若默认无 `data-theme` 属性，深色主题用户在冷启动 HUD 的瞬间可能闪一下浅色底。
+  - [HudCard.tsx](../../../src/components/HudCard.tsx#L218) 与 [L250](../../../src/components/HudCard.tsx#L250) 已在 `v0.4.1` 补上了初始化读取 `config.theme` 与配置事件变更时更新 `document.documentElement.setAttribute("data-theme", cfg.theme)`。
+  - 但 [hud.html](../../../hud.html) 与 [hud.tsx](../../../src/hud.tsx) 在异步拉取 `getConfig()` 返回前，若默认无 `data-theme` 属性，深色主题用户在冷启动 HUD 的瞬间可能闪一下浅色底。
 - **拟定改动**：
   1. 核查 `hud.html` 根节点默认主题与背景透明属性，并在 `hud.tsx` 挂载前先从 `localStorage`（若主窗/HUD 同源可共享缓存键 `fd_guard_theme`）同步设置 `data-theme`，异步 `ipc.getConfig()` 返回后再以配置为准校正；
   2. 核实主窗口切换主题时是否通过 Tauri Event 实时广播给 `hud` 窗口（若仅单窗更新，补齐跨窗口 `emit("guard://config", ...)` 同步）。
@@ -55,13 +55,13 @@
 ---
 
 ### 4. [热表瘦身] 归档已定案暂不采用项（`F-13 / F-14 / F-16`）
-- **现状**：`F-13`（多账户轮流交互隔离）、`F-14`（多账户并行 5 层隔离）、`F-16`（账户登录能力规划）在 [feature-backlog.md](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/docs/active/feature-backlog.md#L21-L24) 中均已明确标记 `暂不采用（仅单号模式）`。
+- **现状**：`F-13`（多账户轮流交互隔离）、`F-14`（多账户并行 5 层隔离）、`F-16`（账户登录能力规划）在 [feature-backlog.md](../../active/feature-backlog.md#L21-L24) 中均已明确标记 `暂不采用（仅单号模式）`。
 - **拟定动作**：按 `docs/README.md` v3.0 热冷分层铁律，将这 3 条从热表迁入 `docs/archive/`（保留原调研链接便于未来重启时回溯），让热表仅保留真正待推进的事项。
 
 ---
 
 ### 5. [`F-07`] 重排「二、工具可介入防御与修复」5 项先后顺序（需确认 Q3）
-- **现状核查**：[AccountAuditPage.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/pages/AccountAuditPage.tsx#L603-L1021) 当前展示顺序为：
+- **现状核查**：[AccountAuditPage.tsx](../../../src/pages/AccountAuditPage.tsx#L603-L1021) 当前展示顺序为：
   1. 注册归属地与出口一致性核对
   2. 多号混登、设备指纹与旧号残留防连坐
   3. 官方 API 端点防反代检测
@@ -78,7 +78,7 @@
 ---
 
 ### 6. [`F-05`] 拆分「新号、支付与 KYC 后高敏观察窗」为 2 个独立项
-- **现状核查**：[AccountAuditPage.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/pages/AccountAuditPage.tsx#L444-L505) 将「新号注册(<7天)」「支付/升级复审(<=24h)」「过 KYC 复核(<=72h)」「近期套餐跳变」4 个指标揉在 1 张卡片里，导致“观察窗时间维度”与“支付渠道风险”混杂不清。
+- **现状核查**：[AccountAuditPage.tsx](../../../src/pages/AccountAuditPage.tsx#L444-L505) 将「新号注册(<7天)」「支付/升级复审(<=24h)」「过 KYC 复核(<=72h)」「近期套餐跳变」4 个指标揉在 1 张卡片里，导致“观察窗时间维度”与“支付渠道风险”混杂不清。
 - **拟定拆分方案**：
   - **独立项 A：高敏感观察窗（新号 / KYC / 套餐跳变）**
     - 保留指标：`新号注册观察窗 (<7 天)`、`过 KYC 后复核窗 (<=72h · 社区经验)`、`近期套餐变动 (plan_changed)`（`cols: 3` 或 `2` 视宽度自适应，保持整洁对齐）。
@@ -99,7 +99,7 @@
 本项包含两个独立小问题，均已定位源码：
 
 1. **「清理恢复」基线读取提速（后端轻量 TTL 缓存）**
-   - **现状**：前端 `Sidebar.tsx` 和 `NetworkRescueRollbackPanel.tsx` 已共用 `guardStore.rollbackOverview` 预热缓存，但用户每次切回「清理恢复」或触发 `killSwitchActive` 变化时，后端 [rollback/mod.rs](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src-tauri/src/rollback/mod.rs#L978) 仍会重新全量扫描网卡/注册表/YAML（耗时 700ms~1.5s）。
+   - **现状**：前端 `Sidebar.tsx` 和 `NetworkRescueRollbackPanel.tsx` 已共用 `guardStore.rollbackOverview` 预热缓存，但用户每次切回「清理恢复」或触发 `killSwitchActive` 变化时，后端 [rollback/mod.rs](../../../src-tauri/src/rollback/mod.rs#L978) 仍会重新全量扫描网卡/注册表/YAML（耗时 700ms~1.5s）。
    - **方案**：在 Rust 侧为 `inspect_rollback_status(force: Option<bool>)` 增加 **15 秒轻量内存 TTL 缓存**；任意写操作（网络急救、单项撤回、全量撤回、一键修复、熔断开关）自动失效该缓存，手动点「刷新」传 `force=true` 强制穿透。
    - **短板/注意**：若用户在 15 秒内切到 Windows 外部手动改了网卡 DNS 再立刻切回「清理恢复」，需点一下右上角刷新按钮才能看到即时变化（可接受，换来切 Tab 零卡顿）。
 2. **Windows 国旗 Emoji 退化 + `CN台湾` 左徽标核修**
@@ -109,7 +109,7 @@
        - **情形 A（真落地香港）**：实测出口 IP 真的落在了香港 `HK`（挂台湾名卖香港线路），此时左盒显示 `HK` 是真实出口，但容易让用户困惑“为什么台湾节点标 `HK`”；
        - **情形 B（未测速名称直筛误归组）**：若节点未测速就因 `🇨🇳` 被正则或名称提取误判为 `HK`/`CN`，则属代码提取 bug。
    - **方案**：
-     1. 检查 [mihomo/mod.rs](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src-tauri/src/mihomo/mod.rs#L1200-L1230) 与隔离区构造逻辑，确保未测速 `🇨🇳台湾` 节点名提取国码恒为 `TW`（而非 `HK`/`CN`）；若实测真实出口确实落入 `HK`（落地禁区），在 `NodesTrafficPage.tsx` 左侧国码盒保持 `HK`（危险色），同时在副标题最前用醒目提示 **`实测落地 HK（挂名 TW · 禁区隔离）`**，彻底消除误解；
+     1. 检查 [mihomo/mod.rs](../../../src-tauri/src/mihomo/mod.rs#L1200-L1230) 与隔离区构造逻辑，确保未测速 `🇨🇳台湾` 节点名提取国码恒为 `TW`（而非 `HK`/`CN`）；若实测真实出口确实落入 `HK`（落地禁区），在 `NodesTrafficPage.tsx` 左侧国码盒保持 `HK`（危险色），同时在副标题最前用醒目提示 **`实测落地 HK（挂名 TW · 禁区隔离）`**，彻底消除误解；
      2. 在节点列表名称展示层统一调用 `formatCleanNodeName()`（剥离 Windows 下渲染退化的前导国旗 Emoji，因为左侧 `.region-box` 已自带规整的 2 字母国码徽标），保留节点名本体清爽可读（Hover Tooltip 仍可看完整原始节点名）。
 
 ---

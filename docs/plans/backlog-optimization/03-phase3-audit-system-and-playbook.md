@@ -35,7 +35,7 @@
 ## 二、[`F-09`] 「防封宝典」按分类体系重构注意事项（P2 · ★★☆）
 
 ### 2.1 现状痛点
-- 当前 [AccountAuditPage.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/pages/AccountAuditPage.tsx#L2681-L2950) 中的右侧抽屉「防封宝典」与 [playbooks.ts](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/data/playbooks.ts) 内容存在**双源分散**问题，抽屉内按旧版“4 大雷区 + 零散清单”堆砌，和左侧体检项没有一一对应关系，用户看到某项 `Warn` 后还要在抽屉里从头往下翻。
+- 当前 [AccountAuditPage.tsx](../../../src/pages/AccountAuditPage.tsx#L2681-L2950) 中的右侧抽屉「防封宝典」与 [playbooks.ts](../../../src/data/playbooks.ts) 内容存在**双源分散**问题，抽屉内按旧版“4 大雷区 + 零散清单”堆砌，和左侧体检项没有一一对应关系，用户看到某项 `Warn` 后还要在抽屉里从头往下翻。
 
 ### 2.2 拟定重构方案
 1. **单一真源沉淀**：将防封宝典全部章节结构化抽离到 `src/data/playbooks.ts`（按与 `F-06` **完全一致的 5 大分类**组织：账号与观察窗 / 支付与账单 / 网络与出口 IP / 设备与多号隔离 / 使用节律与合规红线），消除 `AccountAuditPage.tsx` 中的大段硬编码 JSX 文案；

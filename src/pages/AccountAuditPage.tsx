@@ -2524,8 +2524,9 @@ export function AccountAuditPage() {
         {subTab === "audit" ? (
           <ThinScrollArea>
             <section className="audit-detail-pane" data-testid="audit-detail-view">
-            {/* 右侧顶部无外框标题行：与左侧「当前档案 (N)」水平齐平；查看历史时精简合并为右侧轻标 */}
-            <div className="audit-pane-hd" style={{ minHeight: 20 }}>
+            {/* 右侧顶部无外框标题行 + 首卡包裹在 .audit-detail-group（gap 8px）中，与左侧 .audit-acct-group 精确 0px 顶齐 */}
+            <div className="audit-detail-group">
+            <div className="audit-pane-hd">
               <span className="audit-pane-title">
                 {isViewingHistory ? "历史归档详情与风险快照" : "档案详情与风险体检"}
               </span>
@@ -2798,6 +2799,7 @@ export function AccountAuditPage() {
                   </button>
                 </div>
               )}
+            </div>
             </div>
 
             {/* 一、需用户自行注意与克制 */}

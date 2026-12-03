@@ -39,14 +39,15 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Typecheck and build frontend
-        run: npm run build
+      - name: Run contracts, typecheck and build frontend
+        run: npm run check:contracts && npm run build
 
       - name: Run frontend Vitest suite
         run: npm test
 
-      - name: Build non-UAC quota bridge sidecar
+      - name: Build and test non-UAC quota bridge sidecar
         run: |
+          cargo test --manifest-path src-tauri/quota-bridge/Cargo.toml
           cargo build --release --manifest-path src-tauri/quota-bridge/Cargo.toml
           New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
           Copy-Item -Force src-tauri/quota-bridge/target/release/fd-quota-bridge.exe src-tauri/binaries/fd-quota-bridge-x86_64-pc-windows-msvc.exe

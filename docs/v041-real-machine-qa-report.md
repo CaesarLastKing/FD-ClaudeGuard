@@ -48,11 +48,11 @@
 
 | # | 实机发现的问题 | 修复落点 | 二轮真机复验结论 |
 | :-: | :--- | :--- | :---: |
-| **1** | **非管理员态下 `radar` 每 2 秒狂刷「内核退出守望者已挂载 0 轮询」日志**（遇管理员级 `verge-mihomo.exe` 时 `OpenProcess` 拒访立即返回 `false` 死循环，每天白刷 4.3 万行） | [process/mod.rs](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src-tauri/src/process/mod.rs#L238-L273) & [lib.rs](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src-tauri/src/lib.rs#L3561-L3607)：改为仅 `OpenProcess` 真实成功才打挂载日志，无权限时仅首记 1 条降级 `INFO` 并 10s 低频休眠 | ✅ 38 秒内仅输出 1 条清晰降级日志，0 刷屏 |
-| **2** | 控制台第 2 项副标题残留 Windows 退化灰字国旗 `us美国1|流媒体AI` | [ConsolePage.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/pages/ConsolePage.tsx#L16-L19) 新增 `stripFlagEmoji()` 净化列表与详情摘要 | ✅ 19 项 `flagEmojiLeak=false` |
-| **3** | 控制台第 4 项左列残留 1 处英文键 `Mihomo dns.enhanced-mode` | [ConsolePage.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/pages/ConsolePage.tsx#L29) 映射为「内核 DNS 解析模式」 | ✅ 19 项除国际缩写 `CLI` 外 100% 中文 |
-| **4** | 节点流量「隔离区」副标题过长导致 `（挂名 TW · 禁区隔离）` 被省略号截断 | [NodesTrafficPage.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/pages/NodesTrafficPage.tsx#L535-L547) 精简为 `实测香港（名标 TW）· AnyTLS` 并加悬停完整 `title` | ✅ 实拍复验一字不截 |
-| **5** | 账户审计顶部第 3 格 `Persona 实名 KYC` 在 `expired` 时显「待验证」，与下方第 1 项「实名已过期」口径轻微不齐 | [AccountAuditPage.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/pages/AccountAuditPage.tsx#L1674-L1687) 增加 `expired` 专属文案「实名已过期」 | ✅ 上下 100% 口径统一 |
+| **1** | **非管理员态下 `radar` 每 2 秒狂刷「内核退出守望者已挂载 0 轮询」日志**（遇管理员级 `verge-mihomo.exe` 时 `OpenProcess` 拒访立即返回 `false` 死循环，每天白刷 4.3 万行） | [process/mod.rs](../src-tauri/src/process/mod.rs#L238-L273) & [lib.rs](../src-tauri/src/lib.rs#L3561-L3607)：改为仅 `OpenProcess` 真实成功才打挂载日志，无权限时仅首记 1 条降级 `INFO` 并 10s 低频休眠 | ✅ 38 秒内仅输出 1 条清晰降级日志，0 刷屏 |
+| **2** | 控制台第 2 项副标题残留 Windows 退化灰字国旗 `us美国1|流媒体AI` | [ConsolePage.tsx](../src/pages/ConsolePage.tsx#L16-L19) 新增 `stripFlagEmoji()` 净化列表与详情摘要 | ✅ 19 项 `flagEmojiLeak=false` |
+| **3** | 控制台第 4 项左列残留 1 处英文键 `Mihomo dns.enhanced-mode` | [ConsolePage.tsx](../src/pages/ConsolePage.tsx#L29) 映射为「内核 DNS 解析模式」 | ✅ 19 项除国际缩写 `CLI` 外 100% 中文 |
+| **4** | 节点流量「隔离区」副标题过长导致 `（挂名 TW · 禁区隔离）` 被省略号截断 | [NodesTrafficPage.tsx](../src/pages/NodesTrafficPage.tsx#L535-L547) 精简为 `实测香港（名标 TW）· AnyTLS` 并加悬停完整 `title` | ✅ 实拍复验一字不截 |
+| **5** | 账户审计顶部第 3 格 `Persona 实名 KYC` 在 `expired` 时显「待验证」，与下方第 1 项「实名已过期」口径轻微不齐 | [AccountAuditPage.tsx](../src/pages/AccountAuditPage.tsx#L1674-L1687) 增加 `expired` 专属文案「实名已过期」 | ✅ 上下 100% 口径统一 |
 
 ---
 

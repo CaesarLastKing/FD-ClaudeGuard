@@ -33,12 +33,12 @@
 
 | 编号 | 状态 | 模块 | 问题描述 | 难度 | 拟改文件与修复方向 |
 | --- | --- | --- | --- | --- | --- |
-| **ENG-01** | `[x] 已修` | Rust 后端 | [lib.rs](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src-tauri/src/lib.rs#L3059) `submit_wishlist_vote` 中 `let mut direct_err = String::new();` 触发 `unused_assignments` 编译警告。 | 极低 | 改为 `let direct_err = match direct_res { ... };` 表达式赋值，消除编译警告。 |
-| **ENG-02** | `[x] 已修` | Rust 真机测试 | [preflight/mod.rs](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src-tauri/src/preflight/mod.rs#L8343) `live_v035_bidirectional_clash_hardening_and_rollback_audit` 假定宿主机原态 `Script.js` 为旧版，当本机已升级至 `v3` 无漂移态时前置断言失败。 | 低 | 测试步骤 1A 改为先备份本机 `Script.js` 并主动写入一份 `v2` 旧样本后再断言漂移检出，测试末尾无条件还原。 |
+| **ENG-01** | `[x] 已修` | Rust 后端 | [lib.rs](../../src-tauri/src/lib.rs#L3059) `submit_wishlist_vote` 中 `let mut direct_err = String::new();` 触发 `unused_assignments` 编译警告。 | 极低 | 改为 `let direct_err = match direct_res { ... };` 表达式赋值，消除编译警告。 |
+| **ENG-02** | `[x] 已修` | Rust 真机测试 | [preflight/mod.rs](../../src-tauri/src/preflight/mod.rs#L8343) `live_v035_bidirectional_clash_hardening_and_rollback_audit` 假定宿主机原态 `Script.js` 为旧版，当本机已升级至 `v3` 无漂移态时前置断言失败。 | 低 | 测试步骤 1A 改为先备份本机 `Script.js` 并主动写入一份 `v2` 旧样本后再断言漂移检出，测试末尾无条件还原。 |
 | **ENG-03** | `[x] 已修` | AI 工具箱无障碍语义 | 音效按钮缺 `aria-pressed`；关闭状态的弹窗保留 `[role="dialog"]` 在可访问树中；大厅卡片外层 `role="button"` 嵌套了内层 `<button>`。 | 低 | 同步补齐 `aria-pressed`、关闭态 `aria-hidden="true"` 与卡片语义解耦。 |
 
 ---
 
 ## 四、关联文档
-- 全局长期剩余待办总表：[remaining-backlog-ranked.md](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/docs/active/remaining-backlog-ranked.md)
-- 版本更新日志：[CHANGELOG.md](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/CHANGELOG.md)
+- 全局长期剩余待办总表：[remaining-backlog-ranked.md](../active/remaining-backlog-ranked.md)
+- 版本更新日志：[CHANGELOG.md](../../CHANGELOG.md)

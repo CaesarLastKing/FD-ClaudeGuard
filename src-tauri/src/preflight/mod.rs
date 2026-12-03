@@ -876,8 +876,31 @@ fn probe_group_and_rules(
     proxies: Option<&std::collections::HashMap<String, Value>>,
     rules: Option<&Vec<Value>>,
     mihomo_cfg: Option<&MihomoConfigs>,
+    locked_baseline_node: Option<&str>,
+    lock_cf_and_stripe: bool,
+) -> (PreflightItem, String, bool, bool, ClaudeRuleAuditReport) {
+    // 无论 rule 还是 global 模式，持久化 Script.js 都负责生成 Claude-Fixed（禁区过滤/运营商专线）与防 DNS 死锁，必须统一校验漂移
+    let disk_script = clash_verge_config_dir()
+        .map(|d| d.join("profiles").join("Script.js"))
+        .and_then(|p| fs::read_to_string(p).ok());
+    probe_group_and_rules_with_script(
+        proxies,
+        rules,
+        mihomo_cfg,
+        locked_baseline_node,
+        lock_cf_and_stripe,
+        disk_script.as_deref(),
+    )
+}
+
+/// 纯逻辑版本：显式注入持久化 `Script.js` 内容，避免单元测试隐式耦合宿主机 Clash Verge 配置目录。
+fn probe_group_and_rules_with_script(
+    proxies: Option<&std::collections::HashMap<String, Value>>,
+    rules: Option<&Vec<Value>>,
+    mihomo_cfg: Option<&MihomoConfigs>,
     _locked_baseline_node: Option<&str>,
     lock_cf_and_stripe: bool,
+    disk_script: Option<&str>,
 ) -> (PreflightItem, String, bool, bool, ClaudeRuleAuditReport) {
     let mihomo_ipv6_off = mihomo_cfg.map(|c| !c.ipv6).unwrap_or(false);
     let clash_mode = mihomo_cfg
@@ -916,12 +939,7 @@ fn probe_group_and_rules(
     let mut audit = rules
         .map(|r| audit_claude_rules(r, Some(proxies_map), mihomo_cfg, lock_cf_and_stripe))
         .unwrap_or_default();
-    // 无论 rule 还是 global 模式，持久化 Script.js 都负责生成 Claude-Fixed（禁区过滤/运营商专线）与防 DNS 死锁，必须统一校验漂移
-    let disk_script = clash_verge_config_dir()
-        .map(|d| d.join("profiles").join("Script.js"))
-        .and_then(|p| fs::read_to_string(p).ok());
-    audit.script_drift_reason =
-        detect_script_js_drift(disk_script.as_deref(), lock_cf_and_stripe);
+    audit.script_drift_reason = detect_script_js_drift(disk_script, lock_cf_and_stripe);
     let rule_count = audit.matched_claude_rule_count;
 
     match group {
@@ -7556,8 +7574,16 @@ mod tests {
             dns_ipv6: false,
             find_process_mode: "strict".into(),
         };
-        let (escaped_item, _, escaped_ok, escaped_danger, _) =
-            probe_group_and_rules(Some(&proxies), Some(&new_rules), Some(&cfg_global), Some("🇯🇵日本1|流媒体AI"), true);
+        // 使用现成模板构造最新 Script.js 显式注入，避免依赖 CI / 宿主机真实的 Clash Verge 磁盘目录
+        let (fresh_script, _) = merge_clash_override_script(None, true);
+        let (escaped_item, _, escaped_ok, escaped_danger, _) = probe_group_and_rules_with_script(
+            Some(&proxies),
+            Some(&new_rules),
+            Some(&cfg_global),
+            Some("🇯🇵日本1|流媒体AI"),
+            true,
+            Some(&fresh_script),
+        );
         assert_eq!(escaped_item.status, CheckStatus::Fail);
         assert!(!escaped_ok);
         assert!(escaped_danger);
@@ -7568,12 +7594,30 @@ mod tests {
             "GLOBAL".to_string(),
             json!({"name": "GLOBAL", "type": "Selector", "now": "Claude-Fixed", "all": ["Claude-Fixed", "DemoAirport"]}),
         );
-        let (ok_item, cur_node, ok_pass, ok_danger, _) =
-            probe_group_and_rules(Some(&proxies), Some(&new_rules), Some(&cfg_global), Some("🇯🇵日本1|流媒体AI"), true);
+        let (ok_item, cur_node, ok_pass, ok_danger, _) = probe_group_and_rules_with_script(
+            Some(&proxies),
+            Some(&new_rules),
+            Some(&cfg_global),
+            Some("🇯🇵日本1|流媒体AI"),
+            true,
+            Some(&fresh_script),
+        );
         assert_eq!(ok_item.status, CheckStatus::Ok);
         assert!(ok_pass);
         assert!(!ok_danger);
         assert_eq!(cur_node, "🇯🇵日本2|流媒体AI");
+
+        // 干净机器未写入持久化 Script.js 时，即使 GLOBAL -> Claude-Fixed 也必须报 Warn 提醒写入
+        let (missing_script_item, _, missing_pass, _, _) = probe_group_and_rules_with_script(
+            Some(&proxies),
+            Some(&new_rules),
+            Some(&cfg_global),
+            Some("🇯🇵日本1|流媒体AI"),
+            true,
+            None,
+        );
+        assert_eq!(missing_script_item.status, CheckStatus::Warn);
+        assert!(!missing_pass);
     }
 
     #[tokio::test]

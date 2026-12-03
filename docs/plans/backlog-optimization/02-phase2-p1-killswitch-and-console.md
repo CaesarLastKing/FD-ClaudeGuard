@@ -9,7 +9,7 @@
 
 ### 1.1 现状痛点与源码级根因
 1. **痛点 1：控制台「运行中防护警示横幅」把 `Warn` 当 `Fail` 误弹清退警示**
-   - 核查 [ConsolePage.tsx](file:///c:/Users/xujun/Documents/ProgramProject/FDtools/src/pages/ConsolePage.tsx#L885-L905)：横幅触发条件为 `snapshot.bgClaudeProcs > 0 && mustFail > 0 && !snapshot.killSwitchActive`。
+   - 核查 [ConsolePage.tsx](../../../src/pages/ConsolePage.tsx#L885-L905)：横幅触发条件为 `snapshot.bgClaudeProcs > 0 && mustFail > 0 && !snapshot.killSwitchActive`。
    - 而 `mustFail` 在 `F-02`（单号卫生锁三态确认）上线后统计的是 `status !== "ok"`（包含了 `status === "warn"` 的单号人工确认项与清记录后提醒换节点项）。
    - **实机后果**：用户只剩 1 个正常单号正在运行 Claude，尚未点「确认继续使用当前号」（状态 `warn`），控制台顶部就弹出警示横幅诱导用户「立即安全退出 Claude」，造成严重误导！
 2. **痛点 2：4 层热熔断触发存在瞬时抖动误杀风险，且与切节点事务/主动强杀边界偶发竞争**
