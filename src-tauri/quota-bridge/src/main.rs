@@ -106,8 +106,9 @@ fn read_current_cli_org_prefix8() -> Option<String> {
         .and_then(|o| o.get("organizationUuid"))
         .and_then(|v| v.as_str())?;
     let trimmed = org.trim();
-    if trimmed.len() >= 8 {
-        Some(trimmed[..8].to_ascii_lowercase())
+    let prefix: String = trimmed.chars().take(8).collect();
+    if prefix.chars().count() == 8 {
+        Some(prefix.to_ascii_lowercase())
     } else {
         None
     }
@@ -190,14 +191,30 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Strin
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(raw_stdin.as_bytes());
     }
-    let out = child.wait_with_output().ok()?;
-    if out.status.success() {
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        if !text.trim().is_empty() {
-            return Some(text);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().ok()?;
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout).to_string();
+                    if !text.trim().is_empty() {
+                        return Some(text);
+                    }
+                }
+                return None;
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => return None,
         }
     }
-    None
 }
 
 fn main() {
@@ -218,5 +235,26 @@ fn main() {
             let _ = stdout.write_all(forwarded.as_bytes());
             let _ = stdout.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_stdin_payload_handles_standard_and_camel_fields() {
+        let raw = r#"{"rate_limits":{"five_hour":{"used_percentage":42.5,"resets_at":1796260000},"seven_day":{"used_percentage":18.0}},"model":{"display_name":"Claude Opus"}}"#;
+        let parsed = parse_stdin_payload(raw, 1_796_250_000_000).expect("should parse");
+        assert_eq!(parsed.five_hour_pct, Some(42.5));
+        assert_eq!(parsed.seven_day_pct, Some(18.0));
+        assert_eq!(parsed.model_display_name.as_deref(), Some("Claude Opus"));
+    }
+
+    #[test]
+    fn utf8_multibyte_org_prefix_does_not_panic() {
+        let s = "中文组织标识符测试1234";
+        let prefix: String = s.trim().chars().take(8).collect();
+        assert_eq!(prefix.chars().count(), 8);
     }
 }

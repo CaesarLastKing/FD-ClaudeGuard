@@ -5,6 +5,42 @@ use std::fs;
 /// Windows 管理员高权限登录自启计划任务名（突破 requireAdministrator 被 HKCU\Run UAC 静默拦截）
 pub const AUTOSTART_TASK_NAME: &str = "FDClaudeGuard_AutoStart";
 
+/// 安全解码 Windows 原生命令输出（优先 UTF-8，非法 UTF-8 时经 Win32 MultiByteToWideChar 按系统 CP_ACP/CP936 无损解码，彻底消除中文乱码）
+pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+        if let Ok(in_len) = i32::try_from(bytes.len()) {
+            let needed = unsafe {
+                MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), in_len, std::ptr::null_mut(), 0)
+            };
+            if needed > 0 {
+                let mut wide = vec![0u16; needed as usize];
+                let written = unsafe {
+                    MultiByteToWideChar(
+                        CP_ACP,
+                        0,
+                        bytes.as_ptr(),
+                        in_len,
+                        wide.as_mut_ptr(),
+                        needed,
+                    )
+                };
+                if written > 0 {
+                    return String::from_utf16_lossy(&wide[..written as usize]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// 同步 Windows 管理员高权限登录自启计划任务（并顺手清理无效的旧 HKCU\Run 项）
 #[cfg(windows)]
 pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
@@ -44,8 +80,8 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
             .output()
             .map_err(|e| format!("调用 schtasks 注册开机自启失败: {e}"))?;
         if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = decode_windows_cmd_output(&out.stderr);
+            let stdout = decode_windows_cmd_output(&out.stdout);
             return Err(format!(
                 "注册 Windows 管理员开机自启计划任务失败（请确认以管理员权限运行）: {} {}",
                 stderr.trim(),
@@ -61,7 +97,7 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
             .map_err(|e| format!("调用 schtasks 删除开机自启任务失败: {e}"))?;
         // 若原本就不存在该任务（exit code 1）视为已关闭成功
         if !out.status.success() && is_windows_autostart_task_enabled() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr = decode_windows_cmd_output(&out.stderr);
             return Err(format!("删除开机自启计划任务失败: {}", stderr.trim()));
         }
         Ok(())

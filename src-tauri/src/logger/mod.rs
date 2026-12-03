@@ -333,8 +333,8 @@ pub fn collect_recent_jsonl_files_in(dir: &Path, days: i64) -> Vec<(String, Stri
             }
         }
         if let Ok(raw) = fs::read_to_string(&path) {
-            // 二次保险脱敏，确保任何敏感字段不会落入诊断包
-            files.push((file_name, sanitize_sensitive_text(&raw)));
+            // 二次保险强脱敏（含 36 位完整 UUID/orgId 剥离），确保任何敏感字段不会落入诊断包
+            files.push((file_name, crate::maintenance::sanitize_for_telemetry(&raw)));
         }
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));

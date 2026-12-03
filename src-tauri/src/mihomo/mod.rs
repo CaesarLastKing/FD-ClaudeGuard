@@ -2,7 +2,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -181,19 +180,9 @@ fn verified_disk_cache() -> &'static RwLock<HashMap<String, VerifiedNodeRecord>>
     })
 }
 
-/// 原子写盘 JSON 文件（先写唯一临时文件再重命名替换，防止崩盘/断电截断破坏 72h 节点缓存）
+/// 复用全仓统一安全原子替换工具（Windows 原生 MoveFileExW + 唯一临时文件，防止崩盘/断电截断破坏 72h 节点缓存）
 fn atomic_write_json(path: &Path, json: &str) {
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    if std::fs::write(&tmp, json).is_ok()
-        && std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::write(path, json);
-            let _ = std::fs::remove_file(&tmp);
-        }
+    let _ = crate::config::atomic_write_text_safe(path, json, "保存节点缓存失败");
 }
 
 fn persist_verified_disk_map(map: &HashMap<String, VerifiedNodeRecord>) {
@@ -901,7 +890,8 @@ pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAi
                     if status < 500 {
                         return last_res;
                     }
-                    crate::logger::log_warn(
+                    // 单节点探活失败/重试属于正常节点筛选淘汰，记录为 INFO 避免污染工具 WARN 报错统计
+                    crate::logger::log_info(
                         "node_probe",
                         format!(
                             "节点「{node_name_for_log}」探测 api.anthropic.com 第 {} 次返回 HTTP {status}，准备重试",
@@ -917,7 +907,7 @@ pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAi
                     } else {
                         format!("请求 api.anthropic.com 异常 ({e})")
                     };
-                    crate::logger::log_warn(
+                    crate::logger::log_info(
                         "node_probe",
                         format!(
                             "节点「{node_name_for_log}」第 {} 次探测 api.anthropic.com 失败: {err_brief}",
@@ -1914,16 +1904,22 @@ pub async fn mihomo_request(
 ) -> Result<(u16, String), String> {
     match endpoint {
         MihomoEndpoint::NamedPipe(pipe_path) => {
-            let pipe = pipe_path.clone();
-            let method = method.to_string();
-            let path = path.to_string();
-            let body = body.map(|s| s.to_string());
-            let task = tokio::task::spawn_blocking(move || {
-                http_over_named_pipe(&pipe, &method, &path, body.as_deref())
-            });
-            match tokio::time::timeout(Duration::from_secs(4), task).await {
-                Ok(joined) => joined.map_err(|e| format!("命名管道任务异常: {e}"))?,
-                Err(_) => Err("Mihomo 命名管道请求超时 (4s)".to_string()),
+            #[cfg(windows)]
+            {
+                match tokio::time::timeout(
+                    Duration::from_secs(4),
+                    http_over_named_pipe_async(pipe_path, method, path, body),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err("Mihomo 命名管道请求超时 (4s)".to_string()),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (pipe_path, method, path, body);
+                Err("非 Windows 环境不支持命名管道".to_string())
             }
         }
         MihomoEndpoint::Http(base) => {
@@ -1953,38 +1949,38 @@ pub async fn mihomo_request(
     }
 }
 
-/// 通过 Windows 命名管道执行标准 HTTP/1.1 请求（支持 ERROR_PIPE_BUSY 退避重试与 chunked 传输编码）
-fn http_over_named_pipe(
+/// 通过 Windows 原生 IOCP 异步命名管道执行 HTTP/1.1 请求（支持 ERROR_PIPE_BUSY 异步退避与真正超时取消，0 阻塞线程泄漏）
+#[cfg(windows)]
+async fn http_over_named_pipe_async(
     pipe_path: &str,
     method: &str,
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    let mut file_opt = None;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let mut client_opt = None;
     let mut last_err = String::new();
-    for attempt in 0..8 {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(pipe_path)
-        {
-            Ok(f) => {
-                file_opt = Some(f);
+    for attempt in 0..8u64 {
+        match ClientOptions::new().open(pipe_path) {
+            Ok(c) => {
+                client_opt = Some(c);
                 break;
             }
             Err(e) => {
                 last_err = format!("打开命名管道 {pipe_path} 失败: {e}");
-                // Windows ERROR_PIPE_BUSY (231) 时静默退避重试；仅全部重试均失败时才记一条 WARN
+                // Windows ERROR_PIPE_BUSY (231) 时异步退避重试，绝不阻塞工作线程
                 if e.raw_os_error() == Some(231) || attempt < 3 {
-                    std::thread::sleep(Duration::from_millis(25 * (attempt as u64 + 1)));
+                    tokio::time::sleep(Duration::from_millis(25 * (attempt + 1))).await;
                     continue;
                 }
                 break;
             }
         }
     }
-    let mut file = match file_opt {
-        Some(f) => f,
+    let mut client = match client_opt {
+        Some(c) => c,
         None => {
             crate::logger::log_warn(
                 "mihomo",
@@ -2006,13 +2002,19 @@ fn http_over_named_pipe(
         )
     };
 
-    file.write_all(request.as_bytes())
+    client
+        .write_all(request.as_bytes())
+        .await
         .map_err(|e| format!("写入命名管道请求失败: {e}"))?;
-    file.flush()
+    client
+        .flush()
+        .await
         .map_err(|e| format!("刷新命名管道失败: {e}"))?;
 
     let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
+    client
+        .read_to_end(&mut raw)
+        .await
         .map_err(|e| format!("读取命名管道响应失败: {e}"))?;
 
     parse_http_response(&raw)
@@ -2109,7 +2111,12 @@ pub async fn fetch_configs(endpoint: &MihomoEndpoint) -> Result<MihomoConfigs, S
     let mixed_port = val
         .get("mixed-port")
         .and_then(|v| v.as_u64())
-        .or_else(|| val.get("port").and_then(|v| v.as_u64()))
+        .filter(|&p| p > 0 && p <= u16::MAX as u64)
+        .or_else(|| {
+            val.get("port")
+                .and_then(|v| v.as_u64())
+                .filter(|&p| p > 0 && p <= u16::MAX as u64)
+        })
         .unwrap_or(7890) as u16;
     let ipv6 = val.get("ipv6").and_then(|v| v.as_bool()).unwrap_or(false);
     let tun_enable = val

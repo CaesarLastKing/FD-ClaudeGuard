@@ -56,7 +56,19 @@
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut"'
     Pop $0
     Pop $1
+    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_NativeHost"'
+    Pop $0
+    Pop $1
+    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_Cli"'
+    Pop $0
+    Pop $1
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow"'
+    Pop $0
+    Pop $1
+    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_NativeHost"'
+    Pop $0
+    Pop $1
+    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_Cli"'
     Pop $0
     Pop $1
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_Probe"'

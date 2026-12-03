@@ -47,6 +47,11 @@ export const OFFICIAL_GITHUB_RELEASES_URL = "https://github.com/CaesarLastKing/F
 export const OFFICIAL_CLASH_VERGE_REPO_URL = "https://github.com/clash-verge-rev/clash-verge-rev";
 export const OFFICIAL_CLASH_VERGE_RELEASES_URL =
   "https://github.com/clash-verge-rev/clash-verge-rev/releases/latest";
+export const OFFICIAL_CLAUDE_WEBSITE_URL = "https://claude.ai";
+export const OFFICIAL_CLAUDE_DOWNLOAD_URL = "https://claude.ai/download";
+export const OFFICIAL_CLAUDE_MSSTORE_URL = "ms-windows-store://pdp/?ProductId=9P6K58THS811";
+export const OFFICIAL_CLAUDE_MSSTORE_WEB_URL = "https://apps.microsoft.com/detail/9P6K58THS811";
+export const OFFICIAL_ANTHROPIC_STATUS_URL = "https://status.anthropic.com";
 
 /**
  * 精准提取节点所在地区代码（用于严格比对同区热备 vs 跨洲切换）

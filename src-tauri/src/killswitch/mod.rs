@@ -87,6 +87,9 @@ pub struct ClaudeConn {
     /// 连接来源端紧凑中文标签："客户端" | "CLI" | "网页端" | "未识别"
     #[serde(default)]
     pub client_surface_label: String,
+    /// 是否已被用户确认处理（与后端 state.acked_flow_ids 严格同步）
+    #[serde(default)]
+    pub acked: bool,
 }
 
 fn host_matches_suffix(host: &str, suffix: &str) -> bool {
@@ -109,13 +112,16 @@ pub fn classify_claude_domain_purpose(
     is_rejected: bool,
     via_claude_fixed: bool,
 ) -> (&'static str, &'static str, &'static str, bool) {
-    let h = host_raw
-        .trim()
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let trimmed_raw = host_raw.trim();
+    let host_no_port = if let Some(rest) = trimmed_raw.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if trimmed_raw.matches(':').count() > 1 {
+        // 纯 IPv6 字面量（含多个冒号，绝不按冒号截断）
+        trimmed_raw
+    } else {
+        trimmed_raw.split(':').next().unwrap_or("")
+    };
+    let h = host_no_port.trim_end_matches('.').to_ascii_lowercase();
 
     // 1. 第 3 层第三方遥测与埋点域
     if host_matches_suffix(&h, "sentry.io") {
@@ -533,8 +539,9 @@ pub fn build_local_port_process_map(
 
     let mut tcp_map: HashMap<u16, String> = HashMap::new();
     unsafe {
+        // 带最多 3 次 ERROR_INSUFFICIENT_BUFFER 扩容重试，防止两次调用间新建连接导致 PID 归属丢失
         let mut size: u32 = 0;
-        let rc0 = GetExtendedTcpTable(
+        let _ = GetExtendedTcpTable(
             std::ptr::null_mut(),
             &mut size,
             0,
@@ -542,7 +549,10 @@ pub fn build_local_port_process_map(
             TCP_TABLE_OWNER_PID_ALL,
             0,
         );
-        if (rc0 == ERROR_INSUFFICIENT_BUFFER || size > 0) && size >= 4 {
+        for _ in 0..3 {
+            if size < 4 {
+                break;
+            }
             let mut buf = vec![0u8; size as usize];
             let rc1 = GetExtendedTcpTable(
                 buf.as_mut_ptr() as *mut core::ffi::c_void,
@@ -552,6 +562,10 @@ pub fn build_local_port_process_map(
                 TCP_TABLE_OWNER_PID_ALL,
                 0,
             );
+            if rc1 == ERROR_INSUFFICIENT_BUFFER {
+                size = size.saturating_add(4096);
+                continue;
+            }
             if rc1 == NO_ERROR {
                 let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
                 let row_size = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
@@ -567,13 +581,14 @@ pub fn build_local_port_process_map(
                     }
                 }
             }
+            break;
         }
     }
 
     let mut udp_map: HashMap<u16, String> = HashMap::new();
     unsafe {
         let mut size: u32 = 0;
-        let rc0 = GetExtendedUdpTable(
+        let _ = GetExtendedUdpTable(
             std::ptr::null_mut(),
             &mut size,
             0,
@@ -581,7 +596,10 @@ pub fn build_local_port_process_map(
             UDP_TABLE_OWNER_PID,
             0,
         );
-        if (rc0 == ERROR_INSUFFICIENT_BUFFER || size > 0) && size >= 4 {
+        for _ in 0..3 {
+            if size < 4 {
+                break;
+            }
             let mut buf = vec![0u8; size as usize];
             let rc1 = GetExtendedUdpTable(
                 buf.as_mut_ptr() as *mut core::ffi::c_void,
@@ -591,6 +609,10 @@ pub fn build_local_port_process_map(
                 UDP_TABLE_OWNER_PID,
                 0,
             );
+            if rc1 == ERROR_INSUFFICIENT_BUFFER {
+                size = size.saturating_add(4096);
+                continue;
+            }
             if rc1 == NO_ERROR {
                 let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
                 let row_size = std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
@@ -606,6 +628,7 @@ pub fn build_local_port_process_map(
                     }
                 }
             }
+            break;
         }
     }
 
@@ -835,6 +858,7 @@ pub fn parse_claude_connections_with_custom(
             is_unlisted_domain,
             client_surface: client_surface.into(),
             client_surface_label: client_surface_label.into(),
+            acked: false,
         });
     }
 
@@ -1276,9 +1300,15 @@ pub fn install_firewall_helper_task() -> Result<String, String> {
         match crate::rollback::run_ps_elevated_checked(&inner_cmd, "安装免 UAC 防火墙守护计划任务") {
             Ok(_) => {
                 crate::rollback::mark_firewall_touched(true, false);
-                Ok(format!(
-                    "已完成免 UAC 守护计划任务 ({FIREWALL_HELPER_TASK_NAME}) 安装与规则读写探针验证。"
-                ))
+                if crate::rollback::is_current_process_elevated() {
+                    Ok(format!(
+                        "已完成免 UAC 守护计划任务 ({FIREWALL_HELPER_TASK_NAME}) 安装与规则读写探针验证。"
+                    ))
+                } else {
+                    Ok(format!(
+                        "已注册高权限守护计划任务 ({FIREWALL_HELPER_TASK_NAME}) 并验证防火墙规则可写；但当前进程仍处于普通权限，请以管理员身份重启本程序使无感防火墙读写立即生效。"
+                    ))
+                }
             }
             Err(err) => Err(format!(
                 "[{FD_ERR_KILL_SWITCH}] 安装免 UAC 守护计划任务未完成: {err}"
@@ -1319,8 +1349,12 @@ fn apply_defender_block_rule(rule_name: &str, exe_path: Option<&str>) -> bool {
     match out {
         Ok(o) if o.status.success() => true,
         Ok(o) => {
-            let msg = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let msg = crate::startup_audit::decode_windows_cmd_output(&o.stdout)
+                .trim()
+                .to_string();
+            let err = crate::startup_audit::decode_windows_cmd_output(&o.stderr)
+                .trim()
+                .to_string();
             crate::logger::log_warn(
                 "killswitch",
                 format!("netsh 写入防火墙规则失败 (rule={rule_name}, program={program}): stdout={msg} stderr={err}"),
@@ -1866,5 +1900,18 @@ mod tests {
         let rej = after.iter().find(|c| c.id == "c-rej").unwrap();
         assert!(!rej.is_unlisted_domain);
         assert_eq!(rej.purpose_label, "自定义拦截");
+    }
+
+    #[test]
+    fn v0415_ipv6_literal_hosts_are_not_misclassified_as_unlisted_domains() {
+        let (cat1, _, _, unlisted1) =
+            classify_claude_domain_purpose("2606:4700::1111", false, true);
+        assert_eq!(cat1, "local_ip");
+        assert!(!unlisted1);
+
+        let (cat2, _, _, unlisted2) =
+            classify_claude_domain_purpose("[2606:4700::1111]:443", false, true);
+        assert_eq!(cat2, "local_ip");
+        assert!(!unlisted2);
     }
 }

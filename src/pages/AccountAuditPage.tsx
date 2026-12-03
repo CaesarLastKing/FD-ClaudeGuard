@@ -132,6 +132,7 @@ export function AccountAuditPage() {
   const setSubTab = useGuardStore((s) => s.setAuditSubTab);
   const refreshAccountAudit = useGuardStore((s) => s.refreshAccountAudit);
   const setAccountAudit = useGuardStore((s) => s.setAccountAudit);
+  const patchAccountQuota = useGuardStore((s) => s.patchAccountQuota);
   const refreshPreflight = useGuardStore((s) => s.refreshPreflight);
   const setActiveTab = useGuardStore((s) => s.setActiveTab);
   const setSelectedCheckId = useGuardStore((s) => s.setSelectedCheckId);
@@ -172,10 +173,7 @@ export function AccountAuditPage() {
     let unlisten: (() => void) | null = null;
     void ipc.listenQuotaUpdated((nextQuota) => {
       if (!active) return;
-      const cur = useGuardStore.getState().accountAudit;
-      if (cur) {
-        setAccountAudit({ ...cur, quota: nextQuota });
-      }
+      patchAccountQuota(nextQuota);
     }).then((fn) => {
       if (!active) {
         fn();
@@ -187,7 +185,7 @@ export function AccountAuditPage() {
       active = false;
       unlisten?.();
     };
-  }, [setAccountAudit]);
+  }, [patchAccountQuota]);
 
   // 打开单页防封宝典抽屉并平滑滚动高亮指定章节
   const openGuideDrawer = (sectionId?: string) => {
@@ -291,7 +289,12 @@ export function AccountAuditPage() {
   useEffect(() => {
     if (!guideOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setGuideOpen(false);
+      if (e.key !== "Escape") return;
+      const st = useGuardStore.getState();
+      if (st.settingsModalOpen || st.supportModalOpen || st.riskModal?.open || st.cleanModal?.open) {
+        return;
+      }
+      setGuideOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -729,7 +732,9 @@ export function AccountAuditPage() {
                   primary: false,
                   onClick: () => {
                     if (local.hygiene.scheduledTasksDir) {
-                      void ipc.openFileFolder(local.hygiene.scheduledTasksDir);
+                      void ipc
+                        .openFileFolder(local.hygiene.scheduledTasksDir)
+                        .catch((err) => pushToast("打开文件夹失败", String(err), "danger"));
                     }
                   },
                 }
@@ -1750,10 +1755,10 @@ export function AccountAuditPage() {
       );
     }
 
-    const kycVerified = snap.personaKycStatus === "verified";
-    const kycNotReq = snap.personaKycStatus === "not_required";
-    const kycBlocked =
-      snap.personaKycStatus != null && !kycVerified && !kycNotReq && snap.personaKycStatus !== "approved";
+    const kycStatusNorm = snap.personaKycStatus?.trim().toLowerCase() ?? null;
+    const kycVerified = kycStatusNorm === "verified" || kycStatusNorm === "approved";
+    const kycNotReq = kycStatusNorm === "not_required";
+    const kycBlocked = kycStatusNorm != null && !kycVerified && !kycNotReq;
 
     return (
       <div className="audit-profile-stats">
@@ -2445,56 +2450,68 @@ export function AccountAuditPage() {
               );
             })()}
 
-            <button
-              type="button"
-              data-testid="audit-pulse-card"
-              className="audit-live-pulse"
-              onClick={() => setSubTab("logs")}
-            >
-              <div
-                style={{
-                  width: "100%",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  fontSize: 12,
-                  fontWeight: 500,
-                  color: "var(--text-strong)",
-                }}
-              >
-                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <span className={`guard-dot ${unreadLogsCount > 0 ? "warn" : ""}`} />
-                  实时异常日志流
-                </span>
+            <div className="audit-history-section" data-testid="audit-log-monitor-section">
+              <div className="audit-pane-hd">
                 <span
-                  className="tabular"
+                  className="audit-pane-title"
+                  style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                >
+                  <Activity size={11.5} strokeWidth={1.6} />
+                  <span>日志监控</span>
+                </span>
+              </div>
+
+              <button
+                type="button"
+                data-testid="audit-pulse-card"
+                className="audit-live-pulse"
+                onClick={() => setSubTab("logs")}
+              >
+                <div
                   style={{
-                    fontSize: 11,
-                    flexShrink: 0,
-                    color: unreadLogsCount > 0 ? "var(--warning)" : "var(--text-3)",
+                    width: "100%",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    fontSize: 12,
+                    fontWeight: 500,
+                    color: "var(--text-strong)",
                   }}
                 >
-                  {unreadLogsCount} 未读
-                </span>
-              </div>
-              <div style={{ fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.48 }}>
-                {report.local.desktop.cookie403Hits > 0
-                  ? `捕获 ${report.local.desktop.cookie403Hits} 条退出回传 Cookie 403 高危前兆；${report.denoisedOauth403Count} 条 OAuth 403 已降噪。`
-                  : report.local.desktop.cfShield403Hits > 0
-                  ? `403 消歧：${report.local.desktop.cfShield403Hits} 条 CF 入口盾（非封号）；${report.denoisedOauth403Count} 条背景 OAuth 403 已自动降噪。`
-                  : unreadLogsCount > 0
-                  ? `捕获 ${unreadLogsCount} 条待核异常事件（含鉴权 / 403 预警，未降噪）；另有 ${
-                      report.denoisedOauth403Count
-                    } 条背景 OAuth 403 已静默降噪。`
-                  : nonDenoisedLogCount > 0
-                  ? `近 24 小时已确认留档 ${nonDenoisedLogCount} 条历史记录（未读已清零）；另有 ${report.denoisedOauth403Count} 条背景 OAuth 403 已静默降噪。`
-                  : `近 24 小时日志平稳；${report.denoisedOauth403Count} 条背景 OAuth 403 已静默降噪。`}
-              </div>
-              <div style={{ fontSize: 11.5, color: "var(--primary)", fontWeight: 500 }}>
-                进入日志流 →
-              </div>
-            </button>
+                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span className={`guard-dot ${unreadLogsCount > 0 ? "warn" : ""}`} />
+                    实时异常日志流
+                  </span>
+                  <span
+                    className="tabular"
+                    style={{
+                      fontSize: 11,
+                      flexShrink: 0,
+                      color: unreadLogsCount > 0 ? "var(--warning)" : "var(--text-3)",
+                    }}
+                  >
+                    {unreadLogsCount} 未读
+                  </span>
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.48 }}>
+                  {report.local.desktop.cookie403Hits > 0
+                    ? `捕获 ${report.local.desktop.cookie403Hits} 条退出回传 Cookie 403 高危前兆；${report.denoisedOauth403Count} 条 OAuth 403 已降噪。`
+                    : report.local.desktop.cfShield403Hits > 0
+                    ? `403 消歧：${report.local.desktop.cfShield403Hits} 条 CF 入口盾（非封号）；${report.denoisedOauth403Count} 条背景 OAuth 403 已自动降噪。`
+                    : unreadLogsCount > 0
+                    ? `捕获 ${unreadLogsCount} 条待核异常事件（含鉴权 / 403 预警，未降噪）；另有 ${
+                        report.denoisedOauth403Count
+                      } 条背景 OAuth 403 已静默降噪。`
+                    : nonDenoisedLogCount > 0
+                    ? `近 24 小时已确认留档 ${nonDenoisedLogCount} 条历史记录（未读已清零）；另有 ${report.denoisedOauth403Count} 条背景 OAuth 403 已静默降噪。`
+                    : `近 24 小时日志平稳；${report.denoisedOauth403Count} 条背景 OAuth 403 已静默降噪。`}
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--primary)", fontWeight: 500 }}>
+                  进入日志流 →
+                </div>
+              </button>
+            </div>
           </div>
 
           <div className="audit-foot-hint">
@@ -2895,14 +2912,16 @@ export function AccountAuditPage() {
                     <button
                       type="button"
                       className="guard-btn guard-btn-flat guard-btn-sm"
-                      onClick={() => {
+                      onClick={async () => {
                         if (unreadLogsCount <= 0) {
                           pushToast("未读角标已清零", "当前已无待核未读提醒。", "ok");
                           return;
                         }
                         const allIds = report.logFlowItems.map((i) => i.id);
-                        void useGuardStore.getState().ackAllLogIds(allIds);
-                        pushToast("已全部标为已读", "未读角标已同步清零。", "ok");
+                        const ok = await useGuardStore.getState().ackAllLogIds(allIds);
+                        if (ok) {
+                          pushToast("已全部标为已读", "未读角标已同步清零。", "ok");
+                        }
                       }}
                     >
                       全部标为已读

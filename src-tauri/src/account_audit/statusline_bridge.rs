@@ -135,8 +135,9 @@ fn read_current_cli_org_prefix8() -> Option<String> {
         .and_then(|o| o.get("organizationUuid"))
         .and_then(|v| v.as_str())?;
     let trimmed = org.trim();
-    if trimmed.len() >= 8 {
-        Some(trimmed[..8].to_ascii_lowercase())
+    let prefix: String = trimmed.chars().take(8).collect();
+    if prefix.chars().count() == 8 {
+        Some(prefix.to_ascii_lowercase())
     } else {
         None
     }
@@ -218,10 +219,28 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
     if let Some(mut child_in) = child.stdin.take() {
         let _ = child_in.write_all(raw_stdin.as_bytes());
     }
-    if let Ok(output) = child.wait_with_output() {
-        if !output.stdout.is_empty() {
-            let _ = std::io::stdout().write_all(&output.stdout);
-            let _ = std::io::stdout().flush();
+    // 最长等待 4 秒，防止用户原 statusLine 外部脚本卡死拖垮 Claude Code 状态栏刷新
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                if let Ok(output) = child.wait_with_output() {
+                    if !output.stdout.is_empty() {
+                        let _ = std::io::stdout().write_all(&output.stdout);
+                        let _ = std::io::stdout().flush();
+                    }
+                }
+                break;
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => break,
         }
     }
 }
@@ -387,7 +406,15 @@ pub fn set_claude_statusline_quota_bridge(
             std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
         let bridge_exe = resolve_bridge_executable_path(&main_exe);
         let existed_before = settings_path.exists();
-        let existing = fs::read_to_string(&settings_path).ok();
+        let existing = if existed_before {
+            Some(
+                crate::account_audit::read_text_shared_strict(&settings_path).map_err(|e| {
+                    format!("读取现有 ~/.claude/settings.json 失败，已中止写入以保护原配置: {e}")
+                })?,
+            )
+        } else {
+            None
+        };
         let (patched, orig_opt) =
             patch_settings_json_statusline_bridge(existing.as_deref(), &bridge_exe)?;
 
@@ -401,7 +428,7 @@ pub fn set_claude_statusline_quota_bridge(
         // 若用户原本配置了非本工具的 statusLine，则落盘链式透传配置，绝不破坏用户原有状态栏
         if let Some(ref orig_val) = orig_opt {
             if let Some(orig_cmd) = extract_statusline_command(orig_val) {
-                if !orig_cmd.contains(STATUSLINE_BRIDGE_ARG) {
+                if !orig_cmd.contains(STATUSLINE_BRIDGE_ARG) && !orig_cmd.contains("fd-quota-bridge") {
                     let chain = StatusLineChainConfig {
                         captured_at_ms: now_epoch_ms_i64(),
                         original_command: Some(orig_cmd),

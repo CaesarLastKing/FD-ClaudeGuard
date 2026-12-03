@@ -510,16 +510,17 @@ body.hud-window-body,
   color: var(--text-strong);
   border-color: var(--border-card-hover);
 }
-:root .guard-btn-flat:disabled,
 [data-theme="dark"] .guard-btn-flat:disabled {
   opacity: 1;
-  background: rgba(255, 255, 255, 0.032);
-  border-color: rgba(255, 255, 255, 0.11);
-  color: #8f98aa;
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.09);
+  color: var(--text-3);
   box-shadow: none;
 }
 [data-theme="light"] .guard-btn-flat:disabled {
-  opacity: 0.62;
+  opacity: 1;
+  background: transparent;
+  border-color: var(--divider-strong);
   color: var(--text-3);
   box-shadow: none;
 }
@@ -1231,51 +1232,6 @@ body.hud-window-body,
   white-space: nowrap;
 }
 
-.lic-input {
-  width: 100%;
-  height: 38px;
-  padding: 0 12px;
-  border-radius: var(--r-btn);
-  border: 1px solid var(--divider-strong);
-  background: var(--bg-subtle);
-  color: var(--text-1);
-  font-family: var(--font-mono);
-  font-size: 13.5px;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  outline: none;
-  transition: border-color 0.15s, box-shadow 0.15s;
-}
-.lic-input:focus {
-  border-color: var(--primary);
-  box-shadow: 0 0 0 3px var(--primary-soft);
-}
-.lic-input.is-err {
-  border-color: var(--bad-dot);
-  box-shadow: 0 0 0 3px var(--bad-bg);
-}
-
-.qq-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 14px 16px;
-  border-radius: 12px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--divider-strong);
-}
-.qq-num {
-  font-family: var(--font-mono);
-  font-size: 20px;
-  font-weight: 500;
-  letter-spacing: 0.04em;
-  color: var(--text-strong);
-  line-height: 1.2;
-  margin-top: 2px;
-}
-
 @keyframes guardSpin {
   from {
     transform: rotate(0deg);
@@ -1469,23 +1425,23 @@ body.hud-window-body,
   color: var(--text-2);
 }
 
-/* 控制台右侧详情卡标题头与结构化实测探针数据内槽 */
+/* 控制台右侧详情卡标题头（与左侧分组头 11px / 400 / --text-3 同源，彻底去粗亮割裂感） */
 .c-det-hd {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 9px;
+  margin-bottom: 8px;
 }
 .c-det-title {
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  color: var(--text-strong);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-3);
   line-height: 1.3;
 }
 .c-det-meta {
   font-size: 11px;
+  font-weight: 400;
   color: var(--text-3);
   line-height: 1.3;
 }
@@ -1515,19 +1471,14 @@ body.hud-window-body,
 .c-kv-list {
   display: flex;
   flex-direction: column;
-  background: var(--bg-card-band);
-  border: 1px solid var(--divider);
-  border-radius: 7px;
-  padding: 2px 11px;
 }
 .c-kv-row {
   display: flex;
   flex-shrink: 0;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 31px;
-  padding: 6.5px 0;
+  padding: 8px 0;
   border-bottom: 1px solid var(--divider);
   font-size: 11.5px;
   line-height: 1.42;
@@ -1536,19 +1487,60 @@ body.hud-window-body,
   border-bottom: none;
 }
 .c-kv-k {
-  color: var(--text-2);
+  color: var(--text-3);
+  font-weight: 400;
   flex: 0 0 auto;
   min-width: 0;
   max-width: 56%;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.c-kv-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+}
+.c-kv-dot.is-bad {
+  background: var(--bad-dot);
+}
+.c-kv-dot.is-warn {
+  background: var(--warning-dot);
 }
 .c-kv-v {
-  color: var(--text-1);
+  color: var(--text-2);
   font-weight: 400;
   text-align: right;
   word-break: break-word;
   flex: 1 1 auto;
   min-width: 0;
+}
+.c-raw-toggle-wrap {
+  margin-top: 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--divider);
+}
+.c-raw-toggle-btn {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-family: var(--font-sans);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 130ms var(--ease);
+}
+.c-raw-toggle-btn:hover {
+  color: var(--text-strong);
 }
 .c-kv-row.is-stacked {
   flex-direction: column;
@@ -1627,17 +1619,33 @@ body.hud-window-body,
   border: 1px solid var(--divider-strong);
   vertical-align: 0.5px;
 }
-.c-kv-v.is-bad {
-  color: var(--bad-fg);
-  font-weight: 500;
-}
-.c-kv-v.is-warn {
-  color: var(--warning-fg);
-  font-weight: 500;
-}
+/* 遵循 UI 规范 2.2 & 4.1：右侧实测值与常规表格数据统一 --text-2 纤细中性，严禁整体染红/染白发亮 */
+.c-kv-v.is-bad,
+.c-kv-v.is-warn,
 .c-kv-v.is-ok {
-  color: var(--text-1);
+  color: var(--text-2);
   font-weight: 400;
+}
+
+/* 侧栏左下角 Clash Verge 可点击跳转卡（点击直达「系统设置 → 版本更新」） */
+.sidebar-clash-card {
+  width: 100%;
+  text-align: left;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease), box-shadow 140ms var(--ease);
+}
+.sidebar-clash-card:hover {
+  border-color: var(--border-card-hover);
+  background: var(--bg-row-hover);
+}
+.sidebar-clash-card .sidebar-clash-chev {
+  color: var(--text-4);
+  transition: color 140ms var(--ease), transform 140ms var(--ease);
+}
+.sidebar-clash-card:hover .sidebar-clash-chev {
+  color: var(--text-2);
+  transform: translateX(1px);
 }
 
 /* 账户审计页手风琴展开轻过渡 */

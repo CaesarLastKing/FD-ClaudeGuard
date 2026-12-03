@@ -7,6 +7,27 @@
 
 ---
 
+## [0.4.15] - 2026-12-02
+
+### [重要] 全仓红队安全审计深度加固、Claude Desktop 商店直达与双主题视觉一致性修复
+- **「系统设置 → 版本更新」Claude Desktop 状态与微软商店直达**：
+  - 已安装态左侧芯片展示 `已就绪`（运行中 `已运行`）、右侧按钮与上方 Clash Verge Rev 完全对齐为禁用态 `✓ 已安装`（消除左右重复）；未安装态主蓝按钮改为「商店下载」，通过 `ms-windows-store://pdp/?ProductId=9P6K58THS811` 原生直达微软商店 Anthropic 官方页面（精简版无商店系统自动降级打开 `https://claude.ai/download`）；
+  - 修复浅色模式下 `:root .guard-btn-flat:disabled` 串色污染问题，浅/暗双主题禁用态统一采用透明底配清晰柔和外边框；修复 AI 工具箱「功能祈愿池」卡片左下角 `+8` 标签裁切并清理废弃死 CSS。
+- **上线前 3 轮全仓红队审查（P0/P1/P2 全清 + 4 项系统底层重构）**：
+  - **4 项底层重构**：Mihomo 命名管道升级为原生异步 IOCP（`tokio::net::windows::named_pipe`，彻底消除超时阻塞线程泄漏）；`schtasks`/`netsh` 新增 Win32 `MultiByteToWideChar(CP_ACP)` 解码消灭中文系统 GBK 乱码；5 大核心持久化模块统一收敛至 Win32 `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` 原子落盘；`local_scan` 杜绝含 `org` 样本文件中旧无标签用量样本跨号串账；
+  - **11 项 P0 阻断缺陷根治**：消除 `RwLock` 同线程写锁重入读锁永久自死锁与整快照覆盖竞态；补齐 NSIS 卸载钩子全部 4 条 CLI / NativeHost 防火墙规则清理并固化进 `scripts/check-contracts.mjs`；改用 Windows 共享只读 `read_text_shared_strict` 保护 `~/.claude/settings.json` 不被占锁清空；收紧 `open_file_folder` 为受控目录白名单；移除 `cloud_probe` `curl.exe --location` 防跨站重定向泄露 `sessionKey` 并内存清零与只读解析 3xx 提示；加固脱敏正则并验证紧凑 JSON 语法保真，`claude-settings.json` 改最小白名单提取，`diag-worker` 祈愿表改存脱敏 IP、纳入 14 天清理并补心跳限流；拆分 `capabilities/hud.json` 最小权限并收紧 CSP 为 `script-src 'self'`；修复 `mixed-port: 0`、UTF-8 字节切片 Panic、官方外链白名单与 20s 额度事件锁死刷新按钮；
+  - **全部 P1/P2 口径统一与体验打磨**：统一 `sys_ipv6` `-Physical` 物理网卡口径与 `global` 模式 `Script.js` 修复口径；传统 Squirrel 版防火墙按数字版本号精准锁定最高 `app-*\claude.exe` 且绝不与 MSIX 双压 `"main"` 互删规则；账户审计缓存全部写路径收敛至单锁事务 `mutate_audit_cache_store` + 损坏先留 `.corrupt` 备份；收敛 4 处 KYC 阻塞枚举；修复时钟回拨溢出、`quota-bridge` 4s 链式子进程超时、`opt_fw` 非管理员态诚实标记、悬浮窗拖拽首击 Pin/X 失灵、撤回防火墙后侧边栏红点同步、版本更新未查态防假绿与日志上传 Toast 重复拼接。
+
+## [0.4.14] - 2026-12-02
+
+### 诊断日志降噪与主动排障工单防连点双保险加固
+- **消除机场坏节点巡检导致的「异常工单」误报噪音（双层过滤）**：
+  - 源头降噪：`src-tauri/src/mihomo/mod.rs` 将单节点探测 `api.anthropic.com` 的常规失败/重试日志由 `WARN` 降级为 `INFO`，保留完整排障轨迹的同时不再污染工具告警级别；
+  - 采集兜底：`src-tauri/src/telemetry/mod.rs` 新增 `is_actionable_tool_error_log` 过滤，工单采集 `recentToolErrors` 时自动排除 `module == "node_probe"` 的普通 `WARN`（保留真正 `ERROR`），避免旧日志残留的坏节点探活记录把 12/12 全绿工单误标为异常。
+- **主动一键排障工单前后端 60 秒防连点与并发互斥**：
+  - 后端新增 `FeedbackInFlightGuard` 并发互斥与进程级 60 秒成功冷却窗口（失败不锁冷却，冷却期内返回最近已生成的排障单号与剩余秒数）；
+  - 前端系统设置「主动上传」按钮同步进入 60 秒禁用倒计时（跨弹窗开关保持状态，失败不锁冷却），彻底杜绝短时间连点产生重复工单。
+
 ## [0.4.13] - 2026-12-01
 
 ### 极简匿名活跃心跳（双维度时长统计）、祈愿全有效计票与开源透明白皮书同步

@@ -57,11 +57,9 @@ export function App() {
   useEffect(() => {
     void bootstrap();
 
-    // 启动 0s 零网络秒读本地持久化 update-state.json 恢复顶栏微标；并检测升级后首次启动弹轻确认提示（E-04）
+    // 启动 0s 零网络秒读本地持久化 update-state.json 恢复顶栏微标；并复用同一次查询检测升级后首次启动弹轻确认提示（E-04）
     if (isTauriRuntime()) {
-      void hydrateCachedUpdateInfo();
-      void ipc
-        .getCachedAppUpdate()
+      void hydrateCachedUpdateInfo()
         .then((info) => {
           const clean = (info?.currentVersion || "").replace(/^v/i, "").trim();
           if (!clean) return;
@@ -135,7 +133,7 @@ export function App() {
     register(
       ipc.listenNavigate((nav) => {
         if (nav.tab === "config") {
-          openSettingsModal("general");
+          openSettingsModal("policy");
           return;
         }
         if (nav.tab === "maintain") {

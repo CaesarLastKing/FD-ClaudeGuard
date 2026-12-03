@@ -265,7 +265,7 @@ pub fn build_initial_snapshot(cfg: &AppConfig) -> GuardSnapshot {
     }
 }
 
-/// 初始诚实体检清单（v1.6 增量 16：三大纯粹操作边界 10 项必须 + 3 项建议，绝不伪造绿灯）
+/// 初始诚实体检清单（三大纯粹操作边界 12 项必须 + 7 项建议，绝不伪造绿灯）
 pub fn build_m1_preflight_report() -> PreflightReport {
     let items = vec![
         // 1. 代理与节点（改 Clash 配置 · 5 项）

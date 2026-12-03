@@ -3,7 +3,11 @@ import { Check, ChevronRight, Copy, ExternalLink, Loader2, Lock, Play, Power, Re
 import { CheckIcon } from "@/components/CheckIcon";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
 import { ipc, isTauriRuntime } from "@/lib/ipc";
-import { FULL_AUDIT_INTERVAL_MS, formatCleanNodeName } from "@/lib/protocol";
+import {
+  FULL_AUDIT_INTERVAL_MS,
+  OFFICIAL_ANTHROPIC_STATUS_URL,
+  formatCleanNodeName,
+} from "@/lib/protocol";
 import { useGuardStore } from "@/stores/guardStore";
 import type { PreflightItem } from "@/types/guard";
 
@@ -534,7 +538,10 @@ export function ConsolePage() {
           durationMs: 6500,
           action: {
             label: "打开所在文件夹",
-            onClick: () => void ipc.openFileFolder(res.zipPath),
+            onClick: () =>
+              void ipc
+                .openFileFolder(res.zipPath)
+                .catch((err) => pushToast("打开文件夹失败", String(err), "danger")),
           },
         }
       );
@@ -842,7 +849,11 @@ export function ConsolePage() {
               data-testid="console-official-outage-pill"
               className="c-official-alert"
               title={`Anthropic 官方服务波动（status.anthropic.com）：${snapshot.anthropicStatusDesc || snapshot.anthropicStatusIndicator}。若遇 529 / 超时属官网侧故障，点击直达官方状态页。`}
-              onClick={() => void ipc.openExternalUrl("https://status.anthropic.com")}
+              onClick={() => {
+                void ipc.openExternalUrl(OFFICIAL_ANTHROPIC_STATUS_URL).catch((err) => {
+                  pushToast("打开官方状态页失败", String(err), "danger");
+                });
+              }}
             >
               <span className="guard-dot warn" />
               <span>Claude官网异常 ↗</span>
@@ -1191,9 +1202,9 @@ export function ConsolePage() {
                       data-testid="detail-item-title"
                       title={selectedItem.title}
                       style={{
-                        fontSize: 13.5,
+                        fontSize: 12.5,
                         fontWeight: 500,
-                        lineHeight: 1.35,
+                        lineHeight: 1.38,
                         color: "var(--text-strong)",
                         margin: 0,
                         display: "-webkit-box",
@@ -1232,22 +1243,23 @@ export function ConsolePage() {
                   </div>
                 </div>
 
-                {/* 详情卡 1：当前状态摘要（与左侧第一张卡片顶边齐平） */}
+                {/* 详情卡 1：当前状态摘要（与左侧列表副行严格同款 11.5px / 400 / --text-2） */}
                 <div className="guard-card" style={{ padding: "12px 14px" }}>
                   <p
                     style={{
-                      fontSize: 12,
-                      color: "var(--text-1)",
+                      fontSize: 11.5,
+                      fontWeight: 400,
+                      color: "var(--text-2)",
                       margin: 0,
-                      lineHeight: 1.58,
-                      minHeight: 38,
+                      lineHeight: 1.56,
+                      minHeight: 36,
                     }}
                   >
                     {stripFlagEmoji(selectedItem.summary)}
                   </p>
                 </div>
 
-                {/* 详情卡 2：实测探针数据直接展示；原始代码探针日志点击折叠查看 */}
+                {/* 详情卡 2：实测探针数据扁平直出（去双边框套框与内层原生滚动条；异常态仅左侧微色点、右值中性） */}
                 {(() => {
                   const kvRows = parseEvidenceKv(selectedItem.evidence);
                   const copyEvidenceText = async () => {
@@ -1263,7 +1275,7 @@ export function ConsolePage() {
                   };
                   return (
                     <div className="guard-card" style={{ padding: "12px 14px" }}>
-                      <div className="c-det-hd">
+                      <div className="c-det-hd" style={{ marginBottom: 4 }}>
                         <span className="c-det-title">真实探针实测数据</span>
                         <button
                           type="button"
@@ -1280,28 +1292,26 @@ export function ConsolePage() {
                       </div>
 
                       {kvRows && (
-                        <div
-                          className="c-kv-list tabular"
-                          style={{ maxHeight: 260, overflowY: "auto" }}
-                        >
+                        <div className="c-kv-list tabular">
                           {kvRows.map((row) => {
                             const { stacked, mono } = isStackedKvValue(row.k, row.v);
+                            const dotCls =
+                              row.tone === "bad"
+                                ? "c-kv-dot is-bad"
+                                : row.tone === "warn"
+                                ? "c-kv-dot is-warn"
+                                : null;
                             return (
                               <div
                                 key={`${row.k}-${row.v}`}
                                 className={`c-kv-row ${stacked ? "is-stacked" : ""}`}
                               >
-                                <span className="c-kv-k">{row.k}</span>
+                                <span className="c-kv-k">
+                                  {dotCls && <span className={dotCls} aria-hidden="true" />}
+                                  <span>{row.k}</span>
+                                </span>
                                 <span
-                                  className={`c-kv-v ${mono ? "font-mono-code is-code-val" : ""} ${
-                                    row.tone === "bad"
-                                      ? "is-bad"
-                                      : row.tone === "warn"
-                                      ? "is-warn"
-                                      : row.tone === "ok"
-                                      ? "is-ok"
-                                      : ""
-                                  }`.trim()}
+                                  className={`c-kv-v ${mono ? "font-mono-code is-code-val" : ""}`.trim()}
                                 >
                                   {row.v}
                                 </span>
@@ -1311,43 +1321,42 @@ export function ConsolePage() {
                         </div>
                       )}
 
-                      <div style={{ marginTop: kvRows ? 9 : 2 }}>
+                      <div className={kvRows ? "c-raw-toggle-wrap" : undefined} style={kvRows ? undefined : { marginTop: 4 }}>
                         <button
                           type="button"
                           data-testid="btn-toggle-probe-evidence"
                           aria-expanded={showRawEvidence}
+                          className="c-raw-toggle-btn"
                           onClick={() => setShowRawEvidence((v) => !v)}
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            padding: 0,
-                            color: "var(--text-3)",
-                            fontSize: 11,
-                            fontFamily: "var(--font-sans)",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 4,
-                            cursor: "pointer",
-                            whiteSpace: "nowrap",
-                          }}
                         >
-                          <ChevronRight
-                            size={12}
-                            strokeWidth={1.65}
+                          <span>原始探针代码</span>
+                          <span
                             style={{
-                              transform: showRawEvidence ? "rotate(90deg)" : "none",
-                              transition: "transform 140ms var(--ease)",
-                              flexShrink: 0,
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 3,
+                              fontSize: 11,
+                              color: "var(--text-3)",
                             }}
-                          />
-                          <span>{showRawEvidence ? "收起原始探针代码" : "查看原始探针代码"}</span>
+                          >
+                            <span>{showRawEvidence ? "收起" : "查看"}</span>
+                            <ChevronRight
+                              size={12}
+                              strokeWidth={1.6}
+                              style={{
+                                transform: showRawEvidence ? "rotate(90deg)" : "none",
+                                transition: "transform 140ms var(--ease)",
+                                flexShrink: 0,
+                              }}
+                            />
+                          </span>
                         </button>
 
                         {showRawEvidence && (
                           <div
                             className="font-mono-code tabular"
                             style={{
-                              marginTop: 7,
+                              marginTop: 8,
                               maxHeight: 180,
                               overflowY: "auto",
                               background: "var(--code-bg)",
@@ -1370,7 +1379,7 @@ export function ConsolePage() {
                   );
                 })()}
 
-                {/* 详情卡 3：处理方式与验证说明 */}
+                {/* 详情卡 3：处理方式与验证说明（正文统一 11.5px 规范字阶） */}
                 <div className="guard-card" style={{ padding: "12px 14px" }}>
                   <div className="c-det-hd">
                     <span className="c-det-title">处理方式与验证说明</span>
@@ -1379,9 +1388,9 @@ export function ConsolePage() {
                   <div
                     data-testid="guide-plaintext"
                     style={{
-                      fontSize: 12,
+                      fontSize: 11.5,
                       color: "var(--text-2)",
-                      lineHeight: 1.65,
+                      lineHeight: 1.56,
                       userSelect: "text",
                     }}
                   >

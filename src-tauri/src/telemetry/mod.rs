@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -32,6 +33,73 @@ const DEDUP_MAX_ENTRIES: usize = 500;
 const DAILY_MAX_EVENTS: u32 = 10;
 /// 单机每日 L2 主动遥测最大请求批次数硬上限
 const DAILY_MAX_BATCHES: u32 = 3;
+/// 主动一键排障工单最小间隔（秒），防止短时间连点产生重复工单
+pub const FEEDBACK_SUBMIT_COOLDOWN_SECS: i64 = 60;
+
+static FEEDBACK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_FEEDBACK_SUCCESS: OnceLock<Mutex<Option<(i64, String)>>> = OnceLock::new();
+
+fn last_feedback_success_mutex() -> &'static Mutex<Option<(i64, String)>> {
+    LAST_FEEDBACK_SUCCESS.get_or_init(|| Mutex::new(None))
+}
+
+/// 并发上报互斥 RAII 守卫，保证异常或提前返回时可靠释放
+struct FeedbackInFlightGuard;
+
+impl FeedbackInFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        FEEDBACK_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for FeedbackInFlightGuard {
+    fn drop(&mut self) {
+        FEEDBACK_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 校验主动排障工单是否处于冷却期，若仍在冷却期内则返回剩余秒数
+pub fn check_feedback_cooldown(last_unix: Option<i64>, now_unix: i64) -> Option<u64> {
+    let last = last_unix?;
+    let elapsed = now_unix.saturating_sub(last);
+    if elapsed < FEEDBACK_SUBMIT_COOLDOWN_SECS {
+        Some((FEEDBACK_SUBMIT_COOLDOWN_SECS - elapsed).max(1) as u64)
+    } else {
+        None
+    }
+}
+
+/// 判定单条结构化运行日志是否属于应收入工单 `recentToolErrors` 的有效工具报错
+/// - 收录 `ERROR` 与非巡检淘汰类的 `WARN`
+/// - 排除 `module == "node_probe"` 的常规坏节点探活 `WARN`，防止全绿工单被误标为异常
+pub fn is_actionable_tool_error_log(line: &str) -> bool {
+    if let Ok(val) = serde_json::from_str::<Value>(line) {
+        let level = val
+            .get("level")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if level == "ERROR" {
+            return true;
+        }
+        if level == "WARN" {
+            let module = val.get("module").and_then(|v| v.as_str()).unwrap_or("");
+            return module != "node_probe";
+        }
+        return false;
+    }
+
+    if line.contains("\"ERROR\"") {
+        return true;
+    }
+    if line.contains("\"WARN\"") {
+        return !line.contains("\"module\":\"node_probe\"");
+    }
+    false
+}
 
 /// 生成匿名短安装标识（纯本地 FNV-1a 哈希，不采集任何硬件/个人明文信息，完全脱离商业授权）
 pub fn anonymous_install_short_id() -> String {
@@ -78,6 +146,17 @@ pub fn telemetry_api_endpoint() -> Option<String> {
             || trimmed.eq_ignore_ascii_case("none")
             || trimmed.eq_ignore_ascii_case("disabled")
         {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_safe_scheme = lower.starts_with("https://")
+            || lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("http://localhost");
+        if !is_safe_scheme {
+            crate::logger::log_warn(
+                "telemetry",
+                "忽略非 HTTPS 的 FD_TELEMETRY_API_URL 覆盖（仅允许 https:// 或本机回环地址）",
+            );
             return None;
         }
         return Some(trimmed);
@@ -129,15 +208,8 @@ fn load_dedup_store_from(path: &Path) -> TelemetryDedupStore {
 }
 
 fn persist_dedup_store_to(path: &Path, store: &TelemetryDedupStore) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     if let Ok(json_str) = serde_json::to_string_pretty(store) {
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json_str).is_ok()
-            && fs::rename(&tmp, path).is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
+        let _ = crate::config::atomic_write_text_safe(path, &json_str, "保存遥测去重表失败");
     }
 }
 
@@ -308,10 +380,10 @@ pub fn build_anonymized_feedback_payload(
         })
         .collect();
 
-    // 仅采集最近 15 条 FDtools 自身 WARN/ERROR 运行日志
+    // 仅采集最近 15 条 FDtools 自身有效 WARN/ERROR 运行日志（排除 node_probe 坏节点常规探活 WARN）
     let recent_tool_errors: Vec<String> = crate::logger::read_recent_logs(60)
         .into_iter()
-        .filter(|line| line.contains("\"WARN\"") || line.contains("\"ERROR\""))
+        .filter(|line| is_actionable_tool_error_log(line))
         .rev()
         .take(15)
         .map(|l| sanitize_for_telemetry(&l))
@@ -358,6 +430,21 @@ pub async fn submit_anonymous_feedback_report(
     let base = derive_worker_base_url(api_endpoint).ok_or_else(|| {
         "当前版本未配置云端遥测服务地址，请改用「导出脱敏 AI 诊断包」手动发送。".to_string()
     })?;
+
+    // 防连点与并发双发保护：同进程 60 秒内不重复生成相同排障工单（失败不锁冷却）
+    let _in_flight_guard = FeedbackInFlightGuard::try_acquire()
+        .ok_or_else(|| "脱敏诊断日志正在上报中，请稍候片刻再试。".to_string())?;
+    let now_unix = chrono::Utc::now().timestamp();
+    if let Ok(guard) = last_feedback_success_mutex().lock() {
+        if let Some((last_ts, ref last_ticket)) = *guard {
+            if let Some(remain) = check_feedback_cooldown(Some(last_ts), now_unix) {
+                return Err(format!(
+                    "刚刚已生成排障单号 {last_ticket}，请 {remain} 秒后再试，避免重复提交。"
+                ));
+            }
+        }
+    }
+
     let url = format!("{base}/api/v1/feedback/report");
 
     // 重磁盘日志扫描移入 spawn_blocking，不阻塞 async 工作线程
@@ -414,6 +501,10 @@ pub async fn submit_anonymous_feedback_report(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+
+    if let Ok(mut guard) = last_feedback_success_mutex().lock() {
+        *guard = Some((chrono::Utc::now().timestamp(), ticket_id.clone()));
+    }
 
     Ok(FeedbackReportResult {
         ticket_id: ticket_id.clone(),
@@ -680,7 +771,7 @@ pub fn send_shutdown_heartbeat_blocking(enabled: bool, clash_port: Option<u16>) 
     if !enabled || telemetry_api_endpoint().is_none() {
         return;
     }
-    let _ = tauri::async_runtime::block_on(async {
+    tauri::async_runtime::block_on(async {
         let _ = tokio::time::timeout(
             Duration::from_millis(1200),
             send_anonymous_heartbeat(true, "stop", clash_port, 1000),
@@ -831,5 +922,31 @@ mod tests {
         assert_eq!(payload["claude_minutes"], 42);
         assert!(payload.get("ip").is_none());
         assert!(payload.get("email").is_none());
+    }
+
+    #[test]
+    fn feedback_tool_errors_filter_excludes_node_probe_warn_but_keeps_real_warn_and_error() {
+        let probe_warn = r#"{"ts":"2026-12-01T08:04:49-07:00","level":"WARN","module":"node_probe","event":"log","message":"节点探测失败"}"#;
+        let probe_error = r#"{"ts":"2026-12-01T08:04:49-07:00","level":"ERROR","module":"node_probe","event":"log","message":"严重探测异常"}"#;
+        let updater_warn = r#"{"ts":"2026-12-01T08:04:49-07:00","level":"WARN","module":"updater","event":"log","message":"检查更新失败"}"#;
+        let ks_error = r#"{"ts":"2026-12-01T08:04:49-07:00","level":"ERROR","module":"killswitch","event":"log","message":"热熔断触发"}"#;
+        let info_line = r#"{"ts":"2026-12-01T08:04:49-07:00","level":"INFO","module":"preflight","event":"log","message":"19 项通过"}"#;
+
+        assert!(!is_actionable_tool_error_log(probe_warn));
+        assert!(is_actionable_tool_error_log(probe_error));
+        assert!(is_actionable_tool_error_log(updater_warn));
+        assert!(is_actionable_tool_error_log(ks_error));
+        assert!(!is_actionable_tool_error_log(info_line));
+    }
+
+    #[test]
+    fn feedback_submit_cooldown_blocks_within_window_and_allows_after_expiry() {
+        let base = 1_796_250_000i64;
+        assert_eq!(check_feedback_cooldown(None, base), None);
+        assert_eq!(check_feedback_cooldown(Some(base), base), Some(60));
+        assert_eq!(check_feedback_cooldown(Some(base), base + 18), Some(42));
+        assert_eq!(check_feedback_cooldown(Some(base), base + 59), Some(1));
+        assert_eq!(check_feedback_cooldown(Some(base), base + 60), None);
+        assert_eq!(check_feedback_cooldown(Some(base), base + 120), None);
     }
 }

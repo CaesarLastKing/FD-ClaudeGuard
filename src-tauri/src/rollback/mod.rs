@@ -1658,44 +1658,51 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
     }
 
     // 5. 若基线记录了 verge.yaml 的原始 TUN / 系统代理开关或 WinINET ProxyEnable，精准还原并同步内核
-    if let Some(orig_tun) = cfg.and_then(|c| c.original_verge_tun) {
+    let orig_tun_opt = cfg.and_then(|c| c.original_verge_tun);
+    let orig_sp_opt = cfg.and_then(|c| c.original_verge_sysproxy);
+    if orig_tun_opt.is_some() || orig_sp_opt.is_some() {
         let verge_yaml = dir.join("verge.yaml");
         if let Ok(raw) = fs::read_to_string(&verge_yaml) {
             let mut next = raw.clone();
-            if read_top_level_yaml_bool(&next, "enable_tun_mode") != Some(orig_tun) {
-                next = patch_top_level_yaml_bool(&next, "enable_tun_mode", orig_tun);
+            if let Some(orig_tun) = orig_tun_opt {
+                if read_top_level_yaml_bool(&next, "enable_tun_mode") != Some(orig_tun) {
+                    next = patch_top_level_yaml_bool(&next, "enable_tun_mode", orig_tun);
+                }
             }
-            if let Some(orig_sp) = cfg.and_then(|c| c.original_verge_sysproxy) {
+            if let Some(orig_sp) = orig_sp_opt {
                 if read_top_level_yaml_bool(&next, "enable_system_proxy") != Some(orig_sp) {
                     next = patch_top_level_yaml_bool(&next, "enable_system_proxy", orig_sp);
                 }
             }
             if next != raw {
-                let _ = fs::write(&verge_yaml, &next);
-                actions.push(format!("已还原 verge.yaml 原始 TUN={orig_tun}"));
+                fs::write(&verge_yaml, &next)
+                    .map_err(|e| format!("还原 verge.yaml 原始 TUN/系统代理开关失败: {e}"))?;
+                actions.push("已还原 verge.yaml 原始 TUN/系统代理开关".into());
             }
         }
-        if let Some(ep) = discover_endpoint().await {
-            if let Ok(m_cfg) = fetch_configs(&ep).await {
-                if m_cfg.tun_enable != orig_tun {
-                    let _ = patch_tun_enabled(&ep, orig_tun).await;
+        if let Some(orig_tun) = orig_tun_opt {
+            if let Some(ep) = discover_endpoint().await {
+                if let Ok(m_cfg) = fetch_configs(&ep).await {
+                    if m_cfg.tun_enable != orig_tun {
+                        let _ = patch_tun_enabled(&ep, orig_tun).await;
+                    }
                 }
             }
         }
-        #[cfg(windows)]
-        if cfg.and_then(|c| c.original_verge_sysproxy) == Some(true)
-            && cfg.and_then(|c| c.original_wininet_proxy_enable) == Some(1)
-        {
-            use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
-            use winreg::RegKey;
-            if let Ok(inet) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
-                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-                KEY_SET_VALUE,
-            ) {
-                if inet.set_value("ProxyEnable", &1u32).is_ok() {
-                    notify_windows_env_and_inet_refresh();
-                    actions.push("已还原 Windows 系统代理开关 (ProxyEnable=1)".into());
-                }
+    }
+    #[cfg(windows)]
+    if orig_sp_opt == Some(true)
+        && cfg.and_then(|c| c.original_wininet_proxy_enable) == Some(1)
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+        use winreg::RegKey;
+        if let Ok(inet) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            KEY_SET_VALUE,
+        ) {
+            if inet.set_value("ProxyEnable", &1u32).is_ok() {
+                notify_windows_env_and_inet_refresh();
+                actions.push("已还原 Windows 系统代理开关 (ProxyEnable=1)".into());
             }
         }
     }
@@ -1968,20 +1975,23 @@ fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
 
     if let Some(ref base_url) = env_bl.claude_settings_base_url {
         if let Some(settings_path) = dirs::home_dir().map(|h| h.join(".claude").join("settings.json")) {
-            if let Ok(raw) = fs::read_to_string(&settings_path) {
-                if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(obj) = val.as_object_mut() {
-                        let env_map = obj
-                            .entry("env")
-                            .or_insert_with(|| Value::Object(serde_json::Map::new()));
-                        if let Some(m) = env_map.as_object_mut() {
-                            m.insert("ANTHROPIC_BASE_URL".into(), Value::String(base_url.clone()));
-                        }
-                    }
-                    if let Ok(pretty) = serde_json::to_string_pretty(&val) {
-                        let _ = fs::write(&settings_path, pretty);
+            if settings_path.exists() {
+                let raw = fs::read_to_string(&settings_path)
+                    .map_err(|e| format!("读取 ~/.claude/settings.json 失败，已保留基线未清空: {e}"))?;
+                let mut val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+                    .map_err(|e| format!("解析 ~/.claude/settings.json 失败，已保留基线未清空: {e}"))?;
+                if let Some(obj) = val.as_object_mut() {
+                    let env_map = obj
+                        .entry("env")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Some(m) = env_map.as_object_mut() {
+                        m.insert("ANTHROPIC_BASE_URL".into(), Value::String(base_url.clone()));
                     }
                 }
+                let pretty = serde_json::to_string_pretty(&val)
+                    .map_err(|e| format!("序列化 ~/.claude/settings.json 失败: {e}"))?;
+                fs::write(&settings_path, pretty)
+                    .map_err(|e| format!("写回 ~/.claude/settings.json 失败，已保留基线未清空: {e}"))?;
             }
         }
     }

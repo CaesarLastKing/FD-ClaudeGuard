@@ -121,6 +121,7 @@ interface GuardStore {
   setStartupAudit: (report: StartupAuditReport) => void;
   refreshAccountAudit: (silent?: boolean) => Promise<void>;
   setAccountAudit: (report: AccountAuditReport) => void;
+  patchAccountQuota: (quota: AccountAuditReport["quota"]) => void;
   setSelectedCheckId: (id: string) => void;
   focusFirstUnhealthyCheck: () => void;
   setPlaybookOpen: (open: boolean) => void;
@@ -371,6 +372,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   async safeLaunchClaude() {
+    if (get().launching) return;
     set({ launching: true });
     try {
       const msg = await ipc.safeLaunchClaude();
@@ -384,6 +386,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   async safeExitClaude() {
+    if (get().exitingClaude) return;
     set({ exitingClaude: true });
     try {
       const rep = await ipc.killClaudeProcesses(true);
@@ -656,7 +659,12 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
 
   setAccountAudit(report) {
     accountAuditReqSeq += 1;
-    set({ accountAudit: report, accountAuditError: null });
+    set({ accountAudit: report, accountAuditLoading: false, accountAuditError: null });
+  },
+
+  patchAccountQuota(quota) {
+    // 后台 20s 轻量本地额度同步只就地合并 quota，绝不递增 accountAuditReqSeq 防止锁死并发中的 refreshAccountAudit
+    set((s) => (s.accountAudit ? { accountAudit: { ...s.accountAudit, quota } } : s));
   },
 
   setNodesSubTab(sub) {
@@ -740,7 +748,16 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       return true;
     } catch (err) {
       if (seq === ackLogReqSeq) {
-        set({ ackedLogIds: prevAcked, snapshot: prevSnap });
+        // 仅回滚未读日志相关字段，绝不拿旧 prevSnap 覆盖异步期间推送的最新熔断/进程快照
+        set((state) => ({
+          ackedLogIds: prevAcked,
+          snapshot: {
+            ...state.snapshot,
+            unreadLogAnomalies: prevSnap.unreadLogAnomalies,
+            unreadLogCritical: prevSnap.unreadLogCritical,
+            unreadLogWarnings: prevSnap.unreadLogWarnings,
+          },
+        }));
       }
       get().pushToast("同步全部已读失败", String(err), "danger");
       return false;
@@ -750,7 +767,6 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   async ackAllFlowIds(ids) {
     const uniq = Array.from(new Set(ids.filter(Boolean)));
     const prevAcked = get().ackedFlowIds;
-    const prevSnap = get().snapshot;
     set((state) => ({
       ackedFlowIds: Array.from(new Set([...state.ackedFlowIds, ...uniq])),
     }));
@@ -759,7 +775,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       set({ snapshot: snap });
       return true;
     } catch (err) {
-      set({ ackedFlowIds: prevAcked, snapshot: prevSnap });
+      set({ ackedFlowIds: prevAcked });
       get().pushToast("同步流量已处理状态失败", String(err), "danger");
       return false;
     }
@@ -827,14 +843,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const geoChanged =
       prevGeo?.status !== nextGeo?.status || prevGeo?.summary !== nextGeo?.summary;
     set({ preflight: report });
-    // 后台 15 分钟全量巡检或节点事件触发出口状态变更时，同步静默刷新节点表与账户审计，保证全局徽标实时同源
+    // 后台 15 分钟全量巡检或节点事件触发出口状态变更时，复用带代际号保护的 refreshNodes，防旧缓存覆盖并发切节点
     if (get().initialized && (geoChanged || get().activeTab === "nodes")) {
-      void ipc
-        .getNodesAndQuality(false)
-        .then((nodeReport) => set({ nodeReport }))
-        .catch((err) => {
-          void ipc.logFrontendEvent("WARN", "guardStore", `刷新节点质量列表失败: ${String(err)}`);
-        });
+      void get().refreshNodes(false);
     }
     if (get().initialized && geoChanged) {
       void get().refreshAccountAudit(true);
@@ -842,8 +853,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   setConfigFromEvent(cfg) {
+    configReqSeq += 1;
     applyThemeToDom(cfg.theme);
-    set({ config: cfg });
+    set({ config: cfg, ackedLogIds: cfg.ackedLogIds ?? [] });
   },
 
   setSupportModalOpen(open) {

@@ -558,7 +558,11 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
 
   const handleCardMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest("button")) return;
+    if ((e.target as HTMLElement).closest("button")) {
+      // 防止 Tauri 原生拖拽遗留 suppressClick 吞掉拖拽后首次点击 Pin / 关闭按钮
+      dragStateRef.current.suppressClick = false;
+      return;
+    }
     const rect = cardRef.current?.getBoundingClientRect();
     dragStateRef.current = {
       pending: true,

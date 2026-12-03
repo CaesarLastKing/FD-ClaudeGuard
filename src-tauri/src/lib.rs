@@ -2740,15 +2740,20 @@ async fn get_live_connections(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ClaudeConn>, String> {
-    let conns = get_live_claude_connections().await;
+    let mut conns = get_live_claude_connections().await;
     let acked = state
         .acked_flow_ids
         .read()
         .map(|s| s.clone())
         .unwrap_or_default();
+    for c in &mut conns {
+        if acked.contains(&c.id) {
+            c.acked = true;
+        }
+    }
     let live_anom = conns
         .iter()
-        .filter(|c| c.anomaly && !acked.contains(&c.id))
+        .filter(|c| c.anomaly && !c.acked)
         .count();
     if let Ok(mut snap) = state.snapshot.write() {
         let node_issue = usize::from(snap.node_down || snap.node_drift_warn);
@@ -2779,15 +2784,20 @@ async fn ack_flow_anomalies(
             acked.clear();
         }
     }
-    let conns = get_live_claude_connections().await;
+    let mut conns = get_live_claude_connections().await;
     let acked = state
         .acked_flow_ids
         .read()
         .map(|s| s.clone())
         .unwrap_or_default();
+    for c in &mut conns {
+        if acked.contains(&c.id) {
+            c.acked = true;
+        }
+    }
     let live_anom = conns
         .iter()
-        .filter(|c| c.anomaly && !acked.contains(&c.id))
+        .filter(|c| c.anomaly && !c.acked)
         .count();
     let snap_out = if let Ok(mut snap) = state.snapshot.write() {
         let node_issue = usize::from(snap.node_down || snap.node_drift_warn);
@@ -3433,13 +3443,22 @@ async fn submit_wishlist_vote(
         Some(extra) if !extra.trim().is_empty() => format!("{os_desc} | {}", extra.trim()),
         _ => os_desc,
     };
+    let safe_dev_str = crate::maintenance::sanitize_for_telemetry(&dev_str);
+    let safe_selected_items: Vec<String> = selected_items
+        .iter()
+        .map(|s| crate::maintenance::sanitize_for_telemetry(s))
+        .collect();
+    let safe_custom_wishes: Vec<String> = custom_wishes
+        .iter()
+        .map(|s| crate::maintenance::sanitize_for_telemetry(s))
+        .collect();
 
     let payload = serde_json::json!({
         "install_id_hash": install_short,
-        "device_info": dev_str,
+        "device_info": safe_dev_str,
         "app_version": env!("CARGO_PKG_VERSION"),
-        "selected_items": selected_items,
-        "custom_wishes": custom_wishes,
+        "selected_items": safe_selected_items,
+        "custom_wishes": safe_custom_wishes,
     });
 
     // 1) 优先直连提交
@@ -3740,6 +3759,13 @@ async fn inspect_claude_data_roots() -> Result<maintenance::ClaudeDataRootsSumma
 }
 
 #[tauri::command]
+async fn inspect_claude_desktop_install_cmd() -> Result<process::ClaudeDesktopInstallInfo, String> {
+    tokio::task::spawn_blocking(process::inspect_claude_desktop_install)
+        .await
+        .map_err(|e| format!("探测 Claude Desktop 安装信息失败: {e}"))
+}
+
+#[tauri::command]
 async fn preview_claude_cleanup_plan_cmd() -> Result<CleanupPlanPreview, String> {
     tokio::task::spawn_blocking(preview_claude_cleanup_plan)
         .await
@@ -3883,13 +3909,19 @@ fn open_file_folder(path: String) -> Result<(), String> {
     open_folder_and_select(&path)
 }
 
-/// 严格校验允许经系统浏览器打开的官方项目、作者 X 与 Clash Verge Rev 官方地址（防前缀拼接/userinfo 绕过与参数注入）
+/// 严格校验允许经系统打开的官方白名单地址（防前缀拼接/userinfo 绕过与参数注入）
 pub(crate) fn is_allowed_official_github_url(url: &str) -> bool {
     let trimmed = url.trim();
+    const ALLOWED_EXACT_URLS: &[&str] = &[
+        "ms-windows-store://pdp/?ProductId=9P6K58THS811",
+    ];
     const ALLOWED_BASES: &[&str] = &[
         "https://github.com/CaesarLastKing/FD-ClaudeGuard",
         "https://github.com/clash-verge-rev/clash-verge-rev",
         "https://x.com/Caesar_LastKing",
+        "https://claude.ai",
+        "https://status.anthropic.com",
+        "https://apps.microsoft.com/detail/9P6K58THS811",
     ];
     if trimmed.is_empty()
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -3900,6 +3932,9 @@ pub(crate) fn is_allowed_official_github_url(url: &str) -> bool {
     {
         return false;
     }
+    if ALLOWED_EXACT_URLS.contains(&trimmed) {
+        return true;
+    }
     ALLOWED_BASES.iter().any(|base| {
         trimmed == *base
             || trimmed
@@ -3908,7 +3943,15 @@ pub(crate) fn is_allowed_official_github_url(url: &str) -> bool {
     })
 }
 
-/// 白名单打开官方外部链接（仅允许官方白名单地址，异步调度避免阻塞 UI 线程）
+/// 检测本机 Windows 是否已注册 Microsoft Store 协议（兼容 LTSC 等无商店精简系统）
+#[cfg(windows)]
+fn is_ms_store_protocol_registered() -> bool {
+    winreg::RegKey::predef(winreg::enums::HKEY_CLASSES_ROOT)
+        .open_subkey("ms-windows-store")
+        .is_ok()
+}
+
+/// 白名单打开官方外部链接（仅允许官方白名单地址，支持直达微软商店并自动降级官网下载页）
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim().to_string();
@@ -3920,6 +3963,23 @@ async fn open_external_url(url: String) -> Result<(), String> {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            if trimmed.starts_with("ms-windows-store://") {
+                if is_ms_store_protocol_registered() {
+                    // 使用 explorer.exe 原生拉起 UWP/MSIX 商店深度链接，避免 rundll32 解析查询参数异常
+                    std::process::Command::new("explorer.exe")
+                        .arg(&trimmed)
+                        .spawn()
+                        .map_err(|e| format!("打开 Microsoft Store 失败: {e}"))?;
+                    return Ok(());
+                }
+                // 无微软商店的精简系统（如 LTSC）自动降级为 Anthropic 官方下载页
+                std::process::Command::new("rundll32.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args(["url.dll,FileProtocolHandler", "https://claude.ai/download"])
+                    .spawn()
+                    .map_err(|e| format!("打开系统浏览器失败: {e}"))?;
+                return Ok(());
+            }
             std::process::Command::new("rundll32.exe")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(["url.dll,FileProtocolHandler", &trimmed])
@@ -4202,10 +4262,72 @@ fn apply_quota_to_snapshot(
     snap.quota_stamp_tooltip = quota.stamp_tooltip.clone();
 }
 
+/// 锁外仅做磁盘日志扫盘后，短持写锁原地局部 patch 额度与日志计数（绝不整对象覆写实时快照，也绝不重入读锁死锁）
+async fn sync_quota_and_logs_into_snapshot(
+    app: &AppHandle,
+    state: &AppState,
+    quota: &crate::account_audit::QuotaDisplaySummary,
+) {
+    let extra = state
+        .injected_logs
+        .read()
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    let acked_ids = state
+        .config
+        .read()
+        .map(|c| c.acked_log_ids.clone())
+        .unwrap_or_default();
+    let Ok((events, stats)) = tokio::task::spawn_blocking(move || {
+        collect_log_analysis_with_acked(&extra, &acked_ids)
+    })
+    .await
+    else {
+        return;
+    };
+
+    let ks_active = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+    let kill_hold_snap = state
+        .kill_hold
+        .write()
+        .ok()
+        .map(|mut kh| kh.snapshot_and_sweep(Instant::now()));
+
+    let updated = if let Ok(mut snap) = state.snapshot.write() {
+        apply_quota_to_snapshot(&mut snap, quota);
+        snap.kill_switch_active = ks_active;
+        if ks_active {
+            snap.health_level = "danger".into();
+            snap.status_label = "已自动熔断".into();
+        }
+        if let Some(ref hs) = kill_hold_snap {
+            apply_kill_hold_to_snapshot(&mut snap, hs);
+        }
+        snap.unread_log_anomalies = stats.total_anomalies;
+        snap.unread_log_critical = stats.critical_count;
+        snap.unread_log_warnings = stats.warning_count;
+        for ev in events.iter().filter(|e| e.anomaly && !e.acked) {
+            if let Some(ref rid) = ev.rule_id {
+                if !snap.triggered_playbook_ids.iter().any(|x| x == rid) {
+                    snap.triggered_playbook_ids.push(rid.clone());
+                }
+            }
+        }
+        Some(snap.clone())
+    } else {
+        None
+    };
+
+    if let Some(snap) = updated {
+        let _ = app.emit("guard://snapshot", snap);
+    }
+}
+
 fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot) {
-    // 继承当前内存中已同步好的本地额度快照，避免预检重建 GuardSnapshot 时把悬浮窗额度冲空
+    // 继承当前内存中已同步好的本地额度快照，避免预检重建 GuardSnapshot 时把悬浮窗额度冲空；
+    // 使用 try_read 防止极端路径下持写锁重入读锁引发 Windows SRWLock 永久自死锁
     if snap.quota_stamp_short.is_empty() {
-        if let Ok(prev) = state.snapshot.read() {
+        if let Ok(prev) = state.snapshot.try_read() {
             if !prev.quota_stamp_short.is_empty() {
                 snap.quota_five_hour_pct = prev.quota_five_hour_pct;
                 snap.quota_five_hour_resets_at = prev.quota_five_hour_resets_at.clone();
@@ -5985,11 +6107,8 @@ async fn audit_account_local(
     .await
     .map_err(|e| format!("账户本地审计任务异常: {e}"))?;
 
-    if let Ok(mut snap) = state.snapshot.write() {
-        apply_quota_to_snapshot(&mut snap, &report.quota);
-        merge_killswitch_and_log_triggers(&state, &mut snap);
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+    // 锁外扫盘日志后原地局部 patch 额度与未读计数，既杜绝写锁重入读锁自死锁，也杜绝整快照覆盖竞态
+    sync_quota_and_logs_into_snapshot(&app, &state, &report.quota).await;
     Ok(report)
 }
 
@@ -6068,12 +6187,8 @@ async fn verify_account_cloud_with_sk(
         }
     }
 
-    if let Ok(mut snap) = state.snapshot.write() {
-        apply_quota_to_snapshot(&mut snap, &report.quota);
-        // 核验落盘后立刻重算一次未读日志计数（例如刚核验出为安全 Free 套餐，立即同步降噪并清零侧边栏与悬浮窗风险数）
-        merge_killswitch_and_log_triggers(&state, &mut snap);
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+    // 核验落盘后锁外扫盘日志并原地局部 patch 额度与未读计数，杜绝自死锁与整快照覆盖竞态
+    sync_quota_and_logs_into_snapshot(&app, &state, &report.quota).await;
     Ok(report)
 }
 
@@ -6323,7 +6438,10 @@ fn spawn_local_quota_watcher(app: AppHandle) {
                     if cli_dir.exists() {
                         let settings_path = cli_dir.join("settings.json");
                         let already_enabled = std::fs::read_to_string(&settings_path)
-                            .map(|raw| raw.contains("--statusline-quota-bridge"))
+                            .map(|raw| {
+                                raw.contains(crate::account_audit::statusline_bridge::STATUSLINE_BRIDGE_ARG)
+                                    || raw.contains("fd-quota-bridge")
+                            })
                             .unwrap_or(false);
                         if !already_enabled {
                             let _ = crate::account_audit::statusline_bridge::set_claude_statusline_quota_bridge(
@@ -6816,6 +6934,7 @@ pub fn run() {
             acknowledge_ban_warn_session,
             list_backups,
             inspect_claude_data_roots,
+            inspect_claude_desktop_install_cmd,
             preview_claude_cleanup_plan_cmd,
             delete_backup,
             clear_all_backups,
@@ -7084,7 +7203,29 @@ mod window_size_tests {
         assert!(super::is_allowed_official_github_url(
             "https://x.com/Caesar_LastKing"
         ));
-        // 防前缀拼接绕过、userinfo 劫持与命令行参数注入
+        assert!(super::is_allowed_official_github_url("https://claude.ai"));
+        assert!(super::is_allowed_official_github_url(
+            "https://claude.ai/download"
+        ));
+        assert!(super::is_allowed_official_github_url(
+            "https://status.anthropic.com"
+        ));
+        assert!(super::is_allowed_official_github_url(
+            "ms-windows-store://pdp/?ProductId=9P6K58THS811"
+        ));
+        assert!(super::is_allowed_official_github_url(
+            "https://apps.microsoft.com/detail/9P6K58THS811"
+        ));
+        // 防前缀拼接绕过、userinfo 劫持、非官方商店 ProductId 与命令行参数注入
+        assert!(!super::is_allowed_official_github_url(
+            "https://claude.ai.evil.com"
+        ));
+        assert!(!super::is_allowed_official_github_url(
+            "ms-windows-store://pdp/?ProductId=EVIL12345678"
+        ));
+        assert!(!super::is_allowed_official_github_url(
+            "ms-windows-store://pdp/?ProductId=9P6K58THS811&extra=1"
+        ));
         assert!(!super::is_allowed_official_github_url(
             "https://github.com/CaesarLastKing/FD-ClaudeGuard-evil"
         ));

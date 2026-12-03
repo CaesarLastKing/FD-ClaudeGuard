@@ -556,7 +556,7 @@ pub fn resolve_claude_exe_path() -> Option<PathBuf> {
             .args([
                 "-NoProfile",
                 "-Command",
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; foreach ($p in (Get-AppxPackage | Where-Object { $_.Name -match 'Anthropic|Claude' })) { if ($p.InstallLocation) { $hit = Get-ChildItem -Path $p.InstallLocation -Filter 'Claude.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; if ($hit) { Write-Output $hit; break } } }",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; foreach ($p in (Get-AppxPackage | Where-Object { $_.Name -match 'Anthropic|Claude' -and $_.PackageFamilyName -notmatch 'fdtools|claude-guard' })) { if ($p.InstallLocation) { $hit = Get-ChildItem -Path $p.InstallLocation -Filter 'Claude.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; if ($hit) { Write-Output $hit; break } } }",
             ])
             .output()
             .ok()?;
@@ -587,14 +587,54 @@ pub fn collect_claude_firewall_targets_from_candidates(
     out
 }
 
+/// 按数字版本号从传统 Squirrel 安装目录中挑选最高版本的 `app-*\claude.exe`（规避字典序 `0.9` > `0.10` 误选旧版）
+pub fn resolve_best_classic_app_claude_exe(base_dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(base_dir).ok()?;
+    let mut best: Option<(Vec<u64>, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(raw) = name.strip_prefix("app-").or_else(|| name.strip_prefix("app_")) else {
+            continue;
+        };
+        let Some(formatted) = format_claude_desktop_version(raw) else {
+            continue;
+        };
+        let candidate = dir.join("claude.exe");
+        if !candidate.exists() {
+            continue;
+        }
+        let nums: Vec<u64> = formatted
+            .trim_start_matches('v')
+            .split('.')
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+        if best.as_ref().map(|(b, _)| &nums > b).unwrap_or(true) {
+            best = Some((nums, candidate));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// ND-04：解析全部需要防火墙出站锁定的 Claude 相关可执行文件（Desktop `Claude.exe` + 官方桥接 `chrome-native-host.exe` + 独立 CLI `claude.exe`）
 pub fn resolve_all_claude_firewall_targets() -> Vec<(String, PathBuf)> {
     let mut raw: Vec<(String, PathBuf)> = Vec::new();
 
-    // 1. 主客户端 Claude.exe（传统安装或 MSIX）
+    // 1. 主客户端 Claude.exe（唯一 "main" 槽位：MSIX 保留 MSIX 主程序；传统 Squirrel 版优先替换为最高版本 app-*\claude.exe，绝不双压 "main" 互相删规则）
     if let Some(main_exe) = resolve_claude_exe_path() {
+        let effective_main = if !is_msix_windows_apps_path(&main_exe) {
+            main_exe
+                .parent()
+                .and_then(resolve_best_classic_app_claude_exe)
+                .unwrap_or(main_exe)
+        } else {
+            main_exe
+        };
         // 顺带在同一安装目录下查找官方 chrome-native-host.exe
-        if let Some(parent) = main_exe.parent() {
+        if let Some(parent) = effective_main.parent() {
             for rel in [
                 parent.join("chrome-native-host.exe"),
                 parent.join("resources").join("chrome-native-host.exe"),
@@ -613,7 +653,7 @@ pub fn resolve_all_claude_firewall_targets() -> Vec<(String, PathBuf)> {
                 }
             }
         }
-        raw.push(("main".into(), main_exe));
+        raw.push(("main".into(), effective_main));
     }
 
     // 2. 传统 AppData\Local\AnthropicClaude\app-*\chrome-native-host.exe 补查
@@ -764,6 +804,105 @@ pub fn start_windows_shutdown_claude_killer() {
 
 #[cfg(not(windows))]
 pub fn start_windows_shutdown_claude_killer() {}
+
+/// Claude Desktop 客户端本机安装识别与版本快照（仅检测桌面端，不扫描 CLI）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeDesktopInstallInfo {
+    pub installed: bool,
+    pub version: Option<String>,
+    /// 安装形态："msix"（商店/MSIX 包）或 "classic"（传统 exe 安装）
+    pub install_kind: Option<String>,
+    pub exe_path: Option<String>,
+}
+
+/// 规范化版本号展示：去除多余前导 v 与 MSIX 四段末尾的 `.0`（如 `0.10.28.0` -> `v0.10.28`）
+pub fn format_claude_desktop_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() < 2 || !parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    let normalized = if parts.len() == 4 && parts[3] == "0" {
+        format!("{}.{}.{}", parts[0], parts[1], parts[2])
+    } else {
+        parts.join(".")
+    };
+    Some(format!("v{normalized}"))
+}
+
+/// 从 MSIX WindowsApps 路径提取包版本号（如 `...\WindowsApps\Claude_0.10.28.0_x64__pzs8sxrjxfjjc\app\claude.exe`）
+pub fn extract_msix_version_from_path(path: &Path) -> Option<String> {
+    let normalized = path.to_string_lossy().replace('/', "\\");
+    for seg in normalized.split('\\') {
+        let lower = seg.to_ascii_lowercase();
+        if lower.contains("claude") && seg.contains('_') {
+            for token in seg.split('_').skip(1) {
+                if let Some(ver) = format_claude_desktop_version(token) {
+                    return Some(ver);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 从传统 Squirrel 安装目录的 `app-*` 子目录名中挑选最高版本号（零子进程、纯文件扫描）
+pub fn extract_classic_app_version_in_dir(dir: &Path) -> Option<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut best: Option<(Vec<u64>, String)> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(raw) = name.strip_prefix("app-").or_else(|| name.strip_prefix("app_")) else {
+            continue;
+        };
+        let Some(formatted) = format_claude_desktop_version(raw) else {
+            continue;
+        };
+        let nums: Vec<u64> = formatted
+            .trim_start_matches('v')
+            .split('.')
+            .filter_map(|s| s.parse::<u64>().ok())
+            .collect();
+        if best.as_ref().map(|(b, _)| &nums > b).unwrap_or(true) {
+            best = Some((nums, formatted));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+/// 探测本机 Claude Desktop 安装状态、安装形态（MSIX / 传统安装）与版本号
+pub fn inspect_claude_desktop_install() -> ClaudeDesktopInstallInfo {
+    let Some(exe_path) = resolve_claude_exe_path() else {
+        return ClaudeDesktopInstallInfo::default();
+    };
+    let is_msix = is_msix_windows_apps_path(&exe_path);
+    let install_kind = Some(if is_msix { "msix" } else { "classic" }.to_string());
+    let version = if is_msix {
+        extract_msix_version_from_path(&exe_path)
+    } else {
+        exe_path.parent().and_then(|parent| {
+            // 若 exe 本身位于 app-x.y.z 目录内，优先直接解析该目录名，否则扫描其下的 app-* 子目录
+            parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|name| name.strip_prefix("app-").or_else(|| name.strip_prefix("app_")))
+                .and_then(format_claude_desktop_version)
+                .or_else(|| extract_classic_app_version_in_dir(parent))
+        })
+    };
+    ClaudeDesktopInstallInfo {
+        installed: true,
+        version,
+        install_kind,
+        exe_path: Some(exe_path.to_string_lossy().to_string()),
+    }
+}
 
 /// Claude Desktop 降权启动目标（严格区分 MSIX 包激活与传统 exe 安装，双版本共存不串台）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1091,5 +1230,49 @@ mod tests {
         assert_eq!(list[0].0, "main");
         assert_eq!(list[1].0, "native_host");
         assert_eq!(list[2].0, "cli");
+    }
+
+    #[test]
+    #[ignore = "真机只读验收：校验本机 Claude Desktop 安装识别与版本解析"]
+    fn live_inspect_claude_desktop_install() {
+        let info = inspect_claude_desktop_install();
+        println!("claude_desktop_install={info:?}");
+        if info.installed {
+            assert!(info.exe_path.is_some(), "已安装时应返回真实可执行路径");
+            assert!(
+                matches!(info.install_kind.as_deref(), Some("msix") | Some("classic")),
+                "安装形态应为 msix 或 classic"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_claude_desktop_versions_from_msix_and_classic_dirs() {
+        assert_eq!(
+            extract_msix_version_from_path(Path::new(
+                r"C:\Program Files\WindowsApps\Claude_0.10.28.0_x64__pzs8sxrjxfjjc\app\claude.exe"
+            )),
+            Some("v0.10.28".into())
+        );
+        assert_eq!(
+            extract_msix_version_from_path(Path::new(
+                r"C:\Program Files\WindowsApps\Claude_6.28899.6.0_x64__pzs8sxrjxfjjc\app\claude.exe"
+            )),
+            Some("v6.28899.6".into())
+        );
+
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("app-0.9.14")).unwrap();
+        fs::create_dir_all(dir.path().join("app-0.10.28")).unwrap();
+        fs::write(dir.path().join("app-0.9.14").join("claude.exe"), b"old").unwrap();
+        fs::write(dir.path().join("app-0.10.28").join("claude.exe"), b"new").unwrap();
+        assert_eq!(
+            extract_classic_app_version_in_dir(dir.path()),
+            Some("v0.10.28".into())
+        );
+        assert_eq!(
+            resolve_best_classic_app_claude_exe(dir.path()),
+            Some(dir.path().join("app-0.10.28").join("claude.exe"))
+        );
     }
 }

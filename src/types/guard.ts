@@ -40,6 +40,10 @@ export interface AppConfig {
   customClaudeDomains?: string[];
   /** ND-05：用户从「未收录新域雷达」加入 REJECT 的自定义遥测拦截域名 */
   customRejectDomains?: string[];
+  /** 主窗口持久化边界（只读透传） */
+  mainWindowBounds?: { x: number; y: number; width: number; height: number; maximized?: boolean } | null;
+  /** 是否已完成 statusLine 桥接自动初始化（只读透传） */
+  statuslineBridgeAutoInitDone?: boolean;
 }
 
 export type CustomDomainAction = "claude_fixed" | "reject" | "remove";
@@ -51,7 +55,31 @@ export interface CustomDomainUpdateResult {
   config: AppConfig;
 }
 
-export type AppConfigPatch = Partial<AppConfig>;
+/** 严格对齐后端 Rust AppConfigPatch（仅允许传入后端实际消费的 21 个配置项，防止误传只读字段被静默丢弃） */
+export type AppConfigPatch = Pick<
+  Partial<AppConfig>,
+  | "theme"
+  | "showHud"
+  | "notifyEnabled"
+  | "bootStart"
+  | "bootHudOnly"
+  | "wakePreblockGuard"
+  | "antiNakedGuard"
+  | "autoKillSwitch"
+  | "antiUploadFlush"
+  | "safeExitPrompt"
+  | "calm24h"
+  | "hudPinned"
+  | "hudFolded"
+  | "hudEdgeDocked"
+  | "hudDockSide"
+  | "hudPosition"
+  | "boundPrimaryOrgId"
+  | "killHoldSeconds"
+  | "telemetryToolDiagEnabled"
+  | "telemetryClaudeSummaryEnabled"
+  | "lockCfAndStripeToClaude"
+>;
 
 export interface PreflightItem {
   id: string;
@@ -381,6 +409,14 @@ export interface ClaudeDataRootsSummary {
   classicDetected: boolean;
   msixPackages: string[];
   telemetryExists: boolean;
+}
+
+/** 本机 Claude Desktop 安装识别与版本快照（仅检测桌面端，不扫描 CLI） */
+export interface ClaudeDesktopInstallInfo {
+  installed: boolean;
+  version: string | null;
+  installKind: "msix" | "classic" | string | null;
+  exePath: string | null;
 }
 
 export interface CleanupCategoryPreview {

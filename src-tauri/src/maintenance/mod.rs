@@ -110,12 +110,14 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
     static RE_URL_TOKEN: OnceLock<Regex> = OnceLock::new();
     static RE_SUB_PATH: OnceLock<Regex> = OnceLock::new();
     static RE_URL_USERINFO: OnceLock<Regex> = OnceLock::new();
+    static RE_COOKIE_HEADER: OnceLock<Regex> = OnceLock::new();
+    static RE_THIRD_PARTY_SECRET: OnceLock<Regex> = OnceLock::new();
 
     let re_email = RE_EMAIL.get_or_init(|| {
         Regex::new(r"[A-Za-z0-9._%+*-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()
     });
     let re_bearer = RE_BEARER
-        .get_or_init(|| Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{8,}").unwrap());
+        .get_or_init(|| Regex::new(r"(?i)(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap());
     let re_jwt = RE_JWT.get_or_init(|| {
         Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b").unwrap()
     });
@@ -123,28 +125,39 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
         RE_SK_ANT.get_or_init(|| Regex::new(r"sk-ant-[A-Za-z0-9_-]{8,}").unwrap());
     let re_sk_generic =
         RE_SK_GENERIC.get_or_init(|| Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").unwrap());
+    let re_third_party_secret = RE_THIRD_PARTY_SECRET.get_or_init(|| {
+        Regex::new(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{25,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b").unwrap()
+    });
+    // 整行多值 HTTP Cookie 头（排除转义反斜杠 \ 防破坏 JSON 语法，且要求含 = 键值避免误伤普通日志）
+    let re_cookie_header = RE_COOKIE_HEADER.get_or_init(|| {
+        Regex::new(r#"(?i)\b(cookie\s*:\s*)([^\r\n"'}\\=;]+=[^\r\n"'}\\]+)"#).unwrap()
+    });
     let re_kv = RE_KV_SECRET.get_or_init(|| {
         Regex::new(
             r#"(?i)\b(sessionKey|oauth_token|oauthToken|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|cookie|cf_clearance|x-api-key|anthropic-api-key|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)(?:\\)?["']?\s*([:=])\s*(?:\\)?["']?([^\s"',;}{\\]+)(?:\\)?["']?"#,
         )
         .unwrap()
     });
-    // 脱敏代理/HTTP URL 内嵌账密（如 http://user:pass@127.0.0.1:7897 或 socks5://u:p@host）
+    // 脱敏代理/HTTP URL 内嵌账密或单 Token（严格排除 JSON 引号/逗号/括号等非 authority 字符，绝不跨字段吞噬脱敏邮箱）
     let re_url_userinfo = RE_URL_USERINFO.get_or_init(|| {
-        Regex::new(r"(?i)((?:https?|socks5h?)://)([^/\s@:]+:[^/\s@]+)(@)").unwrap()
+        Regex::new(r#"(?i)((?:https?|socks5h?)://)([^/\s@?"'#,;{}\[\]\\]+)(@)"#).unwrap()
     });
-    // 同时覆盖普通路径 C:\Users\name、正斜杠 C:/Users/name 及 JSON 转义双反斜杠 C:\\Users\\name
-    let re_user_path = RE_USER_PATH
-        .get_or_init(|| Regex::new(r"(?i)([A-Z]:[/\\]+Users[/\\]+)([^/\\\s\x22'\x7d]+)").unwrap());
+    // 同时覆盖普通路径 C:\Users\name、带空格用户名 C:\Users\John Doe\AppData、引号尾无斜杠路径及 JSON 双反斜杠，严禁跨盘符吞噬
+    let re_user_path = RE_USER_PATH.get_or_init(|| {
+        Regex::new(
+            r#"(?i)([A-Z]:[/\\]+Users[/\\]+)(?:[^/\\\x22'\x7d\r\n:<>|?*,;()\[\]，；]+[/\\]|[^/\\\x22'\x7d\r\n:<>|?*,;()\[\]，；]+["'\x7d\r\n]|[^/\\\s\x22'\x7d:<>|?*,;()\[\]，；]+)"#,
+        )
+        .unwrap()
+    });
     let re_ipv6 = RE_IPV6.get_or_init(|| {
         Regex::new(r"\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}\b").unwrap()
     });
     let re_ipv4 = RE_IPV4.get_or_init(|| {
         Regex::new(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b").unwrap()
     });
-    // T-303：脱敏机场订阅 URL 或查询参数中的 token / key / secret / auth
+    // T-303：脱敏机场订阅 URL 或查询参数中的 token / key / secret / auth / api_key / access_token / sub_token（排除反斜杠防破坏转义引号）
     let re_url_token = RE_URL_TOKEN.get_or_init(|| {
-        Regex::new(r"(?i)([?&](?:token|key|secret|auth|password|pass|pwd)=)([^&\s\x22'\x7d]+)").unwrap()
+        Regex::new(r#"(?i)([?&](?:access_token|api_key|apikey|sub_token|token|key|secret|auth|password|pass|pwd)=)([^&\s\x22'\x7d\\#]+)"#).unwrap()
     });
     // 路径型订阅链接（如 /subscribe/<token>、/link/<token>）
     let re_sub_path = RE_SUB_PATH.get_or_init(|| {
@@ -163,12 +176,22 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
         })
         .to_string();
     out = re_bearer
-        .replace_all(&out, format!("Bearer {REDACT_PLACEHOLDER}"))
+        .replace_all(&out, |caps: &Captures| {
+            format!("{} {REDACT_PLACEHOLDER}", &caps[1])
+        })
         .to_string();
     out = re_jwt.replace_all(&out, REDACT_PLACEHOLDER).to_string();
     out = re_sk_ant.replace_all(&out, REDACT_PLACEHOLDER).to_string();
     out = re_sk_generic
         .replace_all(&out, REDACT_PLACEHOLDER)
+        .to_string();
+    out = re_third_party_secret
+        .replace_all(&out, REDACT_PLACEHOLDER)
+        .to_string();
+    out = re_cookie_header
+        .replace_all(&out, |caps: &Captures| {
+            format!("{}{REDACT_PLACEHOLDER}", &caps[1])
+        })
         .to_string();
     out = re_kv
         .replace_all(&out, |caps: &Captures| {
@@ -177,7 +200,16 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
         .to_string();
     out = re_user_path
         .replace_all(&out, |caps: &Captures| {
-            format!("{}{REDACT_PLACEHOLDER}", &caps[1])
+            let full = &caps[0];
+            let prefix = &caps[1];
+            let suffix = full
+                .chars()
+                .last()
+                .filter(|&c| matches!(c, '/' | '\\' | '"' | '\'' | '}' | '\r' | '\n'));
+            match suffix {
+                Some(sep) => format!("{prefix}{REDACT_PLACEHOLDER}{sep}"),
+                None => format!("{prefix}{REDACT_PLACEHOLDER}"),
+            }
         })
         .to_string();
     out = re_ipv6
@@ -2115,23 +2147,67 @@ fn collect_official_diag_metadata() -> Vec<(String, String)> {
             let p = dir.join(name);
             if p.is_file() {
                 if let Ok(raw) = fs::read_to_string(&p) {
-                    collected.push((format!("official-diag/{name}"), sanitize_sensitive_text(&raw)));
+                    collected.push((format!("official-diag/{name}"), sanitize_for_telemetry(&raw)));
                     break;
                 }
             }
         }
     }
 
+    // 仅以最小白名单提取 ~/.claude/settings.json 的排障所需字段（严禁整文件导出用户自定义 env / hooks / mcpServers 凭据）
     if let Some(settings) = dirs::home_dir().map(|h| h.join(".claude").join("settings.json")) {
         if let Ok(raw) = fs::read_to_string(settings) {
+            let safe_summary = extract_whitelisted_claude_settings_diag(&raw);
             collected.push((
                 "official-diag/claude-settings.json".into(),
-                sanitize_sensitive_text(&raw),
+                sanitize_for_telemetry(&safe_summary),
             ));
         }
     }
 
     collected
+}
+
+/// 白名单提取 `~/.claude/settings.json` 中的排障摘要字段（绝不导出未知 env 键、hooks 脚本与第三方密钥）
+fn extract_whitelisted_claude_settings_diag(raw: &str) -> String {
+    const SAFE_ENV_KEYS: &[&str] = &[
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "DISABLE_TELEMETRY",
+        "DISABLE_ERROR_REPORTING",
+        "DISABLE_BUG_COMMAND",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_URL",
+    ];
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return serde_json::json!({ "parseError": true }).to_string();
+    };
+    let mut env_out = serde_json::Map::new();
+    let mut other_env_count = 0usize;
+    if let Some(env_obj) = val.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in env_obj {
+            if SAFE_ENV_KEYS.contains(&k.as_str()) {
+                env_out.insert(k.clone(), v.clone());
+            } else {
+                other_env_count += 1;
+            }
+        }
+    }
+    let has_statusline = val.get("statusLine").is_some();
+    let statusline_bridge_active = val
+        .get("statusLine")
+        .and_then(|v| serde_json::to_string(v).ok())
+        .map(|s| s.contains("--statusline-bridge") || s.contains("fd-quota-bridge"))
+        .unwrap_or(false);
+    serde_json::to_string_pretty(&serde_json::json!({
+        "whitelistedEnv": env_out,
+        "omittedOtherEnvKeyCount": other_env_count,
+        "hasStatusLine": has_statusline,
+        "statusLineBridgeActive": statusline_bridge_active,
+        "hasHooks": val.get("hooks").is_some(),
+        "hasMcpServers": val.get("mcpServers").is_some(),
+    }))
+    .unwrap_or_else(|_| "{}".into())
 }
 
 /// 导出脱敏 AI 排障包（严格包含 manifest.json 魔数 0x12708F87、官方状态与诊断元数据、运行日志，统一占位符 <REDACTED:2W>）
@@ -2233,16 +2309,15 @@ pub fn export_ai_diagnostic_bundle(
     }
     md.push_str("```\n");
 
+    let official_diag = collect_official_diag_metadata();
     let review_template = build_ai_review_prompt_template(
         snapshot,
         report,
         recent_7d_jsonl.len(),
-        official_diag_count_hint(&md),
+        official_diag.len(),
     );
-    let sanitized_review = sanitize_sensitive_text(&review_template);
-
-    let official_diag = collect_official_diag_metadata();
-    let sanitized_md = sanitize_sensitive_text(&md);
+    let sanitized_review = sanitize_for_telemetry(&review_template);
+    let sanitized_md = sanitize_for_telemetry(&md);
     let ban_attr_json = sanitize_for_telemetry(
         &serde_json::to_string_pretty(&ban_attribution).unwrap_or_else(|_| "{}".into()),
     );
@@ -2258,7 +2333,7 @@ pub fn export_ai_diagnostic_bundle(
         "officialDiagFiles": official_diag.iter().map(|(k, _)| k).collect::<Vec<_>>(),
     }))
     .unwrap_or_else(|_| "{}".into());
-    let sanitized_json = sanitize_sensitive_text(&raw_json);
+    let sanitized_json = sanitize_for_telemetry(&raw_json);
 
     let manifest_json = serde_json::to_string_pretty(&serde_json::json!({
         "magic": DIAG_MANIFEST_MAGIC,
@@ -2349,10 +2424,6 @@ pub fn export_ai_diagnostic_bundle(
     })
 }
 
-fn official_diag_count_hint(_md: &str) -> usize {
-    collect_official_diag_metadata().len()
-}
-
 /// 生成附带在诊断包中的持续复盘优化模板 `ai-review-prompt.md`
 pub fn build_ai_review_prompt_template(
     snapshot: &GuardSnapshot,
@@ -2373,7 +2444,7 @@ pub fn build_ai_review_prompt_template(
 请作为资深 Windows 安全工程与桌面架构师，结合本压缩包内的以下文件做系统复盘与迭代优化建议：
 - `manifest.json`（协议魔数 `{}`，统一脱敏占位符 `{}`）
 - `logs/guard-runtime-YYYYMMDD.jsonl`（最近 7 天共 {} 份结构化运行日志，记录探针耗时、失败归因、一键修复、熔断与休眠唤醒预阻断时间轴、落地 IP 静默漂移及前端错误）
-- `sanitized-report.json`（当前 10 项必须 + 3 项建议体检全量实测快照）
+- `sanitized-report.json`（当前 12 项必须 + 7 项建议体检全量实测快照）
 - `official-diag/*`（{} 份脱敏官方诊断元数据）
 
 ## 当前基线快照
@@ -2411,17 +2482,89 @@ pub fn build_ai_review_prompt_template(
     )
 }
 
-/// 在系统文件资源管理器中定位文件所在文件夹
+/// 校验资源管理器打开路径是否严格位于受控白名单目录内（防任意可执行程序拉起、UNC 外连与协议注入）
+pub fn is_allowed_explorer_target_in(path: &Path, allowed_roots: &[PathBuf]) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control())
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.contains("://")
+    {
+        return false;
+    }
+    let resolved = if path.exists() {
+        fs::canonicalize(path).ok()
+    } else {
+        path.parent()
+            .filter(|parent| parent.is_dir())
+            .and_then(|parent| fs::canonicalize(parent).ok())
+    };
+    let Some(resolved) = resolved else {
+        return false;
+    };
+    allowed_roots
+        .iter()
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .any(|root_canon| resolved == root_canon || resolved.starts_with(&root_canon))
+}
+
+fn default_allowed_explorer_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(d) = dirs::data_dir() {
+        roots.push(d.join("FDClaudeGuard"));
+        roots.push(d.join("Claude"));
+        roots.push(d.join("io.github.clash-verge-rev.clash-verge-rev"));
+    }
+    if let Some(d) = dirs::data_local_dir() {
+        roots.push(d.join("FDClaudeGuard"));
+        roots.push(d.join("Claude"));
+        roots.push(d.join("AnthropicClaude"));
+        roots.push(d.join("Packages"));
+    }
+    if let Some(d) = dirs::desktop_dir() {
+        roots.push(d);
+    }
+    if let Some(h) = dirs::home_dir() {
+        roots.push(h.join(".claude"));
+    }
+    roots.push(crate::logger::guard_logs_dir());
+    roots.push(backups_dir());
+    roots
+}
+
+/// 在系统文件资源管理器中定位文件所在文件夹（严格白名单校验 + 防逗号截断与可执行文件误拉起）
 pub fn open_folder_and_select(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    let p = Path::new(trimmed);
+    let allowed = default_allowed_explorer_roots();
+    if !is_allowed_explorer_target_in(p, &allowed) {
+        return Err("仅允许定位本工具受控目录（备份、日志、诊断包、Claude 与 Clash 配置目录）内的路径".into());
+    }
     #[cfg(windows)]
     {
-        let p = Path::new(path);
-        if p.exists() {
+        if p.is_dir() {
             std::process::Command::new("explorer")
-                .arg(format!("/select,{}", p.display()))
+                .arg(p)
                 .spawn()
                 .map_err(|e| format!("打开文件夹失败: {e}"))?;
-        } else if let Some(parent) = p.parent() {
+        } else if p.is_file() {
+            let display = p.to_string_lossy();
+            if display.contains(',') {
+                if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                    std::process::Command::new("explorer")
+                        .arg(parent)
+                        .spawn()
+                        .map_err(|e| format!("打开文件夹失败: {e}"))?;
+                }
+            } else {
+                std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", p.display()))
+                    .spawn()
+                    .map_err(|e| format!("打开文件夹失败: {e}"))?;
+            }
+        } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
             std::process::Command::new("explorer")
                 .arg(parent)
                 .spawn()
@@ -2857,5 +3000,97 @@ mod tests {
             b"keep-vm",
             "受保护的 vm_bundles 必须 100% 完好无损"
         );
+    }
+
+    #[test]
+    fn v0415_explorer_target_whitelist_blocks_unc_and_arbitrary_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed_root = tmp.path().join("FDClaudeGuard");
+        let outside = tmp.path().join("Outside");
+        fs::create_dir_all(&allowed_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let ok_file = allowed_root.join("backup.zip");
+        fs::write(&ok_file, b"zip").unwrap();
+        let bad_file = outside.join("evil.exe");
+        fs::write(&bad_file, b"mz").unwrap();
+
+        let roots = vec![allowed_root.clone()];
+        assert!(is_allowed_explorer_target_in(&ok_file, &roots));
+        assert!(is_allowed_explorer_target_in(&allowed_root, &roots));
+        assert!(!is_allowed_explorer_target_in(&bad_file, &roots));
+        assert!(!is_allowed_explorer_target_in(
+            Path::new(r"\\attacker\share\payload.exe"),
+            &roots
+        ));
+        assert!(!is_allowed_explorer_target_in(
+            Path::new("https://evil.com"),
+            &roots
+        ));
+        // 不存在子路径指向非目录父级（如 evil.exe\x）必须被拒绝
+        assert!(!is_allowed_explorer_target_in(
+            &bad_file.join("nonexistent"),
+            &roots
+        ));
+    }
+
+    #[test]
+    fn v0415_sanitizer_redacts_multival_cookie_basic_space_user_and_third_party_keys() {
+        let raw = r#"
+            Cookie: a=1; __Secure-next-auth.session-token=SUPERSECRETTOKEN123; extra=val
+            Authorization: Basic dXNlcjpwYXNzMTIzNDU2
+            Path: C:\Users\John Doe\AppData\Local\Claude\logs\main.log
+            URL: https://tokensecret99@proxy.example.com/sub?api_key=MYKEY123&access_token=ACC999
+            Keys: ghp_1234567890abcdefghij1234567890abcd AIzaSyDummyKeyValue123456789012345 AKIAIOSFODNN7EXAMPLE
+        "#;
+        let out = sanitize_sensitive_text(raw);
+        for forbidden in [
+            "SUPERSECRETTOKEN123",
+            "dXNlcjpwYXNzMTIzNDU2",
+            "John Doe",
+            "tokensecret99",
+            "MYKEY123",
+            "ACC999",
+            "ghp_1234567890",
+            "AIzaSyDummyKeyValue",
+            "AKIAIOSFODNN7EXAMPLE",
+        ] {
+            assert!(!out.contains(forbidden), "敏感内容 {forbidden} 泄露: {out}");
+        }
+        assert!(out.contains(REDACT_PLACEHOLDER));
+
+        // 验证 claude-settings.json 仅提取白名单字段，绝不导出用户自定义第三方密钥
+        let raw_settings = r#"{
+            "env": {
+                "DISABLE_TELEMETRY": "1",
+                "GITHUB_TOKEN": "ghp_1234567890abcdefghij1234567890abcd",
+                "CUSTOM_SECRET": "do-not-export"
+            },
+            "hooks": { "PreToolUse": "secret.sh" }
+        }"#;
+        let diag = extract_whitelisted_claude_settings_diag(raw_settings);
+        assert!(diag.contains("DISABLE_TELEMETRY"));
+        assert!(!diag.contains("GITHUB_TOKEN"));
+        assert!(!diag.contains("do-not-export"));
+        assert!(!diag.contains("secret.sh"));
+
+        // NEW-P0-01 回归：脱敏紧凑 JSON 绝不破坏语法、不跨字段吞噬脱敏邮箱、不吃掉 \"、不跨盘符吞噬第二条路径
+        let compact_json = serde_json::json!({
+            "url": "https://claude.ai",
+            "email": "demo***88@example.com",
+            "msg": "header \"Cookie: a=1; b=SECRET_COOKIE_2\" failed",
+            "paths": "C:\\Users\\alice，日志 D:\\logs\\a.log",
+            "spaceDir": "C:\\Users\\John Doe",
+            "note": "cookie: 0 hits, status: ok"
+        })
+        .to_string();
+        let sanitized_json = sanitize_for_telemetry(&compact_json);
+        let parsed: serde_json::Value = serde_json::from_str(&sanitized_json)
+            .unwrap_or_else(|e| panic!("脱敏破坏了合法 JSON({e}): {sanitized_json}"));
+        assert_eq!(parsed["url"], "https://claude.ai");
+        assert_eq!(parsed["email"], "demo***88@example.com");
+        assert!(!sanitized_json.contains("SECRET_COOKIE_2"));
+        assert!(!sanitized_json.contains("John Doe"));
+        assert!(parsed["paths"].as_str().unwrap().contains("D:\\logs\\a.log"));
+        assert!(parsed["note"].as_str().unwrap().contains("hits, status: ok"));
     }
 }

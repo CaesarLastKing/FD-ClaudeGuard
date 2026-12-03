@@ -36,3 +36,7 @@ docs/research-source-ca8f12fa.md
 # Cloudflare Worker local private config (contains D1 database_id)
 diag-worker/wrangler.toml
 diag-worker/.wrangler/
+
+# Website build output & local wrangler cache
+website/dist/
+website/.wrangler/

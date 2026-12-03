@@ -67,9 +67,12 @@ jobs:
           releaseBody: |
             ## FD Claude Guard v__VERSION__
 
-            - **克制版匿名活跃计数（严格受设置开关与 `FD_TELEMETRY_API_URL=off` 约束）**：新增冷启动、每 30 分钟与退出前的极简匿名计数（仅含 8 位本地匿名安装哈希、版本号、系统架构与当日双维度常驻/护航 Claude 时长），服务端对来源 IP 执行不可逆网段脱敏（IPv4 抹去末段、IPv6 仅留前缀），绝不采集账号、节点或任何对话内容；详见仓库 [SECURITY-AUDIT.md](https://github.com/CaesarLastKing/FD-ClaudeGuard/blob/main/SECURITY-AUDIT.md)。
-            - **功能祈愿池全有效计票优化**：同一设备提交的不同功能祈愿全部有效计票，仅对同设备重复投递的同一功能去重。
-            - **完整延续 `v0.4.12` 核心防封加固**：包含「AI 工具箱」、Clash DNS 死锁自愈与 5 步一键网络急救、节点纵深防线 `ND-01 ~ ND-07` 与四页商业级 UI 统一。
+            - **[重要] 全仓上线前 3 轮红队安全审计（P0/P1/P2 全清 + 4 项底层重构）**：
+              - 彻底根治 `RwLock` 写锁重入读锁自死锁与整快照覆盖竞态、补全 NSIS 卸载全部 7 条防火墙规则防断网自锁、保护 `~/.claude/settings.json` 占锁绝不空覆写、移除 `curl --location` 杜绝跨站重定向泄露 `sessionKey` 并内存清零、收紧 `open_file_folder` 白名单与 CSP `script-src 'self'`、拆分 `hud.json` 最小窗口权限；
+              - 4 项底层重构：Mihomo 命名管道升级原生异步 IOCP（消除阻塞线程泄漏）、`schtasks`/`netsh` 接入 Win32 `MultiByteToWideChar` 消灭中文 GBK 乱码、5 大模块统一收敛至 Win32 `MoveFileExW` 原子落盘、`local_scan` 杜绝旧无标签用量样本跨号串账；
+              - 统一 `sys_ipv6` 物理网卡与 `global` 规则修复口径、加固脱敏正则与白名单诊断提取、修复 `mixed-port: 0`、UTF-8 切片 Panic、20s 额度事件锁死刷新按钮及悬浮窗拖拽首击失灵。
+            - **Claude Desktop 状态对齐、微软商店直达与双主题精修**：系统设置「版本更新」中 Claude Desktop 已安装态左侧展示 `已就绪`（运行中 `已运行`）、右侧对齐禁用态 `✓ 已安装`（浅/暗双主题均透明底配清晰柔和外边框，消除左右重复与灰底突兀）；未安装态「商店下载」原生直达微软商店官方下载页（无商店系统自动降级官网）；修复 AI 工具箱「功能祈愿池」`+8` 裁切。
+            - **完整延续 `v0.4.14` 及之前全部核心能力**：含坏节点日志降噪与 60s 排障工单防连点、匿名活跃计数与祈愿池（详见 [SECURITY-AUDIT.md](https://github.com/CaesarLastKing/FD-ClaudeGuard/blob/main/SECURITY-AUDIT.md)）、Clash DNS 死锁自愈与 5 步一键网络急救、节点纵深防线 `ND-01 ~ ND-07`。
             - 详见仓库 [CHANGELOG.md](https://github.com/CaesarLastKing/FD-ClaudeGuard/blob/main/CHANGELOG.md)
             - 本发布包含 `latest.json` 与 Ed25519 签名文件（`.sig`），客户端可在顶栏更新提示或「系统设置 → 版本更新」一键验证升级。
           releaseDraft: false

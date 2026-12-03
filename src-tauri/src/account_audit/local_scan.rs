@@ -1404,8 +1404,12 @@ pub fn scan_desktop_plan_usage_for_org(
     preferred_org: Option<&str>,
 ) -> Option<CachedUsageSummary> {
     let mut best_match: Option<(i64, CachedUsageSummary)> = None;
+    let mut best_untagged: Option<(i64, CachedUsageSummary)> = None;
     let mut best_any: Option<(i64, CachedUsageSummary)> = None;
-    let pref_low = preferred_org.map(|s| s.trim().to_ascii_lowercase());
+    let mut saw_tagged_org_sample = false;
+    let pref_low = preferred_org
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     for root in roots {
         let p = root.dir.join("plan-usage-history.json");
         if !p.is_file() {
@@ -1429,6 +1433,9 @@ pub fn scan_desktop_plan_usage_for_org(
                     .or_else(|| sample.get("organizationUuid"))
                     .and_then(|v| v.as_str()),
             );
+            if sample_org.is_some() {
+                saw_tagged_org_sample = true;
+            }
             let Some(u) = sample.get("u").and_then(|v| v.as_object()) else {
                 continue;
             };
@@ -1474,16 +1481,32 @@ pub fn scan_desktop_plan_usage_for_org(
             };
             if let Some(ref want) = pref_low {
                 if sample_org.as_deref() == Some(want.as_str())
-                    && best_match.as_ref().map(|(bt, _)| t >= *bt).unwrap_or(true) {
-                        best_match = Some((t, cand.clone()));
-                    }
+                    && best_match.as_ref().map(|(bt, _)| t >= *bt).unwrap_or(true)
+                {
+                    best_match = Some((t, cand.clone()));
+                }
+            }
+            if sample_org.is_none()
+                && best_untagged.as_ref().map(|(bt, _)| t >= *bt).unwrap_or(true)
+            {
+                best_untagged = Some((t, cand.clone()));
             }
             if best_any.as_ref().map(|(bt, _)| t >= *bt).unwrap_or(true) {
                 best_any = Some((t, cand));
             }
         }
     }
-    best_match.or(best_any).map(|(_, c)| c)
+    if pref_low.is_some() {
+        // 指定活跃组织时：严格优先精确匹配；仅当样本文件完全无 org 标签（纯旧版单号格式）才允许回退无标签样本，绝不把老号或无标签混杂样本串账给新号
+        if let Some((_, c)) = best_match {
+            return Some(c);
+        }
+        if !saw_tagged_org_sample {
+            return best_untagged.map(|(_, c)| c);
+        }
+        return None;
+    }
+    best_any.map(|(_, c)| c)
 }
 
 /// 共享只读解析 Claude Code `statusLine` 桥接落盘的官方实时额度快照

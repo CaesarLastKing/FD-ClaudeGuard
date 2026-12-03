@@ -13,6 +13,7 @@ import type {
   BatchFixResult,
   ClaudeConn,
   ClaudeDataRootsSummary,
+  ClaudeDesktopInstallInfo,
   CleanupPlanPreview,
   CustomDomainAction,
   CustomDomainUpdateResult,
@@ -120,7 +121,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
 
 export const FALLBACK_PREFLIGHT: PreflightReport = {
   checkedAt: "",
-  stage: "v0.2.7",
+  stage: "v0.4.15",
   items: [
     // 1. 代理与节点（改 Clash 配置 · 5 项）
     {
@@ -1710,6 +1711,18 @@ export const ipc = {
     return invoke<ClaudeDataRootsSummary>("inspect_claude_data_roots");
   },
 
+  async inspectClaudeDesktopInstall(): Promise<ClaudeDesktopInstallInfo> {
+    if (!isTauriRuntime()) {
+      return {
+        installed: true,
+        version: "v0.10.28",
+        installKind: "msix",
+        exePath: "C:\\Program Files\\WindowsApps\\Claude_0.10.28.0_x64__pzs8sxrjxfjjc\\app\\claude.exe",
+      };
+    }
+    return invoke<ClaudeDesktopInstallInfo>("inspect_claude_desktop_install_cmd");
+  },
+
   async listenNodeAuditProgress(
     cb: (progress: DeepAuditProgress) => void
   ): Promise<UnlistenFn> {
@@ -2297,7 +2310,7 @@ export function buildMockAccountAuditReport(profileId = "default"): AccountAudit
         "防御参考分（非 Anthropic 官方黑盒风控分）；高分不承诺永不封号，低分仅代表存在可优化隐患。",
       blindSpotNote: verified
         ? null
-        : "当前仅基于本地数据评估（封顶 85）；云端核验后可补全官方警告、KYC 与真实属地，评分更真实完整",
+        : "当前仅基于本地数据评估（封顶 76）；云端核验后可补全官方警告、KYC 与真实属地，评分更真实完整",
       deductions: [
         ...(verified && !secondVerify
           ? [
@@ -2362,12 +2375,12 @@ export function buildMockAccountAuditReport(profileId = "default"): AccountAudit
           : [
               {
                 id: "local_blind_spot_cap",
-                weightMax: 85,
+                weightMax: 76,
                 delta: 0,
-                deltaLabel: "封顶 85",
+                deltaLabel: "封顶 76",
                 tone: "muted",
                 title: "尚未完成云端核验（存在云端盲区）",
-                desc: "暂无法读取官方静默标、KYC 与隐藏属地，本地评估上限封顶 85 分",
+                desc: "暂无法读取官方静默标、KYC 与隐藏属地，本地评估上限封顶 76 分",
               },
             ]),
       ],

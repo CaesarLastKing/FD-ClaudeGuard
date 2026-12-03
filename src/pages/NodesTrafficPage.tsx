@@ -126,7 +126,7 @@ function getNodeTypeTip(riskLevel: string, asnShort: string): string {
   if (asnShort.includes("禁区")) {
     return "落地禁区：实测该节点真实出口国家落入 Anthropic 禁区黑名单（例如挂台湾名实际落地香港 HK），严禁使用。";
   }
-  return "尚未对该节点执行真实出口 IP 核验；核验结果将永久缓存 24 小时（超时节点仅缓存 5 分钟，发生漂移会自动失效重测）。";
+  return "尚未对该节点执行真实出口 IP 核验；核验结果将永久缓存 72 小时（超时节点仅缓存 5 分钟，发生漂移会自动失效重测）。";
 }
 
 /** 隐藏常规 HTTPS 默认 :443 端口，保留非 443 端口 */
@@ -435,7 +435,9 @@ export function NodesTrafficPage() {
             await switchNode(nodeName, true);
           }
         : hasProcs
-        ? () => void switchNode(nodeName, true)
+        ? async () => {
+            await switchNode(nodeName, true);
+          }
         : undefined,
     });
   };
@@ -488,11 +490,18 @@ export function NodesTrafficPage() {
   // ---- 实时流量统计 ----
   const isConnRejected = (c: ClaudeConn) =>
     c.chain.toUpperCase().includes("REJECT") || c.action.includes("已拦截");
-  const activeAnomCount = conns.filter((c) => c.anomaly && !ackedFlowIds.includes(c.id)).length;
+  const activeAnomCount = conns.filter((c) => c.anomaly && !c.acked && !ackedFlowIds.includes(c.id)).length;
   const totalAnomCount = conns.filter((c) => c.anomaly).length;
   const rejectedCount = conns.filter(isConnRejected).length;
   const safeCount = conns.filter((c) => !c.anomaly && !isConnRejected(c)).length;
   const unlistedDomainCount = conns.filter((c) => c.isUnlistedDomain).length;
+
+  useEffect(() => {
+    // 处理完最后一条未收录新域后 Tab 会自动隐藏，及时回退至「全部」避免界面卡在空视图
+    if (flowFilter === "unlisted" && unlistedDomainCount === 0) {
+      setFlowFilter("all");
+    }
+  }, [flowFilter, unlistedDomainCount]);
   const customClaudeDomains = config.customClaudeDomains ?? [];
   const customRejectDomains = config.customRejectDomains ?? [];
   const customDomainTotal = customClaudeDomains.length + customRejectDomains.length;
@@ -1002,7 +1011,7 @@ export function NodesTrafficPage() {
                 disabled={refreshingNodes || fixing}
                 className="guard-btn guard-btn-flat"
                 onClick={() => void startDeepNodeAudit(true)}
-                title="在 Claude 0 进程时慢速逐个实测全部节点的真实 IP 类型、CF 盾与 AGY 限区并永久缓存 24h"
+                title="在 Claude 0 进程时慢速逐个实测全部节点的真实 IP 类型、CF 盾与 AGY 限区并永久缓存 72h"
               >
                 <Radar size={13} strokeWidth={1.45} style={{ color: "var(--text-2)" }} />
                 <span>重新核验</span>
@@ -1554,7 +1563,7 @@ export function NodesTrafficPage() {
                   ) : (
                     <div>
                       {shownConns.map((c) => {
-                        const acked = ackedFlowIds.includes(c.id);
+                        const acked = Boolean(c.acked) || ackedFlowIds.includes(c.id);
                         const isRejected = isConnRejected(c);
                         const cleanHost = formatDisplayHost(c.host);
                         const surface = resolveConnClientSurface(c);

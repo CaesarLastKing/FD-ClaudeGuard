@@ -134,7 +134,10 @@ export function CleanConfirmModal() {
           action: fromMaintain
             ? {
                 label: "打开所在文件夹",
-                onClick: () => void ipc.openFileFolder(info.fullPath),
+                onClick: () =>
+                  void ipc
+                    .openFileFolder(info.fullPath)
+                    .catch((err) => pushToast("打开文件夹失败", String(err), "danger")),
               }
             : {
                 label: "前往清理恢复查看快照",

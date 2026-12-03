@@ -31,26 +31,17 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-/// 使用带进程号与递增序号的唯一临时文件执行原子替换，避免多并发/崩溃损坏配置文件
+/// 账户审计缓存文件进程内读写锁，防止并发审计/核验/删除导致 Lost Update 或半截 JSON 覆写
+fn audit_cache_io_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 复用全仓统一安全原子替换工具（Windows 原生 MoveFileExW + 唯一临时文件）
 fn atomic_write_text(path: &Path, content: &str, err_prefix: &str) -> Result<(), String> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("{err_prefix}（创建目录失败）: {e}"))?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_string());
-    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, content).map_err(|e| format!("{err_prefix}（写入临时文件失败）: {e}"))?;
-    if fs::rename(&tmp, path).is_err() {
-        fs::write(path, content).map_err(|e| format!("{err_prefix}: {e}"))?;
-        let _ = fs::remove_file(&tmp);
-    }
-    Ok(())
+    crate::config::atomic_write_text_safe(path, content, err_prefix)
 }
 
 /// 云端状态时效衰减周期（7 天）
@@ -281,18 +272,13 @@ pub fn load_profile_cloud_cache_for_local(
 
 /// 清理登录态后使默认主档案云端缓存失效（保留 known_accounts 脱敏索引与 org_snapshots 分桶，便于排障回显）
 pub fn invalidate_profile_cloud_cache(path: &Path, profile_id: &str) {
-    let Ok(raw) = fs::read_to_string(path) else {
+    if !path.exists() {
         return;
-    };
-    let Ok(mut store) = serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}'))
-    else {
-        return;
-    };
-    if store.profiles.remove(profile_id).is_some() {
-        if let Ok(body) = serde_json::to_string_pretty(&store) {
-            let _ = atomic_write_text(path, &body, "使账户审计缓存失效失败");
-        }
     }
+    let _ = mutate_audit_cache_store(path, |store| {
+        let removed = store.profiles.remove(profile_id).is_some();
+        (removed, ())
+    });
 }
 
 /// 读取已持久化的脱敏账号反查表（org_prefix8 -> KnownAccountMeta）
@@ -384,14 +370,8 @@ pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&st
     if snap.is_banned || snap.portal_hold || snap.appeals_redirect_enabled {
         return false;
     }
-    if let Some(ref kyc) = snap.persona_kyc_status {
-        let lk = kyc.trim().to_ascii_lowercase();
-        if matches!(
-            lk.as_str(),
-            "pending" | "required" | "expired" | "failed" | "blocked" | "needs_review"
-        ) {
-            return false;
-        }
+    if disambiguate::is_kyc_blocked_status(snap.persona_kyc_status.as_deref()) {
+        return false;
     }
     true
 }
@@ -407,19 +387,11 @@ pub fn record_known_account_meta(path: &Path, meta: KnownAccountMeta) {
     if key.is_empty() {
         return;
     }
+    let _guard = audit_cache_io_lock().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut store: AuditCacheStore = fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_else(|| AuditCacheStore {
-            version: 2,
-            profiles: HashMap::new(),
-            org_snapshots: HashMap::new(),
-            known_accounts: HashMap::new(),
-            account_history: HashMap::new(),
-        });
+    let mut store = load_audit_cache_store_unlocked(path);
     store.version = 2;
     store.known_accounts.insert(key, meta);
     if let Ok(body) = serde_json::to_string_pretty(&store) {
@@ -427,23 +399,65 @@ pub fn record_known_account_meta(path: &Path, meta: KnownAccountMeta) {
     }
 }
 
-fn write_audit_cache_store_atomic(path: &Path, store: &AuditCacheStore) -> Result<(), String> {
+fn write_audit_cache_store_unlocked(path: &Path, store: &AuditCacheStore) -> Result<(), String> {
     let body = serde_json::to_string_pretty(store)
         .map_err(|e| format!("序列化账户审计缓存失败: {e}"))?;
     atomic_write_text(path, &body, "保存账户审计缓存失败")
 }
 
+/// 在单把进程内互斥锁下完成「加载 → 修改 → 原子落盘」完整事务，杜绝并发审计/核验/删除的 Lost Update
+fn mutate_audit_cache_store<R, F>(path: &Path, f: F) -> Result<R, String>
+where
+    F: FnOnce(&mut AuditCacheStore) -> (bool, R),
+{
+    let _guard = audit_cache_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load_audit_cache_store_unlocked(path);
+    let (dirty, res) = f(&mut store);
+    if dirty {
+        store.version = 2;
+        write_audit_cache_store_unlocked(path, &store)?;
+    }
+    Ok(res)
+}
+
+fn empty_audit_cache_store() -> AuditCacheStore {
+    AuditCacheStore {
+        version: 2,
+        profiles: HashMap::new(),
+        org_snapshots: HashMap::new(),
+        known_accounts: HashMap::new(),
+        account_history: HashMap::new(),
+    }
+}
+
+fn load_audit_cache_store_unlocked(path: &Path) -> AuditCacheStore {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return empty_audit_cache_store();
+    };
+    match serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}')) {
+        Ok(store) => store,
+        Err(e) => {
+            // 缓存 JSON 损坏时先保留 .corrupt 备份副本供手工抢救，绝不无痕抹空
+            let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let corrupt_backup = path.with_file_name(format!(
+                "{}.corrupt-{ts}",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "account-audit-cache.json".into())
+            ));
+            let _ = fs::copy(path, &corrupt_backup);
+            crate::logger::log_warn(
+                "account_audit",
+                format!("账户审计缓存 JSON 解析失败({e})，已保留损坏副本 {:?} 并以空态降级恢复", corrupt_backup),
+            );
+            empty_audit_cache_store()
+        }
+    }
+}
+
 fn load_audit_cache_store(path: &Path) -> AuditCacheStore {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_else(|| AuditCacheStore {
-            version: 2,
-            profiles: HashMap::new(),
-            org_snapshots: HashMap::new(),
-            known_accounts: HashMap::new(),
-            account_history: HashMap::new(),
-        })
+    let _guard = audit_cache_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    load_audit_cache_store_unlocked(path)
 }
 
 /// 按 org_prefix8 读取该账号专属云端核验缓存（用于避免跨号串累加 verifyCount）
@@ -474,51 +488,49 @@ pub fn save_profile_cloud_cache(
     path: &Path,
     cache: &ProfileCloudCache,
 ) -> Result<(), String> {
-    let mut store = load_audit_cache_store(path);
-    store.version = 2;
-
-    // 覆盖 profiles[profile_id] 之前，先抢救原有旧号快照至 org_snapshots 与 known_accounts，绝不丢历史！
-    if let Some(prev_prof) = store.profiles.get(&cache.profile_id).cloned() {
-        let prev_org = prev_prof
-            .last_snapshot
-            .as_ref()
-            .and_then(|s| s.org_id_prefix8.as_deref())
-            .or(prev_prof.bound_org_prefix8.as_deref())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        if let Some(old_key) = prev_org {
-            store.org_snapshots.entry(old_key.clone()).or_insert_with(|| prev_prof.clone());
-            if let Some(ref snap) = prev_prof.last_snapshot {
-                store.known_accounts.entry(old_key.clone()).or_insert(KnownAccountMeta {
-                    org_prefix8: old_key,
-                    email_masked: snap.email_masked.clone(),
-                    plan: Some(snap.plan.clone()).filter(|p| !p.is_empty() && p != "未知"),
-                    source: "云端已识".into(),
-                    updated_at_ms: snap.verified_at_ms,
-                });
+    mutate_audit_cache_store(path, |store| {
+        // 覆盖 profiles[profile_id] 之前，先抢救原有旧号快照至 org_snapshots 与 known_accounts，绝不丢历史！
+        if let Some(prev_prof) = store.profiles.get(&cache.profile_id).cloned() {
+            let prev_org = prev_prof
+                .last_snapshot
+                .as_ref()
+                .and_then(|s| s.org_id_prefix8.as_deref())
+                .or(prev_prof.bound_org_prefix8.as_deref())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if let Some(old_key) = prev_org {
+                store.org_snapshots.entry(old_key.clone()).or_insert_with(|| prev_prof.clone());
+                if let Some(ref snap) = prev_prof.last_snapshot {
+                    store.known_accounts.entry(old_key.clone()).or_insert(KnownAccountMeta {
+                        org_prefix8: old_key,
+                        email_masked: snap.email_masked.clone(),
+                        plan: Some(snap.plan.clone()).filter(|p| !p.is_empty() && p != "未知"),
+                        source: "云端已识".into(),
+                        updated_at_ms: snap.verified_at_ms,
+                    });
+                }
             }
         }
-    }
 
-    if let Some(ref snap) = cache.last_snapshot {
-        if let Some(ref org) = snap.org_id_prefix8 {
-            let key = org.to_ascii_lowercase();
-            store.org_snapshots.insert(key.clone(), cache.clone());
-            store.known_accounts.insert(
-                key.clone(),
-                KnownAccountMeta {
-                    org_prefix8: key,
-                    email_masked: snap.email_masked.clone(),
-                    plan: Some(snap.plan.clone()).filter(|p| !p.is_empty() && p != "未知"),
-                    source: "云端已识".into(),
-                    updated_at_ms: snap.verified_at_ms,
-                },
-            );
+        if let Some(ref snap) = cache.last_snapshot {
+            if let Some(ref org) = snap.org_id_prefix8 {
+                let key = org.to_ascii_lowercase();
+                store.org_snapshots.insert(key.clone(), cache.clone());
+                store.known_accounts.insert(
+                    key.clone(),
+                    KnownAccountMeta {
+                        org_prefix8: key,
+                        email_masked: snap.email_masked.clone(),
+                        plan: Some(snap.plan.clone()).filter(|p| !p.is_empty() && p != "未知"),
+                        source: "云端已识".into(),
+                        updated_at_ms: snap.verified_at_ms,
+                    },
+                );
+            }
         }
-    }
-    store.profiles.insert(cache.profile_id.clone(), cache.clone());
-
-    write_audit_cache_store_atomic(path, &store)
+        store.profiles.insert(cache.profile_id.clone(), cache.clone());
+        (true, ())
+    })
 }
 
 /// 将完整脱敏审计报告按 `org_id_prefix8` 持久化到历史档案库（严禁存任何明文 sk/Cookie；清空登录态时保留）
@@ -535,80 +547,78 @@ pub fn upsert_account_history_from_report(
         return Ok(());
     };
 
-    let mut store = load_audit_cache_store(path);
-    store.version = 2;
+    mutate_audit_cache_store(path, |store| {
+        // 确保存入历史快照的报告本身不嵌套 archived_accounts，防止 JSON 膨胀
+        let mut snap_report = report.clone();
+        snap_report.archived_accounts.clear();
 
-    // 确保存入历史快照的报告本身不嵌套 archived_accounts，防止 JSON 膨胀
-    let mut snap_report = report.clone();
-    snap_report.archived_accounts.clear();
-
-    // 若该 org 此前已有云端核验过的历史记录，而当前仅是未核验本地扫描且没有更新的云端快照，
-    // 仅在当前也是云端已核验、或原历史未核验时覆盖，避免离线回扫抹掉旧云端快照详情
-    let preserve_prev_cloud = store
-        .account_history
-        .get(&org_key)
-        .map(|prev| prev.report.cloud_verified && !snap_report.cloud_verified)
-        .unwrap_or(false);
-    if !preserve_prev_cloud {
-        store.account_history.insert(
-            org_key.clone(),
-            AccountHistoryRecord {
-                org_prefix8: org_key.clone(),
-                updated_at_ms: snap_report.audited_at_ms,
-                report: snap_report.clone(),
-            },
-        );
-    }
-
-    // 同步维护脱敏元数据索引（已有更完整脱敏邮箱时不降级覆盖）
-    let entry_email = if !snap_report.email_masked.starts_with("桌面端账号")
-        && !snap_report.email_masked.starts_with("CLI 账号")
-        && snap_report.email_masked != "未检测到本机账号"
-    {
-        Some(snap_report.email_masked.clone())
-    } else {
-        None
-    };
-    let entry_plan = Some(snap_report.plan.clone()).filter(|p| !p.is_empty() && p != "未知");
-    store
-        .known_accounts
-        .entry(org_key.clone())
-        .and_modify(|existing| {
-            if entry_email.is_some() {
-                existing.email_masked = entry_email.clone();
-            }
-            if entry_plan.is_some() {
-                existing.plan = entry_plan.clone();
-            }
-            existing.updated_at_ms = existing.updated_at_ms.max(snap_report.audited_at_ms);
-        })
-        .or_insert(KnownAccountMeta {
-            org_prefix8: org_key,
-            email_masked: entry_email,
-            plan: entry_plan,
-            source: if snap_report.cloud_verified {
-                "云端已识".into()
-            } else {
-                "本地已识".into()
-            },
-            updated_at_ms: snap_report.audited_at_ms,
-        });
-
-    // 控制历史档案最大数量，超过上限按最久未更新淘汰
-    if store.account_history.len() > MAX_ACCOUNT_HISTORY_ENTRIES {
-        let mut keys_by_age: Vec<(String, i64)> = store
+        // 若该 org 此前已有云端核验过的历史记录，而当前仅是未核验本地扫描且没有更新的云端快照，
+        // 仅在当前也是云端已核验、或原历史未核验时覆盖，避免离线回扫抹掉旧云端快照详情
+        let preserve_prev_cloud = store
             .account_history
-            .iter()
-            .map(|(k, v)| (k.clone(), v.updated_at_ms))
-            .collect();
-        keys_by_age.sort_by_key(|(_, ts)| *ts);
-        let remove_cnt = store.account_history.len() - MAX_ACCOUNT_HISTORY_ENTRIES;
-        for (old_k, _) in keys_by_age.into_iter().take(remove_cnt) {
-            store.account_history.remove(&old_k);
+            .get(&org_key)
+            .map(|prev| prev.report.cloud_verified && !snap_report.cloud_verified)
+            .unwrap_or(false);
+        if !preserve_prev_cloud {
+            store.account_history.insert(
+                org_key.clone(),
+                AccountHistoryRecord {
+                    org_prefix8: org_key.clone(),
+                    updated_at_ms: snap_report.audited_at_ms,
+                    report: snap_report.clone(),
+                },
+            );
         }
-    }
 
-    write_audit_cache_store_atomic(path, &store)
+        // 同步维护脱敏元数据索引（已有更完整脱敏邮箱时不降级覆盖）
+        let entry_email = if !snap_report.email_masked.starts_with("桌面端账号")
+            && !snap_report.email_masked.starts_with("CLI 账号")
+            && snap_report.email_masked != "未检测到本机账号"
+        {
+            Some(snap_report.email_masked.clone())
+        } else {
+            None
+        };
+        let entry_plan = Some(snap_report.plan.clone()).filter(|p| !p.is_empty() && p != "未知");
+        store
+            .known_accounts
+            .entry(org_key.clone())
+            .and_modify(|existing| {
+                if entry_email.is_some() {
+                    existing.email_masked = entry_email.clone();
+                }
+                if entry_plan.is_some() {
+                    existing.plan = entry_plan.clone();
+                }
+                existing.updated_at_ms = existing.updated_at_ms.max(snap_report.audited_at_ms);
+            })
+            .or_insert(KnownAccountMeta {
+                org_prefix8: org_key,
+                email_masked: entry_email,
+                plan: entry_plan,
+                source: if snap_report.cloud_verified {
+                    "云端已识".into()
+                } else {
+                    "本地已识".into()
+                },
+                updated_at_ms: snap_report.audited_at_ms,
+            });
+
+        // 控制历史档案最大数量，超过上限按最久未更新淘汰
+        if store.account_history.len() > MAX_ACCOUNT_HISTORY_ENTRIES {
+            let mut keys_by_age: Vec<(String, i64)> = store
+                .account_history
+                .iter()
+                .map(|(k, v)| (k.clone(), v.updated_at_ms))
+                .collect();
+            keys_by_age.sort_by_key(|(_, ts)| *ts);
+            let remove_cnt = store.account_history.len() - MAX_ACCOUNT_HISTORY_ENTRIES;
+            for (old_k, _) in keys_by_age.into_iter().take(remove_cnt) {
+                store.account_history.remove(&old_k);
+            }
+        }
+        (true, ())
+    })
 }
 
 fn summary_from_history_report(org_key: &str, r: &AccountAuditReport, has_full: bool) -> ArchivedAccountSummary {
@@ -825,43 +835,40 @@ pub fn delete_account_history_entry(path: &Path, org_prefix8: &str) -> Result<bo
     if key.is_empty() {
         return Ok(false);
     }
-    let mut store = load_audit_cache_store(path);
-    let mut removed = false;
-    if store.account_history.remove(&key).is_some() {
-        removed = true;
-    }
-    if store.org_snapshots.remove(&key).is_some() {
-        removed = true;
-    }
-    if store.known_accounts.remove(&key).is_some() {
-        removed = true;
-    }
-    let matching_profiles: Vec<String> = store
-        .profiles
-        .iter()
-        .filter_map(|(pid, prof)| {
-            let p_org = prof
-                .last_snapshot
-                .as_ref()
-                .and_then(|s| s.org_id_prefix8.as_deref())
-                .or(prof.bound_org_prefix8.as_deref())
-                .map(|s| s.trim().to_ascii_lowercase());
-            if p_org.as_deref() == Some(key.as_str()) {
-                Some(pid.clone())
-            } else {
-                None
-            }
-        })
-        .collect();
-    for pid in matching_profiles {
-        store.profiles.remove(&pid);
-        removed = true;
-    }
-    if removed {
-        store.version = 2;
-        write_audit_cache_store_atomic(path, &store)?;
-    }
-    Ok(removed)
+    mutate_audit_cache_store(path, |store| {
+        let mut removed = false;
+        if store.account_history.remove(&key).is_some() {
+            removed = true;
+        }
+        if store.org_snapshots.remove(&key).is_some() {
+            removed = true;
+        }
+        if store.known_accounts.remove(&key).is_some() {
+            removed = true;
+        }
+        let matching_profiles: Vec<String> = store
+            .profiles
+            .iter()
+            .filter_map(|(pid, prof)| {
+                let p_org = prof
+                    .last_snapshot
+                    .as_ref()
+                    .and_then(|s| s.org_id_prefix8.as_deref())
+                    .or(prof.bound_org_prefix8.as_deref())
+                    .map(|s| s.trim().to_ascii_lowercase());
+                if p_org.as_deref() == Some(key.as_str()) {
+                    Some(pid.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for pid in matching_profiles {
+            store.profiles.remove(&pid);
+            removed = true;
+        }
+        (removed, removed)
+    })
 }
 
 /// 统一格式化任意 `org_prefix8` 的脱敏可读账号标签（绝不再只显示孤立的 8 位组织号）
@@ -1281,9 +1288,9 @@ pub fn load_bound_workspace_geo(profile_id: &str) -> Option<String> {
         .and_then(|c| c.bound_workspace_geo)
 }
 
-/// 判断云端快照是否超过 7 天时效
+/// 判断云端快照是否超过 7 天时效（系统时钟回拨时钳位为 0，绝不溢出为 u64::MAX）
 pub fn cloud_cache_age_days(verified_at_ms: i64, now_ms: i64) -> u64 {
-    let diff = now_ms.saturating_sub(verified_at_ms);
+    let diff = now_ms.saturating_sub(verified_at_ms).max(0);
     (diff / 86_400_000) as u64
 }
 
@@ -1632,11 +1639,11 @@ pub fn build_account_audit_report_with_known(
     // 动态随 now_ms 推进缓存里的注册天数、订阅天数与 KYC 已过小时数，并修正 Free 账号误标订阅天数
     let mut cloud_snap = cache.and_then(|c| c.last_snapshot.clone());
     if let Some(ref mut snap) = cloud_snap {
-        let elapsed_ms = now_ms.saturating_sub(snap.verified_at_ms);
+        let elapsed_ms = now_ms.saturating_sub(snap.verified_at_ms).max(0);
         let elapsed_days = (elapsed_ms / 86_400_000) as u64;
         let calc_days_from_iso = |iso: Option<&str>| -> Option<u64> {
             let dt = DateTime::parse_from_rfc3339(iso?).ok()?;
-            let diff = now_ms.saturating_sub(dt.timestamp_millis());
+            let diff = now_ms.saturating_sub(dt.timestamp_millis()).max(0);
             Some((diff / 86_400_000) as u64)
         };
         if let Some(d) = calc_days_from_iso(snap.account_created_at.as_deref()) {
@@ -1654,7 +1661,7 @@ pub fn build_account_audit_report_with_known(
         }
         if let Some(iso) = snap.persona_kyc_completed_at.as_deref() {
             if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
-                let diff = now_ms.saturating_sub(dt.timestamp_millis());
+                let diff = now_ms.saturating_sub(dt.timestamp_millis()).max(0);
                 snap.persona_kyc_age_hours = Some((diff / 3_600_000) as u64);
             }
         } else if let Some(prev_h) = snap.persona_kyc_age_hours {
@@ -2242,11 +2249,11 @@ pub fn build_account_audit_report_with_known(
         .as_ref()
         .map(|s| has_severe_cloud_flag(&s.active_flag_types))
         .unwrap_or(false);
-    let persona_kyc_pending_or_expired = cloud_snap
-        .as_ref()
-        .and_then(|s| s.persona_kyc_status.as_deref())
-        .map(|st| matches!(st, "pending" | "expired" | "failed" | "needs_review"))
-        .unwrap_or(false);
+    let persona_kyc_pending_or_expired = disambiguate::is_kyc_blocked_status(
+        cloud_snap
+            .as_ref()
+            .and_then(|s| s.persona_kyc_status.as_deref()),
+    );
     let ip_risk_lower = runtime
         .exit_ip_risk_level
         .as_deref()
@@ -2412,7 +2419,11 @@ pub fn build_account_audit_report_with_known(
         cloud_verified,
         cloud_stale,
         cloud_age_days,
-        verify_count: cache.map(|c| c.verify_count).unwrap_or(0),
+        verify_count: if cloud_verified {
+            cache.map(|c| c.verify_count).unwrap_or(0)
+        } else {
+            0
+        },
         cloud_snapshot: cloud_snap,
         quota,
         score_result,
@@ -2845,12 +2856,36 @@ pub fn rollback_settings_json_env_keys(
     serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 settings.json 失败: {e}"))
 }
 
+/// Windows 共享只读读取文本文件（严格返回错误，绝不静默吞错导致空覆写）
+pub(crate) fn read_text_shared_strict(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        opts.share_mode(0x7);
+    }
+    let mut file = opts.open(path).map_err(|e| format!("打开文件失败: {e}"))?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)
+        .map_err(|e| format!("读取文件失败: {e}"))?;
+    Ok(buf)
+}
+
 /// 共享给桌面端与控制台的一键补齐 4/4 降噪（自动捕获 First-Write-Wins 基线）
 pub fn apply_claude_privacy_env_fix(cli_dir: &Path) -> Result<String, String> {
     fs::create_dir_all(cli_dir).map_err(|e| format!("创建 ~/.claude 目录失败: {e}"))?;
     let settings_path = cli_dir.join("settings.json");
     let existed_before = settings_path.exists();
-    let existing = fs::read_to_string(&settings_path).ok();
+    let existing = if existed_before {
+        Some(read_text_shared_strict(&settings_path).map_err(|e| {
+            format!("读取现有 ~/.claude/settings.json 失败，已中止写入以保护原配置: {e}")
+        })?)
+    } else {
+        None
+    };
     let (merged, orig_map) = patch_settings_json_privacy_4(existing.as_deref())?;
 
     crate::rollback::capture_claude_settings_env_baseline_if_needed(
@@ -3054,20 +3089,20 @@ pub fn persist_cloud_snapshot_and_history_for_org(
     if update_default_profile {
         let _ = save_profile_cloud_cache(cache_path, &org_cache);
     } else if let Some(ref org_key) = org_key_opt {
-        let mut store = load_audit_cache_store(cache_path);
-        store.version = 2;
-        store.org_snapshots.insert(org_key.clone(), org_cache.clone());
-        store.known_accounts.insert(
-            org_key.clone(),
-            KnownAccountMeta {
-                org_prefix8: org_key.clone(),
-                email_masked: snap.email_masked.clone(),
-                plan: Some(snap.plan.clone()).filter(|p| !p.is_empty() && p != "未知"),
-                source: "云端已识".into(),
-                updated_at_ms: snap.verified_at_ms,
-            },
-        );
-        let _ = write_audit_cache_store_atomic(cache_path, &store);
+        let _ = mutate_audit_cache_store(cache_path, |store| {
+            store.org_snapshots.insert(org_key.clone(), org_cache.clone());
+            store.known_accounts.insert(
+                org_key.clone(),
+                KnownAccountMeta {
+                    org_prefix8: org_key.clone(),
+                    email_masked: snap.email_masked.clone(),
+                    plan: Some(snap.plan.clone()).filter(|p| !p.is_empty() && p != "未知"),
+                    source: "云端已识".into(),
+                    updated_at_ms: snap.verified_at_ms,
+                },
+            );
+            (true, ())
+        });
     }
 
     let known = load_known_accounts_map(cache_path);
@@ -3344,11 +3379,8 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
         && snap.persona_kyc_age_hours.map(|h| h > 72).unwrap_or(true);
 
     let cloud_severe_flag_active = has_severe_cloud_flag(&snap.active_flag_types);
-    let persona_kyc_pending_or_expired = snap
-        .persona_kyc_status
-        .as_deref()
-        .map(|st| matches!(st, "pending" | "expired" | "failed" | "needs_review"))
-        .unwrap_or(false);
+    let persona_kyc_pending_or_expired =
+        disambiguate::is_kyc_blocked_status(snap.persona_kyc_status.as_deref());
 
     let score_result = compute_risk_score(&RiskScoreInput {
         confidence_mode: Some(ScoreConfidenceMode::CloudOnly),
@@ -4966,7 +4998,11 @@ mod tests {
             five_hour_pct: None,
             five_hour_resets_at: None,
             seven_day_pct: Some(34.0),
-            seven_day_resets_at: Some("2026-12-03T00:00:00Z".into()),
+            seven_day_resets_at: Some(
+                chrono::DateTime::from_timestamp_millis(now_ms + 3 * 86_400_000)
+                    .unwrap()
+                    .to_rfc3339(),
+            ),
             ..Default::default()
         });
 

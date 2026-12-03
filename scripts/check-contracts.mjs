@@ -326,6 +326,7 @@ const atomicCheckedFiles = [
   "src-tauri/src/updater/mod.rs",
   "src-tauri/src/mihomo/mod.rs",
   "src-tauri/src/config/mod.rs",
+  "src-tauri/src/telemetry/mod.rs",
 ];
 for (const rel of atomicCheckedFiles) {
   const prod = stripRustTests(fs.readFileSync(path.join(ROOT, rel), "utf8"));
@@ -376,13 +377,26 @@ const ALLOWED_RUST_OUTBOUND_HOSTS = new Set([
   // 网络急救宿主连通性复核
   "www.baidu.com",
   "connect.rom.miui.com",
-  // 官方开源仓库、签名更新与作者公开主页
+  // 官方开源仓库、签名更新、微软商店 Claude 下载页与作者公开主页
   "github.com",
   "api.github.com",
   "x.com",
+  "apps.microsoft.com",
   // 官方开源脱敏诊断排障服务（受开关与环境变量 FD_TELEMETRY_API_URL=off 约束）
   "diag.rookiebird.org",
 ]);
+
+// 10b. NSIS 卸载钩子与 killswitch 防火墙阻断规则全量同步断言（防卸载后永久断网自锁）
+const killswitchRs = stripRustTests(
+  fs.readFileSync(path.join(ROOT, "src-tauri/src/killswitch/mod.rs"), "utf8")
+);
+const nsisHooks = fs.readFileSync(path.join(ROOT, "src-tauri/nsis/hooks.nsh"), "utf8");
+for (const m of killswitchRs.matchAll(/pub const FIREWALL_(?:WAKE_)?RULE(?:_[A-Z0-9]+)?_NAME\s*:\s*&str\s*=\s*"([^"]+)"/g)) {
+  const ruleName = m[1];
+  if (!nsisHooks.includes(`name="${ruleName}"`)) {
+    errors.push(`[NsisUninstallFirewall] src-tauri/nsis/hooks.nsh 卸载钩子缺失防火墙规则清理: ${ruleName}`);
+  }
+}
 
 for (const f of rsFiles) {
   const rel = path.relative(ROOT, f).replace(/\\/g, "/");

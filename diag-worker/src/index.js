@@ -269,7 +269,7 @@ export default {
         .bind(
           installHash,
           deviceInfo,
-          String(ip).slice(0, 64),
+          maskIpAddress(ip).slice(0, 48),
           country.slice(0, 8),
           appVersion,
           JSON.stringify(selectedItems),
@@ -284,6 +284,11 @@ export default {
 
     // 2.6 匿名设备活跃心跳（启动 / 每 30 分钟 / 退出；不落盘明文 IP，仅保留脱敏网段与国家码）
     if (request.method === "POST" && path === "/api/v1/heartbeat") {
+      const allowed = await checkRateLimit(env.DB, `hb:${ip}`, 60, 3600);
+      if (!allowed) {
+        return jsonResp({ ok: false, message: "心跳频率超限，已静默限流" }, 429);
+      }
+
       const body = await readJsonWithLimit(request, 4 * 1024);
       if (body.error) {
         return jsonResp({ ok: false, message: body.error }, body.status);
@@ -572,6 +577,7 @@ export default {
     await env.DB.batch([
       env.DB.prepare("DELETE FROM feedback_reports WHERE created_at_unix < ?").bind(cutoff),
       env.DB.prepare("DELETE FROM telemetry_events WHERE created_at_unix < ?").bind(cutoff),
+      env.DB.prepare("DELETE FROM wishlist_submissions WHERE created_at_unix < ?").bind(cutoff),
       env.DB.prepare("DELETE FROM rate_limits WHERE expires_at_unix < ?").bind(now),
       env.DB.prepare("DELETE FROM device_daily_activity WHERE day_utc < ?").bind(activityCutoffDay),
     ]);

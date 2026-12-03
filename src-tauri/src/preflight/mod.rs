@@ -488,7 +488,10 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         probe_claude_official_endpoint(),
         probe_claude_privacy_settings(),
         async {
-            let audit = audit_windows_startup_items(cfg.boot_start);
+            let boot_start = cfg.boot_start;
+            let audit = tokio::task::spawn_blocking(move || audit_windows_startup_items(boot_start))
+                .await
+                .unwrap_or_else(|_| audit_windows_startup_items(boot_start));
             let item = build_startup_item(&audit);
             (item, audit.claude_autostart_risk)
         },
@@ -2909,7 +2912,7 @@ fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Option<u32>) {
         .args([
             "-NoProfile",
             "-Command",
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true } | ForEach-Object { $a = Get-NetAdapter -Name $_.Name -ErrorAction SilentlyContinue; \"$($_.Name)|$($a.InterfaceDescription)\" }",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { $a = $_; $b = ($a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true } | Select-Object -First 1); if ($b) { \"$($a.Name)|$($a.InterfaceDescription)\" } }",
         ])
         .output();
 
@@ -4810,15 +4813,13 @@ pub async fn execute_fix_item(
                             )
                         })
                         .unwrap_or_default();
-                    if clash_mode != "global" {
-                        let disk_script = clash_verge_config_dir()
-                            .map(|d| d.join("profiles").join("Script.js"))
-                            .and_then(|p| fs::read_to_string(p).ok());
-                        audit.script_drift_reason = detect_script_js_drift(
-                            disk_script.as_deref(),
-                            cfg.lock_cf_and_stripe_to_claude,
-                        );
-                    }
+                    let disk_script = clash_verge_config_dir()
+                        .map(|d| d.join("profiles").join("Script.js"))
+                        .and_then(|p| fs::read_to_string(p).ok());
+                    audit.script_drift_reason = detect_script_js_drift(
+                        disk_script.as_deref(),
+                        cfg.lock_cf_and_stripe_to_claude,
+                    );
 
                     if let Some(g) = extract_proxy_group(&proxies, "Claude-Fixed") {
                         // 1) 若处于 GLOBAL 模式且指向了 Claude-Fixed 之外的组/节点，一键把 GLOBAL 锁回 Claude-Fixed
@@ -4852,9 +4853,10 @@ pub async fn execute_fix_item(
                             }
                         }
 
-                        // 3) 若策略组不是 Selector 或存在任何规则/遥测/进程/CF盾/dns.ipv6 缺口，均走完整无损注入热重载
+                        // 3) 若策略组不是 Selector 或存在任何规则/遥测/进程/CF盾/dns.ipv6/Script.js 缺口，均走完整无损注入热重载
                         if !g.group_type.eq_ignore_ascii_case("Selector")
-                            || (clash_mode == "global" && audit.dns_ipv6_enabled)
+                            || (clash_mode == "global"
+                                && (audit.dns_ipv6_enabled || audit.script_drift_reason.is_some()))
                             || (clash_mode != "global" && audit.has_required_upgrade_gap())
                         {
                             need_full_inject = true;
@@ -5011,27 +5013,28 @@ pub async fn execute_fix_item(
         }
         "opt_ntp" => {
             #[cfg(windows)]
-            let ntp_ok = {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                Command::new("powershell")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args([
-                        "-NoProfile",
-                        "-Command",
-                        "$p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile -Command \"net start w32time 2>$null; w32tm /resync /force\"'; exit $p.ExitCode",
-                    ])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
-            };
+            let ntp_res = tokio::task::spawn_blocking(|| {
+                crate::rollback::run_ps_elevated_checked(
+                    "net start w32time 2>$null; w32tm /resync /force",
+                    "同步 Windows 系统时间",
+                )
+            })
+            .await
+            .map_err(|e| format!("时间同步调度异常: {e}"))?;
             #[cfg(not(windows))]
-            let ntp_ok = true;
-            if ntp_ok {
-                message = "已触发 Windows 时间服务 w32tm /resync /force 同步，正在重测 UTC 偏差。".into();
-            } else {
-                requires_manual_step = true;
-                message = "未通过管理员授权或时间同步服务返回异常，请在 Windows「日期和时间」手动点击「立即同步」。".into();
+            let ntp_res: Result<(), String> = Ok(());
+            match ntp_res {
+                Ok(_) => {
+                    message =
+                        "已触发 Windows 时间服务 w32tm /resync /force 同步，正在重测 UTC 偏差。"
+                            .into();
+                }
+                Err(err) => {
+                    requires_manual_step = true;
+                    message = format!(
+                        "时间同步未完成（{err}），请在 Windows「日期和时间」手动点击「立即同步」。"
+                    );
+                }
             }
         }
         "opt_fw" => {
@@ -5040,6 +5043,9 @@ pub async fn execute_fix_item(
                 .map_err(|e| format!("防火墙守护安装线程异常: {e}"))?;
             match res {
                 Ok(ok_msg) => {
+                    if !crate::rollback::is_current_process_elevated() {
+                        requires_manual_step = true;
+                    }
                     message = ok_msg;
                 }
                 Err(err) => {
@@ -5180,11 +5186,13 @@ pub async fn execute_fix_item(
     if matches!(item_id, "node_group" | "node_dns")
         && bundle.snapshot.clash_online
         && (bundle.snapshot.exit_ip_masked == "探测失败"
-            || bundle
-                .report
-                .items
-                .iter()
-                .any(|i| i.id == "node_geo" && i.status == CheckStatus::Fail && i.summary.contains("探测失败")))
+            || bundle.report.items.iter().any(|i| {
+                i.id == "node_geo"
+                    && i.status == CheckStatus::Fail
+                    && (i.summary.contains("探测失败")
+                        || i.summary.contains("超时或失败")
+                        || i.summary.contains("不可达"))
+            }))
     {
         crate::logger::log_event(
             "WARN",
@@ -5250,11 +5258,13 @@ pub async fn execute_one_click_fix_all(
         .iter()
         .any(|i| i.id == "node_group" && i.status != CheckStatus::Ok);
 
-    let proxy_port_conflict = current_bundle
-        .report
-        .items
-        .iter()
-        .any(|i| i.id == "node_proxy" && i.status != CheckStatus::Ok && i.summary.contains("占用"));
+    let proxy_port_conflict = current_bundle.report.items.iter().any(|i| {
+        i.id == "node_proxy"
+            && i.status != CheckStatus::Ok
+            && (i.summary.contains("占用")
+                || i.summary.contains("冲突代理端口")
+                || i.summary.contains("争夺路由"))
+    });
 
     // 1. 合并单次重启前置门禁：只要 Clash 离线或 TUN 未开（且非端口冲突），先统一落盘配置（关系统代理 + 开 TUN），再一次性启动/重启 Clash Verge
     if (proxy_failed && !proxy_port_conflict) || tun_failed {
@@ -6088,17 +6098,26 @@ fn strip_js_comments_preserving_strings(src: &str) -> String {
         let b = bytes[i];
         if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
-                out.push(b as char);
+                out.push('\\');
                 i += 1;
-                out.push(bytes[i] as char);
-                i += 1;
+                if let Some(next_ch) = src[i..].chars().next() {
+                    out.push(next_ch);
+                    i += next_ch.len_utf8();
+                }
                 continue;
             }
             if b == q {
                 quote = None;
+                out.push(b as char);
+                i += 1;
+                continue;
             }
-            out.push(b as char);
-            i += 1;
+            if let Some(ch) = src[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                i += 1;
+            }
             continue;
         }
         if b == b'\'' || b == b'"' || b == b'`' {

@@ -272,23 +272,65 @@ pub fn load_config(path: &Path) -> AppConfig {
     }
 }
 
-pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), String> {
-    let lock = CONFIG_WRITE_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-    let _guard = lock.lock().map_err(|_| "配置写盘锁异常".to_string())?;
+/// 全仓统一安全原子落盘工具：唯一 `.tmp.{pid}.{seq}` + Windows 原生 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 真原子替换
+pub(crate) fn atomic_write_text_safe(
+    path: &Path,
+    content: &str,
+    err_prefix: &str,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("{err_prefix}（创建目录失败）: {e}"))?;
     }
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
     let seq = CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_path = path.with_extension(format!("json.tmp.{pid}.{seq}"));
-    fs::write(&tmp_path, &json).map_err(|e| format!("写入临时配置失败: {e}"))?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
+    fs::write(&tmp_path, content).map_err(|e| format!("{err_prefix}（写入临时文件失败）: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let moved = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved != 0 {
+            return Ok(());
+        }
+    }
+
     if fs::rename(&tmp_path, path).is_err() {
-        let write_res = fs::write(path, &json).map_err(|e| format!("保存配置文件失败: {e}"));
+        let write_res = fs::write(path, content).map_err(|e| format!("{err_prefix}: {e}"));
         let _ = fs::remove_file(&tmp_path);
         write_res?;
     }
     Ok(())
+}
+
+pub fn save_config(path: &Path, cfg: &AppConfig) -> Result<(), String> {
+    let lock = CONFIG_WRITE_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = lock.lock().map_err(|_| "配置写盘锁异常".to_string())?;
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
+    atomic_write_text_safe(path, &json, "保存配置文件失败")
 }
 
 pub fn should_start_hud_only(args: &[String], cfg: &AppConfig) -> bool {

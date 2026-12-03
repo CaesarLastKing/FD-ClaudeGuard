@@ -96,21 +96,9 @@ pub fn save_persisted_update_state(
         via_proxy: info.via_proxy,
         message: info.message.clone(),
     };
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let body = serde_json::to_string_pretty(&state)
         .map_err(|e| format!("序列化更新状态失败: {e}"))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "update-state.json".to_string());
-    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, &body).map_err(|e| format!("写入更新状态临时文件失败: {e}"))?;
-    if fs::rename(&tmp, path).is_err() {
-        fs::write(path, &body).map_err(|e| format!("保存更新状态文件失败: {e}"))?;
-        let _ = fs::remove_file(&tmp);
-    }
-    Ok(())
+    crate::config::atomic_write_text_safe(path, &body, "保存更新状态文件失败")
 }
 
 /// 纯函数：评估本地持久化更新状态 → 返回 `(可供 UI 零网络秒显的缓存状态, 本次静默自检是否需要发网络请求)`
@@ -536,7 +524,12 @@ pub async fn download_and_install_app_update(
         .await;
 
     if let Err(first_err) = install_res {
-        if used_proxy {
+        let err_lower = first_err.to_string().to_ascii_lowercase();
+        let is_signature_or_verify_err = err_lower.contains("signature")
+            || err_lower.contains("pubkey")
+            || err_lower.contains("verify")
+            || err_lower.contains("minisign");
+        if used_proxy && !is_signature_or_verify_err {
             logger::log_warn(
                 "updater",
                 format!("经本机代理下载更新包失败（{first_err}），自动回退直连重试"),
@@ -547,9 +540,8 @@ pub async fn download_and_install_app_update(
                 .await
                 .map_err(|e| format!("直连重试获取更新元数据失败：{e}"))?
             else {
-                return Ok(format!(
-                    "当前已是最新版本 v{}，无需更新。",
-                    env!("CARGO_PKG_VERSION")
+                return Err(format!(
+                    "经本机代理下载更新包失败（{first_err}），直连回退暂未拉取到新版元数据（可能是 CDN 缓存同步延迟），请稍后重试。"
                 ));
             };
             if direct_update.version != target_ver {

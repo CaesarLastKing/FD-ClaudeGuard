@@ -10,6 +10,7 @@ import {
   Info,
   LifeBuoy,
   Loader2,
+  Monitor,
   Play,
   RefreshCw,
   Shield,
@@ -26,6 +27,8 @@ import {
   OFFICIAL_AUTHOR_X_URL,
   OFFICIAL_CLASH_VERGE_RELEASES_URL,
   OFFICIAL_CLASH_VERGE_REPO_URL,
+  OFFICIAL_CLAUDE_MSSTORE_URL,
+  OFFICIAL_CLAUDE_WEBSITE_URL,
   OFFICIAL_GITHUB_RELEASES_URL,
   OFFICIAL_GITHUB_REPO_URL,
 } from "@/lib/protocol";
@@ -34,6 +37,7 @@ import type {
   AppConfig,
   BackupInfo,
   ClaudeDataRootsSummary,
+  ClaudeDesktopInstallInfo,
   NetworkRescueReport,
   RollbackOverview,
   SettingsModalTab,
@@ -96,6 +100,23 @@ function kindLabel(k: string): string {
   return "历史快照";
 }
 
+/** 主动排障工单最小重复提交间隔（毫秒），与后端 60 秒冷却窗口对齐 */
+const MANUAL_UPLOAD_COOLDOWN_MS = 60_000;
+let lastManualUploadSuccessAtMs = 0;
+let lastManualUploadTicketId = "";
+
+function calcRemainingUploadCooldownSec(nowMs = Date.now()): number {
+  if (lastManualUploadSuccessAtMs <= 0) return 0;
+  const remainMs = MANUAL_UPLOAD_COOLDOWN_MS - (nowMs - lastManualUploadSuccessAtMs);
+  return remainMs > 0 ? Math.ceil(remainMs / 1000) : 0;
+}
+
+/** 仅供单元测试重置前端排障上传冷却状态 */
+export function resetManualDiagUploadCooldownForTest(): void {
+  lastManualUploadSuccessAtMs = 0;
+  lastManualUploadTicketId = "";
+}
+
 /**
  * 居中双栏「系统设置」模态弹窗（UI v3.0 精修终版）
  * 严格 1:1 对齐 docs/mockups/ui-v3-settings-modal-preview.html 与 docs/prompt-ui-v3-settings-modal.md
@@ -128,6 +149,9 @@ export function SettingsModal() {
 
   const [popover, setPopover] = useState<PopoverState | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [uploadCooldownSec, setUploadCooldownSec] = useState<number>(() =>
+    calcRemainingUploadCooldownSec()
+  );
   const [copiedX, setCopiedX] = useState(false);
   const [securityListOpen, setSecurityListOpen] = useState(false);
   const [overview, setOverview] = useState<RollbackOverview | null>(() => cachedOverview);
@@ -140,10 +164,30 @@ export function SettingsModal() {
     msixPackages: [],
     telemetryExists: true,
   });
+  const [claudeDesktopInfo, setClaudeDesktopInfo] = useState<ClaudeDesktopInstallInfo | null>(null);
+  const [claudeDesktopLoading, setClaudeDesktopLoading] = useState(false);
 
   const autoUpdateCheckedRef = useRef(false);
+  const recoveryReqSeqRef = useRef(0);
+
+  const syncOverviewAndAlert = useCallback(
+    (ov: RollbackOverview) => {
+      setOverview(ov);
+      setCachedOverview(ov);
+      const hasLoopbackDns = (ov.loopbackDnsAdapters?.length ?? 0) > 0;
+      const hasResidualFw =
+        Boolean(ov.activeFirewallRules) && !useGuardStore.getState().snapshot.killSwitchActive;
+      const hasClashDnsDeadlock = Boolean(ov.clashDnsDeadlockDetected);
+      const hasClashGlobalDirectTrap = Boolean(ov.clashGlobalDirectTrap);
+      setNetworkRescueAlert(
+        hasLoopbackDns || hasResidualFw || hasClashDnsDeadlock || hasClashGlobalDirectTrap
+      );
+    },
+    [setCachedOverview, setNetworkRescueAlert]
+  );
 
   const loadRecoveryData = useCallback(async () => {
+    const seq = ++recoveryReqSeqRef.current;
     const hasCache = Boolean(useGuardStore.getState().rollbackOverview);
     if (!hasCache) {
       setOverviewLoading(true);
@@ -159,23 +203,19 @@ export function SettingsModal() {
           telemetryExists: true,
         })),
       ]);
-      setOverview(ov);
-      setCachedOverview(ov);
+      if (seq !== recoveryReqSeqRef.current) return;
+      syncOverviewAndAlert(ov);
       setBackups(baks);
       setRootsSummary(roots);
-      const hasLoopbackDns = (ov.loopbackDnsAdapters?.length ?? 0) > 0;
-      const hasResidualFw = Boolean(ov.activeFirewallRules) && !useGuardStore.getState().snapshot.killSwitchActive;
-      const hasClashDnsDeadlock = Boolean(ov.clashDnsDeadlockDetected);
-      const hasClashGlobalDirectTrap = Boolean(ov.clashGlobalDirectTrap);
-      setNetworkRescueAlert(
-        hasLoopbackDns || hasResidualFw || hasClashDnsDeadlock || hasClashGlobalDirectTrap
-      );
     } catch (err) {
+      if (seq !== recoveryReqSeqRef.current) return;
       setOverviewError(String(err));
     } finally {
-      setOverviewLoading(false);
+      if (seq === recoveryReqSeqRef.current) {
+        setOverviewLoading(false);
+      }
     }
-  }, [setCachedOverview, setNetworkRescueAlert]);
+  }, [syncOverviewAndAlert]);
 
   useEffect(() => {
     if (!open) {
@@ -190,9 +230,35 @@ export function SettingsModal() {
         setOverview((prev) => prev ?? cached);
       }
       void loadRecoveryData();
-    } else if (tab === "update" && !autoUpdateCheckedRef.current && !updateInfo && !updateChecking && !updateError) {
-      autoUpdateCheckedRef.current = true;
-      void checkForAppUpdate(true);
+    } else if (tab === "update") {
+      if (!autoUpdateCheckedRef.current && !updateInfo && !updateChecking && !updateError) {
+        autoUpdateCheckedRef.current = true;
+        void checkForAppUpdate(true);
+      }
+      // 打开版本更新页时按需探测本机 Claude Desktop 安装状态与版本（不扫描 CLI，带卸载/切页防竞态保护）
+      let cancelled = false;
+      setClaudeDesktopLoading(true);
+      void ipc
+        .inspectClaudeDesktopInstall()
+        .then((info) => {
+          if (!cancelled) setClaudeDesktopInfo(info);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setClaudeDesktopInfo({
+              installed: useGuardStore.getState().snapshot.bgClaudeProcs > 0,
+              version: null,
+              installKind: null,
+              exePath: null,
+            });
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setClaudeDesktopLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
     }
     // 仅在弹窗打开或切换 tab 时触发拉取，避免 overview 自身更新造成重入循环
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -213,11 +279,27 @@ export function SettingsModal() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, close]);
 
+  // 同步并倒计时排障工单防连点冷却窗口（跨弹窗开关保持状态，必须位于条件 return 之前）
+  useEffect(() => {
+    if (!open) return;
+    const initial = calcRemainingUploadCooldownSec();
+    setUploadCooldownSec(initial);
+    if (initial <= 0) return;
+    const timer = window.setInterval(() => {
+      const next = calcRemainingUploadCooldownSec();
+      setUploadCooldownSec(next);
+      if (next <= 0) {
+        window.clearInterval(timer);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [open, uploadCooldownSec > 0]);
+
   if (!open) return null;
 
   const busy = busyKey !== null;
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.13";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.15";
 
   const showPopover = (el: HTMLElement, title: string, body: string) => {
     const rect = el.getBoundingClientRect();
@@ -350,9 +432,26 @@ export function SettingsModal() {
 
   // 真实 IPC 操作集合
   const handleManualUploadDiag = async () => {
+    if (busyKey === "upload_diag") return;
+    const remainSec = calcRemainingUploadCooldownSec();
+    if (remainSec > 0) {
+      setUploadCooldownSec(remainSec);
+      pushToast(
+        "请勿重复提交排障工单",
+        lastManualUploadTicketId
+          ? `刚刚已生成单号 ${lastManualUploadTicketId}，请 ${remainSec} 秒后再试。`
+          : `请 ${remainSec} 秒后再试，避免产生重复工单。`,
+        "info"
+      );
+      return;
+    }
+
     setBusyKey("upload_diag");
     try {
       const res = await ipc.submitAnonymousFeedbackReport();
+      lastManualUploadSuccessAtMs = Date.now();
+      lastManualUploadTicketId = res.ticketId;
+      setUploadCooldownSec(Math.ceil(MANUAL_UPLOAD_COOLDOWN_MS / 1000));
       pushToast(
         `脱敏诊断日志已上传 · 单号 ${res.ticketId}`,
         `已脱敏上传 ${Math.max(1, Math.round(res.uploadedBytes / 1024))} KB 诊断摘要（14 天自动清理），反馈问题时附上该单号即可精准定位。`,
@@ -407,7 +506,10 @@ export function SettingsModal() {
           durationMs: 6500,
           action: {
             label: "打开所在文件夹",
-            onClick: () => void ipc.openFileFolder(res.zipPath),
+            onClick: () =>
+              void ipc
+                .openFileFolder(res.zipPath)
+                .catch((err) => pushToast("打开文件夹失败", String(err), "danger")),
           },
         }
       );
@@ -512,7 +614,7 @@ export function SettingsModal() {
         setBusyKey(`one:${itemId}`);
         try {
           const rep = await ipc.rollbackSingleItem(itemId);
-          setOverview(rep.overview);
+          syncOverviewAndAlert(rep.overview);
           pushToast(rep.ok ? "单项撤回完成" : "单项撤回未完成", rep.message, rep.ok ? "ok" : "danger");
           void refreshPreflight(true);
         } catch (err) {
@@ -546,7 +648,7 @@ export function SettingsModal() {
         setBusyKey("all");
         try {
           const rep = await ipc.rollbackAllChanges();
-          setOverview(rep.overview);
+          syncOverviewAndAlert(rep.overview);
           pushToast(rep.allOk ? "已还原全部改动" : "部分项目撤回需关注", rep.summary, rep.allOk ? "ok" : "info");
           void refreshPreflight(true);
         } catch (err) {
@@ -970,7 +1072,7 @@ export function SettingsModal() {
                               telemetryToolDiagEnabled: next,
                               telemetryClaudeSummaryEnabled: next,
                             },
-                            next ? "已开启自动上传脱敏诊断日志" : "已关闭自动上传脱敏诊断日志"
+                            "自动上传脱敏诊断日志"
                           );
                         };
                         return (
@@ -1057,8 +1159,12 @@ export function SettingsModal() {
                           <button
                             type="button"
                             data-testid="btn-settings-manual-upload"
-                            disabled={busy}
-                            title="一键匿名上传强脱敏诊断摘要并返回唯一排障单号"
+                            disabled={busy || uploadCooldownSec > 0}
+                            title={
+                              uploadCooldownSec > 0
+                                ? `刚刚已上报${lastManualUploadTicketId ? `（${lastManualUploadTicketId}）` : ""}，请 ${uploadCooldownSec} 秒后再试`
+                                : "一键匿名上传强脱敏诊断摘要并返回唯一排障单号"
+                            }
                             className="guard-btn guard-btn-flat guard-btn-xs"
                             style={{
                               color: "var(--primary)",
@@ -1069,7 +1175,13 @@ export function SettingsModal() {
                             onClick={() => void handleManualUploadDiag()}
                           >
                             {busyKey === "upload_diag" && <Loader2 size={11} className="guard-spin" />}
-                            <span>{busyKey === "upload_diag" ? "上传中..." : "主动上传"}</span>
+                            <span>
+                              {busyKey === "upload_diag"
+                                ? "上传中..."
+                                : uploadCooldownSec > 0
+                                ? `已上传 (${uploadCooldownSec}s)`
+                                : "主动上传"}
+                            </span>
                           </button>
                         </div>
                       </div>
@@ -1528,8 +1640,25 @@ export function SettingsModal() {
                           正在读取系统与 Clash 首次基线快照...
                         </div>
                       ) : overviewError && !overview ? (
-                        <div style={{ padding: "12px 14px", fontSize: 12, color: "var(--bad-fg)" }}>
-                          读取撤回基线失败：{overviewError}
+                        <div
+                          style={{
+                            padding: "12px 14px",
+                            fontSize: 12,
+                            color: "var(--bad-fg)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 12,
+                          }}
+                        >
+                          <span>读取撤回基线失败：{overviewError}</span>
+                          <button
+                            type="button"
+                            className="guard-btn guard-btn-flat guard-btn-xs"
+                            onClick={() => void loadRecoveryData()}
+                          >
+                            重试
+                          </button>
                         </div>
                       ) : (overview?.items ?? []).length === 0 ? (
                         <div style={{ padding: "14px", fontSize: 12, color: "var(--text-3)" }}>
@@ -1564,7 +1693,8 @@ export function SettingsModal() {
                                 </span>
                                 <button
                                   type="button"
-                                  disabled={busy || !item.touchedByGuard}
+                                  data-testid={`btn-rollback-${item.id}`}
+                                  disabled={busy || !item.touchedByGuard || !item.canRollback}
                                   className="guard-btn guard-btn-flat guard-btn-xs"
                                   style={{ minWidth: 48 }}
                                   title={item.touchedByGuard ? "按首次基线精准撤回此项" : "与原始基线一致，无需撤回"}
@@ -1949,7 +2079,113 @@ export function SettingsModal() {
                     </div>
                   </div>
 
-                  {/* 3. 最下面：客户端版本与签名更新 */}
+                  {/* 3. 中间下：受保护目标 · Claude Desktop 客户端（仅识别桌面端安装与版本，不探测 CLI） */}
+                  <div>
+                    <div className="s-sec-hd">
+                      <span className="s-sec-title">受保护目标 · Claude 客户端</span>
+                      <span className="s-sec-note">本机探测桌面端安装与版本 · 仅从 Anthropic 官方获取</span>
+                    </div>
+                    <div className="guard-card" data-testid="settings-claude-desktop-card">
+                      {(() => {
+                        const claudeRunning = snapshot.bgClaudeProcs > 0;
+                        const claudeInstalled = Boolean(claudeDesktopInfo?.installed) || claudeRunning;
+                        const kindLabelText =
+                          claudeDesktopInfo?.installKind === "msix"
+                            ? "MSIX"
+                            : claudeDesktopInfo?.installKind === "classic"
+                            ? "传统安装"
+                            : null;
+                        const verChipText = claudeDesktopInfo?.version
+                          ? kindLabelText
+                            ? `${claudeDesktopInfo.version} · ${kindLabelText}`
+                            : claudeDesktopInfo.version
+                          : kindLabelText;
+                        return (
+                          <div className="s-row">
+                            <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0, flex: 1 }}>
+                              <div className="guard-icon-box">
+                                <Monitor size={14} strokeWidth={1.55} />
+                              </div>
+                              <div className="s-row-info">
+                                <div className="s-row-top">
+                                  <span className="s-row-title">Claude Desktop</span>
+                                  {claudeDesktopLoading && !claudeDesktopInfo ? (
+                                    <span className="guard-chip guard-chip-neutral">检测中...</span>
+                                  ) : claudeInstalled ? (
+                                    <>
+                                      {verChipText && (
+                                        <span className="guard-chip guard-chip-neutral tabular">
+                                          {verChipText}
+                                        </span>
+                                      )}
+                                      <span className="guard-chip guard-chip-pass">
+                                        <CheckCircle2 size={10.5} strokeWidth={1.9} />
+                                        <span>{claudeRunning ? "已运行" : "已就绪"}</span>
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <span className="guard-chip guard-chip-neutral">未安装</span>
+                                  )}
+                                </div>
+                                <div className="s-row-desc">
+                                  {claudeRunning
+                                    ? "Claude Desktop 正在运行，如需查看版本更新可前往微软商店或 Claude 官网"
+                                    : claudeInstalled
+                                    ? "已检测本机安装包，请在控制台体检通过后安全启动"
+                                    : "尚未检测到本机安装 Claude Desktop，点击右侧直达微软商店下载安装"}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="s-row-ctrl">
+                              {claudeDesktopLoading && !claudeDesktopInfo ? (
+                                <button
+                                  type="button"
+                                  disabled
+                                  data-testid="btn-settings-claude-detecting"
+                                  className="guard-btn guard-btn-flat s-update-btn"
+                                >
+                                  <Loader2 size={12.5} className="guard-spin" />
+                                  <span>检测中...</span>
+                                </button>
+                              ) : claudeInstalled ? (
+                                <button
+                                  type="button"
+                                  disabled
+                                  data-testid="btn-settings-claude-installed"
+                                  className="guard-btn guard-btn-flat s-update-btn"
+                                >
+                                  <Check size={12.5} strokeWidth={1.8} />
+                                  <span>已安装</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  data-testid="btn-settings-claude-download"
+                                  title="在 Microsoft Store 打开 Claude 官方下载页"
+                                  className="guard-btn guard-btn-primary s-update-btn"
+                                  onClick={() => void handleOpenExternal(OFFICIAL_CLAUDE_MSSTORE_URL)}
+                                >
+                                  <Download size={12.5} strokeWidth={1.65} />
+                                  <span>商店下载</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                data-testid="btn-settings-claude-website"
+                                className="guard-btn guard-btn-flat s-update-btn"
+                                onClick={() => void handleOpenExternal(OFFICIAL_CLAUDE_WEBSITE_URL)}
+                              >
+                                <ExternalLink size={12.5} strokeWidth={1.5} />
+                                <span>Claude 官网</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  </div>
+
+                  {/* 4. 最下面：客户端版本与签名更新 */}
                   <div>
                     <div className="s-sec-hd">
                       <span className="s-sec-title">客户端版本与签名更新</span>
@@ -1977,13 +2213,17 @@ export function SettingsModal() {
                                 <span className="guard-chip guard-chip-pass tabular">
                                   发现新版本 v{updateInfo.latestVersion}
                                 </span>
+                              ) : updateChecking ? (
+                                <span className="guard-chip guard-chip-neutral">检查中...</span>
                               ) : updateError ? (
                                 <span className="guard-chip guard-chip-warn">检查失败</span>
-                              ) : (
+                              ) : updateInfo ? (
                                 <span className="guard-chip guard-chip-pass">
                                   <CheckCircle2 size={11} strokeWidth={1.8} />
                                   <span>已是最新</span>
                                 </span>
+                              ) : (
+                                <span className="guard-chip guard-chip-neutral">待检查</span>
                               )}
                               {renderInfoBtn(
                                 "官方签名更新通道",

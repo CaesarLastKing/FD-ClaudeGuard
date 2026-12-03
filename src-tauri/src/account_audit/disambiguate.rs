@@ -97,7 +97,8 @@ pub struct DisambiguatedRisk {
     pub basis_source: DataSource,
 }
 
-fn is_kyc_blocked(status: Option<&str>) -> bool {
+/// 全仓唯一真源：判定 Persona KYC 状态是否处于待核验/受限/拒绝阻塞态
+pub fn is_kyc_blocked_status(status: Option<&str>) -> bool {
     matches!(
         status.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
         Some(
@@ -109,9 +110,15 @@ fn is_kyc_blocked(status: Option<&str>) -> bool {
                 | "denied"
                 | "declined"
                 | "failed"
+                | "rejected"
                 | "required"
+                | "blocked"
         )
     )
+}
+
+fn is_kyc_blocked(status: Option<&str>) -> bool {
+    is_kyc_blocked_status(status)
 }
 
 /// 纯函数：执行 7 类 403 精准消歧（绝不读磁盘、绝不发网、绝不把 unknown 误判为无害）

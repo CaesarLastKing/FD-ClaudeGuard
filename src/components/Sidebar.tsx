@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Globe, Home, Loader2, Settings, Shield, ShieldCheck, Sparkles } from "lucide-react";
+import { ChevronRight, Globe, Home, Loader2, Settings, Shield, ShieldCheck, Sparkles } from "lucide-react";
 import { ipc, isTauriRuntime } from "@/lib/ipc";
 import { useGuardStore } from "@/stores/guardStore";
 import type { NavTab } from "@/types/guard";
@@ -186,7 +186,7 @@ export function Sidebar() {
   }, []);
 
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.13";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.15";
 
   return (
     <aside
@@ -582,13 +582,18 @@ export function Sidebar() {
           </div>
         </div>
 
-        {/* Clash Verge 内核连接状态卡（右上显示应用在线/离线状态，右下显示端口号且不带冒号） */}
-        <div
-          className="guard-card"
+        {/* Clash Verge 内核连接状态卡（整卡可点击直达「系统设置 → 版本更新」管理版本与下载） */}
+        <button
+          type="button"
+          data-testid="sidebar-clash-card"
+          className="guard-card sidebar-clash-card"
+          title="点击打开「系统设置 → 版本更新」查看 Clash Verge Rev 版本与下载"
+          onClick={() => openSettingsModal("update")}
           style={{
             padding: "10px 12px",
             display: "flex",
             flexDirection: "column",
+            alignItems: "stretch",
             gap: 5,
           }}
         >
@@ -610,9 +615,13 @@ export function Sidebar() {
                 fontSize: 11,
                 color: snapshot.clashOnline ? "var(--ok-fg)" : "var(--bad-fg)",
                 flexShrink: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 3,
               }}
             >
-              {snapshot.clashOnline ? "在线" : "离线"}
+              <span>{snapshot.clashOnline ? "在线" : "离线"}</span>
+              <ChevronRight size={11} strokeWidth={1.6} className="sidebar-clash-chev" />
             </span>
           </div>
           <div style={statusRowStyle}>
@@ -636,7 +645,7 @@ export function Sidebar() {
               {snapshot.clashPort}
             </span>
           </div>
-        </div>
+        </button>
 
         {/* 左下角「系统设置」触发项（两卡间距 10px，Clash 卡片到底部分割线 12px 抵消投影，分割线到按钮 8px 居中对齐） */}
         <div style={{ marginTop: 2, paddingTop: 8, borderTop: "1px solid var(--divider)" }}>
@@ -651,7 +660,10 @@ export function Sidebar() {
               <Settings
                 size={15}
                 strokeWidth={settingsModalOpen ? 1.55 : 1.4}
-                style={{ color: settingsModalOpen ? "var(--text-strong)" : "var(--text-3)", flexShrink: 0 }}
+                style={{
+                  color: settingsModalOpen ? "var(--nav-active-fg, var(--text-strong))" : "var(--text-3)",
+                  flexShrink: 0,
+                }}
               />
               <span>系统设置</span>
             </span>
@@ -703,6 +715,7 @@ const navBadgeStyle: React.CSSProperties = {
 };
 
 const statusRowStyle: React.CSSProperties = {
+  width: "100%",
   display: "flex",
   alignItems: "center",
   justifyContent: "space-between",

@@ -983,11 +983,14 @@ pub fn inspect_local_telemetry() -> TelemetryInspection {
                     dt.format("%Y-%m-%d %H:%M:%S").to_string()
                 })
                 .unwrap_or_else(|| "-".into());
-            let raw_preview = fs::read(&path)
-                .map(|b| {
-                    let cut = b.len().min(1200);
-                    sanitize_sensitive_text(&String::from_utf8_lossy(&b[..cut]))
+            let raw_preview = std::fs::File::open(&path)
+                .and_then(|f| {
+                    use std::io::Read;
+                    let mut buf = Vec::with_capacity(1200);
+                    f.take(1200).read_to_end(&mut buf)?;
+                    Ok(buf)
                 })
+                .map(|b| sanitize_sensitive_text(&String::from_utf8_lossy(&b)))
                 .unwrap_or_else(|_| "(无法读取文件内容)".into());
             files.push(TelemetryFilePreview {
                 file_name: entry.file_name().to_string_lossy().to_string(),

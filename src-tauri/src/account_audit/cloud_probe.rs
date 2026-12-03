@@ -445,9 +445,6 @@ fn curl_readonly_get(
     cmd.args([
         "--silent",
         "--show-error",
-        "--location",
-        "--max-redirs",
-        "3",
         "--max-time",
         &timeout_secs.max(3).to_string(),
         "--compressed",
@@ -487,11 +484,12 @@ fn curl_readonly_get(
         }
     };
 
-    let stdin_cfg = build_curl_stdin_config(session_key, proxy_url);
+    let mut stdin_cfg = build_curl_stdin_config(session_key, proxy_url);
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(stdin_cfg.as_bytes());
         let _ = stdin.flush();
     }
+    zeroize_string(&mut stdin_cfg);
 
     let out = match child.wait_with_output() {
         Ok(o) => o,
@@ -564,6 +562,23 @@ fn curl_readonly_get(
             || body_trimmed.to_ascii_lowercase().starts_with("<!doctype html")
             || body_trimmed.to_ascii_lowercase().starts_with("<html"));
 
+    let redirect_location = headers.get("location").map(|v| v.trim().to_string());
+    let redirect_msg = if (300..400).contains(&status_code) {
+        let loc_low = redirect_location
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if loc_low.contains("portal.anthropic.com") || loc_low.contains("/verify") {
+            Some("上游返回 3xx 重定向至 portal.anthropic.com/verify（账号可能触发官方核验/挂起，已安全中止跳转以防 Cookie 泄露）".into())
+        } else if loc_low.contains("/login") {
+            Some("上游返回 3xx 重定向至登录页（sessionKey 可能已失效或过期）".into())
+        } else {
+            Some(format!("上游返回 HTTP {status_code} 重定向（已安全拦截未携带 Cookie 跟随）"))
+        }
+    } else {
+        None
+    };
+
     RawHttpResponse {
         ok: (200..300).contains(&status_code) && !cf_blocked && !is_html,
         status_code,
@@ -573,6 +588,8 @@ fn curl_readonly_get(
         data,
         error_message: if cf_blocked {
             Some("Cloudflare 人机拦截挑战".into())
+        } else if redirect_msg.is_some() {
+            redirect_msg
         } else if is_html {
             Some("上游返回 HTML 而非 JSON".into())
         } else {
@@ -683,7 +700,10 @@ pub fn assemble_cloud_snapshot(
         return Err(CloudProbeError {
             code: CloudProbeErrorCode::ProxyOrUpstreamFailed,
             http_status: 502,
-            message: format!("上游返回异常状态码 HTTP {}", orgs_resp.status_code),
+            message: orgs_resp
+                .error_message
+                .clone()
+                .unwrap_or_else(|| format!("上游返回异常状态码 HTTP {}", orgs_resp.status_code)),
             retry_after_secs: None,
         });
     }
@@ -928,18 +948,8 @@ pub fn assemble_cloud_snapshot(
         .and_then(|k| k.get("status"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_ascii_lowercase());
-    let kyc_is_blocked = persona_kyc_status.as_deref().is_some_and(|st| {
-        matches!(
-            st,
-            "created"
-                | "pending"
-                | "needs_review"
-                | "marked_for_review"
-                | "required"
-                | "failed"
-                | "rejected"
-        )
-    });
+    let kyc_is_blocked =
+        crate::account_audit::disambiguate::is_kyc_blocked_status(persona_kyc_status.as_deref());
     if kyc_is_blocked {
         if let Some(ref st) = persona_kyc_status {
             let key = format!("kyc_{st}");
@@ -1035,8 +1045,13 @@ pub fn assemble_cloud_snapshot(
         }
     };
 
-    // 对话域可读性（BUG-P1-17：仅 2xx 非 CF 非 HTML 的真实 ok 响应判 true，超时/5xx/HTML 绝不报假绿）
-    let chat_available = chat_resp.map(|r| r.ok).unwrap_or(true);
+    // 对话域可读性：仅在明确收到非网络错误/非 CF 弹盾的 400/403 拒绝时判对话域受限，
+    // 防止单次子请求代理抖动超时、5xx 或 CF 临时弹盾被误判为「半封号」锁死 ≤15 分
+    let chat_available = match chat_resp {
+        Some(r) if r.ok => true,
+        Some(r) if !r.network_error && !r.cf_blocked && matches!(r.status_code, 400 | 403) => false,
+        _ => true,
+    };
 
     // 实时用量窗口
     let usage_data = usage_resp.and_then(|r| if r.ok { r.data.as_ref() } else { None });

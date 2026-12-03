@@ -23,7 +23,12 @@ export function PlaybookDrawer() {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key !== "Escape") return;
+      const st = useGuardStore.getState();
+      if (st.settingsModalOpen || st.supportModalOpen || st.riskModal?.open || st.cleanModal?.open) {
+        return;
+      }
+      setOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);

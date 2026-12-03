@@ -10,9 +10,9 @@
 
 ---
 
-## 当前仅余 2 条原编号活跃映射（实时明细请直接查看 `docs/active/`）
+## 当前原编号活跃映射（均已随正式版关闭，实时明细见 `docs/active/`）
 
-| 原 ID | 类型 | 简述 | 当前状态 | 新体系对应位置 |
+| 原 ID | 类型 | 简述 | 当前状态 | 归档 / 对应位置 |
 | :--- | :--- | :--- | :---: | :--- |
-| `T-061` | 缺陷与验收 | `v0.4.1` UI/CDP 全页修复 + 2 轮跨界深挖 12 项修复 + 9 维静态契约门禁 | `待打包确认` | [docs/active/bug-tracker.md](./active/bug-tracker.md)（`BUG-41-01 ~ 08`） |
-| `T-062` | 专项优化 | 4 层热熔断机制专项优化（含 `guard://killswitch` 联动与体验打磨） | `待排期` | [docs/active/feature-backlog.md](./active/feature-backlog.md)（`F-04`） |
+| `T-061` | 缺陷与验收 | `v0.4.1` UI/CDP 全页修复 + 2 轮跨界深挖 12 项修复 + 9 维静态契约门禁 | `已发布关闭` | [`docs/archive/completed-v041-v044.md`](./archive/completed-v041-v044.md) |
+| `T-062` | 专项优化 | 4 层热熔断机制专项优化（含 `guard://killswitch` 联动与体验打磨） | `已发布关闭` | 随 `v0.4.10 ~ v0.4.12` 发布关闭（见 [`CHANGELOG.md`](../CHANGELOG.md)） |

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
+import { resetManualDiagUploadCooldownForTest } from "@/components/SettingsModal";
 import { DEFAULT_CONFIG, FALLBACK_PREFLIGHT, FALLBACK_SNAPSHOT, ipc } from "@/lib/ipc";
 import {
   OFFICIAL_AUTHOR_X_HANDLE,
@@ -14,6 +15,7 @@ import { useGuardStore } from "@/stores/guardStore";
 describe("UI v3.1 系统设置弹窗、联系作者 (X)、AI 工具箱与 5 项实机调优回归", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    resetManualDiagUploadCooldownForTest();
     useGuardStore.setState({
       activeTab: "console",
       nodesSubTab: "quality",
@@ -92,6 +94,11 @@ describe("UI v3.1 系统设置弹窗、联系作者 (X)、AI 工具箱与 5 项�
     expect(manualUploadBtn).not.toBeDisabled();
     fireEvent.click(manualUploadBtn);
     await waitFor(() => expect(uploadSpy).toHaveBeenCalledTimes(1));
+    // 上传成功后立即进入 60 秒防连点冷却态，再次点击不会重复触发 IPC
+    await waitFor(() => expect(manualUploadBtn).toBeDisabled());
+    expect(manualUploadBtn.textContent).toMatch(/已上传 \(\d+s\)/);
+    fireEvent.click(manualUploadBtn);
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
 
     // 真实日志目录按钮可用
     fireEvent.click(screen.getByTestId("btn-settings-open-log-dir"));
