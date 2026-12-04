@@ -265,6 +265,10 @@ describe("diag-server 本地轻服务集成测试", { skip: !HAS_LOCAL_PRIVATE }
     assert.match(text, /127\.0\.0\.1:47890/);
     assert.match(text, /diag-server\.mjs/);
     assert.match(text, /,\s*0\s*,\s*False/);
+    assert.doesNotMatch(text, /,\s*0\s*,\s*True\b/i, "禁止以阻塞模式 (0, True) 拉起 node 进程");
+    assert.match(text, /\.SetProxy\s+1\b/, "须显式设置 SetProxy 1 直连 127.0.0.1 绕过系统代理");
+    assert.match(text, /\.SetTimeouts\s+\d+/, "须设置 HTTP 探测短超时");
+    assert.match(text, /\/no-open|FD_LAUNCHER_NO_OPEN/, "须支持 /no-open 或 FD_LAUNCHER_NO_OPEN 静默模式");
     assert.match(text, /For\s+i\s*=\s*1\s+To\s+20[\s\S]*WScript\.Sleep\s+250/);
     assert.match(text, /launcher\.log/);
     assert.match(text, /MsgBox\s+/);
