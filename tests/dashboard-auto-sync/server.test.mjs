@@ -251,4 +251,23 @@ describe("diag-server 本地轻服务集成测试", { skip: !HAS_LOCAL_PRIVATE }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("L-01: 无黑窗静默启动器 .vbs 须为 UTF-16LE BOM 编码并满足静默启动与兜底契约", () => {
+    const vbsPath = path.join(REPO_ROOT, ".local-private", "查看线上工单与日志.vbs");
+    assert.equal(fs.existsSync(vbsPath), true, "缺少 .local-private/查看线上工单与日志.vbs");
+
+    const buf = fs.readFileSync(vbsPath);
+    assert.ok(buf.length >= 2, "VBS 文件不能为空");
+    assert.equal(buf[0], 0xff, "VBS 文件头首字节须为 UTF-16LE BOM (0xFF)");
+    assert.equal(buf[1], 0xfe, "VBS 文件头次字节须为 UTF-16LE BOM (0xFE)");
+
+    const text = buf.subarray(2).toString("utf16le");
+    assert.match(text, /127\.0\.0\.1:47890/);
+    assert.match(text, /diag-server\.mjs/);
+    assert.match(text, /,\s*0\s*,\s*False/);
+    assert.match(text, /For\s+i\s*=\s*1\s+To\s+20[\s\S]*WScript\.Sleep\s+250/);
+    assert.match(text, /launcher\.log/);
+    assert.match(text, /MsgBox\s+/);
+    assert.doesNotMatch(text, /cmd\s*\/c|cmd\.exe|powershell/i);
+  });
 });
