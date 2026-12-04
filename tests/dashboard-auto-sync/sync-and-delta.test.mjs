@@ -382,52 +382,25 @@ describe("diag-dashboard 分源同步、4h 增量与调度单测", { skip: !HAS_
     );
   });
 
-  it("UT-09 & UT-10: Windows 计划任务安装/卸载/查询命令构造及零黑窗常驻服务策略", () => {
-    const vbs = mod.buildHiddenServerVbs({
-      nodePath: "C:\\Program Files\\nodejs\\node.exe",
-      serverScriptPath: "C:\\repo\\.local-private\\diag-server.mjs",
-      workingDir: "C:\\repo",
-    });
-    assert.match(vbs, /CreateObject\("WScript\.Shell"\)/);
-    assert.match(vbs, /shell\.CurrentDirectory = "C:\\repo"/);
-    assert.match(vbs, /diag-server\.mjs""", 0, True/);
-
+  it("UT-09 & UT-10: Windows 计划任务安装/卸载/查询命令构造及零开机自启策略", () => {
     const installCmd = mod.buildTaskSchedulerCommand("install", {
-      scriptPath: "C:\\repo\\.local-private\\diag-dashboard.mjs",
-      serverScriptPath: "C:\\repo\\.local-private\\diag-server.mjs",
-      vbsPath: "C:\\repo\\.local-private\\run-diag-server-hidden.vbs",
-      repoDir: "C:\\repo",
+      scriptPath: "C:\\test\\diag-dashboard.mjs",
       nodePath: "node.exe",
-      port: 47890,
     });
     assert.match(installCmd, /FDtools_DiagDashboard_AutoSync/);
-    assert.match(installCmd, /FDtools_DiagDashboard_Server/);
+    assert.equal(installCmd.includes("FDtools_DiagDashboard_Server"), false);
     assert.match(installCmd, /StartWhenAvailable/);
     assert.match(installCmd, /--sync-only/);
     assert.match(installCmd, /--no-open/);
-    assert.match(installCmd, /-AtLogOn/);
-    assert.match(installCmd, /-ExecutionTimeLimit \(New-TimeSpan -Seconds 0\)/);
-    assert.match(installCmd, /-MultipleInstances IgnoreNew/);
-    assert.match(installCmd, /-RestartCount 3/);
-    assert.match(installCmd, /wscript\.exe/);
-    assert.match(installCmd, /\/\/B \/\/Nologo/);
-    assert.match(installCmd, /Start-ScheduledTask -TaskName 'FDtools_DiagDashboard_Server'/);
     assert.match(installCmd, /OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8/);
 
-    const uninstallCmd = mod.buildTaskSchedulerCommand("uninstall", {
-      repoDir: "C:\\repo",
-    });
-    assert.match(uninstallCmd, /Stop-ScheduledTask -TaskName 'FDtools_DiagDashboard_Server'/);
-    assert.match(uninstallCmd, /FDtools_DiagDashboard_Server/);
+    const uninstallCmd = mod.buildTaskSchedulerCommand("uninstall");
     assert.match(uninstallCmd, /FDtools_DiagDashboard_AutoSync/);
     assert.match(uninstallCmd, /Unregister-ScheduledTask/);
 
-    const statusCmd = mod.buildTaskSchedulerCommand("status", { port: 47890 });
+    const statusCmd = mod.buildTaskSchedulerCommand("status");
     assert.match(statusCmd, /OutputEncoding\s*=\s*\[System\.Text\.Encoding\]::UTF8/);
     assert.match(statusCmd, /Get-ScheduledTask/);
-    assert.match(statusCmd, /FDtools_DiagDashboard_AutoSync/);
-    assert.match(statusCmd, /FDtools_DiagDashboard_Server/);
-    assert.match(statusCmd, /47890/);
   });
 
   it("UT-14: 输出快照、syncMeta 与日志中绝不泄露任何密钥文件内容", async () => {
@@ -473,9 +446,10 @@ describe("diag-dashboard 分源同步、4h 增量与调度单测", { skip: !HAS_
     }
   });
 
-  it("UT-15: buildWranglerInvocation 缺省本地 bin 时强制使用 npx --no-install 防交互阻塞", () => {
+  it("UT-15: buildWranglerInvocation 兼容本地/PATH/环境变量查找，缺省时强制 npx --no-install 防交互阻塞", () => {
     const invNoBin = mod.buildWranglerInvocation("SELECT 1;", {
       platform: "win32",
+      env: {},
       existsSync: () => false,
     });
     assert.equal(invNoBin.cmd, "cmd.exe");
@@ -484,8 +458,18 @@ describe("diag-dashboard 分源同步、4h 增量与调度单测", { skip: !HAS_
 
     const invWithBin = mod.buildWranglerInvocation("SELECT 1;", {
       platform: "win32",
-      existsSync: (p) => p.endsWith("wrangler.cmd"),
+      env: { APPDATA: "C:\\Users\\test\\AppData\\Roaming" },
+      existsSync: (p) => p.includes("AppData\\Roaming\\npm\\wrangler.cmd"),
     });
     assert.equal(invWithBin.args.includes("npx"), false);
+  });
+
+  it("L-01: 查看线上工单与日志.cmd 使用 Start-Process -WindowStyle Hidden 脱离启动并轮询就绪", () => {
+    const cmdPath = path.join(REPO_ROOT, ".local-private", "查看线上工单与日志.cmd");
+    const cmdText = fs.readFileSync(cmdPath, "utf8");
+    assert.match(cmdText, /Start-Process/);
+    assert.match(cmdText, /-WindowStyle Hidden/);
+    assert.match(cmdText, /api\/snapshot/);
+    assert.equal(cmdText.includes("start /b"), false, "严禁使用 start /b 导致关黑窗带停服务");
   });
 });

@@ -222,4 +222,33 @@ describe("diag-server 本地轻服务集成测试", { skip: !HAS_LOCAL_PRIVATE }
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("L-06: POST /api/shutdown 仅允许本机请求并返回 shutting_down 后优雅退出", async () => {
+    const tmpDir = makeTempDir();
+    seedSnapshotFiles(tmpDir);
+    let shutdownTriggered = false;
+    const app = serverMod.createDashboardServer({
+      port: 0,
+      dataDir: tmpDir,
+      boardStateFile: path.join(tmpDir, "board-state.json"),
+      outputHtml: path.join(tmpDir, "diag-report.html"),
+      onShutdown: () => {
+        shutdownTriggered = true;
+      },
+    });
+    await app.listen();
+    try {
+      const port = app.server.address().port;
+      const res = await fetch(`http://127.0.0.1:${port}/api/shutdown`, { method: "POST" });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.message, "shutting_down");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(shutdownTriggered, true);
+    } finally {
+      await app.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

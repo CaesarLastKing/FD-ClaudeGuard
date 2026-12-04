@@ -606,6 +606,56 @@ describe("diag-template.html 前端 DOM、交互与 UI 规范测试", { skip: !H
     assert.match(document.getElementById("growth-chart-card").textContent, /DAU = 当日去重活跃设备数/);
     assert.match(document.getElementById("growth-daily-table-card").textContent, /2026-12-03/);
     assert.equal(document.getElementById("theme-toggle").classList.contains("btn-icon"), true);
+    // L-05: 离线模式隐藏「关闭服务」按钮
+    assert.equal(document.getElementById("btn-shutdown-server").style.display, "none");
     dom.window.close();
+  });
+
+  it("L-06: 在线模式顶栏「关闭服务」先 flush 备注再调 /api/shutdown，不白屏切灰态只读并停轮询", async () => {
+    const payload = createSamplePayload({ serverMode: true });
+    const calls = [];
+    const dom = mountTemplate(payload, {
+      url: "http://127.0.0.1:47890/",
+      fetch: async (url, init) => {
+        calls.push({ url: String(url), method: init?.method || "GET", body: init?.body });
+        if (String(url).includes("/api/state")) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (String(url).includes("/api/shutdown")) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, message: "shutting_down" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    });
+    try {
+      const { document } = dom.window;
+      const shutdownBtn = document.getElementById("btn-shutdown-server");
+      assert.notEqual(shutdownBtn.style.display, "none");
+      assert.equal(dom.window.__FD_DASHBOARD_API.isPollActive(), true);
+
+      // 修改备注触发 300ms 防抖（尚未到 300ms 即点击关闭服务）
+      const noteInput = document.querySelector("#fb-tbody input[data-note-key]");
+      assert.ok(noteInput);
+      noteInput.value = "关闭前紧急备注";
+      noteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+
+      await dom.window.__FD_DASHBOARD_API.shutdownLocalServer();
+
+      assert.equal(calls.some((c) => c.url.includes("/api/state") && c.method === "POST"), true);
+      const stateIdx = calls.findIndex((c) => c.url.includes("/api/state"));
+      const shutdownIdx = calls.findIndex((c) => c.url.includes("/api/shutdown"));
+      assert.ok(stateIdx >= 0 && shutdownIdx > stateIdx, "必须先 flush /api/state 再调 /api/shutdown");
+
+      assert.equal(dom.window.__FD_DASHBOARD_API.isServerClosed(), true);
+      assert.equal(dom.window.__FD_DASHBOARD_API.isPollActive(), false);
+      assert.equal(document.getElementById("sync-pill").classList.contains("is-closed"), true);
+      assert.equal(document.getElementById("sync-pill-text").textContent, "本地服务已关闭");
+      assert.equal(document.getElementById("btn-refresh-all").disabled, true);
+      assert.equal(shutdownBtn.disabled, true);
+      assert.match(document.getElementById("footer-sync-info").textContent, /本地服务已关闭/);
+      assert.ok(document.querySelectorAll("#fb-tbody tr[data-row-id]").length > 0, "页面不白屏，保留已渲染数据");
+    } finally {
+      dom.window.close();
+    }
   });
 });
