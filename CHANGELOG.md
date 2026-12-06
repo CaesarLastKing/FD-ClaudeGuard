@@ -7,6 +7,19 @@
 
 ---
 
+## [0.4.17] - 2026-12-06
+
+### 桌面端 Pro 升级与 v2 额度零 `sk` 自动识别、24h 支付敏感期预警与旧会话重登自动消解
+- **桌面端套餐升级与 v2 压缩额度零 `sk` 实时识别**：
+  - 修复 `local_scan.rs` 解析 Claude Desktop `plan-usage-history.json` 时漏认 v2 压缩键名 `"fh"`（5h）与 `"sd"`（7d）的问题，纯桌面端付费账号无需登录 CLI 或粘贴 `sessionKey` 即可正常同步 5h / 7d 实时额度；
+  - 新增解析桌面端 `main.log` 中的 `the signed-in plan (pro/max/...)` 套餐信号，当本地新付费证据严格晚于旧 `Free` 云端核验快照时，自动解除旧 `Free` 缓存锁死并刷新套餐展示；后续执行 `sk` 云端核验仍无缝切换为官方精确账单数据；
+  - 同步加固 `is_known_safe_free_org_in_cache_path`，账号升级付费后不再沿用旧 `Free` 缓存静默降噪。
+- **零 `sk` 24h 支付复审高敏窗口自动预警（防老号误报）**：
+  - 通过比对同组织 `plan-usage-history.json` 由 `u: {}`（Free）首次跃迁为非空 `fh`/`sd`（付费）的采样时间戳，在纯桌面端即可推算刚升级时间（约 `0` 天）、粗估续费日期（标注 `~`）并自动点亮「高敏观察窗（支付复审 ≤24h）」及日志页「套餐变更 / `pb_24h`」预警；老 Pro 号无 Free 前态样本不误报。
+- **日志分析 `session_stale_relogin` 文案拆分与重登恢复自动消解**：
+  - 将 `session_stale_relogin` 与 `auth_error` 文案独立拆清，明确提示为「本地登录会话过旧，需重新登录（非封号非 403）」；
+  - 检测到后续日志已出现 `clearing latched session_stale_relogin` / `using cached token` / `[remote-tools-device] authenticated` 等重登恢复信号时，自动将重登前的历史旧告警降级归档，不再持续误报。
+
 ## [0.4.16] - 2026-12-03
 
 ### 双栏像素级对齐精修、节点流量纯白表头、CI 门禁全量对齐与安全白皮书脱敏收口

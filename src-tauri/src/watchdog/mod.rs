@@ -365,12 +365,24 @@ pub fn parse_log_line_with_fallback_ts(
     }
 
     // 3B-OAuthV2（T-201）：独立拆出 [oauth-v2] fresh exchange failed (auth_error) 与 session_stale_relogin
-    // 绝不张冠李戴套用 OAuth 403 / len=164 文案，归类为黄色风险提醒
+    // 绝不张冠李戴套用 OAuth 403 / len=164 文案，归类为黄色风险提醒，并区分「会话过旧需重登」与「auth_error」文案
     if (lower.contains("fresh exchange failed")
         && (lower.contains("auth_error") || lower.contains("session_stale_relogin")))
         || (lower.contains("oauth-v2")
             && (lower.contains("auth_error") || lower.contains("session_stale_relogin")))
     {
+        let is_stale_relogin = lower.contains("session_stale_relogin");
+        let (title, cause) = if is_stale_relogin {
+            (
+                "本地登录会话过旧，需重新登录（session_stale_relogin · 非封号非 403）".into(),
+                "风险原因：服务端提示本次登录时间过久（sign-in too old），桌面端暂停自动换取 OAuth v2 令牌，与封号或 HTTP 403 风控无关。处理建议：在桌面端重新登录即可恢复；重新登录后该条历史提醒将自动降级归档。".into(),
+            )
+        } else {
+            (
+                "OAuth v2 令牌交换失败（auth_error，风险提醒 · 非 403）".into(),
+                "风险原因：桌面端后台尝试换取或刷新 OAuth v2 令牌时返回 auth_error（非 HTTP 403，非确认永久封号）。常见原因：① 当前套餐无对应功能权限（如 Free 号后台探测 Pro/Cowork Scope）；② 本地 sessionKey 过久触发 session_stale_relogin 需重新交互登录；③ 默认浏览器与桌面端登录了不同账号或本地凭据失步。处理建议：若日常对话正常可直接点「标为已读」；若反复提示重新登录，请确保浏览器与桌面端为同一账号后重新登录。".into(),
+            )
+        };
         return Some(LogEvent {
             id,
             rule_id: Some("pb_pay".into()),
@@ -385,8 +397,8 @@ pub fn parse_log_line_with_fallback_ts(
             time,
             file: file_ref,
             line: line_no,
-            title: "OAuth v2 令牌交换失败（auth_error，风险提醒 · 非 403）".into(),
-            cause: "风险原因：桌面端后台尝试换取或刷新 OAuth v2 令牌时返回 auth_error（非 HTTP 403，非确认永久封号）。常见原因：① 当前套餐无对应功能权限（如 Free 号后台探测 Pro/Cowork Scope）；② 本地 sessionKey 过久触发 session_stale_relogin 需重新交互登录；③ 默认浏览器与桌面端登录了不同账号或本地凭据失步。处理建议：若日常对话正常可直接点「标为已读」；若反复提示重新登录，请确保浏览器与桌面端为同一账号后重新登录。".into(),
+            title,
+            cause,
             context: sanitize_sensitive_text(trimmed),
         });
     }
@@ -1072,7 +1084,7 @@ fn scan_log_text_with_context_detailed(
     text: &str,
     max_events: usize,
 ) -> (Vec<LogEvent>, usize, std::collections::BTreeMap<&'static str, usize>, Option<String>) {
-    let mut events = Vec::new();
+    let mut events: Vec<LogEvent> = Vec::new();
     let mut ignored_noise = 0usize;
     let mut noise_map: std::collections::BTreeMap<&'static str, usize> =
         std::collections::BTreeMap::new();
@@ -1109,6 +1121,41 @@ fn scan_log_text_with_context_detailed(
             && near_disconnect {
                 in_quit_after_disconnect = true;
             }
+
+        // 若日志后续明确出现重登恢复信号（清除 session_stale_relogin 锁或成功使用新缓存令牌/鉴权通过），
+        // 自动将此前已解决的 session_stale_relogin 历史提醒降级归档，避免重登后持续误报
+        let is_relogin_recovered = lower.contains("clearing latched session_stale_relogin")
+            || lower.contains("dropped the stored session_stale_relogin")
+            || (lower.contains("[oauth-v2]") && lower.contains("using cached token"))
+            || lower.contains("[remote-tools-device] authenticated");
+        if is_relogin_recovered {
+            let rec_org = extract_org_prefix8_from_log_text(trimmed);
+            for prev in &mut events {
+                if !prev.anomaly || prev.tag != "OAuth v2 鉴权" {
+                    continue;
+                }
+                if !prev.context.to_ascii_lowercase().contains("session_stale_relogin") {
+                    continue;
+                }
+                let prev_org = extract_org_prefix8_from_log_text(&prev.context);
+                let org_compatible = match (rec_org.as_deref(), prev_org.as_deref()) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => true,
+                };
+                if org_compatible {
+                    prev.anomaly = false;
+                    prev.acked = true;
+                    prev.level = "ok".into();
+                    prev.rule_id = None;
+                    prev.title = "历史登录会话过旧（已重登恢复 · 非封号）".into();
+                    prev.cause = "说明：该条 session_stale_relogin 发生在重新登录之前，后续日志已确认清除旧态并恢复有效令牌，已自动降级留档，不再计入未读风险。".into();
+                    ignored_noise = ignored_noise.saturating_add(1);
+                    *noise_map
+                        .entry("已重登恢复的旧会话过期提醒 (session_stale_relogin)")
+                        .or_insert(0) += 1;
+                }
+            }
+        }
 
         if let Some(mut ev) = parse_log_line_with_fallback_ts(
             file_name,
@@ -1449,6 +1496,51 @@ where
     denoised_count
 }
 
+/// 零 sk 离线检测：从桌面端 `plan-usage-history.json` 捕获近 24 小时内同组织 `Free(u:{}) → 付费(fh/sd)` 跃迁，
+/// 自动产出「套餐变更」高敏窗口提醒并点亮 `pb_24h` 安全守则（严禁对老 Pro 号无 Free 前态样本误报）
+pub(crate) fn detect_recent_local_plan_upgrade_event_in(
+    roots: &[crate::account_audit::local_scan::DesktopDataRoot],
+    now_ms: i64,
+) -> Option<LogEvent> {
+    let scan = crate::account_audit::local_scan::scan_desktop_plan_usage_detail_for_org(roots, None);
+    let upgrade_ms = scan.inferred_paid_upgrade_at_ms?;
+    if upgrade_ms <= 0 || upgrade_ms > now_ms || now_ms.saturating_sub(upgrade_ms) > 86_400_000 {
+        return None;
+    }
+    let org_tag = scan
+        .inferred_upgrade_org_prefix8
+        .as_deref()
+        .unwrap_or("local");
+    let time_str = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(upgrade_ms)
+        .map(|dt| {
+            let local_dt: chrono::DateTime<chrono::Local> = dt.into();
+            local_dt.format("%Y-%m-%d %H:%M:%S").to_string()
+        })
+        .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+    let id = format!("log-plan-upgrade-{org_tag}-{upgrade_ms}");
+    let context = format!(
+        "{time_str} [local-detect] plan-usage-history.json 检测到组织 {org_tag} 由 Free(u:{{}}) 升级为付费套餐（首次记录 5h/7d 额度），进入 24h 支付复审高敏窗口"
+    );
+    Some(LogEvent {
+        id: id.clone(),
+        rule_id: Some("pb_24h".into()),
+        anomaly: true,
+        simulated: false,
+        acked: false,
+        repeat_count: 1,
+        collapsed_ids: vec![id],
+        attribution_clue: None,
+        level: "warn".into(),
+        tag: "套餐变更".into(),
+        time: time_str,
+        file: "plan-usage-history.json".into(),
+        line: 1,
+        title: "检测到订阅套餐升级，进入 24 小时支付复审高敏窗口".into(),
+        cause: "触发归因：本地观测到同一账号从 Free 首次升级为付费套餐（距今 ≤ 24h），当前处于支付复审高敏期。处理建议：建议在「系统设置 → 安全策略」开启「24h 冷静保护模式」，锁死单一稳定节点、严禁频繁切换节点与高并发请求。".into(),
+        context,
+    })
+}
+
 /// 扫描全部已知日志并按异常置顶排序 + 60s 同类折叠 + 已读游标过滤 + 分级统计摘要
 pub fn collect_log_analysis_with_acked(
     extra_events: &[LogEvent],
@@ -1470,6 +1562,18 @@ pub fn collect_log_analysis_with_acked(
         }
         if timezone_jump_warning.is_none() && tz_warn.is_some() {
             timezone_jump_warning = tz_warn;
+        }
+    }
+
+    // 零 sk 补充：若日志中尚未直接打出 plan_changed 字面量，从桌面端 plan-usage-history.json 检测 24h 内 Free→付费 跃迁
+    if !all.iter().any(|e| e.tag == "套餐变更") {
+        let desktop_roots = crate::account_audit::local_scan::discover_desktop_data_dirs(
+            dirs::data_local_dir().as_deref(),
+            dirs::config_dir().as_deref(),
+        );
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if let Some(upgrade_ev) = detect_recent_local_plan_upgrade_event_in(&desktop_roots, now_ms) {
+            all.push(upgrade_ev);
         }
     }
 
@@ -2000,6 +2104,97 @@ mod tests {
             0
         );
         assert!(ban_evs[1].anomaly);
+    }
+
+    #[test]
+    fn session_stale_relogin_distinguishes_copy_and_auto_resolves_after_relogin() {
+        // 1. 未恢复时：保留 warn 提醒，且标题明确指向「重新登录」而非 auth_error
+        let unresolved_log = "\
+2026-12-05 20:27:34 [info] [oauth-v2] fresh exchange failed for orgId=a4722ea6-5260-4b99-b90e-184c66adb1d7 (session_stale_relogin)\n\
+2026-12-05 23:24:28 [info] [oauth-v2] short-circuiting fresh /authorize on latched session_stale_relogin for cacheKey=acct:078cfdb1:a4722ea6\n";
+        let (evs_unresolved, _, _) = scan_log_text_with_context("main.log", unresolved_log, 20);
+        let stale_anoms: Vec<_> = evs_unresolved
+            .iter()
+            .filter(|e| e.anomaly && e.tag == "OAuth v2 鉴权")
+            .collect();
+        assert_eq!(stale_anoms.len(), 2);
+        assert!(stale_anoms[0].title.contains("重新登录"));
+        assert!(!stale_anoms[0].title.contains("auth_error"));
+
+        // 2. 重登出现 clearing latched session_stale_relogin 后：重登前的旧告警全部自动降级归档
+        let recovered_log = format!(
+            "{unresolved_log}\
+2026-12-05 23:25:58 [info] [oauth] clearing latched session_stale_relogin failures\n\
+2026-12-05 23:26:04 [info] [oauth-v2] using cached token for orgId=a4722ea6-5260-4b99-b90e-184c66adb1d7\n"
+        );
+        let (evs_recovered, noise_cnt, _) =
+            scan_log_text_with_context("main.log", &recovered_log, 20);
+        assert!(
+            evs_recovered
+                .iter()
+                .all(|e| !(e.anomaly && e.tag == "OAuth v2 鉴权")),
+            "重登恢复后，历史 session_stale_relogin 不应继续作为未读异常报警"
+        );
+        assert!(noise_cnt >= 2);
+    }
+
+    #[test]
+    fn detects_local_24h_plan_upgrade_without_sk_and_ignores_old_pro() {
+        let dir = tempfile::tempdir().unwrap();
+        let now_ms = 1_796_538_500_000i64;
+        let recent_upgrade_ms = now_ms - 5 * 60_000;
+        let old_upgrade_ms = now_ms - 30 * 3_600_000;
+
+        // 1. 24h 内 Free(u:{}) → 付费(fh/sd) 跃迁 -> 产出 pb_24h 套餐变更预警
+        let recent_dir = dir.path().join("recent");
+        fs::create_dir_all(&recent_dir).unwrap();
+        fs::write(
+            recent_dir.join("plan-usage-history.json"),
+            format!(
+                r#"{{"version":2,"samples":[
+                    {{"t":{},"org":"a4722ea6-5260-4b99-b90e-184c66adb1d7","u":{{}}}},
+                    {{"t":{recent_upgrade_ms},"org":"a4722ea6-5260-4b99-b90e-184c66adb1d7","u":{{"fh":0,"sd":0}}}}
+                ]}}"#,
+                now_ms - 3_600_000
+            ),
+        )
+        .unwrap();
+        let ev = detect_recent_local_plan_upgrade_event_in(
+            &[crate::account_audit::local_scan::DesktopDataRoot {
+                kind: "Claude-Data".into(),
+                dir: recent_dir,
+            }],
+            now_ms,
+        )
+        .expect("24h 内 Free→付费 跃迁必须产出套餐变更预警");
+        assert_eq!(ev.tag, "套餐变更");
+        assert_eq!(ev.rule_id.as_deref(), Some("pb_24h"));
+        assert!(ev.anomaly);
+
+        // 2. 超过 24h 或无 Free 前态的老 Pro 号 -> 不误报
+        let expired_dir = dir.path().join("expired");
+        fs::create_dir_all(&expired_dir).unwrap();
+        fs::write(
+            expired_dir.join("plan-usage-history.json"),
+            format!(
+                r#"{{"version":2,"samples":[
+                    {{"t":{},"org":"a4722ea6-5260-4b99-b90e-184c66adb1d7","u":{{}}}},
+                    {{"t":{old_upgrade_ms},"org":"a4722ea6-5260-4b99-b90e-184c66adb1d7","u":{{"fh":0,"sd":0}}}}
+                ]}}"#,
+                old_upgrade_ms - 3_600_000
+            ),
+        )
+        .unwrap();
+        assert!(
+            detect_recent_local_plan_upgrade_event_in(
+                &[crate::account_audit::local_scan::DesktopDataRoot {
+                    kind: "Claude-Data".into(),
+                    dir: expired_dir,
+                }],
+                now_ms
+            )
+            .is_none()
+        );
     }
 
     #[test]

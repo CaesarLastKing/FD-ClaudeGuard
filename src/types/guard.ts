@@ -713,6 +713,9 @@ export interface DesktopLogsSummary {
   mcpErrorStorm: boolean;
   disconnectHits: number;
   cachedUsage?: CachedUsageSummary | null;
+  detectedPlan?: string | null;
+  detectedPlanAtMs?: number | null;
+  inferredPaidUpgradeAtMs?: number | null;
   recentSamples: LocalLogSample[];
 }
 

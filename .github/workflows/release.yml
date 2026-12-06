@@ -70,15 +70,14 @@ jobs:
           releaseBody: |
             ## FD Claude Guard v__VERSION__
 
-            - **双主题视觉精修与像素级对齐**：
-              - 修复「控制台」与「账户审计」左右双栏首张卡片顶边不齐问题，浅/暗双主题实测 `Δtop = 0px` 严丝合缝对齐；
-              - 优化「节点流量」（节点质量 / 实时连接）表头背景为与卡片主体一致的纯白/深色通透底（`var(--bg-card)`），消除表头发灰发暗断层；
-              - 移除「系统设置 → 清理恢复 → 配置撤回」标题旁与右侧按钮重复的「已改动 N 项」胶囊。
-            - **CI/CD 门禁与开源安全卫生加固**：
-              - 根治 `preflight` 单元测试隐式依赖本机 Clash Verge 目录导致的云端 CI 误报，补齐干净环境缺脚本回归断言；
-              - 修复静态安全契约脚本 `stripRustTests` 截断盲区并双向对齐 CI / Release 全部门禁（契约 + `quota-bridge` 单测 + Clippy）；
-              - 同步修正 `SECURITY-AUDIT.md` 作者外链与防火墙规则前缀口径，清理公开文档本机绝对路径，并加固 `schtasks /XML` UTF-16LE/CP_ACP 解码兼容性。
-            - **完整延续 `v0.4.15` 及之前全部核心能力**：含 3 轮红队安全审计加固、Claude Desktop 微软商店直达、4 层纵深防护与 2 秒热熔断、Clash DNS 死锁自愈与 5 步一键网络急救、节点纵深防线 `ND-01 ~ ND-07`。
+            - **桌面端套餐升级与 v2 额度零 `sk` 自动识别**：
+              - 修复 Claude Desktop `plan-usage-history.json` v2 缩写键名（`fh` / `sd`）漏读问题，纯桌面端订阅 Pro/Max 无需登录 CLI 或手动输 `sk` 即可实时显示 5h / 7d 额度；
+              - 新增解析桌面端 `main.log` 的 `the signed-in plan (...)` 信号，本地观测到新升级付费且晚于旧 `Free` 云端缓存时，自动解除旧 `Free` 缓存锁死并刷新为 Pro/Max（手动 `sk` 核验后无缝切换为官方精确账单值）。
+            - **零 `sk` 24h 支付敏感期自动预警（防误报）**：
+              - 自动捕捉同组织 `plan-usage-history.json` 从 `Free (u:{})` 跃迁为付费的采样时间戳，自动点亮账户审计「高敏观察窗（支付复审 ≤24h）」、给出带 `~` 的估算续费日并触发日志页「套餐变更 / 24h 冷静保护」提醒（老 Pro 号无 Free 前态绝不误报）。
+            - **日志分析 `session_stale_relogin` 文案拆分与重登恢复自动消解**：
+              - 将旧会话过期（`session_stale_relogin`）与 `auth_error` 独立区分文案，不再误导为 403/鉴权报错；并在检测到重新登录恢复令牌后，自动把重登前的旧告警降级归档。
+            - **完整延续 `v0.4.16` 及之前全部核心能力**：含双主题像素级对齐、3 轮红队安全审计加固、Claude Desktop 微软商店直达、4 层纵深防护与 2 秒热熔断、Clash DNS 死锁自愈与 5 步一键网络急救、节点纵深防线 `ND-01 ~ ND-07`。
             - 详见仓库 [CHANGELOG.md](https://github.com/CaesarLastKing/FD-ClaudeGuard/blob/main/CHANGELOG.md)
             - 本发布包含 `latest.json` 与 Ed25519 签名文件（`.sig`），客户端可在顶栏更新提示或「系统设置 → 版本更新」一键验证升级。
             - 注：本开源软件暂未购买商业 Authenticode 代码签名证书，首次运行若出现 Windows SmartScreen 提示，点「更多信息 → 仍要运行」即可。

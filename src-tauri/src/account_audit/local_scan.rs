@@ -403,6 +403,15 @@ pub struct DesktopLogsSummary {
     /// 桌面端 `plan-usage-history.json` 本地缓存的 5h/7d 用量（付费号无需输 sk 即可回退显示）
     #[serde(default)]
     pub cached_usage: Option<CachedUsageSummary>,
+    /// 从桌面端日志（如 `[remoteManagedSettings] the signed-in plan (pro)`）识别出的最新规范化套餐
+    #[serde(default)]
+    pub detected_plan: Option<String>,
+    /// 上述桌面端套餐日志对应的毫秒时间戳（用于与旧云端核验快照比对新旧）
+    #[serde(default)]
+    pub detected_plan_at_ms: Option<i64>,
+    /// 从 `plan-usage-history.json` 检测到的同组织 `Free(u:{}) → 付费(fh/sd 非空)` 精确跃迁毫秒时间戳（防新机登老 Pro 号误报）
+    #[serde(default)]
+    pub inferred_paid_upgrade_at_ms: Option<i64>,
     /// 桌面端主日志（main.log / claude.ai-web.log / cowork_vm_node.log）最近一次写入毫秒时间戳（防跨端误归零）
     #[serde(default)]
     pub last_active_ms: Option<i64>,
@@ -1393,6 +1402,16 @@ pub fn scan_offline_jsonl_behavior_with_desktop(
     summary
 }
 
+/// 桌面端 `plan-usage-history.json` 扫描结果：最新付费额度 + 同组织 `Free(u:{}) → 付费` 跃迁时间
+#[derive(Debug, Clone, Default)]
+pub struct DesktopPlanUsageScan {
+    pub latest_usage: Option<CachedUsageSummary>,
+    /// 仅当同组织（或无标签单号历史）先出现过 `u: {}` Free 样本，之后首次跃迁为非空付费样本时才记录，绝不对老 Pro 号误报
+    pub inferred_paid_upgrade_at_ms: Option<i64>,
+    /// 触发该次跃迁对应的组织 8 位前缀（若样本带 `org` 字段）
+    pub inferred_upgrade_org_prefix8: Option<String>,
+}
+
 /// 解析桌面端 `plan-usage-history.json` 中最新一条有效 5h/7d 用量样本（Free 号若 `u` 为空 `{}` 则返回 None）
 /// 优先匹配 `preferred_org` 同账号样本，防止多号混登串账。
 pub fn scan_desktop_plan_usage(roots: &[DesktopDataRoot]) -> Option<CachedUsageSummary> {
@@ -1403,13 +1422,48 @@ pub fn scan_desktop_plan_usage_for_org(
     roots: &[DesktopDataRoot],
     preferred_org: Option<&str>,
 ) -> Option<CachedUsageSummary> {
+    scan_desktop_plan_usage_detail_for_org(roots, preferred_org).latest_usage
+}
+
+/// 解析桌面端 `plan-usage-history.json` 完整摘要（兼容 v2 缩写键名 `fh`/`sd` 与 `five_hour`/`seven_day`，并检测 `Free → 付费` 跃迁时间戳）
+pub fn scan_desktop_plan_usage_detail_for_org(
+    roots: &[DesktopDataRoot],
+    preferred_org: Option<&str>,
+) -> DesktopPlanUsageScan {
     let mut best_match: Option<(i64, CachedUsageSummary)> = None;
     let mut best_untagged: Option<(i64, CachedUsageSummary)> = None;
     let mut best_any: Option<(i64, CachedUsageSummary)> = None;
     let mut saw_tagged_org_sample = false;
+    // 按组织（None 表示无 org 标签旧格式）收集时间序列：(t, is_paid_non_empty)
+    let mut org_timeline: HashMap<Option<String>, Vec<(i64, bool)>> = HashMap::new();
     let pref_low = preferred_org
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
+
+    let extract_bucket = |u: &serde_json::Map<String, Value>, keys: &[&str]| -> (Option<f64>, Option<String>) {
+        for &k in keys {
+            if let Some(obj) = u.get(k).and_then(|v| v.as_object()) {
+                let pct = obj
+                    .get("utilization")
+                    .or_else(|| obj.get("used_percentage"))
+                    .or_else(|| obj.get("usedPercentage"))
+                    .or_else(|| obj.get("pct"))
+                    .and_then(|v| v.as_f64());
+                let resets = obj
+                    .get("resets_at")
+                    .or_else(|| obj.get("resetsAt"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                if pct.is_some() || resets.is_some() {
+                    return (pct, resets);
+                }
+            } else if let Some(num) = u.get(k).and_then(|v| v.as_f64()) {
+                return (Some(num), None);
+            }
+        }
+        (None, None)
+    };
+
     for root in roots {
         let p = root.dir.join("plan-usage-history.json");
         if !p.is_file() {
@@ -1440,33 +1494,25 @@ pub fn scan_desktop_plan_usage_for_org(
                 continue;
             };
             if u.is_empty() {
+                if t > 0 {
+                    org_timeline
+                        .entry(sample_org.clone())
+                        .or_default()
+                        .push((t, false));
+                }
                 continue;
             }
-            let extract_bucket = |keys: &[&str]| -> (Option<f64>, Option<String>) {
-                for &k in keys {
-                    if let Some(obj) = u.get(k).and_then(|v| v.as_object()) {
-                        let pct = obj
-                            .get("utilization")
-                            .or_else(|| obj.get("pct"))
-                            .and_then(|v| v.as_f64());
-                        let resets = obj
-                            .get("resets_at")
-                            .or_else(|| obj.get("resetsAt"))
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        if pct.is_some() || resets.is_some() {
-                            return (pct, resets);
-                        }
-                    } else if let Some(num) = u.get(k).and_then(|v| v.as_f64()) {
-                        return (Some(num), None);
-                    }
-                }
-                (None, None)
-            };
-            let (five_pct, five_resets) = extract_bucket(&["five_hour", "fiveHour", "5h"]);
-            let (seven_pct, seven_resets) = extract_bucket(&["seven_day", "sevenDay", "7d"]);
+            // 兼容 Claude Desktop v2 压缩键名 `fh`/`sd` 以及完整键名 `five_hour`/`seven_day`
+            let (five_pct, five_resets) = extract_bucket(u, &["five_hour", "fiveHour", "5h", "fh"]);
+            let (seven_pct, seven_resets) = extract_bucket(u, &["seven_day", "sevenDay", "7d", "sd"]);
             if five_pct.is_none() && seven_pct.is_none() {
                 continue;
+            }
+            if t > 0 {
+                org_timeline
+                    .entry(sample_org.clone())
+                    .or_default()
+                    .push((t, true));
             }
             let cand = CachedUsageSummary {
                 fetched_at_ms: if t > 0 { Some(t) } else { None },
@@ -1496,17 +1542,73 @@ pub fn scan_desktop_plan_usage_for_org(
             }
         }
     }
-    if pref_low.is_some() {
+
+    let latest_usage = if pref_low.is_some() {
         // 指定活跃组织时：严格优先精确匹配；仅当样本文件完全无 org 标签（纯旧版单号格式）才允许回退无标签样本，绝不把老号或无标签混杂样本串账给新号
         if let Some((_, c)) = best_match {
-            return Some(c);
+            Some(c)
+        } else if !saw_tagged_org_sample {
+            best_untagged.map(|(_, c)| c)
+        } else {
+            None
         }
-        if !saw_tagged_org_sample {
-            return best_untagged.map(|(_, c)| c);
+    } else {
+        best_any.map(|(_, c)| c)
+    };
+
+    // 计算目标组织的 Free(u:{}) → 付费(fh/sd 非空) 最新一次跃迁时间戳
+    let calc_transition = |series: &mut [(i64, bool)]| -> Option<i64> {
+        series.sort_by_key(|(t, is_paid)| (*t, *is_paid));
+        let mut saw_free_empty = false;
+        let mut latest_upgrade_ms: Option<i64> = None;
+        for &(t, is_paid) in series.iter() {
+            if !is_paid {
+                saw_free_empty = true;
+            } else if saw_free_empty {
+                latest_upgrade_ms = Some(t);
+                saw_free_empty = false;
+            }
         }
-        return None;
+        // 仅当该组织最终态仍处于付费（非空样本）时返回跃迁时间；若之后又退回 Free 空样本则失效
+        if series.last().map(|(_, is_paid)| *is_paid).unwrap_or(false) {
+            latest_upgrade_ms
+        } else {
+            None
+        }
+    };
+
+    let (inferred_paid_upgrade_at_ms, inferred_upgrade_org_prefix8) = if let Some(ref want) = pref_low {
+        if let Some(series) = org_timeline.get_mut(&Some(want.clone())) {
+            (calc_transition(series), Some(want.clone()))
+        } else if !saw_tagged_org_sample {
+            if let Some(series) = org_timeline.get_mut(&None) {
+                (calc_transition(series), None)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        let mut latest: Option<(i64, Option<String>)> = None;
+        for (org_k, series) in org_timeline.iter_mut() {
+            if let Some(ts) = calc_transition(series) {
+                if latest.as_ref().map(|(bt, _)| ts >= *bt).unwrap_or(true) {
+                    latest = Some((ts, org_k.clone()));
+                }
+            }
+        }
+        match latest {
+            Some((ts, org_k)) => (Some(ts), org_k),
+            None => (None, None),
+        }
+    };
+
+    DesktopPlanUsageScan {
+        latest_usage,
+        inferred_paid_upgrade_at_ms,
+        inferred_upgrade_org_prefix8,
     }
-    best_any.map(|(_, c)| c)
 }
 
 /// 共享只读解析 Claude Code `statusLine` 桥接落盘的官方实时额度快照
@@ -1564,11 +1666,22 @@ pub fn quota_files_fingerprint(ctx: &ProfileContext) -> String {
     parts.join("|")
 }
 
+/// 将 Claude 桌面端日志行首本地时间戳（`YYYY-MM-DD HH:MM:SS`）转换为 epoch 毫秒
+fn parse_local_log_ts_ms(ts: &str) -> Option<i64> {
+    use chrono::{Local, NaiveDateTime, TimeZone};
+    let naive = NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.timestamp_millis())
+}
+
 /// 扫描桌面端日志（单文件尾读 <= 2MB，共享只读）
 pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
     static RE_ORG: OnceLock<Regex> = OnceLock::new();
     static RE_429: OnceLock<Regex> = OnceLock::new();
     static RE_SIDE: OnceLock<Regex> = OnceLock::new();
+    static RE_SIGNED_PLAN: OnceLock<Regex> = OnceLock::new();
 
     let re_org = RE_ORG.get_or_init(|| {
         Regex::new(
@@ -1579,11 +1692,15 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
     let re_429 = RE_429
         .get_or_init(|| Regex::new(r#"(?i)(?:http[/\s]+|status[_\s:=]+["']?)429\b"#).unwrap());
     let re_side = RE_SIDE.get_or_init(|| Regex::new(r"(?i)sidesessions?\s*[:=]\s*(\d+)").unwrap());
+    let re_signed_plan = RE_SIGNED_PLAN.get_or_init(|| {
+        Regex::new(r"(?i)the signed-in plan\s*\(\s*([a-z0-9_ -]{2,32}?)\s*\)").unwrap()
+    });
 
     let mut summary = DesktopLogsSummary::default();
     let mut org_set: BTreeSet<String> = BTreeSet::new();
     let mut config_active_org: Option<String> = None;
     let mut latest_log_org: Option<(String, String)> = None; // (ts_str, org_prefix8)
+    let mut latest_signed_plan: Option<(String, String)> = None; // (ts_str, plan_label)
     let mut session_dir_set: BTreeSet<String> = BTreeSet::new();
     let mut sample_map: BTreeMap<String, LocalLogSample> = BTreeMap::new();
 
@@ -1826,6 +1943,24 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                 if lower.contains("plan_changed") {
                     summary.plan_changed_hits += 1;
                 }
+                if let Some(caps) = re_signed_plan.captures(trimmed) {
+                    if let Some(raw_plan) = caps.get(1).map(|m| m.as_str()) {
+                        if let Some(norm_plan) = normalize_plan_label(Some(raw_plan), None, None) {
+                            let ts_key = if last_ts.is_empty() {
+                                "0000-00-00 00:00:00".to_string()
+                            } else {
+                                last_ts.clone()
+                            };
+                            let should_update = latest_signed_plan
+                                .as_ref()
+                                .map(|(prev_ts, _)| ts_key >= *prev_ts)
+                                .unwrap_or(true);
+                            if should_update {
+                                latest_signed_plan = Some((ts_key, norm_plan));
+                            }
+                        }
+                    }
+                }
                 if lower.contains("5-hour limit") || lower.contains("hit your 5-hour") {
                     summary.five_hour_soft_lock_hits += 1;
                 }
@@ -1877,8 +2012,14 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
         .or(config_active_org)
         .or_else(|| summary.org_id_prefixes.first().cloned());
     summary.session_dir_org_prefixes = session_dir_set.into_iter().collect();
-    summary.cached_usage =
-        scan_desktop_plan_usage_for_org(roots, summary.latest_active_org_prefix.as_deref());
+    if let Some((plan_ts, plan_label)) = latest_signed_plan {
+        summary.detected_plan = Some(plan_label);
+        summary.detected_plan_at_ms = parse_local_log_ts_ms(&plan_ts);
+    }
+    let usage_detail =
+        scan_desktop_plan_usage_detail_for_org(roots, summary.latest_active_org_prefix.as_deref());
+    summary.cached_usage = usage_detail.latest_usage;
+    summary.inferred_paid_upgrade_at_ms = usage_detail.inferred_paid_upgrade_at_ms;
     summary.recent_samples = sample_map.into_values().collect();
     summary
 }

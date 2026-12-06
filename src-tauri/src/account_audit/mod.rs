@@ -367,6 +367,23 @@ pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&st
     if !snap.plan.eq_ignore_ascii_case("Free") {
         return false;
     }
+    // 若本地台账已观测到该组织在旧云端核验后升级为付费套餐，绝不继续按旧 Free 快照放水降噪
+    let lookup_org = org_prefix8
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| snap.org_id_prefix8.as_ref().map(|s| s.to_ascii_lowercase()));
+    if let Some(ref k) = lookup_org {
+        if let Some(known) = store.known_accounts.get(k) {
+            if let Some(ref known_plan) = known.plan {
+                if !known_plan.eq_ignore_ascii_case("Free")
+                    && known_plan != "未知"
+                    && known.updated_at_ms > snap.verified_at_ms
+                {
+                    return false;
+                }
+            }
+        }
+    }
     if snap.is_banned || snap.portal_hold || snap.appeals_redirect_enabled {
         return false;
     }
@@ -1841,48 +1858,116 @@ pub fn build_account_audit_report_with_known(
     let geo_consistency =
         evaluate_geo_consistency(workspace_geo.as_deref(), exit_country.as_deref());
 
-    let plan = cloud_snap
+    let is_paid_plan_str = |p: &str| {
+        let t = p.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("Free") && t != "未知"
+    };
+    let cloud_is_free = cloud_snap
         .as_ref()
-        .map(|s| s.plan.clone())
-        .filter(|p| !p.is_empty() && p != "未知")
-        .or_else(|| {
-            if primary_source == "desktop_web" {
-                desktop_known.and_then(|k| k.plan.clone())
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            if matches!(primary_source.as_str(), "cli" | "cli_stale" | "cli_and_desktop") {
-                local.claude_json.plan_label.clone()
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            if matches!(primary_source.as_str(), "cli" | "cli_stale" | "cli_and_desktop") {
-                local_scan::normalize_plan_label(
-                    None,
-                    local.credentials.subscription_type.as_deref(),
-                    local.credentials.rate_limit_tier.as_deref(),
-                )
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| "未知".into());
+        .map(|s| s.plan.eq_ignore_ascii_case("Free"))
+        .unwrap_or(false);
+    let cloud_verified_at_ms = cloud_snap.as_ref().map(|s| s.verified_at_ms).unwrap_or(0);
+    let desktop_detected_paid = local
+        .desktop
+        .detected_plan
+        .as_deref()
+        .filter(|p| is_paid_plan_str(p));
+    let desktop_plan_newer_than_cloud = desktop_detected_paid.is_some()
+        && local
+            .desktop
+            .detected_plan_at_ms
+            .map(|ts| ts > cloud_verified_at_ms)
+            .unwrap_or(false);
+    let upgrade_usage_newer_than_cloud = local
+        .desktop
+        .inferred_paid_upgrade_at_ms
+        .map(|ts| ts > cloud_verified_at_ms)
+        .unwrap_or(false);
+    // 若本地桌面端在旧 Free 云端核验之后已明确出现付费套餐日志或 Free(u:{}) → 付费(fh/sd) 跃迁，
+    // 解除旧 Free 云端缓存锁死，零 sk 自动刷新套餐与 24h 支付敏感期
+    let local_paid_overrides_cloud_free =
+        cloud_is_free && (desktop_plan_newer_than_cloud || upgrade_usage_newer_than_cloud);
 
-    let merchant_channel = cloud_snap
-        .as_ref()
-        .and_then(|s| s.merchant_channel.clone())
-        .or_else(|| {
-            if matches!(primary_source.as_str(), "cli" | "cli_stale" | "cli_and_desktop") {
-                local.claude_json.merchant_channel.clone()
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| "渠道未知".into());
+    // 本地观测到的精确升级时间（优先 plan-usage-history.json 的 Free→付费 跃迁时间戳，次选晚于旧 Free 云端核验的套餐日志时间戳）
+    let inferred_local_upgrade_at_ms = local.desktop.inferred_paid_upgrade_at_ms.or_else(|| {
+        if local_paid_overrides_cloud_free {
+            local.desktop.detected_plan_at_ms
+        } else {
+            None
+        }
+    });
+
+    let plan = if local_paid_overrides_cloud_free {
+        desktop_detected_paid
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "已付费".into())
+    } else {
+        cloud_snap
+            .as_ref()
+            .map(|s| s.plan.clone())
+            .filter(|p| !p.is_empty() && p != "未知")
+            .or_else(|| {
+                if matches!(primary_source.as_str(), "desktop_web" | "cli_and_desktop") {
+                    local
+                        .desktop
+                        .detected_plan
+                        .clone()
+                        .filter(|p| !p.is_empty() && p != "未知")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if primary_source == "desktop_web" {
+                    desktop_known.and_then(|k| k.plan.clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if matches!(primary_source.as_str(), "cli" | "cli_stale" | "cli_and_desktop") {
+                    local.claude_json.plan_label.clone()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if matches!(primary_source.as_str(), "cli" | "cli_stale" | "cli_and_desktop") {
+                    local_scan::normalize_plan_label(
+                        None,
+                        local.credentials.subscription_type.as_deref(),
+                        local.credentials.rate_limit_tier.as_deref(),
+                    )
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "未知".into())
+    };
+
+    let merchant_channel = if local_paid_overrides_cloud_free {
+        if matches!(primary_source.as_str(), "cli" | "cli_stale" | "cli_and_desktop") {
+            local
+                .claude_json
+                .merchant_channel
+                .clone()
+                .unwrap_or_else(|| "已升级（待核渠道）".into())
+        } else {
+            "已升级（待核渠道）".into()
+        }
+    } else {
+        cloud_snap
+            .as_ref()
+            .and_then(|s| s.merchant_channel.clone())
+            .or_else(|| {
+                if matches!(primary_source.as_str(), "cli" | "cli_stale" | "cli_and_desktop") {
+                    local.claude_json.merchant_channel.clone()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "渠道未知".into())
+    };
 
     let account_age_days = if cloud_verified && !cloud_matches_cli {
         cloud_snap.as_ref().and_then(|s| s.account_age_days)
@@ -1892,13 +1977,26 @@ pub fn build_account_audit_report_with_known(
             .account_age_days
             .or_else(|| cloud_snap.as_ref().and_then(|s| s.account_age_days))
     };
-    let subscription_age_days = if cloud_verified && !cloud_matches_cli {
-        cloud_snap.as_ref().and_then(|s| s.subscription_age_days)
+    let inferred_sub_age_days = if !plan.eq_ignore_ascii_case("Free") {
+        inferred_local_upgrade_at_ms
+            .filter(|&ts| ts > 0 && ts <= now_ms)
+            .map(|ts| ((now_ms - ts) / 86_400_000) as u64)
+    } else {
+        None
+    };
+    let subscription_age_days = if local_paid_overrides_cloud_free {
+        inferred_sub_age_days
+    } else if cloud_verified && !cloud_matches_cli {
+        cloud_snap
+            .as_ref()
+            .and_then(|s| s.subscription_age_days)
+            .or(inferred_sub_age_days)
     } else {
         local
             .claude_json
             .subscription_age_days
             .or_else(|| cloud_snap.as_ref().and_then(|s| s.subscription_age_days))
+            .or(inferred_sub_age_days)
     };
     let local_device_age_days = local.claude_json.local_device_age_days;
 
@@ -1945,7 +2043,13 @@ pub fn build_account_audit_report_with_known(
         } else {
             known_map.get(&lower).and_then(|k| k.email_masked.clone())
         };
-        let plan_m = if in_cloud {
+        let is_primary = org_id_prefix8
+            .as_deref()
+            .map(|p| p.eq_ignore_ascii_case(&lower))
+            .unwrap_or(false);
+        let plan_m = if is_primary && plan != "未知" {
+            Some(plan.clone())
+        } else if in_cloud {
             cloud_snap
                 .as_ref()
                 .map(|s| s.plan.clone())
@@ -1962,10 +2066,6 @@ pub fn build_account_audit_report_with_known(
         } else {
             known_map.get(&lower).and_then(|k| k.plan.clone())
         };
-        let is_primary = org_id_prefix8
-            .as_deref()
-            .map(|p| p.eq_ignore_ascii_case(&lower))
-            .unwrap_or(false);
         let display_label = format_org_account_label(&lower, &local, known_map);
         detected_accounts.push(DetectedAccountBadge {
             org_prefix8: lower,
@@ -2005,10 +2105,18 @@ pub fn build_account_audit_report_with_known(
         {
             Some(ends) => (format!("到期 {ends}"), false),
             None => {
+                let inferred_iso = inferred_local_upgrade_at_ms
+                    .filter(|&ts| ts > 0)
+                    .and_then(DateTime::<Utc>::from_timestamp_millis)
+                    .map(|dt| dt.to_rfc3339());
                 let fallback_sub_iso = if primary_matches_cli {
-                    local.claude_json.subscription_created_at.as_deref()
+                    local
+                        .claude_json
+                        .subscription_created_at
+                        .as_deref()
+                        .or(inferred_iso.as_deref())
                 } else {
-                    None
+                    inferred_iso.as_deref()
                 };
                 match estimate_next_renew_mmdd(fallback_sub_iso, now_ms) {
                     Some(est) => (est, true),
@@ -2034,9 +2142,12 @@ pub fn build_account_audit_report_with_known(
     // 7 类 403 消歧日志流组装
     let facts = AccountFacts {
         plan: if plan == "未知" { None } else { Some(plan.clone()) },
-        plan_source: if cloud_verified {
+        plan_source: if cloud_verified && !local_paid_overrides_cloud_free {
             DataSource::OfficialProbe
-        } else if local.claude_json.plan_label.is_some() || local.credentials.subscription_type.is_some()
+        } else if local_paid_overrides_cloud_free
+            || local.desktop.detected_plan.is_some()
+            || local.claude_json.plan_label.is_some()
+            || local.credentials.subscription_type.is_some()
         {
             DataSource::LocalConfig
         } else {
@@ -2184,14 +2295,29 @@ pub fn build_account_audit_report_with_known(
         .unwrap_or(false);
 
     let in_new_acct_window = account_age_days.map(|d| d < 7).unwrap_or(false);
-    let in_pay_window = subscription_age_days.map(|d| d <= 1).unwrap_or(false);
+    let recent_local_upgrade_24h = !primary_is_free
+        && inferred_local_upgrade_at_ms
+            .map(|ts| ts > 0 && now_ms.saturating_sub(ts) <= 86_400_000)
+            .unwrap_or(false);
+    let in_pay_window =
+        (!primary_is_free && subscription_age_days.map(|d| d <= 1).unwrap_or(false))
+            || recent_local_upgrade_24h;
     let in_kyc_72h_window = cloud_snap
         .as_ref()
         .and_then(|s| s.persona_kyc_age_hours)
         .map(|h| h <= 72)
         .unwrap_or(false);
-    let in_high_risk_window =
-        in_new_acct_window || in_pay_window || in_kyc_72h_window || local.desktop.plan_changed_hits > 0;
+    let in_high_risk_window = in_new_acct_window
+        || in_pay_window
+        || in_kyc_72h_window
+        || local.desktop.plan_changed_hits > 0;
+    let high_risk_window_detail = if recent_local_upgrade_24h {
+        Some(format!(
+            "本地检测到账号在 24 小时内升级为 {plan}，正处于支付复审高敏窗口，建议开启「24h 冷静保护模式」并锁死单一稳定节点低频使用"
+        ))
+    } else {
+        None
+    };
 
     let persona_kyc_verified_over_72h = cloud_snap
         .as_ref()
@@ -2313,7 +2439,7 @@ pub fn build_account_audit_report_with_known(
             .and_then(|s| s.warning_summary_zh.clone()),
         persona_kyc_pending_or_expired,
         in_high_risk_window,
-        high_risk_window_detail: None,
+        high_risk_window_detail,
         severe_automation_or_429,
         mild_rate_limit_429,
         mild_scheduled_tasks,
@@ -5176,5 +5302,164 @@ mod tests {
         assert!(!is_known_safe_free_org_in_cache_path(&path, Some("0ffb0302")));
         assert!(!is_known_safe_free_org_in_cache_path(&path, Some("pro12345")));
         assert!(!is_known_safe_free_org_in_cache_path(&path, Some("unknown9")));
+    }
+
+    #[test]
+    fn desktop_v2_fh_sd_and_local_upgrade_override_stale_free_cloud_cache_and_trigger_24h_window() {
+        let dir = tempdir().unwrap();
+        let desktop_root = dir.path().join("desktop");
+        let logs_dir = desktop_root.join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let old_cloud_ms = now_ms - 6 * 86_400_000;
+        let free_sample_ms = now_ms - 3 * 3_600_000;
+        let upgrade_ms = now_ms - 600_000; // 10 分钟前升级为 Pro
+        let latest_sample_ms = now_ms - 60_000;
+
+        // 1. 真实 Claude Desktop v2 格式 plan-usage-history.json：从 u:{} 跃迁为 u:{"fh":...,"sd":...}
+        fs::write(
+            desktop_root.join("plan-usage-history.json"),
+            format!(
+                r#"{{"version":2,"samples":[
+                    {{"t":{free_sample_ms},"org":"a4722ea6-5260-4b99-b90e-184c66adb1d7","u":{{}}}},
+                    {{"t":{upgrade_ms},"org":"a4722ea6-5260-4b99-b90e-184c66adb1d7","u":{{"fh":0,"sd":0}}}},
+                    {{"t":{latest_sample_ms},"org":"a4722ea6-5260-4b99-b90e-184c66adb1d7","u":{{"fh":12,"sd":5}}}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+
+        // 2. 桌面端 main.log 记录当前登录套餐 (pro)
+        let log_ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        fs::write(
+            logs_dir.join("main.log"),
+            format!(
+                "{log_ts} [info] [oauth-v2] lookup orgId=a4722ea6-5260-4b99-b90e-184c66adb1d7\n\
+                 {log_ts} [info] [remoteManagedSettings] the signed-in plan (pro) has no server-managed settings; not asking\n"
+            ),
+        )
+        .unwrap();
+
+        let ctx = ProfileContext {
+            profile_id: "default".into(),
+            cli_config_dir: Some(dir.path().join("no-cli")),
+            claude_json_path: Some(dir.path().join("no-claude.json")),
+            desktop_data_dirs: vec![local_scan::DesktopDataRoot {
+                kind: "Claude-Data".into(),
+                dir: desktop_root.clone(),
+            }],
+            expected_geo: Some("US".into()),
+            bound_proxy_port: Some(7890),
+            scan_system_env: false,
+        };
+        let local = local_scan::scan_local_profile_at(&ctx, now_ms);
+        assert_eq!(local.desktop.detected_plan.as_deref(), Some("Pro"));
+        assert_eq!(local.desktop.inferred_paid_upgrade_at_ms, Some(upgrade_ms));
+        let usage = local
+            .desktop
+            .cached_usage
+            .as_ref()
+            .expect("v2 fh/sd 压缩键名必须成功解析");
+        assert_eq!(usage.five_hour_pct, Some(12.0));
+        assert_eq!(usage.seven_day_pct, Some(5.0));
+
+        // 3. 构造 6 天前的旧 Free 云端缓存，验证本地升级后不会被旧 Free 缓存锁死
+        let old_free_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("a4722ea6".into()),
+            verify_count: 1,
+            last_verified_at_ms: Some(old_cloud_ms),
+            last_snapshot: Some(CloudProbeSnapshot {
+                verified_at_ms: old_cloud_ms,
+                checked_at_iso: "2026-11-29T11:52:17Z".into(),
+                email_masked: Some("jaso***11@gmail.com".into()),
+                org_id_prefix8: Some("a4722ea6".into()),
+                plan: "Free".into(),
+                merchant_channel: Some("Free 无订阅".into()),
+                workspace_geo: Some("US".into()),
+                edge_country: Some("US".into()),
+                edge_colo: Some("SJC".into()),
+                account_age_days: Some(88),
+                account_created_at: None,
+                subscription_age_days: None,
+                subscription_created_at: None,
+                subscription_ends_at: None,
+                chat_available: true,
+                is_banned: false,
+                appeals_redirect_enabled: false,
+                has_monitoring_notice: false,
+                active_flag_types: Vec::new(),
+                warning_summary_zh: None,
+                persona_kyc_status: Some("verified".into()),
+                persona_kyc_completed_at: None,
+                persona_kyc_age_hours: Some(200),
+                portal_hold: false,
+                portal_state: "unknown".into(),
+                five_hour_pct: None,
+                five_hour_resets_at: None,
+                seven_day_pct: None,
+                seven_day_resets_at: None,
+                warnings: Vec::new(),
+            }),
+        };
+
+        let runtime = RuntimeGuardContext {
+            clash_port: 7890,
+            clash_online: true,
+            tun_online: true,
+            group_rules_ok: true,
+            fake_ip_dns_ok: true,
+            auto_kill_switch_enabled: true,
+            exit_country: Some("US".into()),
+            ..Default::default()
+        };
+        let report = build_account_audit_report_with_known(
+            local,
+            Some(&old_free_cache),
+            &runtime,
+            &HashMap::new(),
+        );
+        assert_eq!(report.plan, "Pro", "本地桌面端已升级 Pro 时不应被 6 天前的旧 Free 缓存锁死");
+        assert_eq!(report.merchant_channel, "已升级（待核渠道）");
+        assert_eq!(report.subscription_age_days, Some(0));
+        assert_eq!(report.quota.five_hour_pct, Some(12));
+        assert_eq!(report.quota.seven_day_pct, Some(5));
+        assert_eq!(report.quota.source_label, "桌面端缓存");
+        assert!(
+            report
+                .score_result
+                .deductions
+                .iter()
+                .any(|d| d.id == "high_risk_window"),
+            "24h 内 Free→Pro 升级必须自动点亮高敏观察窗"
+        );
+
+        // 4. 反向防误报验证：老 Pro 号从未出现过 u:{} 空样本，绝不误报 inferred_paid_upgrade_at_ms
+        let old_pro_dir = dir.path().join("old-pro");
+        fs::create_dir_all(&old_pro_dir).unwrap();
+        fs::write(
+            old_pro_dir.join("plan-usage-history.json"),
+            format!(
+                r#"{{"version":2,"samples":[
+                    {{"t":{free_sample_ms},"org":"b1b2b3b4-0000-0000-0000-000000000000","u":{{"fh":10,"sd":20}}}},
+                    {{"t":{latest_sample_ms},"org":"b1b2b3b4-0000-0000-0000-000000000000","u":{{"fh":15,"sd":22}}}}
+                ]}}"#
+            ),
+        )
+        .unwrap();
+        let old_pro_scan = local_scan::scan_desktop_plan_usage_detail_for_org(
+            &[local_scan::DesktopDataRoot {
+                kind: "Claude-Data".into(),
+                dir: old_pro_dir,
+            }],
+            Some("b1b2b3b4"),
+        );
+        assert_eq!(old_pro_scan.inferred_paid_upgrade_at_ms, None);
+        assert_eq!(
+            old_pro_scan.latest_usage.as_ref().and_then(|u| u.five_hour_pct),
+            Some(15.0)
+        );
     }
 }
