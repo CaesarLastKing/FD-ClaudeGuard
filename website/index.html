@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FD Claude 安全启动器 — 官方原生 Claude Desktop & CLI 环境体检与防封护航</title>
+    <meta
+      name="description"
+      content="FD Claude Guard（FD Claude 安全启动器）面向 Windows 10/11 的免费开源原生 Claude Desktop & Claude Code CLI 安全启动器。启动前 12 必检 + 7 建议环境探针、节点纯净度实测、4 层纵深防护与 2 秒热熔断，全程改写 100% 可逆。"
+    />
+    <meta property="og:title" content="FD Claude 安全启动器 — 官方原生 Claude 环境体检与防封护航" />
+    <meta
+      property="og:description"
+      content="直接启动本机官方原生 Claude Desktop & CLI，不套壳、不中转。启动前系统环境与节点纯净度实测，运行期 4 层纵深防封与 2 秒热熔断，开源可审计。"
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://rookiebird.org" />
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" href="/app-icon.png" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("fd-site-theme");
+          var theme =
+            saved === "light" || saved === "dark"
+              ? saved
+              : window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+                ? "light"
+                : "dark";
+          document.documentElement.setAttribute("data-theme", theme);
+        } catch (_) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

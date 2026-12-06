@@ -1,0 +1,16 @@
+# Cloudflare Workers + Static Assets 官网部署配置
+# - 静态前端资产由 Cloudflare 免费边缘托管（[assets]）
+# - worker.js 仅负责 /api/releases 的 10 分钟 GitHub Releases 边缘缓存，避免匿名限流
+# - 自动绑定 rookiebird.org / www.rookiebird.org 与 HTTPS 证书（与 diag.rookiebird.org 互不干扰）
+name = "fd-claude-guard-site"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+routes = [
+  { pattern = "rookiebird.org", custom_domain = true },
+  { pattern = "www.rookiebird.org", custom_domain = true }
+]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"

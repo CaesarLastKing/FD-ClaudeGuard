@@ -1,0 +1,18 @@
+{
+  "name": "fd-claude-guard-website",
+  "private": true,
+  "version": "1.0.0",
+  "description": "FD Claude Guard 官方介绍与安装包下载站（Cloudflare + GitHub Releases）",
+  "type": "module",
+  "scripts": {
+    "sync:data": "node scripts/sync-changelog.mjs",
+    "dev": "npm run sync:data && vite",
+    "build": "npm run sync:data && tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "deploy": "npm run build && node ../diag-worker/node_modules/wrangler/bin/wrangler.js deploy"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

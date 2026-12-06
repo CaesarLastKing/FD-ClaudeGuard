@@ -464,6 +464,135 @@ describe("diag-dashboard 分源同步、4h 增量与调度单测", { skip: !HAS_
     assert.equal(invWithBin.args.includes("npx"), false);
   });
 
+  it("UT-16: 0/4 全部失败（即使 scheduled 触发）不轮换 snapshot-prev，原有近 4h 增量不被归零", async () => {
+    const tmpDir = makeTempDir();
+    try {
+      // T0 基线
+      await mod.runSync({
+        dataDir: tmpDir,
+        outputHtml: path.join(tmpDir, "diag-report.html"),
+        boardStateFile: path.join(tmpDir, "board-state.json"),
+        noOpen: true,
+        trigger: "scheduled",
+        now: () => new Date("2026-12-03T02:00:00.000Z"),
+        deps: makeMockFetchers(),
+      });
+
+      // T0+4h 成功拉取新增长数据，建立 prev(T0) -> latest(T0+4h) 增量差值
+      const rOk = await mod.runSync({
+        dataDir: tmpDir,
+        outputHtml: path.join(tmpDir, "diag-report.html"),
+        boardStateFile: path.join(tmpDir, "board-state.json"),
+        noOpen: true,
+        trigger: "scheduled",
+        now: () => new Date("2026-12-03T06:00:00.000Z"),
+        deps: makeMockFetchers({
+          fetchOps: async () => ({
+            counts: { feedback_reports: 9, telemetry_events: 15, rate_limits: 1 },
+            feedbackReports: [],
+            telemetryEvents: [],
+            clusters: [],
+            dailyTrends: [],
+          }),
+        }),
+      });
+      assert.equal(rOk.deltas.ops.feedbackDelta, 4);
+
+      // T0+8h scheduled 全源失败（例如唤醒后代理断流）
+      const rAllFail = await mod.runSync({
+        dataDir: tmpDir,
+        outputHtml: path.join(tmpDir, "diag-report.html"),
+        boardStateFile: path.join(tmpDir, "board-state.json"),
+        noOpen: true,
+        trigger: "scheduled",
+        retryDelayMs: 0,
+        now: () => new Date("2026-12-03T10:00:00.000Z"),
+        deps: makeMockFetchers({
+          sleep: async () => {},
+          fetchOps: async () => {
+            throw new Error("Your auth token has expired and could not be refreshed");
+          },
+          fetchWish: async () => {
+            throw new Error("Your auth token has expired and could not be refreshed");
+          },
+          fetchGrowth: async () => {
+            throw new Error("Your auth token has expired and could not be refreshed");
+          },
+          fetchGithub: async () => {
+            throw new Error("curl: (35) schannel: failed to receive handshake, SSL/TLS connection failed");
+          },
+        }),
+      });
+
+      assert.equal(rAllFail.snapshot.status, "degraded");
+      assert.equal(rAllFail.snapshot.generatedAtIso, "2026-12-03T06:00:00.000Z");
+      assert.equal(rAllFail.deltas.ops.feedbackDelta, 4, "0/4 全败沿用缓存时不应归零近 4h 增量");
+      const prevAfterFail = JSON.parse(fs.readFileSync(path.join(tmpDir, "snapshot-prev.json"), "utf8"));
+      assert.equal(prevAfterFail.generatedAtIso, "2026-12-03T02:00:00.000Z");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("UT-17: 遇到瞬时代理/TLS 握手错误时自动退避重试并恢复 ok", async () => {
+    const tmpDir = makeTempDir();
+    let opsAttempts = 0;
+    let ghAttempts = 0;
+    const sleepCalls = [];
+    try {
+      const res = await mod.runSync({
+        dataDir: tmpDir,
+        outputHtml: path.join(tmpDir, "diag-report.html"),
+        boardStateFile: path.join(tmpDir, "board-state.json"),
+        noOpen: true,
+        trigger: "scheduled",
+        retryDelayMs: 100,
+        now: () => new Date("2026-12-03T06:00:00.000Z"),
+        deps: makeMockFetchers({
+          sleep: async (ms) => {
+            sleepCalls.push(ms);
+          },
+          fetchOps: async () => {
+            opsAttempts += 1;
+            if (opsAttempts === 1) {
+              throw new Error("Your auth token has expired and could not be refreshed");
+            }
+            return makeMockFetchers().fetchOps();
+          },
+          fetchGithub: async () => {
+            ghAttempts += 1;
+            if (ghAttempts <= 2) {
+              throw new Error("curl: (35) schannel: failed to receive handshake, SSL/TLS connection failed");
+            }
+            return makeMockFetchers().fetchGithub();
+          },
+        }),
+      });
+
+      assert.equal(res.snapshot.status, "ok");
+      assert.equal(opsAttempts, 2);
+      assert.equal(ghAttempts, 3);
+      assert.deepEqual(sleepCalls, [100, 100, 200]);
+      assert.equal(res.syncMeta.sources.ops.ok, true);
+      assert.equal(res.syncMeta.sources.github.ok, true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("UT-18: parsePublicJsonWithStatus 拦截 GitHub HTTP 403 限流响应，避免清零下载量缓存", () => {
+    const rateLimited =
+      '{"message":"API rate limit exceeded for 1.2.3.4"}\n__FD_HTTP_STATUS__:403';
+    assert.throws(
+      () => mod.parsePublicJsonWithStatus(rateLimited),
+      (err) => err?.httpStatus === 403 && /403/.test(err.message) && /rate limit/i.test(err.message)
+    );
+
+    const okRaw = '{"full_name":"CaesarLastKing/FD-ClaudeGuard","stargazers_count":5}\n__FD_HTTP_STATUS__:200';
+    const parsed = mod.parsePublicJsonWithStatus(okRaw);
+    assert.equal(parsed.stargazers_count, 5);
+  });
+
   it("L-01: 查看线上工单与日志.cmd 使用 Start-Process -WindowStyle Hidden 脱离启动并轮询就绪", () => {
     const cmdPath = path.join(REPO_ROOT, ".local-private", "查看线上工单与日志.cmd");
     const cmdText = fs.readFileSync(cmdPath, "utf8");

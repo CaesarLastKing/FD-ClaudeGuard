@@ -1,0 +1,1946 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FDtools 数据看板 · 高保真可交互效果图 (v1)</title>
+  <style>
+    /* =====================================================================
+     * FDtools 运营与诊断中心 · 视觉令牌（严格对齐 docs/ui-design-system.md v3.2）
+     * 使用独立 --fd-* 命名空间，避免污染宿主容器变量
+     * ===================================================================== */
+    .fd-app {
+      --fd-bg-chrome: #FBFBFD;
+      --fd-bg-header: #F8F9FB;
+      --fd-bg-canvas: #F5F6F8;
+      --fd-bg-card: #FFFFFF;
+      --fd-bg-card-band: #FAFBFD;
+      --fd-bg-subtle: #F2F4F7;
+      --fd-bg-nav-active: #EEF0F4;
+      --fd-bg-row-hover: rgba(15, 23, 42, 0.018);
+      --fd-bg-row-open: #F7F9FC;
+      --fd-bg-subcard: #FFFFFF;
+
+      --fd-border-card: rgba(15, 23, 42, 0.075);
+      --fd-border-card-hover: rgba(15, 23, 42, 0.13);
+      --fd-border-row-open: rgba(15, 23, 42, 0.11);
+      --fd-divider: rgba(15, 23, 42, 0.06);
+      --fd-divider-strong: rgba(15, 23, 42, 0.105);
+
+      --fd-text-strong: #2B303B;
+      --fd-text-1: #3D4350;
+      --fd-text-2: #727A8A;
+      --fd-text-3: #8991A2;
+      --fd-text-4: #B4BCC9;
+
+      --fd-seg-track: rgba(15, 23, 42, 0.062);
+      --fd-seg-thumb: #FFFFFF;
+      --fd-sel-bar: #9AA3B2;
+
+      /* 主行动蓝 */
+      --fd-primary: #006CE0;
+      --fd-primary-hi: #1A84F5;
+      --fd-primary-soft: rgba(0, 108, 224, 0.07);
+      --fd-primary-border: rgba(0, 108, 224, 0.19);
+
+      /* 莫兰迪安全绿 */
+      --fd-ok-dot: #4C9E6E;
+      --fd-ok-fg: #3E8C60;
+      --fd-ok-bg: rgba(76, 158, 110, 0.07);
+      --fd-ok-border: rgba(76, 158, 110, 0.19);
+
+      /* 柔丹红 */
+      --fd-bad-dot: #CE5A5A;
+      --fd-bad-fg: #C04D4D;
+      --fd-bad-bg: rgba(206, 90, 90, 0.068);
+      --fd-bad-border: rgba(206, 90, 90, 0.19);
+
+      /* 警告琥珀 */
+      --fd-warn-dot: #DF952E;
+      --fd-warn-fg: #B87419;
+      --fd-warn-bg: rgba(223, 149, 46, 0.08);
+      --fd-warn-border: rgba(223, 149, 46, 0.22);
+
+      /* 柔和靛紫（用于需求排期/次级趋势线） */
+      --fd-indigo-fg: #5B57B8;
+      --fd-indigo-bg: rgba(91, 87, 184, 0.07);
+      --fd-indigo-border: rgba(91, 87, 184, 0.18);
+
+      --fd-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.022), 0 4px 10px -2px rgba(15, 23, 42, 0.028);
+      --fd-shadow-btn: 0 1px 1.5px rgba(15, 23, 42, 0.032);
+      --fd-shadow-pop: 0 10px 28px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.04);
+      --fd-tooltip-bg: #262B35;
+      --fd-tooltip-fg: #EEF1F6;
+
+      --fd-font-sans: "Segoe UI Variable Text", "SF Pro Text", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", -apple-system, sans-serif;
+      --fd-font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      --fd-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+      font-family: var(--fd-font-sans);
+      background: var(--fd-bg-canvas);
+      color: var(--fd-text-1);
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      font-synthesis: none;
+    }
+
+    .fd-app[data-theme="dark"] {
+      --fd-bg-chrome: #111115;
+      --fd-bg-header: #0F0F13;
+      --fd-bg-canvas: #0C0C0F;
+      --fd-bg-card: #15151A;
+      --fd-bg-card-band: #121217;
+      --fd-bg-subtle: #1D1D24;
+      --fd-bg-nav-active: #1B1B22;
+      --fd-bg-row-hover: rgba(255, 255, 255, 0.022);
+      --fd-bg-row-open: #1A1B22;
+      --fd-bg-subcard: #14151B;
+
+      --fd-border-card: rgba(255, 255, 255, 0.082);
+      --fd-border-card-hover: rgba(255, 255, 255, 0.14);
+      --fd-border-row-open: rgba(255, 255, 255, 0.12);
+      --fd-divider: rgba(255, 255, 255, 0.06);
+      --fd-divider-strong: rgba(255, 255, 255, 0.11);
+
+      --fd-text-strong: #C9CED8;
+      --fd-text-1: #B4BAC6;
+      --fd-text-2: #7D8494;
+      --fd-text-3: #646C7C;
+      --fd-text-4: #4A5160;
+
+      --fd-seg-track: rgba(255, 255, 255, 0.065);
+      --fd-seg-thumb: #22222A;
+      --fd-sel-bar: #6B7384;
+
+      --fd-primary: #3B93FA;
+      --fd-primary-hi: #55A3FF;
+      --fd-primary-soft: rgba(59, 147, 250, 0.11);
+      --fd-primary-border: rgba(59, 147, 250, 0.24);
+
+      --fd-ok-dot: #449C69;
+      --fd-ok-fg: #54A676;
+      --fd-ok-bg: rgba(74, 158, 108, 0.08);
+      --fd-ok-border: rgba(74, 158, 108, 0.18);
+
+      --fd-bad-dot: #BD5F5A;
+      --fd-bad-fg: #C56B66;
+      --fd-bad-bg: rgba(196, 102, 97, 0.085);
+      --fd-bad-border: rgba(196, 102, 97, 0.20);
+
+      --fd-warn-dot: #C28F3E;
+      --fd-warn-fg: #C79A4F;
+      --fd-warn-bg: rgba(194, 143, 62, 0.09);
+      --fd-warn-border: rgba(194, 143, 62, 0.20);
+
+      --fd-indigo-fg: #8E8AE0;
+      --fd-indigo-bg: rgba(142, 138, 224, 0.10);
+      --fd-indigo-border: rgba(142, 138, 224, 0.22);
+
+      --fd-shadow-card: 0 2px 8px rgba(0, 0, 0, 0.24);
+      --fd-shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.22);
+      --fd-shadow-pop: 0 14px 34px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.28);
+      --fd-tooltip-bg: #22232B;
+      --fd-tooltip-fg: #D5D9E2;
+    }
+
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 0; background: #F5F6F8; }
+    .tabular { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--fd-font-mono); }
+
+    /* 原型审阅辅助条（仅效果图预览用，非最终产品界面） */
+    .proto-bar {
+      background: #1C1E26;
+      color: #C9CED8;
+      padding: 7px 20px;
+      font-size: 11.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .proto-bar-l { display: flex; align-items: center; gap: 10px; }
+    .proto-tag {
+      background: rgba(59, 147, 250, 0.18);
+      color: #7BB7FF;
+      border: 1px solid rgba(59, 147, 250, 0.30);
+      padding: 1px 7px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 500;
+    }
+    .proto-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .proto-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.05);
+      color: #D5D9E2;
+      padding: 3px 9px;
+      border-radius: 6px;
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+    .proto-btn:hover { background: rgba(255, 255, 255, 0.11); }
+    .proto-btn.active {
+      background: #3B93FA;
+      border-color: #3B93FA;
+      color: #fff;
+      font-weight: 500;
+    }
+
+    /* 顶部一体化导航栏（固定 54px，头部极简瘦身） */
+    .fd-topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--fd-bg-chrome);
+      border-bottom: 1px solid var(--fd-divider);
+    }
+    .fd-topbar-inner {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 0 22px;
+      min-height: 54px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .fd-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .fd-brand-logo {
+      width: 28px;
+      height: 28px;
+      border-radius: 7.5px;
+      background: var(--fd-bg-subtle);
+      border: 1px solid var(--fd-divider-strong);
+      color: var(--fd-text-strong);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11.5px;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+    }
+    .fd-brand-title {
+      font-size: 14.5px;
+      font-weight: 500;
+      color: var(--fd-text-strong);
+      line-height: 1.2;
+      letter-spacing: -0.01em;
+    }
+    .fd-brand-sub {
+      font-size: 11px;
+      color: var(--fd-text-3);
+      margin-top: 1px;
+    }
+
+    /* 顶级 3 工作区分段开关 */
+    .fd-seg {
+      display: inline-flex;
+      align-items: center;
+      background: var(--fd-seg-track);
+      padding: 3px;
+      border-radius: 9px;
+      gap: 2px;
+    }
+    .fd-seg-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--fd-text-2);
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 400;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: all 0.15s var(--fd-ease);
+    }
+    .fd-seg-btn svg { width: 14px; height: 14px; stroke-width: 1.5; opacity: 0.78; }
+    .fd-seg-btn:hover { color: var(--fd-text-strong); }
+    .fd-seg-btn.active {
+      background: var(--fd-seg-thumb);
+      color: var(--fd-text-strong);
+      font-weight: 500;
+      border-color: var(--fd-border-card);
+      box-shadow: var(--fd-shadow-btn);
+    }
+    .fd-seg-btn.active svg { opacity: 1; }
+    .fd-seg-count {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--fd-bg-subtle);
+      color: var(--fd-text-2);
+      font-weight: 400;
+    }
+    .fd-seg-count.is-bad {
+      background: var(--fd-bad-bg);
+      color: var(--fd-bad-fg);
+      border: 1px solid var(--fd-bad-border);
+    }
+    .fd-seg-count.is-ok {
+      background: var(--fd-ok-bg);
+      color: var(--fd-ok-fg);
+      border: 1px solid var(--fd-ok-border);
+    }
+
+    /* 顶栏右侧：自动同步状态胶囊 + 立即刷新 + 主题 + 更多 */
+    .fd-top-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      position: relative;
+      flex-shrink: 0;
+    }
+
+    .sync-pill {
+      appearance: none;
+      height: 31px;
+      padding: 0 11px;
+      border-radius: 7px;
+      background: var(--fd-bg-card);
+      border: 1px solid var(--fd-divider-strong);
+      color: var(--fd-text-1);
+      font-size: 11.5px;
+      font-weight: 400;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      box-shadow: var(--fd-shadow-btn);
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .sync-pill:hover { border-color: var(--fd-border-card-hover); }
+    .sync-pill.is-warn {
+      background: var(--fd-warn-bg);
+      border-color: var(--fd-warn-border);
+      color: var(--fd-warn-fg);
+    }
+    .sync-pill.is-syncing {
+      background: var(--fd-primary-soft);
+      border-color: var(--fd-primary-border);
+      color: var(--fd-primary);
+    }
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+    .dot-ok { background: var(--fd-ok-dot); }
+    .dot-bad { background: var(--fd-bad-dot); }
+    .dot-warn { background: var(--fd-warn-dot); }
+    .dot-primary { background: var(--fd-primary); }
+    .sync-sep { color: var(--fd-text-4); }
+    .sync-next { color: var(--fd-text-3); }
+
+    /* 同步健康详情浮层 */
+    .sync-popover {
+      display: none;
+      position: absolute;
+      top: 40px;
+      right: 76px;
+      width: 336px;
+      background: var(--fd-bg-card);
+      border: 1px solid var(--fd-border-card-hover);
+      border-radius: 10px;
+      box-shadow: var(--fd-shadow-pop);
+      padding: 14px 16px;
+      z-index: 60;
+    }
+    .sync-popover.open { display: block; }
+    .pop-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .pop-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--fd-text-strong);
+    }
+    .pop-sub { font-size: 11px; color: var(--fd-text-3); }
+    .pop-list {
+      border-top: 1px solid var(--fd-divider);
+      border-bottom: 1px solid var(--fd-divider);
+    }
+    .pop-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 0;
+      font-size: 11.5px;
+      border-bottom: 1px solid var(--fd-divider);
+    }
+    .pop-row:last-child { border-bottom: none; }
+    .pop-row-k {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--fd-text-1);
+    }
+    .pop-row-v { color: var(--fd-text-2); font-size: 11px; }
+    .pop-foot {
+      padding-top: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--fd-text-3);
+    }
+
+    /* 标准按钮系（遵循 31px / 25px 单行铁律） */
+    .fd-btn {
+      appearance: none;
+      height: 31px;
+      padding: 0 11px;
+      border-radius: 7px;
+      border: 1px solid var(--fd-divider-strong);
+      background: var(--fd-bg-card);
+      color: var(--fd-text-1);
+      font-size: 12px;
+      font-weight: 400;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      box-shadow: var(--fd-shadow-btn);
+      transition: all 0.14s var(--fd-ease);
+    }
+    .fd-btn svg { width: 13.5px; height: 13.5px; stroke-width: 1.5; }
+    .fd-btn:hover { border-color: var(--fd-border-card-hover); color: var(--fd-text-strong); }
+    .fd-btn-primary {
+      background: var(--fd-primary);
+      border-color: var(--fd-primary);
+      color: #FFFFFF;
+      font-weight: 500;
+    }
+    .fd-btn-primary:hover { background: var(--fd-primary-hi); border-color: var(--fd-primary-hi); color: #FFFFFF; }
+    .fd-btn-icon { width: 31px; padding: 0; }
+    .fd-btn-xs {
+      height: 25px;
+      padding: 0 9px;
+      border-radius: 6px;
+      font-size: 11px;
+    }
+
+    @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    .is-spinning svg { animation: spin 0.9s linear infinite; }
+
+    /* 主内容区 */
+    .fd-main {
+      max-width: 1360px;
+      margin: 0 auto;
+      padding: 16px 22px 44px;
+    }
+
+    /* 降级告警条（仅在部分数据源失败时出现，平时零占位） */
+    .degrade-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--fd-warn-bg);
+      border: 1px solid var(--fd-warn-border);
+      color: var(--fd-warn-fg);
+      border-radius: 9px;
+      padding: 9px 14px;
+      margin-bottom: 12px;
+      font-size: 12px;
+    }
+    .degrade-banner.show { display: flex; }
+    .degrade-banner-l { display: flex; align-items: center; gap: 8px; }
+
+    /* 一体化 4 段统计条（摒弃碎方框，对齐 §4.2） */
+    .metric-strip {
+      background: var(--fd-bg-card);
+      border: 1px solid var(--fd-border-card);
+      border-radius: 10px;
+      box-shadow: var(--fd-shadow-card);
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      margin-bottom: 14px;
+      overflow: hidden;
+    }
+    .metric-cell {
+      padding: 14px 18px;
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 92px;
+    }
+    .metric-cell:not(:first-child)::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 14px;
+      bottom: 14px;
+      width: 1px;
+      background: var(--fd-divider);
+    }
+    .metric-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .metric-label {
+      font-size: 11.5px;
+      font-weight: 400;
+      color: var(--fd-text-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .delta-chip {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      background: var(--fd-bg-subtle);
+      color: var(--fd-text-2);
+    }
+    .delta-chip.is-up { background: var(--fd-ok-bg); color: var(--fd-ok-fg); }
+    .delta-chip.is-bad { background: var(--fd-bad-bg); color: var(--fd-bad-fg); }
+    .delta-chip.is-info { background: var(--fd-primary-soft); color: var(--fd-primary); }
+
+    .metric-val-row {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      margin: 6px 0 4px;
+    }
+    .metric-val {
+      font-size: 22px;
+      font-weight: 500;
+      color: var(--fd-text-strong);
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+    }
+    .metric-unit { font-size: 11.5px; color: var(--fd-text-3); }
+    .metric-foot {
+      font-size: 11px;
+      color: var(--fd-text-3);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* 紧凑单行二级工作条（Sub-tabs + 筛选合二为一，大幅省高度） */
+    .sub-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .sub-tabs {
+      display: inline-flex;
+      align-items: center;
+      background: var(--fd-seg-track);
+      padding: 3px;
+      border-radius: 8px;
+      gap: 2px;
+    }
+    .sub-tab {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--fd-text-2);
+      height: 26px;
+      padding: 0 11px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 400;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      transition: all 0.14s ease;
+    }
+    .sub-tab:hover { color: var(--fd-text-strong); }
+    .sub-tab.active {
+      background: var(--fd-seg-thumb);
+      color: var(--fd-text-strong);
+      font-weight: 500;
+      border-color: var(--fd-border-card);
+      box-shadow: var(--fd-shadow-btn);
+    }
+    .sub-tab-num { font-size: 11px; color: var(--fd-text-3); }
+
+    .filter-group {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+    .fd-input, .fd-select {
+      height: 31px;
+      border-radius: 7px;
+      border: 1px solid var(--fd-divider-strong);
+      background: var(--fd-bg-card);
+      color: var(--fd-text-1);
+      font-size: 12px;
+      padding: 0 10px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.14s ease;
+    }
+    .fd-input:focus, .fd-select:focus { border-color: var(--fd-primary); }
+    .fd-search { width: 228px; }
+
+    /* 主卡片与表格（扁平通透、无嵌套双边框） */
+    .fd-card {
+      background: var(--fd-bg-card);
+      border: 1px solid var(--fd-border-card);
+      border-radius: 10px;
+      box-shadow: var(--fd-shadow-card);
+      overflow: hidden;
+    }
+    .fd-card-hd {
+      padding: 11px 16px;
+      background: var(--fd-bg-card);
+      border-bottom: 1px solid var(--fd-divider);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .fd-card-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--fd-text-strong);
+    }
+    .fd-card-sub {
+      font-size: 11px;
+      color: var(--fd-text-3);
+    }
+
+    .table-scroll { width: 100%; overflow-x: auto; }
+    table.fd-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    table.fd-table thead th {
+      text-align: left;
+      padding: 9px 14px;
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--fd-text-3);
+      border-bottom: 1px solid var(--fd-divider);
+      white-space: nowrap;
+      background: var(--fd-bg-card);
+    }
+    table.fd-table tbody tr.data-row {
+      border-bottom: 1px solid var(--fd-divider);
+      transition: background 0.12s ease;
+      cursor: pointer;
+    }
+    table.fd-table tbody tr.data-row:last-child { border-bottom: none; }
+    table.fd-table tbody tr.data-row:hover { background: var(--fd-bg-row-hover); }
+    table.fd-table tbody tr.data-row.is-open {
+      background: var(--fd-bg-row-open);
+    }
+    table.fd-table tbody td {
+      padding: 10px 14px;
+      vertical-align: middle;
+      color: var(--fd-text-1);
+      white-space: nowrap;
+    }
+    .cell-main { font-size: 12.5px; color: var(--fd-text-1); font-weight: 400; }
+    .cell-sub { font-size: 11px; color: var(--fd-text-3); margin-top: 2px; }
+    .cell-note-input {
+      width: 100%;
+      min-width: 140px;
+      max-width: 220px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--fd-text-2);
+      font-size: 11.5px;
+      font-family: inherit;
+    }
+    .cell-note-input:hover { border-color: var(--fd-divider-strong); background: var(--fd-bg-subtle); }
+    .cell-note-input:focus {
+      outline: none;
+      border-color: var(--fd-primary);
+      background: var(--fd-bg-card);
+      color: var(--fd-text-strong);
+    }
+
+    /* 状态胶囊（21px 高度、柔和语义） */
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 21px;
+      padding: 0 7px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 400;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .chip-ok { background: var(--fd-ok-bg); color: var(--fd-ok-fg); border-color: var(--fd-ok-border); }
+    .chip-bad { background: var(--fd-bad-bg); color: var(--fd-bad-fg); border-color: var(--fd-bad-border); }
+    .chip-warn { background: var(--fd-warn-bg); color: var(--fd-warn-fg); border-color: var(--fd-warn-border); }
+    .chip-neutral { background: var(--fd-bg-subtle); color: var(--fd-text-2); border-color: var(--fd-divider); }
+    .chip-indigo { background: var(--fd-indigo-bg); color: var(--fd-indigo-fg); border-color: var(--fd-indigo-border); }
+    .chip-primary { background: var(--fd-primary-soft); color: var(--fd-primary); border-color: var(--fd-primary-border); }
+
+    /* 行内状态下拉 */
+    .st-select {
+      height: 24px;
+      padding: 0 7px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-family: inherit;
+      cursor: pointer;
+      outline: none;
+      border: 1px solid var(--fd-divider-strong);
+      background: var(--fd-bg-card);
+      color: var(--fd-text-1);
+    }
+    .st-select.st-open { background: var(--fd-bad-bg); border-color: var(--fd-bad-border); color: var(--fd-bad-fg); }
+    .st-select.st-in_progress { background: var(--fd-warn-bg); border-color: var(--fd-warn-border); color: var(--fd-warn-fg); }
+    .st-select.st-resolved { background: var(--fd-ok-bg); border-color: var(--fd-ok-border); color: var(--fd-ok-fg); }
+    .st-select.st-planned { background: var(--fd-primary-soft); border-color: var(--fd-primary-border); color: var(--fd-primary); }
+    .st-select.st-building { background: var(--fd-indigo-bg); border-color: var(--fd-indigo-border); color: var(--fd-indigo-fg); }
+    .st-select.st-shipped { background: var(--fd-ok-bg); border-color: var(--fd-ok-border); color: var(--fd-ok-fg); }
+
+    /* 工单展开行（扁平微抬升，无卡套卡双边框） */
+    tr.expand-row { display: none; background: var(--fd-bg-row-open); border-bottom: 1px solid var(--fd-divider); }
+    tr.expand-row.open { display: table-row; }
+    tr.expand-row td { padding: 0; white-space: normal; }
+    .expand-inner {
+      padding: 12px 18px 14px 20px;
+      border-left: 2.5px solid var(--fd-sel-bar);
+      display: grid;
+      grid-template-columns: 1.2fr 1fr;
+      gap: 16px;
+    }
+    .kv-list { display: flex; flex-direction: column; }
+    .kv-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 0;
+      border-bottom: 1px solid var(--fd-divider);
+      font-size: 11.5px;
+      gap: 12px;
+    }
+    .kv-row:last-child { border-bottom: none; }
+    .kv-k { color: var(--fd-text-3); display: inline-flex; align-items: center; gap: 6px; }
+    .kv-v { color: var(--fd-text-2); }
+    .expand-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--fd-divider);
+    }
+
+    /* 需求热度条 */
+    .bar-wrap { display: flex; align-items: center; gap: 10px; min-width: 170px; }
+    .bar-track {
+      flex: 1;
+      height: 6px;
+      border-radius: 99px;
+      background: var(--fd-bg-subtle);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: var(--fd-primary);
+    }
+    .bar-fill.is-ok { background: var(--fd-ok-dot); }
+    .bar-num { font-size: 11.5px; color: var(--fd-text-strong); min-width: 56px; text-align: right; }
+
+    /* 增长与活跃双栏布局（左趋势 + 右分布，首卡顶齐） */
+    .growth-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.48fr) minmax(296px, 0.85fr);
+      gap: 14px;
+      align-items: start;
+    }
+    .side-stack { display: flex; flex-direction: column; gap: 12px; }
+    .dist-list { padding: 8px 16px 12px; }
+    .dist-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 0;
+      font-size: 12px;
+    }
+    .dist-name { width: 76px; color: var(--fd-text-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .dist-val { width: 64px; text-align: right; font-size: 11.5px; color: var(--fd-text-2); }
+
+    /* SVG 趋势图容器 */
+    .chart-area {
+      padding: 14px 16px 8px;
+      border-bottom: 1px solid var(--fd-divider);
+    }
+    .chart-legend {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--fd-text-3);
+      margin-bottom: 8px;
+    }
+    .legend-items { display: flex; align-items: center; gap: 14px; }
+    .lg-swatch { width: 8px; height: 8px; border-radius: 2px; display: inline-block; margin-right: 5px; vertical-align: middle; }
+
+    /* 工作区与面板显隐 */
+    .workspace { display: none; }
+    .workspace.active { display: block; }
+    .sub-panel { display: none; }
+    .sub-panel.active { display: block; }
+
+    /* 底部自动保存状态轻提示 */
+    .fd-footer {
+      margin-top: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--fd-text-3);
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    /* 0ms 悬停提示气泡 */
+    .tip-anchor { position: relative; display: inline-flex; align-items: center; cursor: help; }
+    .tip-box {
+      display: none;
+      position: absolute;
+      bottom: calc(100% + 6px);
+      right: 0;
+      width: 260px;
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: var(--fd-tooltip-bg);
+      color: var(--fd-tooltip-fg);
+      font-size: 11px;
+      line-height: 1.45;
+      z-index: 80;
+      box-shadow: var(--fd-shadow-pop);
+      pointer-events: none;
+    }
+    .tip-anchor:hover .tip-box { display: block; }
+
+    /* 轻量 Toast */
+    .fd-toast {
+      position: fixed;
+      bottom: 22px;
+      left: 50%;
+      transform: translateX(-50%) translateY(8px);
+      background: var(--fd-tooltip-bg);
+      color: var(--fd-tooltip-fg);
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 12px;
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.18s ease;
+      z-index: 99;
+      box-shadow: var(--fd-shadow-pop);
+    }
+    .fd-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    @media (max-width: 980px) {
+      .metric-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .metric-cell:nth-child(3)::before { display: none; }
+      .metric-cell:nth-child(3), .metric-cell:nth-child(4) { border-top: 1px solid var(--fd-divider); }
+      .growth-grid { grid-template-columns: 1fr; }
+      .expand-inner { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="fd-app" id="fd-app" data-theme="light">
+    <!-- 仅用于效果图审阅的状态切换栏 -->
+    <div class="proto-bar">
+      <div class="proto-bar-l">
+        <span class="proto-tag">门禁 1 · 高保真可交互效果图 v1</span>
+        <span>可真实切换三大工作区、二级页签、浅/暗双主题、点击工单行展开详情、点状态胶囊查数据源</span>
+      </div>
+      <div class="proto-controls">
+        <span style="color:#8991A2">模拟同步态：</span>
+        <button class="proto-btn active" type="button" data-sim="normal">正常（每 4h 自动同步）</button>
+        <button class="proto-btn" type="button" data-sim="degraded">部分降级（GitHub 超时）</button>
+        <button class="proto-btn" type="button" data-sim="syncing">正在刷新中</button>
+      </div>
+    </div>
+
+    <!-- ==================== 顶部一体化导航栏 ==================== -->
+    <header class="fd-topbar">
+      <div class="fd-topbar-inner">
+        <div class="fd-brand">
+          <div class="fd-brand-logo">FD</div>
+          <div>
+            <div class="fd-brand-title">FDtools 运营与诊断中心</div>
+            <div class="fd-brand-sub">本地轻服务 · 127.0.0.1:47890 · 备注自动落盘</div>
+          </div>
+        </div>
+
+        <!-- 保持 3 工作区结构不变 -->
+        <nav class="fd-seg" role="tablist" aria-label="工作区切换">
+          <button class="fd-seg-btn active" type="button" data-ws="ops">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+            <span>运维与故障中心</span>
+            <span class="fd-seg-count is-bad tabular">3 待办</span>
+          </button>
+          <button class="fd-seg-btn" type="button" data-ws="wish">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z"/></svg>
+            <span>功能祈愿与需求池</span>
+            <span class="fd-seg-count tabular">14 项</span>
+          </button>
+          <button class="fd-seg-btn" type="button" data-ws="growth">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>
+            <span>增长与活跃</span>
+            <span class="fd-seg-count is-ok tabular">19 在线</span>
+          </button>
+        </nav>
+
+        <!-- 同步状态胶囊 + 立即刷新 + 主题切换 -->
+        <div class="fd-top-right">
+          <button class="sync-pill tabular" type="button" id="sync-pill" title="点击查看四路数据源健康状态与调度计划">
+            <span class="dot dot-ok" id="sync-dot"></span>
+            <span id="sync-label">14:00 已同步（12 分钟前）</span>
+            <span class="sync-sep">·</span>
+            <span class="sync-next" id="sync-next">下次 18:00</span>
+          </button>
+
+          <button class="fd-btn fd-btn-primary" type="button" id="btn-refresh">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span id="refresh-txt">立即刷新</span>
+          </button>
+
+          <button class="fd-btn fd-btn-icon" type="button" id="btn-theme" title="切换浅色 / 暗色主题">
+            <svg id="theme-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+
+          <!-- 数据源同步健康 Popover -->
+          <div class="sync-popover" id="sync-popover">
+            <div class="pop-hd">
+              <div class="pop-title">每 4 小时自动同步状态</div>
+              <div class="pop-sub tabular">计划任务：02 / 06 / 10 / 14 / 18 / 22 点</div>
+            </div>
+            <div class="pop-list">
+              <div class="pop-row">
+                <span class="pop-row-k"><span class="dot dot-ok"></span>D1 工单与 L2 遥测</span>
+                <span class="pop-row-v tabular">14:00 成功 · 耗时 1.8s</span>
+              </div>
+              <div class="pop-row">
+                <span class="pop-row-k"><span class="dot dot-ok"></span>D1 功能祈愿池</span>
+                <span class="pop-row-v tabular">14:00 成功 · 耗时 0.7s</span>
+              </div>
+              <div class="pop-row">
+                <span class="pop-row-k"><span class="dot dot-ok"></span>D1 设备装机与活跃</span>
+                <span class="pop-row-v tabular">14:00 成功 · 耗时 1.2s</span>
+              </div>
+              <div class="pop-row" id="pop-gh-row">
+                <span class="pop-row-k"><span class="dot dot-ok" id="pop-gh-dot"></span>GitHub Releases 下载统计</span>
+                <span class="pop-row-v tabular" id="pop-gh-val">14:00 成功 · 走本机代理 :7890</span>
+              </div>
+            </div>
+            <div class="pop-foot">
+              <span>快照：snapshot-latest.json</span>
+              <span style="color:var(--fd-ok-fg)">board-state.json 实时同步中</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="fd-main">
+      <!-- 仅降级态可见的温和告警横幅 -->
+      <div class="degrade-banner" id="degrade-banner">
+        <div class="degrade-banner-l">
+          <span class="dot dot-warn"></span>
+          <span><strong>部分数据源上次拉取降级</strong>：14:00 同步时 GitHub Releases API 请求超时，已自动保留 10:00 的有效缓存；D1 工单、需求与使用人数均为最新数据。</span>
+        </div>
+        <button class="fd-btn fd-btn-xs" type="button" id="btn-retry-degrade">重试刷新</button>
+      </div>
+
+      <!-- ==================== 工作区 A：运维与故障中心 ==================== -->
+      <section class="workspace active" id="ws-ops" data-ws="ops">
+        <!-- 一体化 4 段统计条 -->
+        <section class="metric-strip">
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">待处理事项（工单 + 遥测）</span>
+              <span class="delta-chip is-bad tabular">近 4h +1</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">3</span>
+              <span class="metric-unit">条未闭环</span>
+            </div>
+            <div class="metric-foot tabular">待解决 2 · 处理中 1 · 已解决 19</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">用户主动排障工单</span>
+              <span class="delta-chip is-info tabular">近 4h +1</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">18</span>
+              <span class="metric-unit">条</span>
+            </div>
+            <div class="metric-foot tabular">含 5 条体检异常 · 未闭环 2</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">后台 L2 高危遥测</span>
+              <span class="delta-chip tabular">近 4h 持平</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">46</span>
+              <span class="metric-unit">条</span>
+            </div>
+            <div class="metric-foot tabular">fail/error 级 9 条 · 未闭环 1</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">涉及设备与活跃版本</span>
+              <span class="delta-chip tabular">14 天窗口</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">14</span>
+              <span class="metric-unit">台设备</span>
+            </div>
+            <div class="metric-foot tabular">v0.4.16 · v0.4.15 · v0.4.14</div>
+          </div>
+        </section>
+
+        <!-- 单行合并二级工作条 -->
+        <div class="sub-bar">
+          <div class="sub-tabs" role="tablist">
+            <button class="sub-tab active" type="button" data-ws="ops" data-tab="ops-feedback">用户工单 <span class="sub-tab-num tabular">18</span></button>
+            <button class="sub-tab" type="button" data-ws="ops" data-tab="ops-telemetry">后台 L2 遥测 <span class="sub-tab-num tabular">46</span></button>
+            <button class="sub-tab" type="button" data-ws="ops" data-tab="ops-clusters">故障聚类与趋势 <span class="sub-tab-num tabular">9</span></button>
+            <button class="sub-tab" type="button" data-ws="ops" data-tab="ops-device">按设备追查</button>
+          </div>
+
+          <div class="filter-group">
+            <input class="fd-input fd-search" type="search" placeholder="搜索工单号、设备哈希、版本或报错..." />
+            <select class="fd-select">
+              <option>全部状态</option>
+              <option>仅未解决</option>
+              <option>待解决</option>
+              <option>处理中</option>
+              <option>已解决</option>
+            </select>
+            <select class="fd-select">
+              <option>全部时间</option>
+              <option>近 24 小时</option>
+              <option>近 7 天</option>
+              <option>近 14 天</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- 子面板：用户工单 -->
+        <div class="sub-panel active" id="panel-ops-feedback">
+          <div class="fd-card">
+            <div class="table-scroll">
+              <table class="fd-table">
+                <thead>
+                  <tr>
+                    <th style="width:96px">处理状态</th>
+                    <th>工单号 / 时间</th>
+                    <th>版本 / 地区</th>
+                    <th>匿名设备</th>
+                    <th>体检结果</th>
+                    <th>Clash 管道</th>
+                    <th>Claude 异常 / 72h 切号</th>
+                    <th style="width:210px">处理备注（自动落盘）</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <!-- 行 1（默认展开示范） -->
+                  <tr class="data-row is-open" data-expand="exp-1">
+                    <td onclick="event.stopPropagation()">
+                      <select class="st-select st-open" onchange="onStatusChange(this)">
+                        <option value="open" selected>待解决</option>
+                        <option value="in_progress">处理中</option>
+                        <option value="resolved">已解决</option>
+                        <option value="ignored">已忽略</option>
+                      </select>
+                    </td>
+                    <td>
+                      <div class="cell-main mono">FD-20261203-A8F21C</div>
+                      <div class="cell-sub tabular">12-03 13:42 · 近 4h 新增</div>
+                    </td>
+                    <td>
+                      <div class="cell-main tabular">v0.4.16</div>
+                      <div class="cell-sub">US · 住宅出口</div>
+                    </td>
+                    <td><span class="mono" style="font-size:12px;color:var(--fd-primary)">750339fc</span></td>
+                    <td><span class="chip chip-bad"><span class="dot dot-bad"></span>10/12 未通过</span></td>
+                    <td><span class="chip chip-ok"><span class="dot dot-ok"></span>在线 :7890</span></td>
+                    <td>
+                      <div class="cell-main tabular"><span class="dot dot-warn" style="margin-right:5px"></span>403 盾 ×2 · 切号 1 次</div>
+                      <div class="cell-sub">熔断未触发</div>
+                    </td>
+                    <td onclick="event.stopPropagation()">
+                      <input class="cell-note-input" value="排查 DNS 泄漏后回访" onchange="notifySaved()" />
+                    </td>
+                  </tr>
+                  <tr class="expand-row open" id="exp-1">
+                    <td colspan="8">
+                      <div class="expand-inner">
+                        <div class="kv-list">
+                          <div class="kv-row">
+                            <span class="kv-k"><span class="dot dot-bad"></span>未通过体检项</span>
+                            <span class="kv-v">DNS 分流防泄漏（检测到 114.114 探测）、IPv6 泄露防护</span>
+                          </div>
+                          <div class="kv-row">
+                            <span class="kv-k"><span class="dot dot-warn"></span>72h 归因统计</span>
+                            <span class="kv-v tabular">Cookie403=0 · CF弹盾=2 · 退回403=0 · 429=1 · Org=1</span>
+                          </div>
+                          <div class="kv-row">
+                            <span class="kv-k">用户留言</span>
+                            <span class="kv-v">切美西住宅节点后偶尔提示 CF 验证，重测后恢复。</span>
+                          </div>
+                        </div>
+                        <div style="display:flex;flex-direction:column;justify-content:space-between">
+                          <div class="kv-list">
+                            <div class="kv-row">
+                              <span class="kv-k">客户端版本 / 内核</span>
+                              <span class="kv-v tabular">v0.4.16 · Mihomo v1.19.33</span>
+                            </div>
+                            <div class="kv-row">
+                              <span class="kv-k">关联遥测</span>
+                              <span class="kv-v">近 24h 同设备上报 2 条 L2 告警</span>
+                            </div>
+                          </div>
+                          <div class="expand-actions">
+                            <span style="font-size:11px;color:var(--fd-text-3)">点击行可收起 · 仅展示异常核心字段</span>
+                            <div style="display:flex;gap:6px">
+                              <button class="fd-btn fd-btn-xs" type="button" onclick="toast('已跳转按设备追查：750339fc')">追查该设备</button>
+                              <button class="fd-btn fd-btn-xs" type="button" onclick="toast('已复制 AI 精简排障摘要')">复制 AI 摘要</button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+
+                  <!-- 行 2 -->
+                  <tr class="data-row" data-expand="exp-2">
+                    <td onclick="event.stopPropagation()">
+                      <select class="st-select st-in_progress" onchange="onStatusChange(this)">
+                        <option value="open">待解决</option>
+                        <option value="in_progress" selected>处理中</option>
+                        <option value="resolved">已解决</option>
+                        <option value="ignored">已忽略</option>
+                      </select>
+                    </td>
+                    <td>
+                      <div class="cell-main mono">FD-20261202-9B4E10</div>
+                      <div class="cell-sub tabular">12-02 21:18</div>
+                    </td>
+                    <td>
+                      <div class="cell-main tabular">v0.4.16</div>
+                      <div class="cell-sub">JP · 机房出口</div>
+                    </td>
+                    <td><span class="mono" style="font-size:12px;color:var(--fd-primary)">3a91c0d4</span></td>
+                    <td><span class="chip chip-ok"><span class="dot dot-ok"></span>12/12 通过</span></td>
+                    <td><span class="chip chip-ok"><span class="dot dot-ok"></span>在线 :7890</span></td>
+                    <td>
+                      <div class="cell-main tabular">无异常 · 切号 0 次</div>
+                      <div class="cell-sub">工具报错 1 条（IPC 重连）</div>
+                    </td>
+                    <td onclick="event.stopPropagation()">
+                      <input class="cell-note-input" value="已复现，纳入 v0.4.17 修复" onchange="notifySaved()" />
+                    </td>
+                  </tr>
+                  <tr class="expand-row" id="exp-2">
+                    <td colspan="8">
+                      <div class="expand-inner">
+                        <div class="kv-list">
+                          <div class="kv-row"><span class="kv-k">体检项</span><span class="kv-v">12/12 全部通过</span></div>
+                          <div class="kv-row"><span class="kv-k"><span class="dot dot-warn"></span>工具报错</span><span class="kv-v">Mihomo 命名管道唤醒后 3s 重连超时</span></div>
+                        </div>
+                        <div style="display:flex;align-items:flex-end;justify-content:flex-end;gap:6px">
+                          <button class="fd-btn fd-btn-xs" type="button" onclick="toast('已复制 AI 精简排障摘要')">复制 AI 摘要</button>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+
+                  <!-- 行 3 -->
+                  <tr class="data-row" data-expand="exp-3">
+                    <td onclick="event.stopPropagation()">
+                      <select class="st-select st-resolved" onchange="onStatusChange(this)">
+                        <option value="open">待解决</option>
+                        <option value="in_progress">处理中</option>
+                        <option value="resolved" selected>已解决</option>
+                        <option value="ignored">已忽略</option>
+                      </select>
+                    </td>
+                    <td>
+                      <div class="cell-main mono">FD-20261201-5D12E9</div>
+                      <div class="cell-sub tabular">12-01 16:05</div>
+                    </td>
+                    <td>
+                      <div class="cell-main tabular">v0.4.15</div>
+                      <div class="cell-sub">SG · 常规出口</div>
+                    </td>
+                    <td><span class="mono" style="font-size:12px;color:var(--fd-primary)">c820f4a1</span></td>
+                    <td><span class="chip chip-ok"><span class="dot dot-ok"></span>12/12 通过</span></td>
+                    <td><span class="chip chip-ok"><span class="dot dot-ok"></span>在线 :7890</span></td>
+                    <td>
+                      <div class="cell-main tabular">无异常 · 切号 0 次</div>
+                      <div class="cell-sub">已引导升级 v0.4.16</div>
+                    </td>
+                    <td onclick="event.stopPropagation()">
+                      <input class="cell-note-input" value="升级后恢复正常" onchange="notifySaved()" />
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子面板：L2 遥测 -->
+        <div class="sub-panel" id="panel-ops-telemetry">
+          <div class="fd-card">
+            <div class="table-scroll">
+              <table class="fd-table">
+                <thead>
+                  <tr>
+                    <th style="width:96px">状态</th>
+                    <th>事件 ID / 时间</th>
+                    <th>级别 / 类型</th>
+                    <th>版本</th>
+                    <th>签名摘要</th>
+                    <th>匿名设备</th>
+                    <th>备注</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr class="data-row">
+                    <td><span class="chip chip-bad"><span class="dot dot-bad"></span>待解决</span></td>
+                    <td><div class="cell-main tabular">#412</div><div class="cell-sub tabular">12-03 11:20</div></td>
+                    <td><span class="chip chip-bad">error</span> <span style="margin-left:4px">killswitch_trip</span></td>
+                    <td class="tabular">v0.4.16</td>
+                    <td class="mono" style="font-size:11.5px">direct_leak_anthropic_api_443</td>
+                    <td class="mono" style="color:var(--fd-primary)">750339fc</td>
+                    <td style="color:var(--fd-text-3)">节点切换瞬间触发防裸奔</td>
+                  </tr>
+                  <tr class="data-row">
+                    <td><span class="chip chip-ok"><span class="dot dot-ok"></span>已解决</span></td>
+                    <td><div class="cell-main tabular">#409</div><div class="cell-sub tabular">12-02 18:04</div></td>
+                    <td><span class="chip chip-warn">warn</span> <span style="margin-left:4px">pipe_reconnect</span></td>
+                    <td class="tabular">v0.4.15</td>
+                    <td class="mono" style="font-size:11.5px">mihomo_named_pipe_retry_ok</td>
+                    <td class="mono" style="color:var(--fd-primary)">3a91c0d4</td>
+                    <td style="color:var(--fd-text-3)">自动重试成功</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子面板：故障聚类 -->
+        <div class="sub-panel" id="panel-ops-clusters">
+          <div class="fd-card">
+            <div class="fd-card-hd">
+              <span class="fd-card-title">近 14 天高频故障签名排行（按受影响独立设备数）</span>
+              <span class="fd-card-sub">自动过滤已解决项</span>
+            </div>
+            <div class="table-scroll">
+              <table class="fd-table">
+                <thead>
+                  <tr><th>签名</th><th>级别</th><th>版本</th><th>影响设备</th><th>命中次数</th><th>最近触发</th></tr>
+                </thead>
+                <tbody>
+                  <tr class="data-row">
+                    <td class="mono" style="font-size:12px">direct_leak_anthropic_api_443</td>
+                    <td><span class="chip chip-bad">error</span></td>
+                    <td class="tabular">v0.4.16</td>
+                    <td class="tabular">3 台</td>
+                    <td class="tabular">7 次</td>
+                    <td class="tabular">12-03 11:20</td>
+                  </tr>
+                  <tr class="data-row">
+                    <td class="mono" style="font-size:12px">mihomo_named_pipe_retry_ok</td>
+                    <td><span class="chip chip-warn">warn</span></td>
+                    <td class="tabular">v0.4.16</td>
+                    <td class="tabular">2 台</td>
+                    <td class="tabular">5 次</td>
+                    <td class="tabular">12-02 18:04</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子面板：按设备追查 -->
+        <div class="sub-panel" id="panel-ops-device">
+          <div class="fd-card" style="padding:18px">
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">
+              <input class="fd-input" style="width:260px" value="750339fc" placeholder="输入设备哈希..." />
+              <button class="fd-btn fd-btn-primary" type="button" onclick="toast('已加载设备 750339fc 完整时间线')">查看时间线</button>
+            </div>
+            <div class="kv-list">
+              <div class="kv-row"><span class="kv-k"><span class="dot dot-bad"></span>12-03 13:42 · 工单 FD-20261203-A8F21C</span><span class="kv-v">v0.4.16 · US · 体检 10/12</span></div>
+              <div class="kv-row"><span class="kv-k"><span class="dot dot-warn"></span>12-03 11:20 · 遥测 #412</span><span class="kv-v">killswitch_trip · 防裸奔保护触发</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 工作区 B：功能祈愿与需求池 ==================== -->
+      <section class="workspace" id="ws-wish" data-ws="wish">
+        <section class="metric-strip">
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">有效祈愿总票数</span>
+              <span class="delta-chip is-up tabular">近 4h +6</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">128</span>
+              <span class="metric-unit">票</span>
+            </div>
+            <div class="metric-foot tabular">覆盖 14 项需求 · 累计提交 142 次</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">参与投票独立设备</span>
+              <span class="delta-chip is-up tabular">近 4h +2</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">47</span>
+              <span class="metric-unit">台</span>
+            </div>
+            <div class="metric-foot tabular">来自 41 个独立 IP · 已隐藏 4 条 QA</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">已排期 / 已上线</span>
+              <span class="delta-chip tabular">推进率 57%</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">8</span>
+              <span class="metric-unit">项</span>
+            </div>
+            <div class="metric-foot tabular">已排期 4 · 开发中 1 · 已上线 3</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">待评估需求项</span>
+              <span class="delta-chip is-info tabular">含 2 条自定义</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">6</span>
+              <span class="metric-unit">项</span>
+            </div>
+            <div class="metric-foot">行内修改排期状态与版本实时落盘</div>
+          </div>
+        </section>
+
+        <div class="sub-bar">
+          <div class="sub-tabs" role="tablist">
+            <button class="sub-tab active" type="button" data-ws="wish" data-tab="wish-rank">需求排行与排期 <span class="sub-tab-num tabular">14</span></button>
+            <button class="sub-tab" type="button" data-ws="wish" data-tab="wish-raw">原始投票明细 <span class="sub-tab-num tabular">142</span></button>
+          </div>
+          <div class="filter-group">
+            <input class="fd-input fd-search" type="search" placeholder="搜索需求名称或版本备注..." />
+            <select class="fd-select">
+              <option>全部排期状态</option>
+              <option>待评估</option>
+              <option>已排期</option>
+              <option>开发中</option>
+              <option>已上线</option>
+            </select>
+            <select class="fd-select">
+              <option>全部时间</option>
+              <option>近 24 小时</option>
+              <option>近 7 天</option>
+            </select>
+            <span class="tip-anchor">
+              <button class="fd-btn fd-btn-icon" type="button" aria-label="计票口径说明">ⓘ</button>
+              <span class="tip-box">同一设备投不同功能全部有效计票；仅对「同一设备重复投同一功能」按设备去重，右侧同步显示累计提交次数。</span>
+            </span>
+            <button class="fd-btn" type="button" onclick="toast('已复制需求排期 JSON')">复制排期 JSON</button>
+          </div>
+        </div>
+
+        <div class="sub-panel active" id="panel-wish-rank">
+          <div class="fd-card">
+            <div class="table-scroll">
+              <table class="fd-table">
+                <thead>
+                  <tr>
+                    <th style="width:58px">排名</th>
+                    <th style="width:86px">来源</th>
+                    <th>需求 / 心愿内容</th>
+                    <th style="width:240px">得票热度（去重设备 / 累计）</th>
+                    <th style="width:108px">排期状态</th>
+                    <th style="width:220px">版本规划 / 备注</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr class="data-row">
+                    <td class="tabular" style="font-weight:500;color:var(--fd-text-strong)">#1</td>
+                    <td><span class="chip chip-primary">候选</span></td>
+                    <td><div class="cell-main">多账号配置文件隔离与一键无痕切换</div></td>
+                    <td>
+                      <div class="bar-wrap">
+                        <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
+                        <span class="bar-num tabular">31 票 <span style="color:var(--fd-text-3)">/ 36</span></span>
+                      </div>
+                    </td>
+                    <td>
+                      <select class="st-select st-building" onchange="onStatusChange(this)">
+                        <option value="pending">待评估</option>
+                        <option value="planned">已排期</option>
+                        <option value="building" selected>开发中</option>
+                        <option value="shipped">已上线</option>
+                      </select>
+                    </td>
+                    <td><input class="cell-note-input" value="v0.5.0 核心特性" onchange="notifySaved()" /></td>
+                  </tr>
+                  <tr class="data-row">
+                    <td class="tabular" style="font-weight:500;color:var(--fd-text-strong)">#2</td>
+                    <td><span class="chip chip-primary">候选</span></td>
+                    <td><div class="cell-main">节点住宅度与风控质量自动定时巡检</div></td>
+                    <td>
+                      <div class="bar-wrap">
+                        <div class="bar-track"><div class="bar-fill" style="width:74%"></div></div>
+                        <span class="bar-num tabular">23 票 <span style="color:var(--fd-text-3)">/ 25</span></span>
+                      </div>
+                    </td>
+                    <td>
+                      <select class="st-select st-planned" onchange="onStatusChange(this)">
+                        <option value="pending">待评估</option>
+                        <option value="planned" selected>已排期</option>
+                        <option value="building">开发中</option>
+                        <option value="shipped">已上线</option>
+                      </select>
+                    </td>
+                    <td><input class="cell-note-input" value="计划 v0.4.18" onchange="notifySaved()" /></td>
+                  </tr>
+                  <tr class="data-row">
+                    <td class="tabular" style="font-weight:500;color:var(--fd-text-strong)">#3</td>
+                    <td><span class="chip chip-indigo">自定义</span></td>
+                    <td><div class="cell-main">支持 Codex / Antigravity 同步路由隔离规则</div></td>
+                    <td>
+                      <div class="bar-wrap">
+                        <div class="bar-track"><div class="bar-fill" style="width:52%"></div></div>
+                        <span class="bar-num tabular">16 票 <span style="color:var(--fd-text-3)">/ 17</span></span>
+                      </div>
+                    </td>
+                    <td>
+                      <select class="st-select" onchange="onStatusChange(this)">
+                        <option value="pending" selected>待评估</option>
+                        <option value="planned">已排期</option>
+                        <option value="building">开发中</option>
+                        <option value="shipped">已上线</option>
+                      </select>
+                    </td>
+                    <td><input class="cell-note-input" placeholder="输入版本规划或备注..." onchange="notifySaved()" /></td>
+                  </tr>
+                  <tr class="data-row">
+                    <td class="tabular" style="color:var(--fd-text-2)">#4</td>
+                    <td><span class="chip chip-primary">候选</span></td>
+                    <td><div class="cell-main">悬浮窗贴边零偏移与高 DPI 自适应</div></td>
+                    <td>
+                      <div class="bar-wrap">
+                        <div class="bar-track"><div class="bar-fill is-ok" style="width:45%"></div></div>
+                        <span class="bar-num tabular">14 票 <span style="color:var(--fd-text-3)">/ 14</span></span>
+                      </div>
+                    </td>
+                    <td>
+                      <select class="st-select st-shipped" onchange="onStatusChange(this)">
+                        <option value="pending">待评估</option>
+                        <option value="planned">已排期</option>
+                        <option value="building">开发中</option>
+                        <option value="shipped" selected>已上线</option>
+                      </select>
+                    </td>
+                    <td><input class="cell-note-input" value="已随 v0.4.15 发布" onchange="notifySaved()" /></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-panel" id="panel-wish-raw">
+          <div class="fd-card">
+            <div class="table-scroll">
+              <table class="fd-table">
+                <thead>
+                  <tr><th>ID</th><th>计票态</th><th>提交时间</th><th>版本</th><th>匿名设备</th><th>已选功能 / 自定义心愿</th></tr>
+                </thead>
+                <tbody>
+                  <tr class="data-row">
+                    <td class="tabular">#142</td>
+                    <td><span class="chip chip-ok">新增有效</span></td>
+                    <td class="tabular">12-03 13:15</td>
+                    <td class="tabular">v0.4.16</td>
+                    <td class="mono">9d20a1b7</td>
+                    <td>多账号隔离、支持 Codex 路由规则</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 工作区 C：增长与活跃（使用人数） ==================== -->
+      <section class="workspace" id="ws-growth" data-ws="growth">
+        <section class="metric-strip">
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">当前在线设备（近 35 分钟）</span>
+              <span class="delta-chip is-up tabular">较 4h 前 +5</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">19</span>
+              <span class="metric-unit">台在线</span>
+            </div>
+            <div class="metric-foot tabular">今日 DAU 38 · 7日 WAU 94 · 30日 MAU 186</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">匿名总装机（去重设备）</span>
+              <span class="delta-chip is-up tabular">近 4h +4</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">264</span>
+              <span class="metric-unit">台</span>
+            </div>
+            <div class="metric-foot tabular">覆盖 6 个版本 · 9 个国家/地区</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">人均日活跃时长（常驻 / 护航）</span>
+              <span class="delta-chip tabular">有效占比 68%</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">4h 12m</span>
+              <span class="metric-unit">常驻</span>
+            </div>
+            <div class="metric-foot tabular">其中护航 Claude 2h 51m</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-top">
+              <span class="metric-label">GitHub 累计安装包下载</span>
+              <span class="delta-chip is-up tabular">近 4h +18</span>
+            </div>
+            <div class="metric-val-row">
+              <span class="metric-val tabular">1,482</span>
+              <span class="metric-unit">次</span>
+            </div>
+            <div class="metric-foot tabular">★ 218 Star · 29 Fork · 巡检 4,910 次</div>
+          </div>
+        </section>
+
+        <div class="sub-bar">
+          <div class="sub-tabs" role="tablist">
+            <button class="sub-tab active" type="button" data-ws="growth" data-tab="growth-overview">活跃趋势与版本分布 <span class="sub-tab-num tabular">30 天</span></button>
+            <button class="sub-tab" type="button" data-ws="growth" data-tab="growth-github">GitHub 发行下载 <span class="sub-tab-num tabular">12 版</span></button>
+            <button class="sub-tab" type="button" data-ws="growth" data-tab="growth-devices">设备装机与在线清单 <span class="sub-tab-num tabular">264</span></button>
+          </div>
+          <div class="filter-group">
+            <button class="fd-btn" type="button" onclick="toast('已复制增长统计 JSON')">复制增长 JSON</button>
+          </div>
+        </div>
+
+        <!-- 子面板：活跃趋势与版本分布（双栏 0px 首卡顶齐） -->
+        <div class="sub-panel active" id="panel-growth-overview">
+          <div class="growth-grid">
+            <div class="fd-card">
+              <div class="fd-card-hd">
+                <span class="fd-card-title">近 14 天日活（DAU）与人均护航时长</span>
+                <span class="fd-card-sub">UTC 日期 · 柱条为 DAU，折线为护航时长</span>
+              </div>
+              <div class="chart-area">
+                <div class="chart-legend">
+                  <div class="legend-items">
+                    <span><span class="lg-swatch" style="background:var(--fd-primary)"></span>日活设备（DAU）</span>
+                    <span><span class="lg-swatch" style="background:var(--fd-ok-dot)"></span>人均护航 Claude（分钟）</span>
+                  </div>
+                  <span class="tabular">峰值 DAU 44（12-01）</span>
+                </div>
+                <!-- 精致矢量组合图 -->
+                <svg viewBox="0 0 640 164" width="100%" height="164" style="display:block">
+                  <!-- 横向参考细线 -->
+                  <line x1="28" y1="20" x2="626" y2="20" stroke="var(--fd-divider)" stroke-width="1"/>
+                  <line x1="28" y1="60" x2="626" y2="60" stroke="var(--fd-divider)" stroke-width="1"/>
+                  <line x1="28" y1="100" x2="626" y2="100" stroke="var(--fd-divider)" stroke-width="1"/>
+                  <line x1="28" y1="138" x2="626" y2="138" stroke="var(--fd-divider-strong)" stroke-width="1"/>
+                  <!-- Y 轴标注 -->
+                  <text x="22" y="24" text-anchor="end" font-size="10" fill="var(--fd-text-3)">50</text>
+                  <text x="22" y="64" text-anchor="end" font-size="10" fill="var(--fd-text-3)">30</text>
+                  <text x="22" y="104" text-anchor="end" font-size="10" fill="var(--fd-text-3)">15</text>
+                  <text x="22" y="141" text-anchor="end" font-size="10" fill="var(--fd-text-3)">0</text>
+                  <!-- 14 天 DAU 柱条 -->
+                  <g fill="var(--fd-primary)" opacity="0.22">
+                    <rect x="44" y="88" width="22" height="50" rx="4"/>
+                    <rect x="86" y="82" width="22" height="56" rx="4"/>
+                    <rect x="128" y="76" width="22" height="62" rx="4"/>
+                    <rect x="170" y="70" width="22" height="68" rx="4"/>
+                    <rect x="212" y="80" width="22" height="58" rx="4"/>
+                    <rect x="254" y="68" width="22" height="70" rx="4"/>
+                    <rect x="296" y="62" width="22" height="76" rx="4"/>
+                    <rect x="338" y="56" width="22" height="82" rx="4"/>
+                    <rect x="380" y="50" width="22" height="88" rx="4"/>
+                    <rect x="422" y="58" width="22" height="80" rx="4"/>
+                    <rect x="464" y="42" width="22" height="96" rx="4"/>
+                    <rect x="506" y="34" width="22" height="104" rx="4"/>
+                    <rect x="548" y="46" width="22" height="92" rx="4"/>
+                  </g>
+                  <rect x="590" y="48" width="22" height="90" rx="4" fill="var(--fd-primary)" opacity="0.82"/>
+                  <!-- 护航时长平滑折线 -->
+                  <polyline fill="none" stroke="var(--fd-ok-dot)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+                    points="55,96 97,92 139,84 181,86 223,90 265,78 307,74 349,70 391,64 433,68 475,58 517,52 559,56 601,50" />
+                  <circle cx="601" cy="50" r="3.5" fill="var(--fd-bg-card)" stroke="var(--fd-ok-dot)" stroke-width="2"/>
+                  <!-- X 轴日期 -->
+                  <text x="55" y="154" text-anchor="middle" font-size="10" fill="var(--fd-text-3)">11-20</text>
+                  <text x="181" y="154" text-anchor="middle" font-size="10" fill="var(--fd-text-3)">11-23</text>
+                  <text x="307" y="154" text-anchor="middle" font-size="10" fill="var(--fd-text-3)">11-26</text>
+                  <text x="433" y="154" text-anchor="middle" font-size="10" fill="var(--fd-text-3)">11-29</text>
+                  <text x="517" y="154" text-anchor="middle" font-size="10" fill="var(--fd-text-3)">12-01</text>
+                  <text x="601" y="154" text-anchor="middle" font-size="10" fill="var(--fd-text-strong)">今日</text>
+                </svg>
+              </div>
+              <div class="table-scroll">
+                <table class="fd-table">
+                  <thead>
+                    <tr><th>日期</th><th>DAU</th><th>人均常驻</th><th>人均护航 Claude</th><th>护航占比</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr class="data-row">
+                      <td class="tabular">2026-12-03（今日）</td>
+                      <td class="tabular" style="font-weight:500">38 台</td>
+                      <td class="tabular">4h 12m</td>
+                      <td class="tabular">2h 51m</td>
+                      <td><span class="chip chip-ok tabular">68%</span></td>
+                    </tr>
+                    <tr class="data-row">
+                      <td class="tabular">2026-12-02</td>
+                      <td class="tabular">41 台</td>
+                      <td class="tabular">4h 05m</td>
+                      <td class="tabular">2h 38m</td>
+                      <td><span class="chip chip-neutral tabular">64%</span></td>
+                    </tr>
+                    <tr class="data-row">
+                      <td class="tabular">2026-12-01</td>
+                      <td class="tabular">44 台</td>
+                      <td class="tabular">4h 28m</td>
+                      <td class="tabular">2h 59m</td>
+                      <td><span class="chip chip-ok tabular">67%</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 右侧双卡：版本分布 + 地区分布 -->
+            <div class="side-stack">
+              <div class="fd-card">
+                <div class="fd-card-hd">
+                  <span class="fd-card-title">版本真实装机分布</span>
+                  <span class="fd-card-sub tabular">共 264 台</span>
+                </div>
+                <div class="dist-list">
+                  <div class="dist-row">
+                    <span class="dist-name tabular">v0.4.16</span>
+                    <div class="bar-track"><div class="bar-fill" style="width:62%"></div></div>
+                    <span class="dist-val tabular">164 (62%)</span>
+                  </div>
+                  <div class="dist-row">
+                    <span class="dist-name tabular">v0.4.15</span>
+                    <div class="bar-track"><div class="bar-fill" style="width:24%;opacity:.65"></div></div>
+                    <span class="dist-val tabular">63 (24%)</span>
+                  </div>
+                  <div class="dist-row">
+                    <span class="dist-name tabular">v0.4.14</span>
+                    <div class="bar-track"><div class="bar-fill" style="width:9%;opacity:.45"></div></div>
+                    <span class="dist-val tabular">24 (9%)</span>
+                  </div>
+                  <div class="dist-row">
+                    <span class="dist-name tabular">更早版本</span>
+                    <div class="bar-track"><div class="bar-fill" style="width:5%;opacity:.3"></div></div>
+                    <span class="dist-val tabular">13 (5%)</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="fd-card">
+                <div class="fd-card-hd">
+                  <span class="fd-card-title">国家 / 地区分布（脱敏）</span>
+                  <span class="fd-card-sub">按最新心跳出口</span>
+                </div>
+                <div class="dist-list">
+                  <div class="dist-row">
+                    <span class="dist-name">US · 美国</span>
+                    <div class="bar-track"><div class="bar-fill is-ok" style="width:54%"></div></div>
+                    <span class="dist-val tabular">143 (54%)</span>
+                  </div>
+                  <div class="dist-row">
+                    <span class="dist-name">JP · 日本</span>
+                    <div class="bar-track"><div class="bar-fill is-ok" style="width:22%;opacity:.75"></div></div>
+                    <span class="dist-val tabular">58 (22%)</span>
+                  </div>
+                  <div class="dist-row">
+                    <span class="dist-name">SG · 新加坡</span>
+                    <div class="bar-track"><div class="bar-fill is-ok" style="width:14%;opacity:.55"></div></div>
+                    <span class="dist-val tabular">37 (14%)</span>
+                  </div>
+                  <div class="dist-row">
+                    <span class="dist-name">其他地区</span>
+                    <div class="bar-track"><div class="bar-fill is-ok" style="width:10%;opacity:.35"></div></div>
+                    <span class="dist-val tabular">26 (10%)</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子面板：GitHub 发行下载 -->
+        <div class="sub-panel" id="panel-growth-github">
+          <div class="fd-card">
+            <div class="fd-card-hd">
+              <span class="fd-card-title">GitHub Releases 各版本安装包下载排行</span>
+              <span class="fd-card-sub mono">CaesarLastKing/FD-ClaudeGuard</span>
+            </div>
+            <div class="table-scroll">
+              <table class="fd-table">
+                <thead>
+                  <tr><th>版本标签</th><th>发布时间</th><th style="width:220px">安装包下载（.exe / .msi）</th><th>更新巡检（latest.json）</th><th>全资产下载</th></tr>
+                </thead>
+                <tbody>
+                  <tr class="data-row">
+                    <td class="tabular" style="font-weight:500">v0.4.16</td>
+                    <td class="tabular">2026-12-01 20:10</td>
+                    <td><div class="bar-wrap"><div class="bar-track"><div class="bar-fill" style="width:100%"></div></div><span class="bar-num tabular">412</span></div></td>
+                    <td class="tabular">1,240</td>
+                    <td class="tabular">1,652</td>
+                  </tr>
+                  <tr class="data-row">
+                    <td class="tabular">v0.4.15</td>
+                    <td class="tabular">2026-11-28 15:40</td>
+                    <td><div class="bar-wrap"><div class="bar-track"><div class="bar-fill" style="width:78%;opacity:.7"></div></div><span class="bar-num tabular">321</span></div></td>
+                    <td class="tabular">985</td>
+                    <td class="tabular">1,306</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 子面板：设备装机与在线清单 -->
+        <div class="sub-panel" id="panel-growth-devices">
+          <div class="fd-card">
+            <div class="table-scroll">
+              <table class="fd-table">
+                <thead>
+                  <tr><th>在线态</th><th>匿名设备</th><th>当前版本</th><th>今日常驻 / 护航</th><th>脱敏网段 / 地区</th><th>最近心跳</th></tr>
+                </thead>
+                <tbody>
+                  <tr class="data-row">
+                    <td><span class="chip chip-ok"><span class="dot dot-ok"></span>在线</span></td>
+                    <td class="mono" style="color:var(--fd-primary)">750339fc</td>
+                    <td class="tabular">v0.4.16</td>
+                    <td class="tabular">5h 10m / 3h 45m</td>
+                    <td class="tabular">38.142.*.* · US</td>
+                    <td class="tabular">12-03 14:09</td>
+                  </tr>
+                  <tr class="data-row">
+                    <td><span class="chip chip-neutral">今日活跃</span></td>
+                    <td class="mono" style="color:var(--fd-primary)">3a91c0d4</td>
+                    <td class="tabular">v0.4.16</td>
+                    <td class="tabular">2h 40m / 1h 55m</td>
+                    <td class="tabular">103.85.*.* · JP</td>
+                    <td class="tabular">12-03 11:32</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 极简底栏：本地服务状态与备份入口 -->
+      <footer class="fd-footer">
+        <div>Windows 计划任务每 4 小时静默同步 · 页面每 60 秒静默感知新快照（无需手动 F5）</div>
+        <div style="display:flex;gap:12px">
+          <a href="javascript:void(0)" onclick="toast('已导出 board-state.json 备份')" style="color:var(--fd-text-2);text-decoration:none">导出状态备份</a>
+          <a href="javascript:void(0)" onclick="toast('请选择 board-state.json 恢复')" style="color:var(--fd-text-2);text-decoration:none">导入状态</a>
+        </div>
+      </footer>
+    </main>
+
+    <div class="fd-toast" id="fd-toast"></div>
+  </div>
+
+  <script>
+    const app = document.getElementById("fd-app");
+    const toastEl = document.getElementById("fd-toast");
+    let toastTimer;
+
+    function toast(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2000);
+    }
+
+    function notifySaved() {
+      toast("已实时写入本地 board-state.json");
+    }
+
+    function onStatusChange(sel) {
+      sel.className = "st-select st-" + sel.value;
+      notifySaved();
+    }
+
+    // 顶级 3 工作区切换
+    document.querySelectorAll(".fd-seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const ws = btn.dataset.ws;
+        document.querySelectorAll(".fd-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.ws === ws));
+        document.querySelectorAll(".workspace").forEach((w) => w.classList.toggle("active", w.dataset.ws === ws));
+      });
+    });
+
+    // 二级子页签切换
+    document.querySelectorAll(".sub-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const wsEl = document.querySelector(`.workspace[data-ws="${btn.dataset.ws}"]`);
+        wsEl.querySelectorAll(".sub-tab").forEach((b) => b.classList.toggle("active", b === btn));
+        wsEl.querySelectorAll(".sub-panel").forEach((p) => p.classList.toggle("active", p.id === "panel-" + btn.dataset.tab));
+      });
+    });
+
+    // 工单行展开收起
+    document.querySelectorAll("tr.data-row[data-expand]").forEach((row) => {
+      row.addEventListener("click", () => {
+        const exp = document.getElementById(row.dataset.expand);
+        if (!exp) return;
+        const willOpen = !exp.classList.contains("open");
+        exp.classList.toggle("open", willOpen);
+        row.classList.toggle("is-open", willOpen);
+      });
+    });
+
+    // 同步健康状态浮层
+    const syncPill = document.getElementById("sync-pill");
+    const syncPop = document.getElementById("sync-popover");
+    syncPill.addEventListener("click", (e) => {
+      e.stopPropagation();
+      syncPop.classList.toggle("open");
+    });
+    document.addEventListener("click", () => syncPop.classList.remove("open"));
+    syncPop.addEventListener("click", (e) => e.stopPropagation());
+
+    // 浅/暗主题切换
+    const themeBtn = document.getElementById("btn-theme");
+    themeBtn.addEventListener("click", () => {
+      const next = app.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      app.setAttribute("data-theme", next);
+      document.body.style.background = next === "dark" ? "#0C0C0F" : "#F5F6F8";
+      toast(next === "dark" ? "已切换至暗色主题（v5.7 压暗柔化）" : "已切换至浅色主题（莫兰迪）");
+    });
+
+    // 同步态模拟控制
+    const refreshBtn = document.getElementById("btn-refresh");
+    const refreshTxt = document.getElementById("refresh-txt");
+    const syncDot = document.getElementById("sync-dot");
+    const syncLabel = document.getElementById("sync-label");
+    const degradeBanner = document.getElementById("degrade-banner");
+    const popGhDot = document.getElementById("pop-gh-dot");
+    const popGhVal = document.getElementById("pop-gh-val");
+
+    function setSimMode(mode) {
+      document.querySelectorAll(".proto-btn[data-sim]").forEach((b) => b.classList.toggle("active", b.dataset.sim === mode));
+      syncPill.classList.remove("is-warn", "is-syncing");
+      refreshBtn.classList.remove("is-spinning");
+      degradeBanner.classList.remove("show");
+
+      if (mode === "normal") {
+        syncDot.className = "dot dot-ok";
+        syncLabel.textContent = "14:00 已同步（12 分钟前）";
+        refreshTxt.textContent = "立即刷新";
+        popGhDot.className = "dot dot-ok";
+        popGhVal.textContent = "14:00 成功 · 走本机代理 :7890";
+      } else if (mode === "degraded") {
+        syncPill.classList.add("is-warn");
+        syncDot.className = "dot dot-warn";
+        syncLabel.textContent = "14:00 部分降级（3/4 正常）";
+        refreshTxt.textContent = "立即刷新";
+        degradeBanner.classList.add("show");
+        popGhDot.className = "dot dot-warn";
+        popGhVal.textContent = "超时降级 · 保留 10:00 缓存";
+      } else if (mode === "syncing") {
+        syncPill.classList.add("is-syncing");
+        syncDot.className = "dot dot-primary";
+        syncLabel.textContent = "正在拉取远端 D1 与 GitHub...";
+        refreshBtn.classList.add("is-spinning");
+        refreshTxt.textContent = "同步中...";
+      }
+    }
+
+    document.querySelectorAll(".proto-btn[data-sim]").forEach((b) => {
+      b.addEventListener("click", () => setSimMode(b.dataset.sim));
+    });
+
+    function triggerRefresh() {
+      setSimMode("syncing");
+      setTimeout(() => {
+        setSimMode("normal");
+        syncLabel.textContent = "刚刚已同步（0 分钟前）";
+        toast("已完成全量数据刷新并落盘快照");
+      }, 1100);
+    }
+    refreshBtn.addEventListener("click", triggerRefresh);
+    document.getElementById("btn-retry-degrade").addEventListener("click", triggerRefresh);
+  </script>
+</body>
+</html>
