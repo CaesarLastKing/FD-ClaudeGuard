@@ -140,6 +140,16 @@ pub fn write_structured_to_dir(
     }
 
     let level_up = level.to_uppercase();
+    let clean_module = sanitize_sensitive_text(module)
+        .replace(['\r', '\n'], " ")
+        .chars()
+        .take(64)
+        .collect::<String>();
+    let clean_event = sanitize_sensitive_text(event)
+        .replace(['\r', '\n'], " ")
+        .chars()
+        .take(64)
+        .collect::<String>();
     let clean_msg = sanitize_sensitive_text(message)
         .replace('\r', "")
         .replace('\n', " | ");
@@ -155,7 +165,7 @@ pub fn write_structured_to_dir(
             let key = (
                 dir_str.clone(),
                 level_up.clone(),
-                module.to_string(),
+                clean_module.clone(),
                 clean_msg.clone(),
             );
             if let Some(bucket) = map.get_mut(&key) {
@@ -208,8 +218,8 @@ pub fn write_structured_to_dir(
     let entry = StructuredLogEntry {
         ts: now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
         level: level_up,
-        module: module.to_string(),
-        event: event.to_string(),
+        module: clean_module,
+        event: clean_event,
         duration_ms,
         message: clean_msg,
         meta: meta.map(sanitize_json_value),
@@ -333,8 +343,21 @@ pub fn collect_recent_jsonl_files_in(dir: &Path, days: i64) -> Vec<(String, Stri
             }
         }
         if let Ok(raw) = fs::read_to_string(&path) {
-            // 二次保险强脱敏（含 36 位完整 UUID/orgId 剥离），确保任何敏感字段不会落入诊断包
-            files.push((file_name, crate::maintenance::sanitize_for_telemetry(&raw)));
+            // 二次保险结构化 JSONL 强脱敏：逐行按 JSON 值递归脱敏再序列化，确保 100% 合法 JSONL 语法零损坏
+            let sanitized = raw
+                .lines()
+                .map(|line| {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                        let clean = crate::maintenance::sanitize_json_value_for_telemetry(val);
+                        serde_json::to_string(&clean)
+                            .unwrap_or_else(|_| crate::maintenance::sanitize_for_telemetry(line))
+                    } else {
+                        crate::maintenance::sanitize_for_telemetry(line)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            files.push((file_name, sanitized));
         }
     }
     files.sort_by(|a, b| b.0.cmp(&a.0));

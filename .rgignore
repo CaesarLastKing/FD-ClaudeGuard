@@ -1,0 +1,9 @@
+# 默认屏蔽冻结历史归档与大体积静态产物，降低日常代码检索噪音
+# 需要检索历史文档时，请使用: rg --no-ignore <pattern>
+docs/archive/
+docs/mockups/
+public/aitools-game/
+website/dist/
+website/.wrangler/
+.runtime/
+.tmp/

@@ -84,6 +84,9 @@ pub struct CloudProbeSnapshot {
     pub active_flag_types: Vec<String>,
     pub warning_summary_zh: Option<String>,
     pub persona_kyc_status: Option<String>,
+    /// R2-P1-7 / P1-C2：标识 `/kyc_status` 接口是否确实成功返回（2xx 或明确 404），旧缓存缺字段保守按 false 处理不放水
+    #[serde(default)]
+    pub kyc_probe_ok: bool,
     pub persona_kyc_completed_at: Option<String>,
     pub persona_kyc_age_hours: Option<u64>,
     pub portal_hold: bool,
@@ -425,7 +428,33 @@ pub(crate) fn build_curl_stdin_config(session_key: &str, proxy_url: Option<&str>
     cfg
 }
 
-/// 通过 Windows 原生 `curl.exe` (Schannel) 发送严格只读 HTTP `GET` 请求（敏感 Cookie 与代理经 stdin 传入，命令行 0 明文泄露）
+/// 解析 Windows 系统盘 System32 绝对路径下的原生 `curl.exe`（防 PATH 劫持与非 Schannel TLS 指纹漂移）
+#[cfg(windows)]
+fn resolve_system32_curl_exe() -> std::path::PathBuf {
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len > 0 && (len as usize) < buf.len() {
+        let dir = String::from_utf16_lossy(&buf[..len as usize]);
+        let candidate = std::path::PathBuf::from(dir).join("curl.exe");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    if let Ok(sysroot) = std::env::var("SystemRoot") {
+        let candidate = std::path::PathBuf::from(sysroot)
+            .join("System32")
+            .join("curl.exe");
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from(r"C:\Windows\System32\curl.exe")
+}
+
+/// 通过 Windows 原生 `%SystemRoot%\System32\curl.exe` (Schannel) 发送严格只读 HTTP `GET` 请求（首参 `-q` 禁 `_curlrc`、禁重定向、禁降级，敏感 Cookie 与代理经 stdin 传入）
 fn curl_readonly_get(
     url: &str,
     session_key: &str,
@@ -436,13 +465,49 @@ fn curl_readonly_get(
     use std::process::Stdio;
 
     const MARKER: &str = "__FD_HTTP_META__";
-    let mut cmd = Command::new("curl.exe");
+    #[cfg(windows)]
+    let mut cmd = Command::new(resolve_system32_curl_exe());
+    #[cfg(not(windows))]
+    let mut cmd = Command::new("curl");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    let allowed_proto = if is_loopback_base_url(url) {
+        "=http,https"
+    } else {
+        "=https"
+    };
+    // R2-P1-3：清空宿主机所有代理/旁路/证书/密钥日志环境变量并显式传 `--noproxy ""`，彻底防止残留 NO_PROXY=* 导致 sessionKey 绕过代理裸连发出！
+    for env_key in [
+        "NO_PROXY",
+        "no_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SSLKEYLOGFILE",
+    ] {
+        cmd.env_remove(env_key);
+    }
+    // ACC-P0-5：首参数必须为 `-q`（--disable），彻底阻止读取用户/当前目录 `_curlrc` 注入 `-L`/`-k`/`trace-ascii`
     cmd.args([
+        "-q",
+        "--noproxy",
+        "",
+        "--proto",
+        allowed_proto,
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "0",
+        "--tlsv1.2",
         "--silent",
         "--show-error",
         "--max-time",
@@ -652,7 +717,12 @@ pub fn assemble_cloud_snapshot(
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        if err_code.eq_ignore_ascii_case("account_banned") {
+        let err_code_low = err_code.trim().to_ascii_lowercase();
+        let is_confirmed_ban_code = matches!(
+            err_code_low.as_str(),
+            "account_banned" | "account_suspended" | "organization_disabled" | "ban_evasion"
+        );
+        if is_confirmed_ban_code {
             return Ok(CloudProbeSnapshot {
                 verified_at_ms: now_ms,
                 checked_at_iso,
@@ -672,9 +742,10 @@ pub fn assemble_cloud_snapshot(
                 is_banned: true,
                 appeals_redirect_enabled: appeals,
                 has_monitoring_notice: false,
-                active_flag_types: vec!["account_banned".into()],
-                warning_summary_zh: Some("官方实锤封号 (account_banned)".into()),
+                active_flag_types: vec![err_code_low.clone()],
+                warning_summary_zh: Some(format!("官方实锤封号/停用 ({err_code_low})")),
                 persona_kyc_status: None,
+                kyc_probe_ok: false,
                 persona_kyc_completed_at: None,
                 persona_kyc_age_hours: None,
                 portal_hold: false,
@@ -914,36 +985,45 @@ pub fn assemble_cloud_snapshot(
         .and_then(|o| o.get("active_flags"))
         .and_then(|v| v.as_array())
     {
+        // ACC-P1-2：改用反向白名单（仅忽略明确无害的运营/功能灰度标，其余所有未知非空 active_flags 一律保留预警，防新增风控标漏检）
+        let is_benign_marketing_flag = |low: &str| -> bool {
+            low.is_empty()
+                || low.starts_with("beta_")
+                || low.starts_with("feature_")
+                || low.starts_with("experiment_")
+                || low.starts_with("promo_")
+                || low.starts_with("onboarding")
+                || low.starts_with("welcome")
+                || low.starts_with("marketing")
+                || low.starts_with("early_access")
+                || low.contains("artifact")
+                || low.contains("newsletter")
+        };
         for flag in flags {
             let ftype = flag
                 .as_str()
                 .or_else(|| flag.get("type").and_then(|v| v.as_str()))
                 .or_else(|| flag.get("name").and_then(|v| v.as_str()))
-                .unwrap_or("");
+                .unwrap_or("")
+                .trim();
             let lower = ftype.to_ascii_lowercase();
-            if (lower.contains("ban")
-                || lower.contains("restrict")
-                || lower.contains("suspend")
-                || lower.contains("abuse")
-                || lower.contains("fraud")
-                || lower.contains("kyc")
-                || lower.contains("hold")
-                || lower.contains("disable")
-                || lower.contains("warn")
-                || lower.contains("verif")
-                || lower.contains("portal")
-                || lower.contains("compliance")
-                || lower.contains("lock")
-                || lower.contains("review"))
-                && !active_flag_types.iter().any(|x| x == ftype) {
-                    active_flag_types.push(ftype.to_string());
-                    warning_parts_zh.push(format!("风控标记({ftype})"));
-                }
+            if !is_benign_marketing_flag(&lower) && !active_flag_types.iter().any(|x| x == ftype) {
+                active_flag_types.push(ftype.to_string());
+                warning_parts_zh.push(format!("风控标记({ftype})"));
+            }
         }
     }
 
-    // KYC 状态
+    // KYC 状态（接口非网络超时返回 4xx/5xx 时如实预警，不静默假绿）
+    let kyc_probe_ok = kyc_resp
+        .map(|kr| kr.ok || (!kr.network_error && !kr.cf_blocked && kr.status_code == 404))
+        .unwrap_or(false);
     let kyc_data = kyc_resp.and_then(|r| if r.ok { r.data.as_ref() } else { None });
+    if let Some(kr) = kyc_resp {
+        if !kr.ok && !kr.network_error && !kr.cf_blocked && kr.status_code != 404 {
+            warning_parts_zh.push(format!("KYC 状态接口返回 HTTP {}（待复核）", kr.status_code));
+        }
+    }
     let persona_kyc_status = kyc_data
         .and_then(|k| k.get("status"))
         .and_then(|v| v.as_str())
@@ -959,7 +1039,10 @@ pub fn assemble_cloud_snapshot(
             }
         }
     }
-    let has_monitoring_notice = !active_flag_types.is_empty();
+    // P1-C3：has_monitoring_notice 仅统计非 kyc_* 的静默风控/观察标，防止 KYC 阻塞态被当成观察标重复扣 -10
+    let has_monitoring_notice = active_flag_types
+        .iter()
+        .any(|f| !f.starts_with("kyc_"));
     let warning_summary_zh = if warning_parts_zh.is_empty() {
         None
     } else {
@@ -1045,11 +1128,17 @@ pub fn assemble_cloud_snapshot(
         }
     };
 
-    // 对话域可读性：仅在明确收到非网络错误/非 CF 弹盾的 400/403 拒绝时判对话域受限，
-    // 防止单次子请求代理抖动超时、5xx 或 CF 临时弹盾被误判为「半封号」锁死 ≤15 分
+    // ACC-P1-2：对话域可读性——除 400/403 外，收到非 CF 弹盾的 3xx 重定向（验证/登录页）、401 吊销、451 地区法律封锁同样判为受限（绝不默认 true 假绿）
     let chat_available = match chat_resp {
         Some(r) if r.ok => true,
-        Some(r) if !r.network_error && !r.cf_blocked && matches!(r.status_code, 400 | 403) => false,
+        Some(r)
+            if !r.network_error
+                && !r.cf_blocked
+                && (matches!(r.status_code, 400 | 401 | 403 | 451)
+                    || (300..400).contains(&r.status_code)) =>
+        {
+            false
+        }
         _ => true,
     };
 
@@ -1101,6 +1190,7 @@ pub fn assemble_cloud_snapshot(
         active_flag_types,
         warning_summary_zh,
         persona_kyc_status,
+        kyc_probe_ok,
         persona_kyc_completed_at,
         persona_kyc_age_hours,
         portal_hold,
@@ -1145,7 +1235,7 @@ pub async fn probe_session_key_readonly(
         retry_after_secs: None,
     })?;
 
-    let validated_proxy = match opts.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let mut validated_proxy = match opts.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => Some(validate_proxy_url(p)?),
         None => None,
     };
@@ -1155,6 +1245,21 @@ pub async fn probe_session_key_readonly(
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
         .trim_end_matches('/')
         .to_string();
+
+    // ACC-P0-5：生产构建强制锁死仅允许访问官方 https://claude.ai，杜绝向任意第三方/明文 HTTP 发送 sessionKey
+    #[cfg(not(test))]
+    if !base_url.eq_ignore_ascii_case(DEFAULT_BASE_URL) {
+        zeroize_string(&mut sk);
+        if let Some(ref mut p) = validated_proxy {
+            zeroize_string(p);
+        }
+        return Err(CloudProbeError {
+            code: CloudProbeErrorCode::InvalidSkOrProxy,
+            http_status: 400,
+            message: "安全保护：生产态仅允许向官方 https://claude.ai 发起只读核验".into(),
+            retry_after_secs: None,
+        });
+    }
 
     // 方案 A 硬防线：访问真实外部域名时强制要求本机代理非空，严禁通过本机真实公网 IP 裸连 claude.ai 发送 sessionKey
     if validated_proxy.is_none() && !is_loopback_base_url(&base_url) {
@@ -1171,6 +1276,9 @@ pub async fn probe_session_key_readonly(
     if !opts.bypass_cooldown {
         if let Err(err) = check_and_record_cooldown(&fingerprint) {
             zeroize_string(&mut sk);
+            if let Some(ref mut p) = validated_proxy {
+                zeroize_string(p);
+            }
             return Err(err);
         }
     }
@@ -1179,10 +1287,29 @@ pub async fn probe_session_key_readonly(
     let expected_org = opts.expected_org_prefix8.clone();
 
     let result = tokio::task::spawn_blocking(move || {
-        let proxy_ref = validated_proxy.as_deref();
+        // ACC-P1-5：通过 Drop 守卫确保不论成功、提前返回还是 panic，sk 与代理账密堆内存均被零化擦除
+        struct SecretDropGuard {
+            sk: String,
+            proxy: Option<String>,
+        }
+        impl Drop for SecretDropGuard {
+            fn drop(&mut self) {
+                zeroize_string(&mut self.sk);
+                if let Some(ref mut p) = self.proxy {
+                    zeroize_string(p);
+                }
+            }
+        }
+        let guard = SecretDropGuard {
+            sk,
+            proxy: validated_proxy.take(),
+        };
+        let validated_proxy_present = guard.proxy.is_some();
+        let sk = guard.sk.as_str();
+        let proxy_ref = guard.proxy.as_deref();
         let orgs_resp = curl_readonly_get(
             &format!("{base_url}/api/organizations"),
-            &sk,
+            sk,
             proxy_ref,
             timeout_secs,
         );
@@ -1206,7 +1333,6 @@ pub async fn probe_session_key_readonly(
                 proxy_ref.is_some(),
                 now_ms,
             );
-            zeroize_string(&mut sk);
             return out;
         }
 
@@ -1230,7 +1356,6 @@ pub async fn probe_session_key_readonly(
             actual_prefix.as_deref(),
         ) {
             if !exp.eq_ignore_ascii_case(act) {
-                zeroize_string(&mut sk);
                 return Err(CloudProbeError {
                     code: CloudProbeErrorCode::OrgMismatch,
                     http_status: 409,
@@ -1244,7 +1369,7 @@ pub async fn probe_session_key_readonly(
 
         let account_resp = curl_readonly_get(
             &format!("{base_url}/api/account"),
-            &sk,
+            sk,
             proxy_ref,
             timeout_secs,
         );
@@ -1259,19 +1384,19 @@ pub async fn probe_session_key_readonly(
             let enc = urlencoding::encode(oid);
             kyc_resp = Some(curl_readonly_get(
                 &format!("{base_url}/api/organizations/{enc}/kyc_status"),
-                &sk,
+                sk,
                 proxy_ref,
                 timeout_secs,
             ));
             usage_resp = Some(curl_readonly_get(
                 &format!("{base_url}/api/organizations/{enc}/usage"),
-                &sk,
+                sk,
                 proxy_ref,
                 timeout_secs,
             ));
             chat_resp = Some(curl_readonly_get(
                 &format!("{base_url}/api/organizations/{enc}/chat_conversations?limit=1"),
-                &sk,
+                sk,
                 proxy_ref,
                 timeout_secs,
             ));
@@ -1283,21 +1408,21 @@ pub async fn probe_session_key_readonly(
             if !is_free {
                 sub_resp = Some(curl_readonly_get(
                     &format!("{base_url}/api/organizations/{enc}/subscription_details"),
-                    &sk,
+                    sk,
                     proxy_ref,
                     timeout_secs,
                 ));
             }
             portal_resp = Some(curl_readonly_get(
                 &format!("{base_url}/edge-api/organizations/{enc}/billing_portal"),
-                &sk,
+                sk,
                 proxy_ref,
                 timeout_secs,
             ));
         }
 
-        // 用完即焚：显式覆写清零栈上明文 sessionKey
-        zeroize_string(&mut sk);
+        // 用完即焚：退出闭包时 SecretDropGuard::drop 自动覆写清零 sk 与代理账密堆内存
+        drop(guard);
 
         assemble_cloud_snapshot(
             &orgs_resp,
@@ -1308,7 +1433,7 @@ pub async fn probe_session_key_readonly(
             sub_resp.as_ref(),
             portal_resp.as_ref(),
             expected_org.as_deref(),
-            proxy_ref.is_some(),
+            validated_proxy_present,
             now_ms,
         )
     })
@@ -1334,7 +1459,7 @@ pub async fn probe_session_key_readonly(
 }
 
 /// 显式清零内存中的敏感字符串（防止残留堆内存）
-fn zeroize_string(s: &mut String) {
+pub(crate) fn zeroize_string(s: &mut String) {
     unsafe {
         let bytes = s.as_bytes_mut();
         for b in bytes.iter_mut() {

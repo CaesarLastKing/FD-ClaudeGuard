@@ -31,7 +31,7 @@
 | `v0.4.13` | 极简匿名活跃心跳 + 祈愿全有效计票 + 安全白皮书同步 | 已正式发布并同步 `SECURITY-AUDIT.md` 与契约门禁 |
 | `v0.4.12` | 上线前严格人机验收收口（HUD 离线态语义、控制台 KV、发布说明） | 已正式发布，详见 [CHANGELOG.md](../../CHANGELOG.md) |
 | `R-02` | Rust Clippy 警告全量清零 | 主包 + `quota-bridge` `cargo clippy --all-targets -- -D warnings` 0 警告 |
-| `QA-01~09` + `ENG-01~03` | `v0.4.9` 深度验收清单 12 项 | 全部 `[x] 已修` 并归档至 [v049-deep-qa-fix-list.md](../archive/v049-deep-qa-fix-list.md) |
+| `QA-01~09` + `ENG-01~03` | `v0.4.9` 深度验收清单 12 项 | 全部 `[x] 已修` 并归档（索引见 [archive/README.md](../archive/README.md)） |
 | `F-21` | 控制台对齐、Free 降噪、MSIX 降权与 `Claude官网异常 ↗` 条件微胶囊 | 全部落盘 [ConsolePage.tsx](../../src/pages/ConsolePage.tsx) 与后端 |
 | `F-03` | 控制台检查项排序调整 | 已按产品拍板取消关闭 |
 | `F-04` | 4 层热熔断后端 5 处加固 | 去抖 + 事务锁互斥、CAS 防重入、解除补广播、60s 通知去重、非管理员降级全部落盘 |

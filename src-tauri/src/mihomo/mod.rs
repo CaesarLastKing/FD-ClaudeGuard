@@ -1103,6 +1103,7 @@ pub async fn probe_node_light_integrity(
 ) -> (bool, u8, bool, String) {
     let sample_fut = async {
         let mut samples: Vec<(String, String)> = Vec::new();
+        let mut trace_ipv6_leak: Option<(bool, String)> = None;
         for idx in 0..3 {
             let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
                 break;
@@ -1124,8 +1125,15 @@ pub async fn probe_node_light_integrity(
             {
                 if resp.status().is_success() {
                     if let Ok(text) = resp.text().await {
-                        if let Some(parsed) = parse_cloudflare_trace_ip_and_loc(&text) {
-                            samples.push(parsed);
+                        if let Some((ip, loc)) = parse_cloudflare_trace_ip_and_loc(&text) {
+                            // 若远端代理节点通过双栈域名直接走了 IPv6 出口（即便本机 ipv6:false），立刻捕获属地分裂风险
+                            if ip.contains(':') && trace_ipv6_leak.is_none() {
+                                let eval = evaluate_remote_ipv6_leak(ipv4_cc, Some(&loc));
+                                if eval.0 {
+                                    trace_ipv6_leak = Some(eval);
+                                }
+                            }
+                            samples.push((ip, loc));
                         }
                     }
                 }
@@ -1134,7 +1142,7 @@ pub async fn probe_node_light_integrity(
                 tokio::time::sleep(Duration::from_millis(220)).await;
             }
         }
-        evaluate_multi_ip_pool_samples(&samples)
+        (evaluate_multi_ip_pool_samples(&samples), trace_ipv6_leak)
     };
 
     let ipv6_fut = async {
@@ -1169,8 +1177,15 @@ pub async fn probe_node_light_integrity(
         (false, String::new())
     };
 
-    let ((multi_ip_pool, multi_ip_sample_count), (ipv6_leak_risk, ipv6_leak_detail)) =
+    let (((multi_ip_pool, multi_ip_sample_count), trace_v6), (literal_v6_risk, literal_v6_detail)) =
         tokio::join!(sample_fut, ipv6_fut);
+    let (ipv6_leak_risk, ipv6_leak_detail) = if literal_v6_risk {
+        (true, literal_v6_detail)
+    } else if let Some((risk, detail)) = trace_v6 {
+        (risk, detail)
+    } else {
+        (false, String::new())
+    };
     (
         multi_ip_pool,
         multi_ip_sample_count,
@@ -1367,12 +1382,20 @@ pub async fn probe_node_delay_via_mihomo(
         .filter(|&d| d > 0)
 }
 
-/// 禁区节点名称匹配正则（精确覆盖 HK01/HK_01/国旗 Emoji/Macao/Syria/Cuba/回国，移除裸 🇨🇳 避免误杀 🇨🇳台湾 合规节点，100% 兼容 Go RE2）
+/// 禁区节点名称匹配正则（精确覆盖 HK01/HK_01/国旗 Emoji/Macao/Syria/Cuba/回国，保护 🇨🇳台湾 与 CU9929/4837/Powered by/US-MO 合规节点，100% 兼容 Go RE2）
 pub fn blocked_region_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|MO|CN|RU|BY|KP|IR|SY|CU)(?:[^a-z]|$))")
+        Regex::new(r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))")
             .expect("invalid blocked region regex")
+    })
+}
+
+fn blocked_city_or_flag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(🇨🇳|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus)")
+            .expect("invalid blocked city regex")
     })
 }
 
@@ -1384,7 +1407,7 @@ fn taiwan_safe_regex() -> &'static Regex {
 fn carrier_prefix_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(中国移动|中國移動|中国联通|中國聯通|中国电信|中國電信|中国广电|中國廣電)")
+        Regex::new(r"(?i)(中国移动|中國移動|中国联通|中國聯通|中国电信|中國電信|中国广电|中國廣電|CU(?:\s|-)?(?:9929|4837|VIP))")
             .expect("invalid carrier prefix regex")
     })
 }
@@ -1400,15 +1423,33 @@ fn safe_overseas_hint_regex() -> &'static Regex {
 fn blocked_hard_conflict_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国大陆|中國大陸|国内|直连|中转|回国|回國|China\s*Mainland)")
+        Regex::new(r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国大陆|中國大陸|国内|回国|回國|China\s*Mainland|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$))")
             .expect("invalid blocked hard conflict regex")
     })
+}
+
+fn blocked_upper_ambig_iso_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z])(BY|CU|MO)(?:[^A-Za-z]|$)")
+            .expect("invalid ambig iso regex")
+    })
+}
+
+fn us_missouri_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bUS[-_\s]?MO\b").expect("invalid us-mo regex"))
+}
+
+fn bare_cn2_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:^|[^a-z])CN2(?:[^a-z]|$)").expect("invalid cn2 regex"))
 }
 
 /// 国家代码黑名单（ISO 3166-1 alpha-2）
 pub const BLOCKED_COUNTRY_CODES: &[&str] = &["HK", "MO", "CN", "RU", "BY", "KP", "IR", "SY", "CU"];
 
-/// 判断节点名称是否落入禁区（显式保护 🇨🇳台湾 及国内运营商入口的海外专线节点不被误杀，同时严格拦截所有硬禁区与未知纯国内节点）
+/// 判断节点名称是否落入禁区（精确保护 🇨🇳台湾、国内运营商海外专线、联通 CU9929/4837、Powered by、US-MO 与海外直连；同时严拦硬禁区、裸 🇨🇳、大陆/制裁国城市与裸 CN2）
 pub fn is_blocked_node_name(name: &str) -> bool {
     if blocked_hard_conflict_regex().is_match(name) {
         return true;
@@ -1416,13 +1457,23 @@ pub fn is_blocked_node_name(name: &str) -> bool {
     if taiwan_safe_regex().is_match(name) {
         return false;
     }
-    if carrier_prefix_regex().is_match(name) {
-        let stripped = carrier_prefix_regex().replace_all(name, "");
-        if safe_overseas_hint_regex().is_match(&stripped)
-            && !blocked_region_regex().is_match(&stripped)
-        {
-            return false;
-        }
+    let cleaned = carrier_prefix_regex().replace_all(name, "");
+    let has_overseas = safe_overseas_hint_regex().is_match(&cleaned);
+    if cleaned.contains("直连") && !has_overseas {
+        return true;
+    }
+    if blocked_city_or_flag_regex().is_match(&cleaned) {
+        return true;
+    }
+    let cleaned_no_us_mo = us_missouri_regex().replace_all(&cleaned, "US");
+    if blocked_upper_ambig_iso_regex().is_match(&cleaned_no_us_mo) && !has_overseas {
+        return true;
+    }
+    if bare_cn2_regex().is_match(&cleaned) && !has_overseas {
+        return true;
+    }
+    if cleaned.as_ref() != name && has_overseas && !blocked_region_regex().is_match(&cleaned) {
+        return false;
     }
     blocked_region_regex().is_match(name)
 }
@@ -1844,15 +1895,41 @@ pub fn parse_external_controller_and_secret_yaml(raw: &str) -> (Option<String>, 
     (ctrl, secret)
 }
 
-/// 读取 clash-verge.yaml 中的 external-controller 与 secret，供 HTTP 回退模式自动鉴权与自定义端口发现
+type ClashExtCtrlCache = (std::path::PathBuf, u64, u64, (Option<String>, Option<String>));
+static CLASH_EXT_CTRL_CACHE: OnceLock<std::sync::Mutex<Option<ClashExtCtrlCache>>> = OnceLock::new();
+
+/// 读取 clash-verge.yaml 中的 external-controller 与 secret（按文件 mtime+size 缓存，避免 HTTP 热路径反复同步解析数 MB YAML）
 fn read_clash_external_controller_and_secret() -> (Option<String>, Option<String>) {
     let Some(dir) = clash_verge_config_dir() else {
         return (None, None);
     };
-    let Ok(raw) = std::fs::read_to_string(dir.join("clash-verge.yaml")) else {
+    let yaml_path = dir.join("clash-verge.yaml");
+    let Ok(meta) = std::fs::metadata(&yaml_path) else {
         return (None, None);
     };
-    parse_external_controller_and_secret_yaml(&raw)
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cache = CLASH_EXT_CTRL_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref p, c_mtime, c_len, ref val)) = *guard {
+            if *p == yaml_path && c_mtime == mtime && c_len == len {
+                return val.clone();
+            }
+        }
+    }
+    let Ok(raw) = std::fs::read_to_string(&yaml_path) else {
+        return (None, None);
+    };
+    let parsed = parse_external_controller_and_secret_yaml(&raw);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((yaml_path, mtime, len, parsed.clone()));
+    }
+    parsed
 }
 
 /// 自动发现可用的 Mihomo 端点（优先命名管道，其次 clash-verge.yaml 配置的 external-controller 与常见 9097/9090）
@@ -1902,18 +1979,19 @@ pub async fn mihomo_request(
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
+    let timeout_secs = if path.starts_with("/configs") { 12 } else { 4 };
     match endpoint {
         MihomoEndpoint::NamedPipe(pipe_path) => {
             #[cfg(windows)]
             {
                 match tokio::time::timeout(
-                    Duration::from_secs(4),
+                    Duration::from_secs(timeout_secs),
                     http_over_named_pipe_async(pipe_path, method, path, body),
                 )
                 .await
                 {
                     Ok(res) => res,
-                    Err(_) => Err("Mihomo 命名管道请求超时 (4s)".to_string()),
+                    Err(_) => Err(format!("Mihomo 命名管道请求超时 ({timeout_secs}s)")),
                 }
             }
             #[cfg(not(windows))]
@@ -1933,6 +2011,7 @@ pub async fn mihomo_request(
                 "POST" => client.post(&url),
                 _ => return Err(format!("不支持的 HTTP 方法: {method}")),
             };
+            req = req.timeout(Duration::from_secs(timeout_secs));
             if let Some(b) = body {
                 req = req
                     .header("Content-Type", "application/json")
@@ -2919,12 +2998,34 @@ pub fn compute_node_score_weighted(
 /// ND-01：精准禁用 Claude 主站/API 与客户端进程的 QUIC (UDP 443)，强制回落 TCP/TLS 1.3，根治中转 UDP 假断流与 TCP/UDP 双出口分裂
 pub const QUIC_REJECT_RULES: &[&str] = &[
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,anthropic.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,anthropic.ai)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,anthropic.org)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.com)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claudeusercontent.com)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,clau.de)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.gg)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,servd-anthropic-website.b-cdn.net)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,withpersona.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,persona.co)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Claude.exe)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+];
+
+/// 可选增强域的 QUIC (UDP 443) 禁用规则（随 `lock_cf_and_stripe_to_claude` 开关同步启用/移除）
+pub const CF_STRIPE_OPTIONAL_QUIC_REJECT_RULES: &[&str] = &[
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,challenges.cloudflare.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,hcaptcha.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,hcaptcha.net)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,stripe.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,stripe.network)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,stripecdn.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,link.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,accounts.google.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,oauth2.googleapis.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,appleid.apple.com)),REJECT",
 ];
 
 /// 判断一条 YAML 规则文本是否为本工具注入的 ND-01 Claude QUIC (UDP 443) 拦截规则（供回滚精准剥离）
@@ -2934,14 +3035,17 @@ pub fn is_guard_quic_reject_rule(rule_line: &str) -> bool {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .to_ascii_lowercase();
-    QUIC_REJECT_RULES.iter().any(|&r| {
-        let target: String = r
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        compact == target
-    })
+    QUIC_REJECT_RULES
+        .iter()
+        .chain(CF_STRIPE_OPTIONAL_QUIC_REJECT_RULES.iter())
+        .any(|&r| {
+            let target: String = r
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            compact == target
+        })
 }
 
 /// ND-05：规范化并校验用户从「未收录新域雷达」收编的自定义域名（防止注入非法逗号/空白、IP 或误拦官方核心域）
@@ -3012,31 +3116,327 @@ pub const TELEMETRY_REJECT_DOMAINS: &[&str] = &[
 /// Claude 官方核心全家桶 + KYC 核验域名（必须首命中锁死 Claude-Fixed）
 pub const CLAUDE_CORE_DOMAINS: &[&str] = &[
     "anthropic.com",
+    "anthropic.ai",
     "claude.ai",
     "claude.com",
     "claudeusercontent.com",
     "anthropic.org",
     "clau.de",
+    "claude.gg",
     "servd-anthropic-website.b-cdn.net",
     "withpersona.com",
+    "persona.co",
 ];
 
-/// 可选增强域：Cloudflare 人机盾 & Stripe 支付同源（受守卫配置 lock_cf_and_stripe_to_claude 控制）
+/// 可选增强域：Cloudflare / hCaptcha 人机盾、Stripe 支付 & Google/Apple OAuth 登录同源（受守卫配置 lock_cf_and_stripe_to_claude 控制）
 pub const CF_STRIPE_OPTIONAL_DOMAINS: &[&str] = &[
     "challenges.cloudflare.com",
+    "hcaptcha.com",
+    "hcaptcha.net",
     "stripe.com",
     "stripe.network",
+    "stripecdn.com",
+    "link.com",
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+    "appleid.apple.com",
 ];
 
 /// 出口 IP 合规监测域名（必须首命中 Claude-Fixed 保证体检与 Claude 100% 同源）
 pub const EXIT_PROBE_DOMAINS: &[&str] = &["ip-api.com", "ipapi.is", "ipinfo.io"];
 
-/// 必须覆盖的进程级兜底目标（刻意不锁 node.exe）
+/// 必须覆盖的进程级兜底目标（含 Cowork 后台服务，刻意不锁 node.exe）
 pub const REQUIRED_CLAUDE_PROCESSES: &[&str] = &[
     "Claude.exe",
     "claude.exe",
     "chrome-native-host.exe",
+    "cowork-svc.exe",
 ];
+
+/// AGY (Google Antigravity) 客户端与语言服务进程（并入 Claude-Fixed，位于 Claude 核心规则之后）
+pub const AGY_PROCESS_NAMES: &[&str] = &[
+    "Antigravity.exe",
+    "antigravity.exe",
+    "agy.exe",
+    "language_server.exe",
+    "language_server_windows_x64.exe",
+];
+
+/// AGY 精准遥测拦截目标域（严格仅限 AGY 进程生效，绝不误伤浏览器正常 Google 服务与 Claude）
+pub const AGY_TELEMETRY_DOMAINS: &[&str] = &[
+    "play.googleapis.com",
+    "csp.withgoogle.com",
+    "businessaicode.googleapis.com",
+];
+
+/// 判断一条规则是否为本工具注入的 AGY 进程精准遥测 REJECT 规则（供回滚精准对称剥离）
+pub fn is_guard_agy_telemetry_reject_rule(rule_line: &str) -> bool {
+    let compact: String = rule_line
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    for &dom in AGY_TELEMETRY_DOMAINS {
+        for &proc_name in AGY_PROCESS_NAMES {
+            let expected = format!(
+                "and,((domain,{}),(process-name,{})),reject",
+                dom.to_ascii_lowercase(),
+                proc_name.to_ascii_lowercase()
+            );
+            if compact == expected {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Google 防漏直连覆写域（置顶走 Claude-Fixed，并清理原订阅中指向 DIRECT 的同名冲突规则）
+pub const GOOGLE_ANTI_DIRECT_DOMAINS: &[&str] = &[
+    "mtalk.google.com",
+    "dl.google.com",
+    "dl.l.google.com",
+    "lens.l.google.com",
+    "stun.l.google.com",
+    "services.googleapis.cn",
+    "googletraveladservices.com",
+];
+
+/// AGY / Google AI 核心域（并入 Claude-Fixed，位于 Claude 核心规则之后）
+pub const AGY_GOOGLE_AI_DOMAINS: &[&str] = &[
+    "antigravity.google",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "aistudio.google.com",
+    "gemini.google.com",
+    "ai.google.dev",
+    "ai.dev",
+    "deepmind.google",
+    "deepmind.com",
+];
+
+/// Google 全系与 YouTube 核心域名（并入 Claude-Fixed）
+pub const GOOGLE_ECOSYSTEM_DOMAINS: &[&str] = &[
+    "google.com",
+    "google.com.hk",
+    "google.co.jp",
+    "google.co.uk",
+    "googleapis.com",
+    "gstatic.com",
+    "gstatic.cn",
+    "googleusercontent.com",
+    "ggpht.com",
+    "ggpht.cn",
+    "goog",
+    "withgoogle.com",
+    "g.cn",
+    "g.co",
+    "goo.gl",
+    "1e100.net",
+    "265.com",
+    "gvt0.com",
+    "gvt1.com",
+    "gvt2.com",
+    "gvt3.com",
+    "gvt5.com",
+    "gvt6.com",
+    "gvt9.com",
+    "gvt10.com",
+    "gmail.com",
+    "googlemail.com",
+    "youtube.com",
+    "youtu.be",
+    "ytimg.com",
+    "googlevideo.com",
+    "chrome.com",
+    "chromium.org",
+    "android.com",
+    "recaptcha.net",
+    "blogger.com",
+    "blogspot.com",
+];
+
+/// Google 云与开发者生态域名（并入 Claude-Fixed）
+pub const GOOGLE_CLOUD_DEV_DOMAINS: &[&str] = &[
+    "google.dev",
+    "web.dev",
+    "web.app",
+    "run.app",
+    "go.dev",
+    "dart.dev",
+    "flutter.dev",
+    "pub.dev",
+    "pkg.dev",
+    "gcr.io",
+    "firebase.com",
+    "firebaseapp.com",
+    "firebaseio.com",
+    "cloudfunctions.net",
+    "kaggle.com",
+];
+
+/// 若原订阅已配置 `dns.fallback-filter`，需确保包含的 Google 域名后缀（不凭空创建 fallback）
+pub const GOOGLE_FALLBACK_FILTER_DOMAINS: &[&str] = &[
+    "+.goog",
+    "+.googleapis.com",
+    "+.gstatic.com",
+    "+.gstatic.cn",
+];
+
+/// 判断策略组名称是否属于系统保留组或独立业务/交易所/流媒体分流组（绝不允许作为订阅主代理组被自动同步切点）
+pub fn is_isolated_non_primary_group_name(group_name: &str) -> bool {
+    let trimmed = group_name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "global" | "direct" | "reject" | "reject-drop" | "compatible" | "pass" | "claude-fixed" | "google-fixed"
+    ) {
+        return true;
+    }
+    const ISOLATED_KEYWORDS: &[&str] = &[
+        "binance",
+        "币安",
+        "okx",
+        "欧易",
+        "bybit",
+        "bitget",
+        "coinbase",
+        "kraken",
+        "huobi",
+        "火币",
+        "gate.io",
+        "交易所",
+        "exchange",
+        "crypto",
+        "netflix",
+        "disney",
+        "spotify",
+        "bilibili",
+        "哔哩哔哩",
+        "youtube",
+        "telegram",
+        "apple",
+        "steam",
+        "openai",
+        "chatgpt",
+        "tiktok",
+        "emby",
+        "国内",
+        "直连",
+        "广告",
+        "拦截",
+        "fallback",
+        "漏网之鱼",
+        "故障转移",
+        "自动选择",
+    ];
+    ISOLATED_KEYWORDS.iter().any(|kw| low.contains(kw))
+}
+
+/// 全仓唯一原语：从 Mihomo `/proxies` 中识别用户订阅的唯一主 Selector 策略组（排除系统组与交易所/流媒体独立分流组）
+pub fn pick_primary_user_selector_group(
+    proxies: &HashMap<String, Value>,
+) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for (name, v) in proxies {
+        if is_isolated_non_primary_group_name(name) {
+            continue;
+        }
+        let is_selector = v.get("type").and_then(|t| t.as_str()) == Some("Selector");
+        let is_hidden = v.get("hidden").and_then(|h| h.as_bool()).unwrap_or(false);
+        if !is_selector || is_hidden {
+            continue;
+        }
+        let count = v
+            .get("all")
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.len())
+            .unwrap_or(0);
+        if count == 0 {
+            continue;
+        }
+        if best.as_ref().map(|(c, _)| count > *c).unwrap_or(true) {
+            best = Some((count, name.clone()));
+        }
+    }
+    best.map(|(_, n)| n)
+}
+
+/// 解析一条 Clash/Mihomo 规则中「目标策略组」字段的字节范围（`(start, end)`，不含首尾空白），
+/// 完整支持：
+/// - 2 段式：`MATCH,Target`
+/// - 常规规则：`TYPE,PAYLOAD,Target[,no-resolve|src|...]`
+/// - 逻辑规则：`AND/OR/NOT,((...)),Target[,no-resolve|...]`
+fn split_clash_rule_target_span(rule_line: &str) -> Option<(usize, usize)> {
+    let bytes = rule_line.as_bytes();
+    let mut top_commas: Vec<usize> = Vec::new();
+    let mut depth: i32 = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            b',' if depth == 0 => top_commas.push(i),
+            _ => {}
+        }
+    }
+    if top_commas.is_empty() {
+        return None;
+    }
+    let first_type = rule_line[..top_commas[0]].trim();
+    let (seg_start, seg_end) = if first_type.eq_ignore_ascii_case("MATCH") {
+        // MATCH,Target
+        let start = top_commas[0] + 1;
+        let end = top_commas.get(1).copied().unwrap_or(rule_line.len());
+        (start, end)
+    } else if top_commas.len() >= 2 {
+        // TYPE,PAYLOAD,Target[,opts...] 以及 AND/OR/NOT,((...)),Target[,opts...]
+        let start = top_commas[1] + 1;
+        let end = top_commas.get(2).copied().unwrap_or(rule_line.len());
+        (start, end)
+    } else {
+        return None;
+    };
+    let slice = &rule_line[seg_start..seg_end];
+    let trimmed = slice.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lead = slice.len() - slice.trim_start().len();
+    let actual_start = seg_start + lead;
+    let actual_end = actual_start + trimmed.len();
+    Some((actual_start, actual_end))
+}
+
+/// 全仓唯一原语：按 Mihomo 规则语法将指向 `from_group` 的规则目标精准改写为 `to_group`（保留 `,no-resolve` 等尾选项与前后空白）
+pub fn rewrite_clash_rule_target_group(
+    rule_line: &str,
+    from_group: &str,
+    to_group: &str,
+) -> (String, bool) {
+    let Some((s, e)) = split_clash_rule_target_span(rule_line) else {
+        return (rule_line.to_string(), false);
+    };
+    if rule_line[s..e].eq_ignore_ascii_case(from_group.trim()) {
+        let mut out = String::with_capacity(rule_line.len() + to_group.len());
+        out.push_str(&rule_line[..s]);
+        out.push_str(to_group);
+        out.push_str(&rule_line[e..]);
+        (out, true)
+    } else {
+        (rule_line.to_string(), false)
+    }
+}
+
+/// 全仓唯一原语：判断一条 Mihomo 规则的目标策略组是否精确引用了 `group_name`
+pub fn rule_references_group(rule_line: &str, group_name: &str) -> bool {
+    split_clash_rule_target_span(rule_line)
+        .map(|(s, e)| rule_line[s..e].eq_ignore_ascii_case(group_name.trim()))
+        .unwrap_or(false)
+}
 
 /// 跨策略组双 IP 串线冲突项
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -3067,6 +3467,9 @@ pub struct ClaudeRuleAuditReport {
     /// ND-01：缺失的 Claude QUIC (UDP 443) 禁用规则目标（如 anthropic.com / claude.ai）
     #[serde(default)]
     pub quic_block_missing: Vec<String>,
+    /// v5 运行态审计：缺失的 AGY 遥测拦截或 Google/AGY 合组核心规则（杜绝 Script.js 已更新但运行态未热重载的假绿）
+    #[serde(default)]
+    pub v5_google_agy_missing: Vec<String>,
     /// 持久化 profiles/Script.js 版本漂移原因（防止运行态暂新但更新订阅后回退为漏洞旧脚本）
     #[serde(default)]
     pub script_drift_reason: Option<String>,
@@ -3080,13 +3483,14 @@ impl ClaudeRuleAuditReport {
             || !self.exit_probe_missing.is_empty()
     }
 
-    /// 是否存在任意需要通过「一键升级规则」解决的缺口（含遥测逃逸、QUIC 未禁用、桥接进程缺失、CF/Stripe 开关开启未同步、find-process-mode:off、dns.ipv6:true、必选跨组串线、Script.js 漂移）
+    /// 是否存在任意需要通过「一键升级规则」解决的缺口（含遥测逃逸、QUIC 未禁用、桥接进程缺失、CF/Stripe 开关开启未同步、find-process-mode:off、dns.ipv6:true、必选跨组串线、v5 AGY/Google 运行态缺失、Script.js 漂移）
     pub fn has_required_upgrade_gap(&self) -> bool {
         self.has_hard_core_failure()
             || !self.telemetry_escape_items.is_empty()
             || !self.quic_block_missing.is_empty()
             || !self.missing_processes.is_empty()
             || !self.optional_cf_stripe_missing.is_empty()
+            || !self.v5_google_agy_missing.is_empty()
             || self.cross_group_conflicts.iter().any(|c| c.required)
             || self.find_process_mode_off
             || self.dns_ipv6_enabled
@@ -3182,6 +3586,12 @@ impl ClaudeRuleAuditReport {
                 self.quic_block_missing.join("、")
             ));
         }
+        if !self.v5_google_agy_missing.is_empty() {
+            msgs.push(format!(
+                "运行态缺失 v5 Google/AGY 合组或遥测拦截规则（{}）",
+                self.v5_google_agy_missing.join("、")
+            ));
+        }
         if self.find_process_mode_off {
             msgs.push("Mihomo find-process-mode=off 导致进程规则失效".into());
         }
@@ -3203,7 +3613,83 @@ fn normalize_rule_type(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// 模拟 Mihomo 自上而下首命中规则匹配（返回首个命中的代理/策略组名称）
+/// 匹配 Mihomo `DOMAIN-WILDCARD` 表达式（支持 `+` / `*` 通配前缀或子域段）
+fn match_domain_wildcard(pattern: &str, domain: &str) -> bool {
+    if pattern.is_empty() || domain.is_empty() {
+        return false;
+    }
+    if pattern == "*" || pattern == "+" {
+        return true;
+    }
+    if let Some(rest) = pattern.strip_prefix("+.") {
+        return domain == rest || domain.ends_with(&format!(".{rest}"));
+    }
+    if let Some(rest) = pattern.strip_prefix("*.") {
+        return domain.ends_with(&format!(".{rest}"))
+            && !domain[..domain.len().saturating_sub(rest.len() + 1)].contains('.');
+    }
+    let mut re_str = String::from("^");
+    for ch in pattern.chars() {
+        match ch {
+            '*' => re_str.push_str("[^.]*"),
+            '+' => re_str.push_str(".*"),
+            '.' => re_str.push_str(r"\."),
+            c if c.is_ascii_alphanumeric() || c == '-' => re_str.push(c),
+            _ => {
+                re_str.push('\\');
+                re_str.push(ch);
+            }
+        }
+    }
+    re_str.push('$');
+    Regex::new(&re_str).map(|re| re.is_match(domain)).unwrap_or(false)
+}
+
+/// 检测 `GEOSITE` / `RULE-SET` 是否可能截胡给定目标域（覆盖 Mihomo 官方 `category-ai-!cn` 与主流机场 AI/海外集合）
+fn opaque_ruleset_may_hijack_domain(rtype: &str, payload: &str, target: &str) -> bool {
+    if !matches!(rtype, "geosite" | "ruleset") || payload.is_empty() {
+        return false;
+    }
+    let is_claude_eco = target.contains("claude") || target.contains("anthropic") || target == "clau.de";
+    let is_stripe_or_cf = target.contains("stripe") || target.contains("cloudflare") || target.contains("hcaptcha") || target == "link.com";
+    let is_oauth = target.contains("google") || target.contains("appleid");
+    let is_kyc = target.contains("persona");
+    if is_claude_eco {
+        return payload.contains("anthropic")
+            || payload.contains("claude")
+            || payload.contains("category-ai")
+            || payload.contains("ai-chat")
+            || payload.contains("ai_chat")
+            || payload.contains("openai")
+            || payload == "ai"
+            || payload.starts_with("ai-")
+            || payload.starts_with("ai_")
+            || payload.ends_with("-ai")
+            || payload.ends_with("_ai")
+            || payload.contains("geolocation-!cn")
+            || payload == "proxy"
+            || payload == "gfw"
+            || payload == "global"
+            || payload == "overseas";
+    }
+    if is_stripe_or_cf {
+        return payload.contains("cloudflare")
+            || payload.contains("stripe")
+            || payload.contains("hcaptcha")
+            || payload.contains("geolocation-!cn");
+    }
+    if is_oauth {
+        return payload.contains("google")
+            || payload.contains("apple")
+            || payload.contains("geolocation-!cn");
+    }
+    if is_kyc {
+        return payload.contains("persona") || payload.contains("geolocation-!cn");
+    }
+    false
+}
+
+/// 模拟 Mihomo 自上而下首命中规则匹配（返回首个命中的代理/策略组名称，兼容 WILDCARD / REGEX / GEOSITE / RULE-SET 截胡审计）
 pub fn resolve_first_matching_rule_proxy(rules: &[Value], domain: &str) -> Option<String> {
     let target = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if target.is_empty() {
@@ -3229,6 +3715,25 @@ pub fn resolve_first_matching_rule_proxy(rules: &[Value], domain: &str) -> Optio
                     && (target == payload || target.ends_with(&format!(".{payload}")))
             }
             "domainkeyword" => !payload.is_empty() && target.contains(&payload),
+            "domainwildcard" => match_domain_wildcard(&payload, &target),
+            "domainregex" => !payload.is_empty()
+                && Regex::new(&payload).map(|re| re.is_match(&target)).unwrap_or(false),
+            "geosite" | "ruleset" => {
+                // 仅当排在前面的集合可能截胡且目标组不是 Claude-Fixed 时判定为首命中截胡
+                proxy != "Claude-Fixed" && opaque_ruleset_may_hijack_domain(&rtype, &payload, &target)
+            }
+            "and" => {
+                // 跳过纯 UDP 443 的 QUIC REJECT 规则与限定特定进程的 AGY 遥测规则（不影响常规 TCP 路由）
+                let is_quic_udp_443 =
+                    payload.contains("udp") && payload.contains("443") && is_reject_proxy(proxy);
+                let is_process_scoped = payload.contains("process-name,");
+                if is_quic_udp_443 || is_process_scoped {
+                    false
+                } else {
+                    payload.contains(&format!("domain-suffix,{target}"))
+                        || payload.contains(&format!("domain,{target}"))
+                }
+            }
             "match" => true,
             _ => false,
         };
@@ -3392,9 +3897,9 @@ pub fn audit_claude_rules(
         }
     }
 
-    // 6. ND-01：校验 Claude 核心域 QUIC (UDP 443) 禁用规则是否存在（防中转 UDP 断流与 TCP/UDP 双出口分裂）
-    for &quic_domain in &["anthropic.com", "claude.ai"] {
-        let covered = rules.iter().any(|r| {
+    // 6. ND-01：校验 Claude 核心域 QUIC (UDP 443) 禁用规则不仅存在，且顺序必须排在首个放行该域的规则之前（防放行规则提前吃掉 UDP 443 导致假绿灯）
+    for &quic_domain in &["anthropic.com", "claude.ai", "withpersona.com"] {
+        let quic_idx = rules.iter().position(|r| {
             let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
             let proxy = r.get("proxy").and_then(|v| v.as_str()).unwrap_or("").trim();
             let payload_low = r
@@ -3408,9 +3913,74 @@ pub fn audit_claude_rules(
                 && payload_low.contains("443")
                 && payload_low.contains(quic_domain)
         });
-        if !covered {
+        let first_allow_idx = rules.iter().position(|r| {
+            let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
+            let proxy = r.get("proxy").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let payload_low = r
+                .get("payload")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if is_reject_proxy(proxy) || proxy.is_empty() {
+                return false;
+            }
+            match rtype.as_str() {
+                "domain" => payload_low == quic_domain,
+                "domainsuffix" => {
+                    !payload_low.is_empty()
+                        && (quic_domain == payload_low
+                            || quic_domain.ends_with(&format!(".{payload_low}")))
+                }
+                "domainkeyword" => !payload_low.is_empty() && quic_domain.contains(&payload_low),
+                "domainwildcard" => match_domain_wildcard(&payload_low, quic_domain),
+                "domainregex" => !payload_low.is_empty()
+                    && Regex::new(&payload_low)
+                        .map(|re| re.is_match(quic_domain))
+                        .unwrap_or(false),
+                "geosite" | "ruleset" => opaque_ruleset_may_hijack_domain(&rtype, &payload_low, quic_domain),
+                "process" | "processname" => REQUIRED_CLAUDE_PROCESSES
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&payload_low)),
+                "and" => payload_low.contains(quic_domain),
+                "match" => true,
+                _ => false,
+            }
+        });
+        let covered_in_order = match (quic_idx, first_allow_idx) {
+            (Some(qi), Some(ai)) => qi < ai,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if !covered_in_order {
             report.quic_block_missing.push(quic_domain.to_string());
         }
+    }
+
+    // 7. v5 运行态核验：确认 AGY 精准遥测拦截与 Google/AGY 关键域在运行态 /rules 已实际热重载生效（防磁盘已更但运行态未载入假绿）
+    for &v5_domain in &["antigravity.google", "lens.l.google.com"] {
+        if resolve_first_matching_rule_proxy(rules, v5_domain).as_deref() != Some("Claude-Fixed") {
+            report.v5_google_agy_missing.push(v5_domain.to_string());
+        }
+    }
+    let has_agy_tel_reject = rules.iter().any(|r| {
+        let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
+        let proxy = r.get("proxy").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let payload_low = r
+            .get("payload")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        rtype == "and"
+            && is_reject_proxy(proxy)
+            && payload_low.contains("play.googleapis.com")
+            && payload_low.contains("antigravity.exe")
+    });
+    if !has_agy_tel_reject {
+        report
+            .v5_google_agy_missing
+            .push("AGY 遥测拦截(play.googleapis.com)".into());
     }
 
     report
@@ -3928,7 +4498,7 @@ mod tests {
 
         // 3) 注入完整新版规则后全部通过，且 statsig.anthropic.com 首命中走 Claude-Fixed（绝不误拦）
         let mut upgraded_rules = Vec::new();
-        for &d in &["anthropic.com", "claude.ai"] {
+        for &d in &["anthropic.com", "claude.ai", "withpersona.com"] {
             upgraded_rules.push(serde_json::json!({
                 "type": "AND",
                 "payload": format!("((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d}))"),
@@ -3949,6 +4519,14 @@ mod tests {
         }
         for &p in REQUIRED_CLAUDE_PROCESSES {
             upgraded_rules.push(serde_json::json!({"type": "Process", "payload": p, "proxy": "Claude-Fixed"}));
+        }
+        upgraded_rules.push(serde_json::json!({
+            "type": "AND",
+            "payload": "((DOMAIN,play.googleapis.com),(PROCESS-NAME,Antigravity.exe))",
+            "proxy": "REJECT"
+        }));
+        for &d in &["antigravity.google", "lens.l.google.com"] {
+            upgraded_rules.push(serde_json::json!({"type": "DomainSuffix", "payload": d, "proxy": "Claude-Fixed"}));
         }
         upgraded_rules.push(serde_json::json!({"type": "DomainSuffix", "payload": "challenges.cloudflare.com", "proxy": "天悦云"}));
         upgraded_rules.push(serde_json::json!({"type": "Match", "payload": "", "proxy": "天悦云"}));
@@ -4042,5 +4620,205 @@ mod tests {
         assert!(evaluate_remote_ipv6_leak("US", Some("JP")).0);
         assert!(!evaluate_remote_ipv6_leak("US", Some("US")).0);
         assert!(!evaluate_remote_ipv6_leak("US", None).0);
+    }
+
+    #[test]
+    fn v0418_redteam_transit_node_allowed_quic_order_enforced_and_wildcard_hijack_caught() {
+        // NET-P0-1：含 "IEPL中转" 的海外合规节点不得被误杀，香港中转仍必拦截
+        assert!(!is_blocked_node_name("IEPL中转 🇺🇸美国1"));
+        assert!(!is_blocked_node_name("中转专线-日本01"));
+        assert!(is_blocked_node_name("🇨🇳台湾香港中转"));
+        assert!(is_blocked_node_name("国内直连节点"));
+
+        // NET-P0-3：QUIC REJECT 排在 DOMAIN-SUFFIX,claude.ai,Claude-Fixed 之后必须判缺口
+        let reversed_rules = vec![
+            serde_json::json!({"type": "DomainSuffix", "payload": "claude.ai", "proxy": "Claude-Fixed"}),
+            serde_json::json!({"type": "AND", "payload": "((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai))", "proxy": "REJECT"}),
+        ];
+        let rep = audit_claude_rules(&reversed_rules, None, None, false);
+        assert!(
+            rep.quic_block_missing.iter().any(|d| d == "claude.ai"),
+            "QUIC 规则排在放行规则之后必须判定失效: {:?}",
+            rep.quic_block_missing
+        );
+
+        // NET-P0-3：前置 DOMAIN-WILDCARD / GEOSITE 截胡 claude.ai 必须被首命中审计捕获
+        let hijacked_rules = vec![
+            serde_json::json!({"type": "DomainWildcard", "payload": "+.claude.ai", "proxy": "DIRECT"}),
+            serde_json::json!({"type": "DomainSuffix", "payload": "claude.ai", "proxy": "Claude-Fixed"}),
+        ];
+        assert_eq!(
+            resolve_first_matching_rule_proxy(&hijacked_rules, "claude.ai").as_deref(),
+            Some("DIRECT")
+        );
+    }
+
+    #[test]
+    fn r2_p1_5_and_6_audit_catches_geosite_ai_and_blocked_region_handles_hk01_hktw_and_cn2() {
+        // R2-P1-5：GEOSITE,category-ai-!cn 与 RULE-SET,openai 排在 Claude-Fixed 前必须判为前置截胡
+        let rules_geosite = vec![
+            serde_json::json!({"type": "Geosite", "payload": "category-ai-!cn", "proxy": "PROXY"}),
+            serde_json::json!({"type": "DomainSuffix", "payload": "claude.ai", "proxy": "Claude-Fixed"}),
+        ];
+        assert_eq!(
+            resolve_first_matching_rule_proxy(&rules_geosite, "claude.ai").as_deref(),
+            Some("PROXY")
+        );
+
+        // R2-P1-6：HK01 / HK-TW / RU-TW / IR-US 必须必拦，而 🇺🇸 美国 CN2 GIA 必须放行
+        assert!(is_blocked_node_name("HK01"));
+        assert!(is_blocked_node_name("HK-TW"));
+        assert!(is_blocked_node_name("RU-TW"));
+        assert!(is_blocked_node_name("CN01"));
+        assert!(!is_blocked_node_name("🇺🇸 美国 CN2 GIA"));
+        assert!(!is_blocked_node_name("🇯🇵 日本 CN2 专线"));
+    }
+
+    #[test]
+    fn v0422_redteam_blocked_node_golden_matrix() {
+        // 必须放行的高频合规海外节点（联通 CU9929/4837、Powered by、US-MO、海外直连、台湾、CN2 GIA）
+        for safe in [
+            "🇺🇸 美国 CU9929 原生",
+            "🇺🇸 洛杉矶 CU4837",
+            "🇩🇪 德国 CU-9929",
+            "🇺🇸 美国 | Powered by AWS",
+            "🇯🇵 日本 Hosted by Vultr",
+            "🇺🇸 US-MO-StLouis-01",
+            "🇯🇵 日本三网直连",
+            "🇺🇸 美国直连",
+            "🇨🇳台湾1|流媒体AI",
+            "🇸🇬中国移动|广电专用 新加坡",
+            "🇺🇸 美国 CN2 GIA",
+        ] {
+            assert!(
+                !is_blocked_node_name(safe),
+                "合规海外节点绝不应被误杀: {safe}"
+            );
+        }
+        // 必须拦截的禁区节点（裸 🇨🇳 + 大陆/制裁国城市、纯国内运营商、裸 CN2、独立大写禁区 ISO、纯直连）
+        for blocked in [
+            "🇨🇳 深圳 01",
+            "🇨🇳 上海 BGP",
+            "Beijing-01",
+            "Shanghai-IEPL",
+            "Moscow-01",
+            "Tehran-01",
+            "CN2-01",
+            "中国移动01",
+            "国内直连 01",
+            "直连 01",
+            "BY-01",
+            "CU-01",
+            "MO-01",
+            "HK01",
+            "HK-TW",
+            "RU-TW",
+        ] {
+            assert!(
+                is_blocked_node_name(blocked),
+                "禁区节点必须严格拦截: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn v0425_redteam_rule_target_rewrite_primary_group_isolation_and_v5_audit() {
+        // 1. 规则目标改写完整兼容 ,no-resolve / 空格 / MATCH / AND，且绝不误改 Binance-Proxy
+        let cases = [
+            (
+                "IP-CIDR,142.250.0.0/15,Google-Fixed,no-resolve",
+                "IP-CIDR,142.250.0.0/15,Claude-Fixed,no-resolve",
+                true,
+            ),
+            (
+                "GEOIP,google,Google-Fixed,no-resolve",
+                "GEOIP,google,Claude-Fixed,no-resolve",
+                true,
+            ),
+            (
+                "DOMAIN-SUFFIX,google.com, Google-Fixed ",
+                "DOMAIN-SUFFIX,google.com, Claude-Fixed ",
+                true,
+            ),
+            ("MATCH,Google-Fixed", "MATCH,Claude-Fixed", true),
+            (
+                "AND,((DOMAIN,a.com),(NETWORK,TCP)),Google-Fixed",
+                "AND,((DOMAIN,a.com),(NETWORK,TCP)),Claude-Fixed",
+                true,
+            ),
+            (
+                "DOMAIN-SUFFIX,binance.com,Binance-Proxy",
+                "DOMAIN-SUFFIX,binance.com,Binance-Proxy",
+                false,
+            ),
+        ];
+        for (raw, expected, changed_exp) in cases {
+            let (out, changed) = rewrite_clash_rule_target_group(raw, "Google-Fixed", "Claude-Fixed");
+            assert_eq!(out, expected, "raw={raw}");
+            assert_eq!(changed, changed_exp, "raw={raw}");
+            assert!(
+                !rule_references_group(&out, "Google-Fixed"),
+                "改写后绝不应再引用 Google-Fixed: {out}"
+            );
+        }
+
+        // 2. 主策略组识别严格隔离中文/英文交易所与流媒体独立分流组
+        let mut proxies = HashMap::new();
+        proxies.insert(
+            "Binance-Proxy".into(),
+            serde_json::json!({"type": "Selector", "all": ["🇸🇬 新加坡", "🇺🇸 美国", "🇯🇵 日本", "🇹🇼 台湾"]}),
+        );
+        proxies.insert(
+            "币安专线".into(),
+            serde_json::json!({"type": "Selector", "all": ["🇸🇬 新加坡", "🇺🇸 美国", "🇯🇵 日本", "🇹🇼 台湾"]}),
+        );
+        proxies.insert(
+            "OKX 交易所".into(),
+            serde_json::json!({"type": "Selector", "all": ["🇸🇬 新加坡", "🇺🇸 美国", "🇯🇵 日本", "🇹🇼 台湾"]}),
+        );
+        proxies.insert(
+            "🎥 Netflix".into(),
+            serde_json::json!({"type": "Selector", "all": ["🇸🇬 新加坡", "🇺🇸 美国", "🇯🇵 日本", "🇹🇼 台湾"]}),
+        );
+        proxies.insert(
+            "天悦云".into(),
+            serde_json::json!({"type": "Selector", "all": ["🇺🇸 美国", "🇯🇵 日本"]}),
+        );
+        assert_eq!(
+            pick_primary_user_selector_group(&proxies).as_deref(),
+            Some("天悦云"),
+            "必须跳过所有交易所/流媒体独立分流组，精准选出唯一主策略组"
+        );
+
+        // 3. 运行态规则审计必须检出缺失 v5 AGY/Google 规则（防磁盘 Script.js 已更新但 Mihomo 未重载的假绿）
+        let mut v4_only_rules = Vec::new();
+        for &d in &["anthropic.com", "claude.ai", "withpersona.com"] {
+            v4_only_rules.push(serde_json::json!({
+                "type": "AND",
+                "payload": format!("((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d}))"),
+                "proxy": "REJECT"
+            }));
+        }
+        for &d in TELEMETRY_REJECT_DOMAINS {
+            v4_only_rules.push(serde_json::json!({"type": "DomainSuffix", "payload": d, "proxy": "REJECT"}));
+        }
+        for &d in CLAUDE_CORE_DOMAINS {
+            v4_only_rules.push(serde_json::json!({"type": "DomainSuffix", "payload": d, "proxy": "Claude-Fixed"}));
+        }
+        for &d in CF_STRIPE_OPTIONAL_DOMAINS {
+            v4_only_rules.push(serde_json::json!({"type": "DomainSuffix", "payload": d, "proxy": "Claude-Fixed"}));
+        }
+        for &d in EXIT_PROBE_DOMAINS {
+            v4_only_rules.push(serde_json::json!({"type": "DomainSuffix", "payload": d, "proxy": "Claude-Fixed"}));
+        }
+        for &p in REQUIRED_CLAUDE_PROCESSES {
+            v4_only_rules.push(serde_json::json!({"type": "Process", "payload": p, "proxy": "Claude-Fixed"}));
+        }
+        let rep = audit_claude_rules(&v4_only_rules, None, None, true);
+        assert!(
+            !rep.v5_google_agy_missing.is_empty() && rep.has_required_upgrade_gap(),
+            "运行态缺少 v5 Google/AGY 规则时绝不允许报假绿: {:?}",
+            rep
+        );
     }
 }

@@ -1,0 +1,46 @@
+# FDtools (FD Claude Guard) 项目专属教训库（LESSONS）
+
+> **定位**：沉淀本项目在 Tauri + Rust + Clash Verge Rev + Claude Desktop/CLI 护航开发中的真实踩坑与架构底线（Git 跟踪，任意 worktree 可直接读取）。
+> **原件保留**：完整设计反思长文见 [`design-lessons-and-reflections.md`](./architecture/design-lessons-and-reflections.md)，历史缺陷台账见 [`dev-issues-log.md`](./archive/audits/dev-issues-log.md)。
+
+---
+
+## 一、第三方客户端解析与状态跃迁
+1. **禁止对着单态样本猜 schema**（2026-12-05）：
+   - **踩坑**：曾仅凭 Free 号样本（`"u": {}`）猜测 Claude Desktop `plan-usage-history.json` 键名（`five_hour` / `5h`），漏掉真实 v2 压缩键名 `"fh"` / `"sd"`，导致纯桌面端 Pro 账号无 `sk` 时额度不更新。
+   - **铁律**：解析第三方文件/日志必须标注实测样本态与未观测盲区；首次抓到新状态（如 Free→Pro、过期→重登）立即用真实字段校准解析器与单测。
+2. **缓存与告警必须走查状态跃迁**：
+   - **踩坑**：曾将 7 天内云端 `Free` 快照当成静态真源，同号在桌面端升级 Pro 后被旧 `Free` 缓存锁死且漏报 24h 支付敏感期；日志分析未识别后续重登恢复信号（`clearing latched session_stale_relogin` / `[remote-tools-device] authenticated`），导致历史告警持续误报。
+   - **铁律**：凡涉缓存与日志告警，强制走查「`Free → 付费`（新证据戳覆盖旧快照并识别 `u:{} → fh/sd` 跃迁点亮 24h 敏窗）/ `付费 → 降级` / `异常 → 重登恢复`（自动消解旧告警）/ `纯桌面端无 CLI 凭据`」四条链路。
+
+## 二、账户审计、防封与多端同源
+3. **单一事实源（控制台与账户审计 100% 同源）**：
+   - 凡在控制台与账户审计共同呈现的安全项（单号卫生锁、隐私降噪 4 项、归属地跨洲、官方端点防反代），后端强制收口到唯一共享检测与修复函数，严禁两套扫描口径。
+4. **防封决策降噪与黑盒诚实度**：
+   - 审计页只放直接/高频间接影响风控的指标，不把白名单 Token、MCP 数量混入制造焦虑；
+   - 经验规则严禁写“必封/铁律”，按「官方红线 / 社区实证 / 经验观察窗」分级表述；未云端核验或超 7 天衰减时诚实封顶 `85` 分并标明盲区（发卡国/证件国不可查）。
+5. **外连查分与 `sessionKey` 安全底线**：
+   - 严禁后台定时轮询官方 `/usage` 或解密 DPAPI Cookie；`cloud_probe` 禁止 `curl.exe --location` 跟随跨站重定向，明文 `sessionKey` 与代理账密用完即焚零落盘（由 `scripts/check-contracts.mjs` 守卫）。
+
+## 三、Windows 系统层、Clash 与可逆性
+6. **编码、原子落盘与异步管道**：
+   - `schtasks` / `netsh` 在中文 Windows 下必须使用 `MultiByteToWideChar(CP_ACP)` 或 UTF-8 输出编码，避免 GBK 乱码；
+   - 关键配置/缓存统一使用 Win32 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 或唯一临时文件名原子替换，严禁固定 `.json.tmp` 竞态（由 `check-contracts.mjs` 守卫）；
+   - Mihomo 命名管道使用异步 IOCP，防止超时阻塞线程泄漏。
+7. **撤回可逆性与 First-Write-Wins**：
+   - 首次系统改写前保留基线快照；CLI `statusLine` 桥接仅首次自动初始化一次，用户在「清理恢复」主动撤回后重启绝不静默写回；
+   - 禁止对 `clash-verge.exe` 执行 `taskkill /F`；
+   - **UTF-8 切片防 Panic**：处理含中文/Emoji 的 Clash 规则后缀（如 `,google-fixed`）时严禁裸用 `s[s.len() - N..]`，必须先对 `s.as_bytes()` 匹配 ASCII 字节再切片，并用中文/Emoji 策略组名回归单测兜底。
+
+## 四、UI 视觉、文案纯洁性与实体验收底线
+8. **注意力与层级克制**：
+   - 正常态统一绿点 + 主白字，仅异常项上色，禁止满屏彩色边框；展开子面板「纯只读对照置顶、可操作格固定原位」；长文抽屉禁止卡片套卡片。
+9. **零开发黑话泄露**：
+   - UI 文案严禁出现 `手风琴`、`同源`、`T-058`、`monitoring_notice` 等开发沟通语或英文代码字段。
+10. **实体验收零糊弄底线**：
+    - 自动化浏览器/真机脚本返回任何 `null` / `false`（如选择器未命中）必须当场追查补测，严禁仅凭命令 `ok: true` 跳过宣称 `GO`；因 Windows UIPI 权限边界无法模拟点击管理员窗口的实操项，必须如实标明未测边界而非混称全测通过。
+
+## 五、系统性根治与防红队轮回铁律
+11. **严禁点状打补丁，必须「单一原语收口 + 机器门禁固化」**（2026-12-06）：
+    - **踩坑**：v0.4.20 两轮红队采用点状修补（手工给 11 个 IPC 加窗控、仅修一处时间戳、局部改 `AppConfig::default()` 却留 `serde` 字段默认、手改 `hooks.nsh` 未用 `makensis` 校验），导致复审再度暴露同类 8 项 P0 与 23 项 P1。
+    - **铁律**：每修一类系统性缺陷必须同步完成三件事——① 抽成唯一公共原语（唯一安全原子写/重解析点校验、唯一提权无引号传参、唯一主窗 IPC 守卫、唯一类型化 `epoch_ms`、唯一切节点与规则注入入口）；② 固化进 `scripts/check-contracts.mjs` 或端到端组装测试（覆盖 `serde("{}") == Default`、全量 IPC 窗控白名单、版本号全仓扫描、NSIS 词法校验）；③ 禁用绕过组装链路手造中间结构体的“假绿单测”。

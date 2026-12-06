@@ -33,23 +33,34 @@ pub const FIREWALL_RULE_PREFIX: &str = "FDClaudeGuard_KillSwitch_";
 pub const FIREWALL_RULE_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut";
 pub const FIREWALL_RULE_NATIVE_HOST_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut_NativeHost";
 pub const FIREWALL_RULE_CLI_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut_Cli";
+pub const FIREWALL_RULE_COWORK_SVC_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut_CoworkSvc";
+pub const FIREWALL_RULE_HELPER_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut_Helper";
 pub const FIREWALL_WAKE_RULE_NAME: &str = "FDClaudeGuard_KillSwitch_WakeWindow";
 pub const FIREWALL_WAKE_RULE_NATIVE_HOST_NAME: &str =
     "FDClaudeGuard_KillSwitch_WakeWindow_NativeHost";
 pub const FIREWALL_WAKE_RULE_CLI_NAME: &str = "FDClaudeGuard_KillSwitch_WakeWindow_Cli";
+pub const FIREWALL_WAKE_RULE_COWORK_SVC_NAME: &str =
+    "FDClaudeGuard_KillSwitch_WakeWindow_CoworkSvc";
+pub const FIREWALL_WAKE_RULE_HELPER_NAME: &str = "FDClaudeGuard_KillSwitch_WakeWindow_Helper";
 pub const FIREWALL_PROBE_RULE_NAME: &str = "FDClaudeGuard_KillSwitch_Probe";
 pub const FIREWALL_HELPER_TASK_NAME: &str = "FDClaudeGuard_FirewallHelper";
 /// 兼容旧版本可能遗留的规则名，清理时一并清除
 const LEGACY_FIREWALL_RULE_NAME: &str = "FDGuard_Block_Claude_Out";
+const LEGACY_WAKE_HELPER_RULE_NAME: &str = "FDClaudeGuard_KillSwitch_WakePreBlock_Helper";
 
 /// ND-04：需要检测与全量清理的全部本工具阻断防火墙规则清单（保持 100% 统一前缀与可逆清除）
 pub const ALL_ACTIVE_BLOCK_RULE_NAMES: &[&str] = &[
     FIREWALL_RULE_NAME,
     FIREWALL_RULE_NATIVE_HOST_NAME,
     FIREWALL_RULE_CLI_NAME,
+    FIREWALL_RULE_COWORK_SVC_NAME,
+    FIREWALL_RULE_HELPER_NAME,
     FIREWALL_WAKE_RULE_NAME,
     FIREWALL_WAKE_RULE_NATIVE_HOST_NAME,
     FIREWALL_WAKE_RULE_CLI_NAME,
+    FIREWALL_WAKE_RULE_COWORK_SVC_NAME,
+    FIREWALL_WAKE_RULE_HELPER_NAME,
+    LEGACY_WAKE_HELPER_RULE_NAME,
     LEGACY_FIREWALL_RULE_NAME,
 ];
 
@@ -90,6 +101,9 @@ pub struct ClaudeConn {
     /// 是否已被用户确认处理（与后端 state.acked_flow_ids 严格同步）
     #[serde(default)]
     pub acked: bool,
+    /// 是否属于高危直连/禁区泄漏（命中 DIRECT 或 HK/MO/CN/RU 等禁区节点且未被 REJECT，用于毫秒级自动掐断）
+    #[serde(default)]
+    pub severe_leak: bool,
 }
 
 fn host_matches_suffix(host: &str, suffix: &str) -> bool {
@@ -193,7 +207,10 @@ pub fn classify_claude_domain_purpose(
             false,
         );
     }
-    if h == "portal.anthropic.com" || host_matches_suffix(&h, "withpersona.com") {
+    if h == "portal.anthropic.com"
+        || host_matches_suffix(&h, "withpersona.com")
+        || host_matches_suffix(&h, "persona.co")
+    {
         return (
             "kyc_verify",
             "KYC 身份核验",
@@ -242,6 +259,7 @@ pub fn classify_claude_domain_purpose(
     if host_matches_suffix(&h, "claude.ai")
         || host_matches_suffix(&h, "claude.com")
         || host_matches_suffix(&h, "clau.de")
+        || host_matches_suffix(&h, "claude.gg")
     {
         return (
             "web_chat",
@@ -250,7 +268,10 @@ pub fn classify_claude_domain_purpose(
             false,
         );
     }
-    if host_matches_suffix(&h, "anthropic.com") || host_matches_suffix(&h, "anthropic.org") {
+    if host_matches_suffix(&h, "anthropic.com")
+        || host_matches_suffix(&h, "anthropic.ai")
+        || host_matches_suffix(&h, "anthropic.org")
+    {
         return (
             "web_chat",
             "官方站点",
@@ -268,7 +289,19 @@ pub fn classify_claude_domain_purpose(
             false,
         );
     }
-    if host_matches_suffix(&h, "stripe.com") || host_matches_suffix(&h, "stripe.network") {
+    if host_matches_suffix(&h, "hcaptcha.com") || host_matches_suffix(&h, "hcaptcha.net") {
+        return (
+            "cf_shield",
+            "hCaptcha 人机盾",
+            "hCaptcha 登录与风控人机验证（需与 Claude 主站同节点防止双 IP 串线）",
+            false,
+        );
+    }
+    if host_matches_suffix(&h, "stripe.com")
+        || host_matches_suffix(&h, "stripe.network")
+        || host_matches_suffix(&h, "stripecdn.com")
+        || host_matches_suffix(&h, "link.com")
+    {
         return (
             "payment",
             "Stripe 支付",
@@ -276,11 +309,14 @@ pub fn classify_claude_domain_purpose(
             false,
         );
     }
-    if host_matches_suffix(&h, "accounts.google.com") {
+    if host_matches_suffix(&h, "accounts.google.com")
+        || host_matches_suffix(&h, "oauth2.googleapis.com")
+        || host_matches_suffix(&h, "appleid.apple.com")
+    {
         return (
             "oauth",
-            "Google 登录",
-            "第三方 Google OAuth 授权登录认证",
+            "OAuth 登录同源",
+            "Google / Apple OAuth 授权登录（已与 Claude 主站同源锁定，防回调双 IP 分裂）",
             false,
         );
     }
@@ -456,6 +492,7 @@ pub fn classify_connection_client_surface(
     }
     if lower_proc.contains("claude")
         || lower_proc == "chrome-native-host.exe"
+        || lower_proc == "cowork-svc.exe"
         || lower_path.contains("anthropicclaude")
         || lower_path.contains("windowsapps\\claude")
     {
@@ -495,17 +532,17 @@ pub fn format_resolved_connection_process(
     Some(chosen.to_string())
 }
 
-/// Windows 原生零子进程端口反查 PID/进程名映射（仅读 GetExtendedTcpTable / GetExtendedUdpTable + Toolhelp32）
+/// Windows 原生零子进程端口反查 PID/进程名映射（覆盖 AF_INET + AF_INET6 的 TCP/UDP 套接字表）
 #[cfg(windows)]
 pub fn build_local_port_process_map(
 ) -> (std::collections::HashMap<u16, String>, std::collections::HashMap<u16, String>) {
     use std::collections::HashMap;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, INVALID_HANDLE_VALUE, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPROW_OWNER_PID, MIB_UDPROW_OWNER_PID,
-        TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+        GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
     };
-    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -539,7 +576,7 @@ pub fn build_local_port_process_map(
 
     let mut tcp_map: HashMap<u16, String> = HashMap::new();
     unsafe {
-        // 带最多 3 次 ERROR_INSUFFICIENT_BUFFER 扩容重试，防止两次调用间新建连接导致 PID 归属丢失
+        // TCP IPv4
         let mut size: u32 = 0;
         let _ = GetExtendedTcpTable(
             std::ptr::null_mut(),
@@ -583,10 +620,55 @@ pub fn build_local_port_process_map(
             }
             break;
         }
+        // TCP IPv6（NET-P1-1：补齐双栈/IPv6 套接字端口归属反查）
+        let mut size6: u32 = 0;
+        let _ = GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size6,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_ALL,
+            0,
+        );
+        for _ in 0..3 {
+            if size6 < 4 {
+                break;
+            }
+            let mut buf = vec![0u8; size6 as usize];
+            let rc1 = GetExtendedTcpTable(
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut size6,
+                0,
+                AF_INET6 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+            if rc1 == ERROR_INSUFFICIENT_BUFFER {
+                size6 = size6.saturating_add(4096);
+                continue;
+            }
+            if rc1 == NO_ERROR {
+                let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                let row_size = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+                let rows_ptr = buf.as_ptr().add(4) as *const MIB_TCP6ROW_OWNER_PID;
+                let max_fit = buf.len().saturating_sub(4) / row_size;
+                for i in 0..count.min(max_fit) {
+                    let row = std::ptr::read_unaligned(rows_ptr.add(i));
+                    let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                    if port > 0 {
+                        if let Some(name) = pid_names.get(&row.dwOwningPid) {
+                            tcp_map.entry(port).or_insert_with(|| name.clone());
+                        }
+                    }
+                }
+            }
+            break;
+        }
     }
 
     let mut udp_map: HashMap<u16, String> = HashMap::new();
     unsafe {
+        // UDP IPv4
         let mut size: u32 = 0;
         let _ = GetExtendedUdpTable(
             std::ptr::null_mut(),
@@ -630,6 +712,50 @@ pub fn build_local_port_process_map(
             }
             break;
         }
+        // UDP IPv6
+        let mut size6: u32 = 0;
+        let _ = GetExtendedUdpTable(
+            std::ptr::null_mut(),
+            &mut size6,
+            0,
+            AF_INET6 as u32,
+            UDP_TABLE_OWNER_PID,
+            0,
+        );
+        for _ in 0..3 {
+            if size6 < 4 {
+                break;
+            }
+            let mut buf = vec![0u8; size6 as usize];
+            let rc1 = GetExtendedUdpTable(
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut size6,
+                0,
+                AF_INET6 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+            if rc1 == ERROR_INSUFFICIENT_BUFFER {
+                size6 = size6.saturating_add(4096);
+                continue;
+            }
+            if rc1 == NO_ERROR {
+                let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                let row_size = std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+                let rows_ptr = buf.as_ptr().add(4) as *const MIB_UDP6ROW_OWNER_PID;
+                let max_fit = buf.len().saturating_sub(4) / row_size;
+                for i in 0..count.min(max_fit) {
+                    let row = std::ptr::read_unaligned(rows_ptr.add(i));
+                    let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                    if port > 0 {
+                        if let Some(name) = pid_names.get(&row.dwOwningPid) {
+                            udp_map.entry(port).or_insert_with(|| name.clone());
+                        }
+                    }
+                }
+            }
+            break;
+        }
     }
 
     (tcp_map, udp_map)
@@ -659,13 +785,32 @@ pub fn parse_claude_connections_with_port_lookup(
     parse_claude_connections_with_custom(raw_json, tcp_port_procs, udp_port_procs, &[], &[])
 }
 
-/// ND-05 扩展版 Mihomo 连接解析器：支持识别用户已收编的自定义 Claude 业务域与自定义遥测拦截域
+/// ND-05 扩展版 Mihomo 连接解析器：支持识别用户已收编的自定义 Claude 业务域与自定义遥测拦截域（默认开启 CF/hCaptcha/Stripe 同源逃逸审计）
 pub fn parse_claude_connections_with_custom(
     raw_json: &str,
     tcp_port_procs: &std::collections::HashMap<u16, String>,
     udp_port_procs: &std::collections::HashMap<u16, String>,
     custom_claude_domains: &[String],
     custom_reject_domains: &[String],
+) -> Vec<ClaudeConn> {
+    parse_claude_connections_with_options(
+        raw_json,
+        tcp_port_procs,
+        udp_port_procs,
+        custom_claude_domains,
+        custom_reject_domains,
+        true,
+    )
+}
+
+/// 全参数 Mihomo 连接解析器：覆盖桌面端（含 `cowork-svc.exe`）、CLI 与网页端，并在开启 `lock_cf_and_stripe` 时捕获逃逸的 CF/hCaptcha/Stripe 连接
+pub fn parse_claude_connections_with_options(
+    raw_json: &str,
+    tcp_port_procs: &std::collections::HashMap<u16, String>,
+    udp_port_procs: &std::collections::HashMap<u16, String>,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+    lock_cf_and_stripe: bool,
 ) -> Vec<ClaudeConn> {
     let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
         return Vec::new();
@@ -739,22 +884,16 @@ pub fn parse_claude_connections_with_custom(
         let lower_proc = effective_proc_for_match.to_lowercase();
         let lower_host = host.to_lowercase();
         let host_only = lower_host.split(':').next().unwrap_or(&lower_host);
-        let is_claude_exclusive_domain = host_only == "anthropic.com"
-            || host_only.ends_with(".anthropic.com")
-            || host_only == "claude.ai"
-            || host_only.ends_with(".claude.ai")
-            || host_only == "claude.com"
-            || host_only.ends_with(".claude.com")
-            || host_only == "claudeusercontent.com"
-            || host_only.ends_with(".claudeusercontent.com")
-            || host_only == "anthropic.org"
-            || host_only.ends_with(".anthropic.org")
-            || host_only == "clau.de"
-            || host_only.ends_with(".clau.de")
-            || host_only == "servd-anthropic-website.b-cdn.net"
-            || host_only.ends_with(".servd-anthropic-website.b-cdn.net");
-        let is_kyc_domain = host_only == "withpersona.com" || host_only.ends_with(".withpersona.com");
+        // R2-P1-1：彻底消除手写域名副本，直接复用 mihomo 唯一真源 CLAUDE_CORE_DOMAINS / CF_STRIPE_OPTIONAL_DOMAINS
+        let is_kyc_domain = host_matches_suffix(host_only, "withpersona.com")
+            || host_matches_suffix(host_only, "persona.co");
+        let is_claude_exclusive_domain = !is_kyc_domain
+            && crate::mihomo::CLAUDE_CORE_DOMAINS
+                .iter()
+                .any(|&d| host_matches_suffix(host_only, d));
         let is_claude_proc = lower_proc.contains("claude")
+            || lower_proc == "cowork-svc.exe"
+            || lower_proc == "cli-spawn-host.exe"
             || (lower_proc == "chrome-native-host.exe" && (is_claude_exclusive_domain || is_kyc_domain));
 
         let chains: Vec<String> = item
@@ -768,12 +907,20 @@ pub fn parse_claude_connections_with_custom(
             })
             .unwrap_or_default();
         let via_claude_fixed = chains.iter().any(|c| c == "Claude-Fixed");
-        let is_cf_or_stripe_on_claude = via_claude_fixed
-            && (host_matches_suffix(host_only, "challenges.cloudflare.com")
-                || host_matches_suffix(host_only, "stripe.com")
-                || host_matches_suffix(host_only, "stripe.network"));
-        let is_claude =
-            is_claude_proc || is_claude_exclusive_domain || is_kyc_domain || is_cf_or_stripe_on_claude;
+        let is_cf_hcaptcha_or_stripe = crate::mihomo::CF_STRIPE_OPTIONAL_DOMAINS
+            .iter()
+            .any(|&d| host_matches_suffix(host_only, d));
+        let is_custom_claude_domain = custom_claude_domains
+            .iter()
+            .any(|d| host_matches_suffix(host_only, d));
+        // 开启 CF/hCaptcha/Stripe 同源锁定时，无论是否走 Claude-Fixed 一律纳管，彻底杜绝逃逸连接被 via_claude_fixed 过滤漏报
+        let is_cf_or_stripe_audited =
+            is_cf_hcaptcha_or_stripe && (lock_cf_and_stripe || via_claude_fixed);
+        let is_claude = is_claude_proc
+            || is_claude_exclusive_domain
+            || is_kyc_domain
+            || is_custom_claude_domain
+            || is_cf_or_stripe_audited;
 
         if !is_claude {
             continue;
@@ -792,9 +939,10 @@ pub fn parse_claude_connections_with_custom(
         let blocked_chain = chains
             .iter()
             .any(|c| is_blocked_node_name(c) || c.eq_ignore_ascii_case("DIRECT"));
-        // 修复 E2：不仅检测 MATCH 脱组；对于 Claude 专属域/KYC/Claude 进程，即便命中机场自带 DOMAIN-SUFFIX 规则走向其他代理组也判定为脱组异常
+        // 修复 E2：不仅检测 MATCH 脱组；对于 Claude 专属域/KYC/同源人机盾与支付/Claude 进程，即便命中机场自带规则走向其他代理组也判定为脱组异常
         let escaped_claude_group = !is_rejected && !via_claude_fixed;
-        let anomaly = blocked_chain || escaped_claude_group;
+        let severe_leak = !is_rejected && blocked_chain;
+        let anomaly = severe_leak || escaped_claude_group;
         let (mut domain_category, mut purpose_label, mut purpose_detail, mut is_unlisted_domain) =
             classify_claude_domain_purpose(host_raw, is_rejected, via_claude_fixed);
         if is_unlisted_domain {
@@ -859,6 +1007,7 @@ pub fn parse_claude_connections_with_custom(
             client_surface: client_surface.into(),
             client_surface_label: client_surface_label.into(),
             acked: false,
+            severe_leak,
         });
     }
 
@@ -894,13 +1043,125 @@ pub async fn get_live_claude_connections_on(ep: &MihomoEndpoint) -> Vec<ClaudeCo
     };
     let (tcp_map, udp_map) = build_local_port_process_map();
     let cfg = crate::config::load_config(&crate::config::default_config_path());
-    parse_claude_connections_with_custom(
+    parse_claude_connections_with_options(
         &body,
         &tcp_map,
         &udp_map,
         &cfg.custom_claude_domains,
         &cfg.custom_reject_domains,
+        cfg.lock_cf_and_stripe_to_claude,
     )
+}
+
+/// 毫秒级自动掐断明确直连（DIRECT）或命中禁区节点（HK/MO/CN/RU 等）的高危泄漏连接，先止血再预警。
+/// 安全防误伤原则：Claude 进程自身及 Claude 核心/KYC 专属域始终自动掐断；
+/// 浏览器访问的共享基础设施域（Apple ID / Google / CF / Stripe）仅在检测到存在活跃 Claude 会话或进程时才自动掐断，
+/// 杜绝 Claude 空闲态误掐用户正常第三方网站连接。
+pub async fn auto_cut_severe_leaks_on(
+    ep: &MihomoEndpoint,
+    conns: &[ClaudeConn],
+) -> (Vec<String>, std::collections::HashSet<String>) {
+    let has_active_claude_session = conns.iter().any(|c| {
+        let host_only = c
+            .host
+            .split(':')
+            .next()
+            .unwrap_or(&c.host)
+            .to_ascii_lowercase();
+        let is_core_or_kyc = crate::mihomo::CLAUDE_CORE_DOMAINS
+            .iter()
+            .any(|&d| host_matches_suffix(&host_only, d))
+            || host_matches_suffix(&host_only, "withpersona.com")
+            || host_matches_suffix(&host_only, "persona.co");
+        is_core_or_kyc || c.client_surface == "desktop" || c.client_surface == "cli"
+    });
+    let mut cut_summaries = Vec::new();
+    let mut cut_ids = std::collections::HashSet::new();
+    let mut targets: Vec<&ClaudeConn> = Vec::new();
+    for c in conns {
+        if !c.anomaly || !c.severe_leak || c.id.is_empty() {
+            continue;
+        }
+        let host_only = c
+            .host
+            .split(':')
+            .next()
+            .unwrap_or(&c.host)
+            .to_ascii_lowercase();
+        let is_shared_infra = crate::mihomo::CF_STRIPE_OPTIONAL_DOMAINS
+            .iter()
+            .any(|&d| host_matches_suffix(&host_only, d));
+        let is_claude_client = c.client_surface == "desktop" || c.client_surface == "cli";
+        if is_shared_infra && !is_claude_client && !has_active_claude_session {
+            continue;
+        }
+        targets.push(c);
+    }
+    let mut join_set = tokio::task::JoinSet::new();
+    for c in targets {
+        let ep_c = ep.clone();
+        let id_c = c.id.clone();
+        let summary_c = format!("{} ({} -> {})", c.host, c.process, c.chain);
+        join_set.spawn(async move {
+            let path = format!("/connections/{}", urlencoding::encode(&id_c));
+            let ok = mihomo_request(&ep_c, "DELETE", &path, None)
+                .await
+                .map(|(status, _)| (200..300).contains(&status))
+                .unwrap_or(false);
+            (ok, id_c, summary_c)
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((true, id_c, summary_c)) = res {
+            cut_ids.insert(id_c);
+            cut_summaries.push(summary_c);
+        }
+    }
+    (cut_summaries, cut_ids)
+}
+
+/// R2-P1-12 / P1-A6：切节点前后并发掐断旧 Claude 活跃长连接（支持 `exclude_node` 避免二次清理误掐刚建的新节点连接）
+pub async fn close_all_live_claude_connections_except_node_on(
+    ep: &MihomoEndpoint,
+    exclude_node: Option<&str>,
+) -> usize {
+    let conns = get_live_claude_connections_on(ep).await;
+    let mut join_set = tokio::task::JoinSet::new();
+    for c in conns {
+        if c.id.is_empty() || c.chain.to_ascii_uppercase().contains("REJECT") {
+            continue;
+        }
+        if let Some(new_node) = exclude_node {
+            if !new_node.is_empty()
+                && c.chain
+                    .split(" → ")
+                    .any(|seg| seg.trim() == new_node.trim())
+            {
+                continue;
+            }
+        }
+        let ep_c = ep.clone();
+        let id_c = c.id;
+        join_set.spawn(async move {
+            let path = format!("/connections/{}", urlencoding::encode(&id_c));
+            mihomo_request(&ep_c, "DELETE", &path, None)
+                .await
+                .map(|(status, _)| (200..300).contains(&status))
+                .unwrap_or(false)
+        });
+    }
+    let mut closed = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        if matches!(res, Ok(true)) {
+            closed += 1;
+        }
+    }
+    closed
+}
+
+/// R2-P1-12：切节点后主动掐断所有已建立的 Claude 活跃 TCP/HTTP2/WebSocket/SSE 长连接，根治同会话双 IP 并发
+pub async fn close_all_live_claude_connections_on(ep: &MihomoEndpoint) -> usize {
+    close_all_live_claude_connections_except_node_on(ep, None).await
 }
 
 /// 实时拉取 Mihomo 中的 Claude 相关连接
@@ -925,72 +1186,155 @@ pub async fn close_mihomo_connection(id: &str) -> Result<(), String> {
     }
 }
 
-/// 执行 4 层紧急防回传与熔断（Clash 掐流 + 防火墙封死出站 + 强杀进程跳过 onQuitCleanup + 清离线遥测）
+/// 计算稳定 8 位 hex 哈希（用于同槽位多路径防火墙规则命名，防止经典+MSIX/多 CLI 互相覆盖）
+fn short_path_hash8(path_str: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in path_str.to_ascii_lowercase().bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+/// 记录本进程写入过的全部动态多路径防火墙规则名，确保解除与清理 100% 零残留
+static DYNAMIC_GUARD_RULES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn remember_dynamic_guard_rule(rule_name: &str) {
+    let lock = DYNAMIC_GUARD_RULES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut set) = lock.lock() {
+        set.insert(rule_name.to_string());
+    }
+}
+
+/// 为每个 `(slot, path)` 分配唯一且稳定的防火墙规则名（同槽位首个复用标准规则名兼容卸载钩子，其余追加路径哈希防覆盖）
+fn allocate_block_rule_names(targets: &[(String, std::path::PathBuf)], is_wake: bool) -> Vec<(String, String)> {
+    let mut used_base = std::collections::HashSet::<String>::new();
+    let mut out = Vec::with_capacity(targets.len());
+    for (slot, path) in targets {
+        let base = if is_wake {
+            match slot.as_str() {
+                "native_host" => FIREWALL_WAKE_RULE_NATIVE_HOST_NAME.to_string(),
+                "cli" => FIREWALL_WAKE_RULE_CLI_NAME.to_string(),
+                "cowork_svc" => FIREWALL_WAKE_RULE_COWORK_SVC_NAME.to_string(),
+                "helper" => FIREWALL_WAKE_RULE_HELPER_NAME.to_string(),
+                _ => FIREWALL_WAKE_RULE_NAME.to_string(),
+            }
+        } else {
+            match slot.as_str() {
+                "native_host" => FIREWALL_RULE_NATIVE_HOST_NAME.to_string(),
+                "cli" => FIREWALL_RULE_CLI_NAME.to_string(),
+                "cowork_svc" => FIREWALL_RULE_COWORK_SVC_NAME.to_string(),
+                "helper" => FIREWALL_RULE_HELPER_NAME.to_string(),
+                _ => FIREWALL_RULE_NAME.to_string(),
+            }
+        };
+        let p_str = path.to_string_lossy().to_string();
+        let rule_name = if used_base.insert(base.clone()) {
+            base
+        } else {
+            format!("{base}_{}", short_path_hash8(&p_str))
+        };
+        remember_dynamic_guard_rule(&rule_name);
+        out.push((rule_name, p_str));
+    }
+    out
+}
+
+/// 执行 4 层紧急防回传与熔断（NET-P1-1：先 Win32 <2ms 急杀完整进程树 + 停 Cowork 服务 → 再并行掐流与全量多路径防火墙封锁 → 最后复查清遥测）
 pub async fn trigger_four_layer_killswitch(
     reason: &str,
     anti_upload_flush: bool,
 ) -> KillSwitchState {
     let started = std::time::Instant::now();
-    // 第 1A 层：复用单个 Mihomo 端点毫秒级强掐所有 Claude 连接（避免 N 次重复 discover_endpoint）
-    let mut closed = 0usize;
-    if let Some(ep) = discover_endpoint().await {
-        let conns = get_live_claude_connections_on(&ep).await;
-        for c in &conns {
-            let path = format!("/connections/{}", urlencoding::encode(&c.id));
-            if let Ok((status, _)) = mihomo_request(&ep, "DELETE", &path, None).await {
-                if (200..300).contains(&status) {
-                    closed += 1;
+
+    // 第 1 层（<2ms 瞬间断源）：先用 Win32 TerminateProcess 急杀完整 Claude 进程树，避免慢速 netsh 期间存活进程疯狂重连；
+    // 提权态同步停止 CoworkVMService 系统服务（拍板 3）
+    let mut fast_killed = 0u32;
+    if anti_upload_flush {
+        let (before_fast, after_fast) = tokio::task::spawn_blocking(|| {
+            let res = crate::process::terminate_claude_processes_fast();
+            let _ = crate::process::stop_cowork_vm_service_if_elevated();
+            res
+        })
+        .await
+        .unwrap_or((0, 0));
+        fast_killed = before_fast.saturating_sub(after_fast);
+    }
+
+    // 第 2 层（并发并行）：同时执行「Mihomo 掐断全部 Claude 活跃连接」与「全量多路径 Windows Defender 出站封锁」
+    let close_conns_fut = async {
+        let mut closed = 0usize;
+        if let Some(ep) = discover_endpoint().await {
+            let conns = get_live_claude_connections_on(&ep).await;
+            for c in &conns {
+                let path = format!("/connections/{}", urlencoding::encode(&c.id));
+                if let Ok((status, _)) = mihomo_request(&ep, "DELETE", &path, None).await {
+                    if (200..300).contains(&status) {
+                        closed += 1;
+                    }
                 }
             }
         }
-    }
+        closed
+    };
 
-    // 第 1B 层（ND-04）：追踪全系 Claude 可执行文件（Claude.exe + chrome-native-host.exe + 独立 CLI claude.exe）并写入 Windows Defender 出站阻断规则
-    let all_targets = resolve_all_claude_firewall_targets();
-    let target_exe = all_targets
-        .iter()
-        .find(|(slot, _)| slot == "main")
-        .or_else(|| all_targets.first())
-        .map(|(_, p)| p.to_string_lossy().to_string())
-        .or_else(|| resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string()));
-    let mut firewall_applied = false;
-    let mut applied_rule_count = 0usize;
-    if all_targets.is_empty() {
-        firewall_applied = apply_defender_block_rule(FIREWALL_RULE_NAME, target_exe.as_deref());
-        if firewall_applied {
-            applied_rule_count = 1;
-        }
-    } else {
-        for (slot, path) in &all_targets {
-            let rule_name = match slot.as_str() {
-                "native_host" => FIREWALL_RULE_NATIVE_HOST_NAME,
-                "cli" => FIREWALL_RULE_CLI_NAME,
-                _ => FIREWALL_RULE_NAME,
-            };
-            let p_str = path.to_string_lossy();
-            if apply_defender_block_rule(rule_name, Some(p_str.as_ref())) {
-                firewall_applied = true;
-                applied_rule_count += 1;
+    let apply_fw_fut = tokio::task::spawn_blocking(|| {
+        let all_targets = resolve_all_claude_firewall_targets();
+        let target_exe = all_targets
+            .iter()
+            .find(|(slot, _)| slot == "main")
+            .or_else(|| all_targets.first())
+            .map(|(_, p)| p.to_string_lossy().to_string())
+            .or_else(|| resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string()));
+        let mut firewall_applied = false;
+        let mut applied_rule_count = 0usize;
+        if all_targets.is_empty() {
+            firewall_applied = apply_defender_block_rule(FIREWALL_RULE_NAME, target_exe.as_deref());
+            if firewall_applied {
+                applied_rule_count = 1;
+            }
+        } else {
+            for (rule_name, p_str) in allocate_block_rule_names(&all_targets, false) {
+                if apply_defender_block_rule(&rule_name, Some(p_str.as_str())) {
+                    firewall_applied = true;
+                    applied_rule_count += 1;
+                }
             }
         }
-    }
+        (target_exe, firewall_applied, applied_rule_count)
+    });
+
+    let (closed, fw_res) = tokio::join!(close_conns_fut, apply_fw_fut);
+    let (target_exe, firewall_applied, applied_rule_count) =
+        fw_res.unwrap_or((None, false, 0));
+
     if firewall_applied {
         crate::rollback::mark_firewall_touched(false, true);
     }
 
-    // 第 2 层：循环强杀 Claude 进程树确认彻底归 0（跳过 onQuitCleanup 丢弃内存事件队列）+ 清空离线遥测缓存
+    // 第 3 层（复查补刀 + 清扫离线遥测队列）
     let (killed_processes, telemetry_cleared_bytes) = if anti_upload_flush {
-        let mut total_killed = 0u32;
+        let mut total_killed = fast_killed;
         let mut total_cleared = 0u64;
-        for attempt in 0..8 {
-            let rep = kill_claude_process_tree(attempt == 0);
+        for attempt in 0..5 {
+            let rep = tokio::task::spawn_blocking(move || kill_claude_process_tree(attempt == 0))
+                .await
+                .unwrap_or_else(|_| crate::KillReport {
+                    before_count: 0,
+                    after_count: 0,
+                    telemetry_cleared_bytes: 0,
+                    kill_hold_active: false,
+                    kill_hold_remaining_secs: 0,
+                    message: String::new(),
+                });
             total_killed = total_killed.saturating_add(rep.before_count.saturating_sub(rep.after_count));
             total_cleared = total_cleared.saturating_add(rep.telemetry_cleared_bytes);
             if crate::process::list_claude_processes().is_empty() {
                 break;
             }
-            if attempt < 7 {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if attempt < 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         }
         (total_killed, total_cleared)
@@ -1001,7 +1345,7 @@ pub async fn trigger_four_layer_killswitch(
     let final_reason = if firewall_applied {
         reason.to_string()
     } else {
-        format!("{reason}（提示：当前未获取到防火墙写入权限 fw=false，请以管理员身份运行；已先执行掐流与强杀盯防）")
+        format!("{reason}（提示：当前未获取到防火墙写入权限 fw=false，请以管理员身份运行；已先执行毫秒级强杀与掐流）")
     };
 
     crate::rollback::invalidate_rollback_overview_cache();
@@ -1035,50 +1379,214 @@ pub async fn trigger_four_layer_killswitch(
     }
 }
 
-/// 增量 13 + ND-04：休眠唤醒 / 切网临时预阻断规则挂起与释放（同步覆盖 Claude.exe / chrome-native-host.exe / CLI claude.exe）
-pub fn set_wake_preblock_rule(enable: bool) -> bool {
-    if enable {
-        let targets = resolve_all_claude_firewall_targets();
-        if targets.is_empty() {
-            let target_exe = resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string());
-            return apply_defender_block_rule(FIREWALL_WAKE_RULE_NAME, target_exe.as_deref());
+static WAKE_RULE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WAKE_RULE_OP_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+/// R2-P0-3 / P0-5：系统唤醒瞬间递增世代号，立即中止任何卡在睡前窗口里解冻的残留防火墙写入，并隔离旧唤醒恢复协程
+pub fn bump_wake_rule_generation() -> u64 {
+    WAKE_RULE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// 读取当前唤醒规则世代号（供恢复协程判断自身是否已被新一轮休眠/唤醒取代）
+pub fn current_wake_rule_generation() -> u64 {
+    WAKE_RULE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// R2-P0-3：供 `PBT_APMSUSPEND` 2 秒窗口使用的极速挂锁（只读内存缓存不拉 PowerShell，且每条写入前校验世代号）
+pub fn set_wake_preblock_rule_fast_for_suspend() -> bool {
+    let my_gen = bump_wake_rule_generation();
+    let targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
+    apply_wake_preblock_rules_for_targets(&targets, Some(my_gen))
+}
+
+fn apply_wake_preblock_rules_for_targets(
+    targets: &[(String, std::path::PathBuf)],
+    expected_gen: Option<u64>,
+) -> bool {
+    let lock = WAKE_RULE_OP_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let gen_aborted = || {
+        expected_gen
+            .map(|g| WAKE_RULE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g)
+            .unwrap_or(false)
+    };
+    if gen_aborted() {
+        return false;
+    }
+    if targets.is_empty() {
+        // 睡前 2 秒硬超时窗口内（expected_gen.is_some()）严禁同步调用含 PowerShell 的 resolve_claude_exe_path
+        if expected_gen.is_some() {
+            return false;
         }
-        let mut any_ok = false;
-        for (slot, path) in &targets {
-            let rule_name = match slot.as_str() {
-                "native_host" => FIREWALL_WAKE_RULE_NATIVE_HOST_NAME,
-                "cli" => FIREWALL_WAKE_RULE_CLI_NAME,
-                _ => FIREWALL_WAKE_RULE_NAME,
-            };
-            let p_str = path.to_string_lossy();
-            if apply_defender_block_rule(rule_name, Some(p_str.as_ref())) {
-                any_ok = true;
+        let target_exe = resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string());
+        if gen_aborted() {
+            return false;
+        }
+        return apply_defender_block_rule(FIREWALL_WAKE_RULE_NAME, target_exe.as_deref());
+    }
+    let mut any_ok = false;
+    for (rule_name, p_str) in allocate_block_rule_names(targets, true) {
+        if gen_aborted() {
+            return false;
+        }
+        if apply_defender_block_rule(&rule_name, Some(p_str.as_str())) {
+            any_ok = true;
+        }
+    }
+    any_ok
+}
+
+/// 仅当当前世代号仍等于 `expected_gen` 时才释放唤醒预阻断规则（彻底杜绝连续休眠旧恢复协程误解新锁），
+/// 返回 `Ok(true)` 表示已确认彻底释放、`Ok(false)` 表示世代已变更放弃释放、`Err(msg)` 表示释放后仍有规则残余！
+pub fn set_wake_preblock_rule_release_if_gen(expected_gen: u64) -> Result<bool, String> {
+    if current_wake_rule_generation() != expected_gen {
+        return Ok(false);
+    }
+    for attempt in 0..2 {
+        if current_wake_rule_generation() != expected_gen {
+            return Ok(false);
+        }
+        let ok = set_wake_preblock_rule_inner_release(Some(expected_gen));
+        if ok {
+            return Ok(true);
+        }
+        if attempt == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+    if current_wake_rule_generation() != expected_gen {
+        return Ok(false);
+    }
+    Err("唤醒预阻断防火墙规则释放失败（可能因非管理员权限不足），请前往「系统设置 → 清理恢复 → 一键网络急救」清理。".into())
+}
+
+fn set_wake_preblock_rule_inner_release(expected_gen: Option<u64>) -> bool {
+    let lock = WAKE_RULE_OP_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(g) = expected_gen {
+        if current_wake_rule_generation() != g {
+            return true;
+        }
+    } else {
+        let _ = bump_wake_rule_generation();
+    }
+    let mut to_remove: Vec<String> = vec![
+        FIREWALL_WAKE_RULE_NAME.to_string(),
+        FIREWALL_WAKE_RULE_NATIVE_HOST_NAME.to_string(),
+        FIREWALL_WAKE_RULE_CLI_NAME.to_string(),
+        FIREWALL_WAKE_RULE_COWORK_SVC_NAME.to_string(),
+        FIREWALL_WAKE_RULE_HELPER_NAME.to_string(),
+        LEGACY_WAKE_HELPER_RULE_NAME.to_string(),
+    ];
+    if let Some(dlock) = DYNAMIC_GUARD_RULES.get() {
+        if let Ok(mut set) = dlock.lock() {
+            let wake_names: Vec<String> = set
+                .iter()
+                .filter(|name| name.contains("WakeWindow") || name.contains("WakePreBlock"))
+                .cloned()
+                .collect();
+            for name in wake_names {
+                set.remove(&name);
+                if !to_remove.contains(&name) {
+                    to_remove.push(name);
+                }
             }
         }
-        any_ok
+    }
+    for rule in &to_remove {
+        let _ = remove_defender_rule_by_name(rule);
+    }
+    #[cfg(windows)]
+    if crate::rollback::is_current_process_elevated() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Get-NetFirewallRule -DisplayName '{FIREWALL_RULE_PREFIX}Wake*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"
+                ),
+            ])
+            .output();
+    }
+    !has_active_wake_rules()
+}
+
+/// 增量 13 + ND-04 + R2-P0-1：休眠唤醒 / 切网临时预阻断规则挂起与释放（同步覆盖全量经典+MSIX+多 CLI+Cowork 路径及动态哈希规则）
+pub fn set_wake_preblock_rule(enable: bool) -> bool {
+    if enable {
+        let my_gen = current_wake_rule_generation();
+        let targets = resolve_all_claude_firewall_targets();
+        apply_wake_preblock_rules_for_targets(&targets, Some(my_gen))
     } else {
-        let mut ok = true;
-        for rule in [
-            FIREWALL_WAKE_RULE_NAME,
-            FIREWALL_WAKE_RULE_NATIVE_HOST_NAME,
-            FIREWALL_WAKE_RULE_CLI_NAME,
-        ] {
-            let _ = remove_defender_rule_by_name(rule);
-        }
-        ok = ok && !has_active_wake_rules();
-        ok
+        set_wake_preblock_rule_inner_release(None)
     }
 }
 
+/// R2-P0-1：通过单次轻量 `netsh advfirewall firewall show rule name=all` 按前缀真实扫描系统防火墙，
+/// 彻底覆盖所有动态多路径 `_<hash8>` 规则与跨重启残留，杜绝只查静态名导致的漏检与网络急救短路！
 #[cfg(windows)]
-fn has_active_wake_rules() -> bool {
+fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    for rule in [
-        FIREWALL_WAKE_RULE_NAME,
-        FIREWALL_WAKE_RULE_NATIVE_HOST_NAME,
-        FIREWALL_WAKE_RULE_CLI_NAME,
-    ] {
+    if let Ok(o) = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["advfirewall", "firewall", "show", "rule", "name=all"])
+        .output()
+    {
+        if o.status.success() {
+            let text = crate::startup_audit::decode_windows_cmd_output(&o.stdout);
+            for line in text.lines() {
+                if wake_only {
+                    if line.contains("FDClaudeGuard_KillSwitch_WakeWindow")
+                        || line.contains("FDClaudeGuard_KillSwitch_WakePreBlock")
+                    {
+                        return true;
+                    }
+                } else if (line.contains(FIREWALL_RULE_PREFIX)
+                    && !line.contains(FIREWALL_PROBE_RULE_NAME))
+                    || line.contains(LEGACY_FIREWALL_RULE_NAME)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    // 极少数异常回退到逐条静态+动态名检查
+    let mut candidates: Vec<String> = if wake_only {
+        vec![
+            FIREWALL_WAKE_RULE_NAME.to_string(),
+            FIREWALL_WAKE_RULE_NATIVE_HOST_NAME.to_string(),
+            FIREWALL_WAKE_RULE_CLI_NAME.to_string(),
+            FIREWALL_WAKE_RULE_COWORK_SVC_NAME.to_string(),
+            FIREWALL_WAKE_RULE_HELPER_NAME.to_string(),
+            LEGACY_WAKE_HELPER_RULE_NAME.to_string(),
+        ]
+    } else {
+        ALL_ACTIVE_BLOCK_RULE_NAMES
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    };
+    if let Some(dlock) = DYNAMIC_GUARD_RULES.get() {
+        if let Ok(set) = dlock.lock() {
+            for rule in set.iter() {
+                let match_kind = if wake_only {
+                    rule.contains("WakeWindow") || rule.contains("WakePreBlock")
+                } else {
+                    true
+                };
+                if match_kind && !candidates.contains(rule) {
+                    candidates.push(rule.clone());
+                }
+            }
+        }
+    }
+    for rule in candidates {
         let exists = Command::new("netsh")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
@@ -1098,8 +1606,13 @@ fn has_active_wake_rules() -> bool {
     false
 }
 
+#[cfg(windows)]
+pub fn has_active_wake_rules() -> bool {
+    scan_guard_firewall_rules_by_prefix(true)
+}
+
 #[cfg(not(windows))]
-fn has_active_wake_rules() -> bool {
+pub fn has_active_wake_rules() -> bool {
     false
 }
 
@@ -1109,6 +1622,7 @@ pub fn release_killswitch(confirmed: bool, bg_procs: u32) -> Result<KillSwitchSt
         return Err("必须先二次确认风险才允许解除防火墙熔断。".into());
     }
     cleanup_all_guard_firewall_rules()?;
+    let _ = crate::process::start_cowork_vm_service_if_elevated();
     let note = if bg_procs > 0 {
         format!("已强制解除熔断（注意：当前仍有 {bg_procs} 个 Claude 进程运行，请勿在禁区节点继续操作）")
     } else {
@@ -1146,7 +1660,31 @@ pub fn cleanup_all_guard_firewall_rules() -> Result<String, String> {
         for rule in ALL_ACTIVE_BLOCK_RULE_NAMES {
             let _ = remove_defender_rule_by_name(rule);
         }
+        let _ = remove_defender_rule_by_name(&format!("{FIREWALL_RULE_PREFIX}BlockOut_Helper"));
+        let _ = remove_defender_rule_by_name(&format!("{FIREWALL_RULE_PREFIX}WakePreBlock_Helper"));
         let _ = remove_defender_rule_by_name(FIREWALL_PROBE_RULE_NAME);
+        // 清理全部动态多路径哈希规则，并按前缀兜底扫描一次防止跨重启残留自锁
+        if let Some(lock) = DYNAMIC_GUARD_RULES.get() {
+            if let Ok(mut set) = lock.lock() {
+                for rule in set.drain() {
+                    let _ = remove_defender_rule_by_name(&rule);
+                }
+            }
+        }
+        if crate::rollback::is_current_process_elevated() {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = Command::new("powershell")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!(
+                        "Get-NetFirewallRule -DisplayName '{FIREWALL_RULE_PREFIX}*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"
+                    ),
+                ])
+                .output();
+        }
         if has_active_guard_firewall_rules() {
             let msg = format!(
                 "[{FD_ERR_KILL_SWITCH}] 检测到仍有 {FIREWALL_RULE_PREFIX}* 防火墙规则未能移除（当前非管理员权限不足），请前往「系统设置 → 清理恢复 → 一键网络急救（提权）」或以管理员身份运行本工具后重试。"
@@ -1168,31 +1706,43 @@ pub fn cleanup_all_guard_firewall_rules() -> Result<String, String> {
     ))
 }
 
-/// 快速检测当前系统是否存在任何活跃的 `FDClaudeGuard_KillSwitch_*` 阻断规则
-/// 使用轻量 `netsh show rule`（约 30ms），彻底替代会阻塞主线程 3~4 秒的 PowerShell Get-NetFirewallRule
+/// 供「一键网络急救」与「撤回防火墙」调用的提权版全量防火墙规则清理：
+/// 常规清理因非管理员权限不足失败时自动触发一次 UAC 提权按前缀通配清除，彻底打破非管理员自锁死循环。
+pub fn cleanup_all_guard_firewall_rules_elevated() -> Result<String, String> {
+    match cleanup_all_guard_firewall_rules() {
+        Ok(msg) => Ok(msg),
+        Err(first_err) => {
+            #[cfg(windows)]
+            {
+                if !crate::rollback::is_current_process_elevated() {
+                    let ps = format!(
+                        "Get-NetFirewallRule -DisplayName '{FIREWALL_RULE_PREFIX}*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; \
+                         Get-NetFirewallRule -DisplayName '{LEGACY_FIREWALL_RULE_NAME}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"
+                    );
+                    crate::rollback::run_ps_elevated_checked(&ps, "提权清除本工具残留防火墙规则")?;
+                    if let Some(lock) = DYNAMIC_GUARD_RULES.get() {
+                        if let Ok(mut set) = lock.lock() {
+                            set.clear();
+                        }
+                    }
+                    if !has_active_guard_firewall_rules() {
+                        crate::rollback::invalidate_rollback_overview_cache();
+                        return Ok(format!(
+                            "已通过 UAC 提权彻底清除全部 {FIREWALL_RULE_PREFIX}* 防火墙规则。"
+                        ));
+                    }
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+/// 快速检测当前系统是否存在任何活跃的 `FDClaudeGuard_KillSwitch_*` 阻断规则（含动态多路径 `_<hash8>` 规则与跨重启残留）
 pub fn has_active_guard_firewall_rules() -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        for rule in ALL_ACTIVE_BLOCK_RULE_NAMES {
-            let exists = Command::new("netsh")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "advfirewall",
-                    "firewall",
-                    "show",
-                    "rule",
-                    &format!("name={rule}"),
-                ])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if exists {
-                return true;
-            }
-        }
-        false
+        scan_guard_firewall_rules_by_prefix(false)
     }
     #[cfg(not(windows))]
     {
@@ -1264,16 +1814,18 @@ fn check_firewall_helper_ready_uncached() -> (bool, bool, String) {
             let _ = remove_defender_rule_by_name(FIREWALL_PROBE_RULE_NAME);
         }
 
-        let helper_status = if task_installed {
-            "Active"
+        let helper_status = if probe_add && task_installed {
+            "Active (管理员直写就绪 + 计划任务已注册)"
         } else if probe_add {
             "管理员直写就绪（无需额外任务）"
+        } else if task_installed {
+            "计划任务已注册，但当前进程为普通权限（无法直写防火墙，请以管理员身份运行）"
         } else {
             "Not Installed"
         };
         let detail = format!(
             "Elevated Helper Task: {helper_status}\nRule Probe ({FIREWALL_RULE_PREFIX}*): {}",
-            if probe_add { "Writable" } else { "Requires Admin / Helper" }
+            if probe_add { "Writable" } else { "Requires Admin Elevation" }
         );
         (task_installed, probe_add, detail)
     }
@@ -1283,19 +1835,104 @@ fn check_firewall_helper_ready_uncached() -> (bool, bool, String) {
     }
 }
 
+/// 校验拟注册高权限计划任务的可执行文件是否位于受系统 ACL 保护的 Program Files 目录且无路径穿越/重解析点/脚本注入字符
+pub fn is_protected_program_files_exe(exe_path: &str) -> bool {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(r"\\")
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '"' | '\'' | ';' | '$' | '`' | '\r' | '\n' | '|' | '&'
+                        | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'
+                )
+        })
+    {
+        return false;
+    }
+    let raw_path = std::path::Path::new(trimmed);
+    // 严格拒绝任何 `..` 路径穿越组件（防止 `C:\Program Files\..\Users\attacker\evil.exe` 绕过）
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    // 若磁盘实体存在，校验非重解析点/符号链接并 canonicalize 归一化
+    let effective_str = if raw_path.exists() {
+        if crate::config::ensure_no_reparse_point_in_path(raw_path, "校验受保护目录").is_err() {
+            return false;
+        }
+        match std::fs::canonicalize(raw_path) {
+            Ok(canon) => {
+                let s = canon.to_string_lossy().into_owned();
+                s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+            }
+            Err(_) => trimmed.to_string(),
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let normalized = effective_str.replace('/', "\\").to_ascii_lowercase();
+    if !normalized.ends_with(".exe") {
+        return false;
+    }
+    // 优先读取 HKLM 权威 ProgramFilesDir / ProgramFilesDir (x86)（普通用户只读，免疫进程 ProgramFiles 环境变量投毒）
+    let (pf, pf86) = {
+        #[cfg(windows)]
+        {
+            use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+            use winreg::RegKey;
+            let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+                .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion", KEY_READ)
+                .ok();
+            let dir64: String = key
+                .as_ref()
+                .and_then(|k| k.get_value("ProgramFilesDir").ok())
+                .unwrap_or_else(|| r"C:\Program Files".into());
+            let dir86: String = key
+                .as_ref()
+                .and_then(|k| k.get_value("ProgramFilesDir (x86)").ok())
+                .unwrap_or_else(|| r"C:\Program Files (x86)".into());
+            (
+                dir64.replace('/', "\\").to_ascii_lowercase(),
+                dir86.replace('/', "\\").to_ascii_lowercase(),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            (
+                r"c:\program files".to_string(),
+                r"c:\program files (x86)".to_string(),
+            )
+        }
+    };
+    let pf_prefix = format!("{}\\", pf.trim_end_matches('\\'));
+    let pf86_prefix = format!("{}\\", pf86.trim_end_matches('\\'));
+    normalized.starts_with(&pf_prefix) || normalized.starts_with(&pf86_prefix)
+}
+
 /// 增量 16（opt_fw）：以管理员提权注册免 UAC 守护计划任务并实测读写一条探针规则
 pub fn install_firewall_helper_task() -> Result<String, String> {
     #[cfg(windows)]
     {
         let exe_path = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "fd-claude-guard.exe".into());
+            .unwrap_or_default();
+        if !is_protected_program_files_exe(&exe_path) {
+            return Err(format!(
+                "[{FD_ERR_KILL_SWITCH}] 安全拦截：当前程序路径不在 Program Files 受保护系统目录内，为防止普通用户替换二进制引发高权限提权劫持，已拒绝注册 RL HIGHEST 计划任务。请使用官方安装包（perMachine）安装后再试。"
+            ));
+        }
         invalidate_firewall_helper_cache();
 
-        // 管理员态直跑、非管理员态经 UTF-16LE EncodedCommand 提权并逐条严格校验原生命令 $LASTEXITCODE
-        let safe_exe = exe_path.replace('\'', "''");
+        // 管理员态直跑、非管理员态经 UTF-16LE EncodedCommand + Base64 解码表达式传参（彻底消灭引号注入）并逐条校验 $LASTEXITCODE
+        let tr_raw = format!("\"{exe_path}\" --autostart");
+        let tr_expr = crate::rollback::encode_ps_utf8_base64_expr(&tr_raw);
         let inner_cmd = format!(
-            "schtasks /Create /F /RL HIGHEST /SC ONEVENT /EC Application /MO '*[System[EventID=0]]' /TN '{FIREWALL_HELPER_TASK_NAME}' /TR '\"{safe_exe}\" --autostart'; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; netsh advfirewall firewall add rule name={FIREWALL_PROBE_RULE_NAME} dir=out action=allow enable=no; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; netsh advfirewall firewall delete rule name={FIREWALL_PROBE_RULE_NAME}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
+            "$tr = ({tr_expr}); schtasks /Create /F /RL HIGHEST /SC ONEVENT /EC Application /MO '*[System[EventID=0]]' /TN '{FIREWALL_HELPER_TASK_NAME}' /TR $tr; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; netsh advfirewall firewall add rule name={FIREWALL_PROBE_RULE_NAME} dir=out action=allow enable=no; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; netsh advfirewall firewall delete rule name={FIREWALL_PROBE_RULE_NAME}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
         );
         match crate::rollback::run_ps_elevated_checked(&inner_cmd, "安装免 UAC 防火墙守护计划任务") {
             Ok(_) => {
@@ -1913,5 +2550,69 @@ mod tests {
             classify_claude_domain_purpose("[2606:4700::1111]:443", false, true);
         assert_eq!(cat2, "local_ip");
         assert!(!unlisted2);
+    }
+
+    #[test]
+    fn v0418_catches_web_hcaptcha_cf_stripe_escape_cowork_svc_and_distinguishes_severe_leak() {
+        let sample = r#"{
+            "connections": [
+                {
+                    "id": "c-hcaptcha-hk",
+                    "rule": "MATCH",
+                    "chains": ["香港 01", "PROXY"],
+                    "metadata": { "process": "chrome.exe", "host": "newassets.hcaptcha.com", "destinationPort": "443" }
+                },
+                {
+                    "id": "c-cf-direct",
+                    "rule": "MATCH",
+                    "chains": ["DIRECT"],
+                    "metadata": { "process": "msedge.exe", "host": "challenges.cloudflare.com", "destinationPort": "443" }
+                },
+                {
+                    "id": "c-stripe-other-us",
+                    "rule": "DOMAIN-SUFFIX",
+                    "chains": ["美国 02", "PROXY"],
+                    "metadata": { "process": "chrome.exe", "host": "js.stripe.com", "destinationPort": "443" }
+                },
+                {
+                    "id": "c-cowork-direct",
+                    "rule": "MATCH",
+                    "chains": ["DIRECT"],
+                    "metadata": { "process": "cowork-svc.exe", "host": "api.anthropic.com", "destinationPort": "443" }
+                },
+                {
+                    "id": "c-cowork-ok",
+                    "rule": "PROCESS-NAME",
+                    "chains": ["美国 01", "Claude-Fixed"],
+                    "metadata": { "process": "cowork-svc.exe", "host": "bridge.claudeusercontent.com", "destinationPort": "443" }
+                }
+            ]
+        }"#;
+        let empty = std::collections::HashMap::new();
+        let locked = parse_claude_connections_with_options(sample, &empty, &empty, &[], &[], true);
+        let by_id = |id: &str| locked.iter().find(|c| c.id == id).unwrap();
+
+        assert!(by_id("c-hcaptcha-hk").anomaly);
+        assert!(by_id("c-hcaptcha-hk").severe_leak, "网页端 hcaptcha 走香港禁区必须标 severe_leak");
+        assert_eq!(by_id("c-hcaptcha-hk").purpose_label, "hCaptcha 人机盾");
+        assert_eq!(by_id("c-hcaptcha-hk").client_surface, "web");
+
+        assert!(by_id("c-cf-direct").anomaly);
+        assert!(by_id("c-cf-direct").severe_leak, "网页端 CF 盾直连必须标 severe_leak");
+
+        assert!(by_id("c-stripe-other-us").anomaly, "Stripe 走非 Claude-Fixed 必须标异常告警");
+        assert!(!by_id("c-stripe-other-us").severe_leak, "走合规海外他组不应触发 severe_leak 自动误杀");
+
+        assert!(by_id("c-cowork-direct").anomaly);
+        assert!(by_id("c-cowork-direct").severe_leak);
+        assert_eq!(by_id("c-cowork-direct").client_surface, "desktop");
+
+        assert!(!by_id("c-cowork-ok").anomaly);
+        assert!(!by_id("c-cowork-ok").severe_leak);
+
+        // 关闭同源开关时，浏览器发往非 Claude-Fixed 的 hcaptcha/stripe 不误报干扰用户
+        let unlocked = parse_claude_connections_with_options(sample, &empty, &empty, &[], &[], false);
+        assert!(unlocked.iter().all(|c| c.id != "c-hcaptcha-hk" && c.id != "c-cf-direct" && c.id != "c-stripe-other-us"));
+        assert!(unlocked.iter().any(|c| c.id == "c-cowork-direct" && c.severe_leak));
     }
 }

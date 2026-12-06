@@ -19,13 +19,14 @@ use crate::config::{
     AppConfigPatch, MainWindowBounds, WindowPos,
 };
 use crate::killswitch::{
-    cleanup_all_guard_firewall_rules, close_mihomo_connection, get_live_claude_connections,
-    get_live_claude_connections_on, has_active_guard_firewall_rules, release_killswitch,
-    set_wake_preblock_rule, trigger_four_layer_killswitch, try_acquire_killswitch_trigger_lock,
-    ClaudeConn, KillSwitchState,
+    auto_cut_severe_leaks_on, cleanup_all_guard_firewall_rules,
+    close_all_live_claude_connections_on, close_mihomo_connection, get_live_claude_connections,
+    get_live_claude_connections_on, has_active_guard_firewall_rules, has_active_wake_rules,
+    release_killswitch, set_wake_preblock_rule, trigger_four_layer_killswitch,
+    try_acquire_killswitch_trigger_lock, ClaudeConn, KillSwitchState,
 };
 use crate::maintenance::{
-    backup_and_clean_claude_dirs_selected, backups_dir, clear_all_backups_in,
+    backups_dir, clear_all_backups_in,
     create_manual_backup_snapshot, delete_backup_file_in, export_ai_diagnostic_bundle,
     list_backups_in, open_folder_and_select, preview_claude_cleanup_plan, restore_backup_file,
     BackupInfo, CleanupPlanPreview, DiagnosticBundleResult,
@@ -821,8 +822,7 @@ fn format_config_patch_compact(patch: &AppConfigPatch) -> String {
     }
 }
 
-#[tauri::command]
-fn update_config(
+fn update_config_inner(
     app: AppHandle,
     state: State<'_, AppState>,
     patch: AppConfigPatch,
@@ -900,6 +900,26 @@ fn update_config(
     Ok(updated)
 }
 
+/// 唯一窗口级权限隔离守卫：除显式登记的悬浮窗（hud）只读/窗控命令外，
+/// 全部系统改写、防火墙、规则同步、进程强杀、备份清理与外链操作仅允许 `main` 主窗口调用。
+fn ensure_main_window_caller(window: &tauri::WebviewWindow, cmd: &str) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err(format!("安全拦截：仅主控制台窗口允许执行操作 ({cmd})"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn update_config(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    patch: AppConfigPatch,
+) -> Result<AppConfig, String> {
+    ensure_main_window_caller(&window, "update_config")?;
+    update_config_inner(app, state, patch)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomDomainUpdateResult {
@@ -912,11 +932,13 @@ pub struct CustomDomainUpdateResult {
 /// ND-05：从「未收录新域雷达」一键将新发现的外部域名锁入 Claude-Fixed、加入 REJECT 拦截，或从自定义列表移除，并即时同步 Clash 规则
 #[tauri::command]
 async fn manage_custom_claude_domain(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     domain: String,
     action: String,
 ) -> Result<CustomDomainUpdateResult, String> {
+    ensure_main_window_caller(&window, "manage_custom_claude_domain")?;
     let act = action.trim().to_ascii_lowercase();
     if !matches!(act.as_str(), "claude_fixed" | "reject" | "remove") {
         return Err("不支持的操作类型，仅允许 claude_fixed / reject / remove".into());
@@ -986,7 +1008,11 @@ async fn manage_custom_claude_domain(
 }
 
 #[tauri::command]
-async fn sync_clash_rule_policy(state: State<'_, AppState>) -> Result<String, String> {
+async fn sync_clash_rule_policy(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    ensure_main_window_caller(&window, "sync_clash_rule_policy")?;
     let cfg = state
         .config
         .read()
@@ -1584,7 +1610,7 @@ fn set_hud_pinned(
     state: State<'_, AppState>,
     pinned: bool,
 ) -> Result<AppConfig, String> {
-    update_config(
+    update_config_inner(
         app,
         state,
         AppConfigPatch {
@@ -1600,7 +1626,7 @@ fn set_hud_folded(
     state: State<'_, AppState>,
     folded: bool,
 ) -> Result<AppConfig, String> {
-    update_config(
+    update_config_inner(
         app,
         state,
         AppConfigPatch {
@@ -1652,7 +1678,7 @@ fn toggle_hud_window(
         Some(v) => v,
         None => !state.config.read().map(|c| c.show_hud).unwrap_or(true),
     };
-    let _ = update_config(
+    let _ = update_config_inner(
         app,
         state,
         AppConfigPatch {
@@ -1717,7 +1743,13 @@ fn fast_hide_and_exit(app: &AppHandle, should_cleanup_fw: bool, log_msg: &str) {
 }
 
 #[tauri::command]
-fn quit_app(app: AppHandle, state: State<'_, AppState>, kill_claude_first: Option<bool>) {
+fn quit_app(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kill_claude_first: Option<bool>,
+) -> Result<(), String> {
+    ensure_main_window_caller(&window, "quit_app")?;
     let ks_active = state
         .killswitch
         .read()
@@ -1783,6 +1815,7 @@ fn quit_app(app: AppHandle, state: State<'_, AppState>, kill_claude_first: Optio
         std::thread::sleep(Duration::from_millis(250));
         std::process::exit(0);
     });
+    Ok(())
 }
 
 #[tauri::command]
@@ -1861,10 +1894,12 @@ async fn run_preflight_checks(
 
 #[tauri::command]
 async fn fix_preflight_item(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     item_id: String,
 ) -> Result<FixResult, String> {
+    ensure_main_window_caller(&window, "fix_preflight_item")?;
     let _gate = state.preflight_gate.lock().await;
     logger::log_info("fix", format!("开始执行单项修复: item_id={item_id}"));
     let cfg = state
@@ -1918,9 +1953,11 @@ async fn fix_preflight_item(
 
 #[tauri::command]
 async fn one_click_fix_all(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<BatchFixResult, String> {
+    ensure_main_window_caller(&window, "one_click_fix_all")?;
     let _gate = state.preflight_gate.lock().await;
     logger::log_info("fix", "开始执行一键处理全部问题");
     let cfg = state
@@ -1984,9 +2021,11 @@ async fn one_click_fix_all(
 
 #[tauri::command]
 async fn safe_launch_claude(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    ensure_main_window_caller(&window, "safe_launch_claude")?;
     let audit_prog = get_deep_audit_progress();
     if audit_prog.running {
         let msg = format!(
@@ -2080,6 +2119,16 @@ async fn safe_launch_claude(
         if let Some(target) = target_opt {
             // 仅在全部必须项复核通过、无熔断且确认已找到 Claude 启动目标后，再优雅释放 Kill-Hold 防复活锁
             release_kill_hold_internal(&app, &state, "安全启动 Claude 复核通过，优雅释放防复活盯防锁");
+            // R2-P1-14：拉起前静默刷新 Windows DNS 缓存，清掉切换前可能残留的旧真实公网 IP 解析记录
+            let _ = tokio::task::spawn_blocking(|| {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = std::process::Command::new("ipconfig")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .arg("/flushdns")
+                    .status();
+            })
+            .await;
             if bundle.detected_org_id.is_none() {
                 crate::preflight::mark_clean_empty_launch_in_session();
             }
@@ -2110,11 +2159,13 @@ static MANUAL_NODE_SWITCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 #[tauri::command]
 async fn switch_locked_node(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     name: String,
     force_ignore_risk: bool,
 ) -> Result<SwitchNodeResult, String> {
+    ensure_main_window_caller(&window, "switch_locked_node")?;
     let _gate = state.preflight_gate.lock().await;
     logger::log_info(
         "nodes",
@@ -2174,17 +2225,48 @@ async fn switch_locked_node(
         }
     }
 
-    // 增量 17：切节点期间启用事务级防复活锁定，切换完成后无缝衔接短时防复活盯防
-    acquire_kill_hold_tx(&app, &state, &format!("正在切换锁定节点至 {name}"));
+    // 增量 17：仅在 0 进程正常切换时启用事务级防复活锁定；若用户已明确选择保留运行中 Claude（force_ignore_risk=true 且 bg_procs>0），
+    // 则不触发 Kill-Hold 强杀用户保留的进程
+    let use_kill_hold = !(bg_procs > 0 && force_ignore_risk);
+    if use_kill_hold {
+        acquire_kill_hold_tx(&app, &state, &format!("正在切换锁定节点至 {name}"));
+    }
+    // P1-A6：切换策略组前先并发掐断旧节点活跃长连接，彻底消除双 IP 并发窗口
+    let closed_before = close_all_live_claude_connections_on(&ep).await;
     // ND-02：标记本次为软件内主动合法切换，避免 1s 哨兵误判为外部/订阅静默偷换
     record_intentional_node_switch(&name);
     let select_res = select_proxy_in_group(&ep, &target_group, &name).await;
     if let Err(err) = select_res {
-        release_kill_hold_tx(&app, &state, Some(cfg.kill_hold_seconds));
+        if use_kill_hold {
+            release_kill_hold_tx(&app, &state, Some(cfg.kill_hold_seconds));
+        }
         return Err(err);
     }
     // T-102：用户在软件内手动切换节点时，同步更新 Clash 顶层主策略组与 profiles.yaml selected[0]=Claude-Fixed，确保两端 100% 一致
     let _ = crate::preflight::sync_clash_selection_everywhere(&ep, &name).await;
+    // R2-P1-12 / P1-A6：切完后二次仅掐 chains 不含新节点的漏网旧连接（不误掐刚建的新连接）并静默刷新 DNS 缓存
+    let closed_after =
+        crate::killswitch::close_all_live_claude_connections_except_node_on(&ep, Some(&name))
+            .await;
+    let closed_stale = closed_before + closed_after;
+    if closed_stale > 0 {
+        logger::log_info(
+            "nodes",
+            format!("切节点至 {name} 前后已主动掐断 {closed_stale} 条旧节点残留长连接，防止双 IP 并发"),
+        );
+    }
+    #[cfg(windows)]
+    {
+        let _ = tokio::task::spawn_blocking(|| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("ipconfig")
+                .creation_flags(CREATE_NO_WINDOW)
+                .arg("/flushdns")
+                .status();
+        })
+        .await;
+    }
     // 用户在软件内主动点击「切换锁定」时，同步更新主力节点基线、清空旧 IP 基线并校准新节点漂移历史（绝不把切节点算成漂移）
     crate::mihomo::reset_node_drift_history(&name);
     crate::preflight::clear_contaminated_node_if_switched(&name);
@@ -2202,7 +2284,9 @@ async fn switch_locked_node(
     tokio::time::sleep(Duration::from_millis(220)).await;
     let _ = probe_single_node_deep_via_proxy_with_integrity(&name, mixed_port, true).await;
     let mut bundle = run_all_preflight_checks(&cfg_updated, list_claude_processes().len() as u32).await;
-    release_kill_hold_tx(&app, &state, Some(cfg.kill_hold_seconds));
+    if use_kill_hold {
+        release_kill_hold_tx(&app, &state, Some(cfg.kill_hold_seconds));
+    }
     persist_baseline_if_needed(
         &state,
         &bundle.snapshot.current_node,
@@ -2355,6 +2439,35 @@ fn spawn_deep_node_audit_task(
             return;
         };
 
+        // NET-P1-2：防纯网页端串 IP —— 若当前存在活跃的非遥测/非探针 Claude 业务连接（例如浏览器正开着 claude.ai），拒绝切生产组 Claude-Fixed
+        let live_web_conns = crate::killswitch::get_live_claude_connections_on(&ep).await;
+        let active_user_sessions = live_web_conns
+            .iter()
+            .filter(|c| {
+                let proc_low = c.process.to_ascii_lowercase();
+                let chain_up = c.chain.to_ascii_uppercase();
+                let is_rejected = chain_up.contains("REJECT");
+                !is_rejected
+                    && c.domain_category != "telemetry"
+                    && c.domain_category != "update_status"
+                    && !proc_low.contains("fd claude guard")
+                    && !proc_low.contains("fd-claude-guard")
+            })
+            .count();
+        if active_user_sessions > 0 {
+            let done = DeepAuditProgress {
+                running: false,
+                phase: "blocked".into(),
+                message: format!(
+                    "检测到网页端或客户端仍有 {active_user_sessions} 条活跃 Claude 业务连接，为防止切换节点造成双 IP 串线已中止批量核验；请先关闭 claude.ai 页面后再试。"
+                ),
+                ..Default::default()
+            };
+            set_deep_audit_progress(done.clone());
+            let _ = app_bg.emit("guard://node-audit-progress", done);
+            return;
+        }
+
         let Ok(proxies) = fetch_proxies_raw(&ep).await else {
             let done = DeepAuditProgress {
                 running: false,
@@ -2367,37 +2480,26 @@ fn spawn_deep_node_audit_task(
             return;
         };
 
-        // BUG-P1-10：前置校验代理模式非 direct 且 GLOBAL 未脱组，防止脱组期间实测全量串线污染 24h 磁盘缓存
+        // BUG-P1-10 + 拍板 2：前置校验代理模式必须为 rule（严禁 direct 或 global 模式下批量切节点污染缓存）
         let m_cfg_opt = fetch_configs(&ep).await.ok();
         if let Some(ref m_cfg) = m_cfg_opt {
-            if m_cfg.mode.eq_ignore_ascii_case("direct") {
+            if m_cfg.mode.eq_ignore_ascii_case("direct") || m_cfg.mode.eq_ignore_ascii_case("global") {
+                let mode_tag = if m_cfg.mode.eq_ignore_ascii_case("global") {
+                    "全局 (GLOBAL)"
+                } else {
+                    "全局直连 (DIRECT)"
+                };
                 let done = DeepAuditProgress {
                     running: false,
                     phase: "blocked".into(),
-                    message: "当前 Clash 处于全局直连 (DIRECT) 模式，为防止直连污染节点缓存已拒绝核验，请先切回「规则」模式。".into(),
+                    message: format!(
+                        "当前 Clash 处于{mode_tag}模式，为防止绕过分流或污染节点缓存已拒绝核验，请先切回「规则 (Rule)」模式。"
+                    ),
                     ..Default::default()
                 };
                 set_deep_audit_progress(done.clone());
                 let _ = app_bg.emit("guard://node-audit-progress", done);
                 return;
-            }
-            if m_cfg.mode.eq_ignore_ascii_case("global") {
-                let global_now = extract_proxy_group(&proxies, "GLOBAL")
-                    .map(|g| g.now)
-                    .unwrap_or_default();
-                if !global_now.eq_ignore_ascii_case("Claude-Fixed") {
-                    let done = DeepAuditProgress {
-                        running: false,
-                        phase: "blocked".into(),
-                        message: format!(
-                            "当前 Clash 处于 GLOBAL 模式但指向「{global_now}」（未锁至 Claude-Fixed），为防串线污染缓存已跳过核验。"
-                        ),
-                        ..Default::default()
-                    };
-                    set_deep_audit_progress(done.clone());
-                    let _ = app_bg.emit("guard://node-audit-progress", done);
-                    return;
-                }
             }
         }
 
@@ -2668,11 +2770,13 @@ fn get_deep_audit_status() -> DeepAuditProgress {
 
 #[tauri::command]
 async fn start_deep_node_audit(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     force_all: Option<bool>,
     target_node: Option<String>,
     target_nodes: Option<Vec<String>>,
 ) -> Result<DeepAuditProgress, String> {
+    ensure_main_window_caller(&window, "start_deep_node_audit")?;
     spawn_deep_node_audit_task(
         app,
         force_all.unwrap_or(false),
@@ -2683,20 +2787,26 @@ async fn start_deep_node_audit(
 }
 
 #[tauri::command]
-fn cancel_deep_node_audit(app: AppHandle) -> DeepAuditProgress {
+fn cancel_deep_node_audit(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+) -> Result<DeepAuditProgress, String> {
+    ensure_main_window_caller(&window, "cancel_deep_node_audit")?;
     request_cancel_deep_audit();
     let mut cur = get_deep_audit_progress();
     cur.message = "正在停止核验并恢复原锁定节点...".into();
     let _ = app.emit("guard://node-audit-progress", cur.clone());
-    cur
+    Ok(cur)
 }
 
 /// 重置当前锁定节点的 24h 落地 IP 漂移基准（用户确认漂移后的合规新 IP 已稳定时使用）
 #[tauri::command]
 async fn reset_node_drift_baseline(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    ensure_main_window_caller(&window, "reset_node_drift_baseline")?;
     let _gate = state.preflight_gate.lock().await;
     let cur_node = state
         .snapshot
@@ -2770,10 +2880,12 @@ async fn get_live_connections(
 /// BUG-P1-20：将用户确认已处理的实时异常连接 ID 登记到后端状态，立即重算并广播 GuardSnapshot，同步消退侧边栏与 HUD 报警灯
 #[tauri::command]
 async fn ack_flow_anomalies(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<GuardSnapshot, String> {
+    ensure_main_window_caller(&window, "ack_flow_anomalies")?;
     if let Ok(mut acked) = state.acked_flow_ids.write() {
         for id in ids {
             if !id.is_empty() {
@@ -2813,10 +2925,12 @@ async fn ack_flow_anomalies(
 
 #[tauri::command]
 async fn close_connection(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
+    ensure_main_window_caller(&window, "close_connection")?;
     logger::log_warn("traffic", format!("手动掐断连接: id={id}"));
     close_mihomo_connection(&id).await?;
     let acked = state
@@ -2840,10 +2954,12 @@ async fn close_connection(
 
 #[tauri::command]
 async fn kill_claude_processes(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     clean_telemetry: bool,
 ) -> Result<KillReport, String> {
+    ensure_main_window_caller(&window, "kill_claude_processes")?;
     let mut report = tokio::task::spawn_blocking(move || kill_claude_process_tree(clean_telemetry))
         .await
         .map_err(|e| format!("强杀进程任务调度失败: {e}"))?;
@@ -2876,11 +2992,13 @@ async fn kill_claude_processes(
 
 #[tauri::command]
 async fn start_kill_hold_cmd(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     duration_secs: Option<u32>,
     reason: Option<String>,
 ) -> Result<KillHoldSnapshot, String> {
+    ensure_main_window_caller(&window, "start_kill_hold_cmd")?;
     let _ = tokio::task::spawn_blocking(|| kill_claude_process_tree(false)).await;
     let default_secs = state
         .config
@@ -2897,27 +3015,43 @@ async fn start_kill_hold_cmd(
 }
 
 #[tauri::command]
-fn release_kill_hold_cmd(app: AppHandle, state: State<'_, AppState>) -> KillHoldSnapshot {
-    // 熔断激活期间的事务盯防锁与防火墙出站阻断联动，不允许绕过熔断单独拆掉盯防锁造成“解锁了但防火墙仍封锁”的割裂状态
+fn release_kill_hold_cmd(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<KillHoldSnapshot, String> {
+    ensure_main_window_caller(&window, "release_kill_hold_cmd")?;
+    // 熔断激活期间或备份/还原事务锁持有期间，严禁外部单独拆掉盯防锁
     let ks_active = state
         .killswitch
         .read()
         .map(|k| k.active)
         .unwrap_or(false);
-    if ks_active {
+    let tx_locked = state
+        .kill_hold
+        .write()
+        .map(|mut kh| kh.snapshot_and_sweep(Instant::now()).tx_locked)
+        .unwrap_or(false);
+    if ks_active || tx_locked {
         if let Ok(mut kh) = state.kill_hold.write() {
-            return kh.snapshot_and_sweep(Instant::now());
+            return Ok(kh.snapshot_and_sweep(Instant::now()));
         }
     }
-    release_kill_hold_internal(&app, &state, "用户手动解除防复活持续盯防锁")
+    Ok(release_kill_hold_internal(
+        &app,
+        &state,
+        "用户手动解除防复活持续盯防锁",
+    ))
 }
 
 #[tauri::command]
 async fn trigger_killswitch(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     reason: Option<String>,
 ) -> Result<KillSwitchState, String> {
+    ensure_main_window_caller(&window, "trigger_killswitch")?;
     let anti_flush = state
         .config
         .read()
@@ -2995,10 +3129,12 @@ async fn trigger_killswitch(
 
 #[tauri::command]
 async fn force_release_killswitch(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     confirmed: bool,
 ) -> Result<KillSwitchState, String> {
+    ensure_main_window_caller(&window, "force_release_killswitch")?;
     let (bg_procs, ks) = tokio::task::spawn_blocking(move || {
         let bg = list_claude_processes().len() as u32;
         release_killswitch(confirmed, bg).map(|k| (bg, k))
@@ -3091,10 +3227,12 @@ async fn get_log_analysis(state: State<'_, AppState>) -> Result<LogAnalysisRepor
 /// T-202：持久化日志已读 ID 集合并立即重算 GuardSnapshot 广播至主窗口与悬浮窗（彻底解决已读后悬浮窗仍显异常与重启复发）
 #[tauri::command]
 async fn ack_log_events(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<GuardSnapshot, String> {
+    ensure_main_window_caller(&window, "ack_log_events")?;
     if !ids.is_empty() {
         let cfg_path = state.config_path.clone();
         let cfg_to_save = if let Ok(mut cfg) = state.config.write() {
@@ -3121,9 +3259,11 @@ async fn ack_log_events(
 /// 一次性将后端 watchdog 当前全部未读日志事件（含所有折叠子 ID）持久化标为已读并广播清零快照，彻底根除前后端 ID 体系不一致导致的角标反弹
 #[tauri::command]
 async fn ack_all_log_events(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<GuardSnapshot, String> {
+    ensure_main_window_caller(&window, "ack_all_log_events")?;
     let extra = state
         .injected_logs
         .read()
@@ -3224,7 +3364,12 @@ async fn recompute_and_emit_log_ack_snapshot(
 }
 
 #[tauri::command]
-fn simulate_log_anomaly(app: AppHandle, state: State<'_, AppState>) -> Result<LogEvent, String> {
+fn simulate_log_anomaly(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<LogEvent, String> {
+    ensure_main_window_caller(&window, "simulate_log_anomaly")?;
     let ev = LogEvent {
         id: format!("sim-{}", chrono::Local::now().timestamp_millis()),
         rule_id: Some("pb_rate".into()),
@@ -3283,7 +3428,12 @@ fn simulate_log_anomaly(app: AppHandle, state: State<'_, AppState>) -> Result<Lo
 }
 
 #[tauri::command]
-async fn clear_simulated_logs(app: AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
+async fn clear_simulated_logs(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    ensure_main_window_caller(&window, "clear_simulated_logs")?;
     let removed = if let Ok(mut list) = state.injected_logs.write() {
         let len = list.len();
         list.clear();
@@ -3372,8 +3522,10 @@ async fn preview_anonymous_feedback_payload(state: State<'_, AppState>) -> Resul
 /// T-303：用户主动点击「一键匿名上报排障」异步提交脱敏诊断快照并生成唯一单号
 #[tauri::command]
 async fn submit_anonymous_feedback_report_cmd(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<FeedbackReportResult, String> {
+    ensure_main_window_caller(&window, "submit_anonymous_feedback_report_cmd")?;
     let snap = state
         .snapshot
         .read()
@@ -3424,10 +3576,12 @@ async fn inspect_telemetry_data() -> Result<TelemetryInspection, String> {
 /// 优先直连提交，直连失败或非 2xx 时自动通过本机 Clash 混合端口代理兜底重发，全程写入结构化诊断日志
 #[tauri::command]
 async fn submit_wishlist_vote(
+    window: tauri::WebviewWindow,
     selected_items: Vec<String>,
     custom_wishes: Vec<String>,
     device_info: Option<String>,
 ) -> Result<bool, String> {
+    ensure_main_window_caller(&window, "submit_wishlist_vote")?;
     if selected_items.is_empty() && custom_wishes.is_empty() {
         return Ok(false);
     }
@@ -3587,10 +3741,14 @@ async fn submit_wishlist_vote(
 
 #[tauri::command]
 async fn cleanup_all_guard_firewall_rules_cmd(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let msg = tokio::task::spawn_blocking(cleanup_all_guard_firewall_rules)
+    ensure_main_window_caller(&window, "cleanup_all_guard_firewall_rules_cmd")?;
+    let msg = tokio::task::spawn_blocking(
+        crate::killswitch::cleanup_all_guard_firewall_rules_elevated,
+    )
         .await
         .map_err(|e| format!("防火墙清理调度失败: {e}"))??;
     if let Ok(mut ks) = state.killswitch.write() {
@@ -3609,10 +3767,12 @@ async fn cleanup_all_guard_firewall_rules_cmd(
 
 #[tauri::command]
 async fn confirm_primary_org_binding(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     org_id: String,
 ) -> Result<PreflightReport, String> {
+    ensure_main_window_caller(&window, "confirm_primary_org_binding")?;
     let _gate = state.preflight_gate.lock().await;
     let updated_cfg = {
         let mut guard = state
@@ -3662,9 +3822,11 @@ async fn confirm_primary_org_binding(
 
 #[tauri::command]
 async fn confirm_current_account(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PreflightReport, String> {
+    ensure_main_window_caller(&window, "confirm_current_account")?;
     let _gate = state.preflight_gate.lock().await;
     let confirm_msg = tokio::task::spawn_blocking(
         crate::preflight::confirm_single_current_account_from_disk,
@@ -3706,9 +3868,11 @@ async fn confirm_current_account(
 
 #[tauri::command]
 async fn acknowledge_ban_warn_session(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PreflightReport, String> {
+    ensure_main_window_caller(&window, "acknowledge_ban_warn_session")?;
     let _gate = state.preflight_gate.lock().await;
     crate::preflight::acknowledge_ban_warn_in_session();
     logger::log_event(
@@ -3773,14 +3937,19 @@ async fn preview_claude_cleanup_plan_cmd() -> Result<CleanupPlanPreview, String>
 }
 
 #[tauri::command]
-async fn delete_backup(file_name: String) -> Result<String, String> {
+async fn delete_backup(
+    window: tauri::WebviewWindow,
+    file_name: String,
+) -> Result<String, String> {
+    ensure_main_window_caller(&window, "delete_backup")?;
     tokio::task::spawn_blocking(move || delete_backup_file_in(&backups_dir(), &file_name))
         .await
         .map_err(|e| format!("删除备份调度失败: {e}"))?
 }
 
 #[tauri::command]
-async fn clear_all_backups() -> Result<usize, String> {
+async fn clear_all_backups(window: tauri::WebviewWindow) -> Result<usize, String> {
+    ensure_main_window_caller(&window, "clear_all_backups")?;
     tokio::task::spawn_blocking(|| clear_all_backups_in(&backups_dir()))
         .await
         .map_err(|e| format!("清空备份调度失败: {e}"))?
@@ -3788,15 +3957,21 @@ async fn clear_all_backups() -> Result<usize, String> {
 
 #[tauri::command]
 async fn backup_and_clean_claude(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     selected_categories: Option<Vec<String>>,
+    skip_backup: Option<bool>,
 ) -> Result<BackupInfo, String> {
+    if window.label() != "main" {
+        return Err("安全拦截：仅主控制台窗口允许执行目录清理".into());
+    }
+    let skip_backup_flag = skip_backup.unwrap_or(false);
     acquire_kill_hold_tx(&app, &state, "原子备份清理期间防复活锁定");
     logger::log_info(
         "maintenance",
         format!(
-            "开始执行异步原子 ZIP 备份并按勾选项清理本地目录: categories={:?}",
+            "开始执行异步清理本地目录: categories={:?}, skip_backup={skip_backup_flag}",
             selected_categories
         ),
     );
@@ -3808,7 +3983,10 @@ async fn backup_and_clean_claude(
         })
         .unwrap_or(true);
     let res = tokio::task::spawn_blocking(move || {
-        backup_and_clean_claude_dirs_selected(selected_categories.as_deref())
+        crate::maintenance::backup_and_clean_claude_dirs_selected_with_options(
+            selected_categories.as_deref(),
+            skip_backup_flag,
+        )
     })
     .await
     .map_err(|e| format!("备份清理后台线程异常: {e}"))
@@ -3840,7 +4018,8 @@ async fn backup_and_clean_claude(
 }
 
 #[tauri::command]
-async fn create_manual_backup() -> Result<BackupInfo, String> {
+async fn create_manual_backup(window: tauri::WebviewWindow) -> Result<BackupInfo, String> {
+    ensure_main_window_caller(&window, "create_manual_backup")?;
     let info = tokio::task::spawn_blocking(create_manual_backup_snapshot)
         .await
         .map_err(|e| format!("手动备份线程异常: {e}"))??;
@@ -3853,10 +4032,14 @@ async fn create_manual_backup() -> Result<BackupInfo, String> {
 
 #[tauri::command]
 async fn restore_backup(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     file_name: String,
 ) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("安全拦截：仅主控制台窗口允许执行备份还原".into());
+    }
     acquire_kill_hold_tx(&app, &state, "原子快照还原期间防复活锁定");
     logger::log_info("maintenance", format!("开始执行异步原子事务快照还原: {file_name}"));
     let fname = file_name.clone();
@@ -3872,9 +4055,11 @@ async fn restore_backup(
 
 #[tauri::command]
 async fn export_ai_diagnostic_bundle_cmd(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     context_item_id: Option<String>,
 ) -> Result<DiagnosticBundleResult, String> {
+    ensure_main_window_caller(&window, "export_ai_diagnostic_bundle_cmd")?;
     let cfg = state
         .config
         .read()
@@ -3905,7 +4090,10 @@ async fn export_ai_diagnostic_bundle_cmd(
 }
 
 #[tauri::command]
-fn open_file_folder(path: String) -> Result<(), String> {
+fn open_file_folder(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("安全拦截：仅主控制台窗口允许打开本地目录".into());
+    }
     open_folder_and_select(&path)
 }
 
@@ -3953,7 +4141,10 @@ fn is_ms_store_protocol_registered() -> bool {
 
 /// 白名单打开官方外部链接（仅允许官方白名单地址，支持直达微软商店并自动降级官网下载页）
 #[tauri::command]
-async fn open_external_url(url: String) -> Result<(), String> {
+async fn open_external_url(window: tauri::WebviewWindow, url: String) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("安全拦截：仅主控制台窗口允许打开外部链接".into());
+    }
     let trimmed = url.trim().to_string();
     if !is_allowed_official_github_url(&trimmed) {
         return Err("仅允许打开项目白名单内的官方地址".into());
@@ -4015,11 +4206,27 @@ fn log_frontend_event(level: String, module: String, message: String) {
         "WARN" => "WARN",
         _ => "INFO",
     };
-    logger::write_log(norm, &format!("ui:{module}"), &message);
+    let clean_mod: String = module
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .take(64)
+        .collect();
+    let safe_mod = if clean_mod.is_empty() {
+        "unknown".to_string()
+    } else {
+        clean_mod
+    };
+    // 限长至 4096 字节并安全按 UTF-8 字符边界截断，防超大前端载荷刷爆本地日志盘
+    let mut end = message.len().min(4096);
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    logger::write_log(norm, &format!("ui:{safe_mod}"), &message[..end]);
 }
 
 #[tauri::command]
-fn open_guard_logs_dir() -> Result<String, String> {
+fn open_guard_logs_dir(window: tauri::WebviewWindow) -> Result<String, String> {
+    ensure_main_window_caller(&window, "open_guard_logs_dir")?;
     logger::open_logs_directory()
 }
 
@@ -4786,6 +4993,8 @@ fn spawn_background_engines(app: AppHandle) {
 
     // 1.0B 零轮询网卡变更守望者：NotifyIpInterfaceChange 监听 Wintun 虚拟网卡掉线/切网，<10ms 唤醒热熔断检查
     {
+        // P0-4：启动即异步预热一次完整防火墙目标缓存（含 MSIX），确保首次合盖休眠 0ms 命中绝不跑 PowerShell
+        crate::process::prewarm_claude_firewall_targets_cache_async();
         let wake_net = instant_radar_wake.clone();
         crate::process::start_ip_interface_change_watcher(std::sync::Arc::new(move || {
             wake_net.notify_one();
@@ -4808,144 +5017,255 @@ fn spawn_background_engines(app: AppHandle) {
             })
             .await
             .unwrap_or(((0, 0), std::collections::HashSet::new()));
+        let power_resume = crate::process::power_resume_notifier();
         let mut last_mihomo_sig: Option<(bool, bool, String, String, String)> = None;
         let mut disconnect_burst = DisconnectBurstTracker::default();
+        let mut web_flow_poll_tick: u8 = 0;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
             let before_tick_wall = SystemTime::now();
+            let mut power_resumed_event = false;
             tokio::select! {
                 _ = ticker.tick() => {}
                 _ = wake_radar.notified() => {}
+                _ = power_resume.notified() => {
+                    power_resumed_event = true;
+                }
             }
 
             let Some(state) = app_radar.try_state::<AppState>() else {
                 continue;
             };
 
-            // 1A. 增量 13：仅检测 tick 睡眠期间的墙钟跳变（>= 15s）判定休眠唤醒，彻底杜绝上轮 20s 体检把自身误判为系统休眠
-            let now_wall = SystemTime::now();
-            if let Ok(delta) = now_wall.duration_since(before_tick_wall) {
-                if delta.as_secs() >= 15 {
-                    let wake_guard = state
-                        .config
-                        .read()
-                        .map(|c| c.wake_preblock_guard)
-                        .unwrap_or(true);
-                    if wake_guard {
-                        let wake_start = Instant::now();
-                        let applied = tokio::task::spawn_blocking(|| set_wake_preblock_rule(true))
-                            .await
-                            .unwrap_or(false);
-                        logger::log_event(
-                            "WARN",
+            // 同步当前配置中的休眠预锁开关到 Win32 电源监听窗口
+            let wake_guard_enabled = state
+                .config
+                .read()
+                .map(|c| c.wake_preblock_guard)
+                .unwrap_or(true);
+            crate::process::set_power_preblock_enabled(wake_guard_enabled);
+
+            // 1A. NET-P0-6 / P0-5：优先响应 Win32 WM_POWERBROADCAST 唤醒事件（睡前已 0ms 挂锁），并以墙钟跳变 >= 15s 兜底；
+            //     按单调递增世代号隔离连续休眠，严禁旧恢复协程误解新锁；即使开关中途关闭，若仍有唤醒锁残留仍须负责清理。
+            let wall_jump_secs = SystemTime::now()
+                .duration_since(before_tick_wall)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let should_handle_wake = if power_resumed_event || wall_jump_secs >= 15 {
+                if wake_guard_enabled {
+                    true
+                } else {
+                    tokio::task::spawn_blocking(has_active_wake_rules)
+                        .await
+                        .unwrap_or(false)
+                }
+            } else {
+                false
+            };
+            if should_handle_wake {
+                let trigger_desc = if power_resumed_event {
+                    "Win32 电源唤醒广播 (WM_POWERBROADCAST)".to_string()
+                } else {
+                    format!("墙钟跳变 {}s", wall_jump_secs)
+                };
+                // 每次新唤醒立即分配新世代号，旧等待协程看到世代变化自动安静退出，绝不丢弃第 2 次唤醒也不误解新锁
+                let my_gen = crate::killswitch::bump_wake_rule_generation();
+                let app_wake = app_radar.clone();
+                let guard_on = wake_guard_enabled;
+                tauri::async_runtime::spawn(async move {
+                    let wake_start = Instant::now();
+                    let release_or_alert = |gen_id: u64, app_h: AppHandle| async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            crate::killswitch::set_wake_preblock_rule_release_if_gen(gen_id)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("唤醒防火墙释放线程异常: {e}")));
+                        if let Err(err_msg) = res {
+                            logger::log_warn("wake_guard", &err_msg);
+                            if let Some(st) = app_h.try_state::<AppState>() {
+                                dispatch_native_alert(
+                                    &app_h,
+                                    &st,
+                                    "wake_release_failed",
+                                    true,
+                                    "休眠唤醒防火墙锁未能自动释放",
+                                    &err_msg,
+                                );
+                            }
+                            return false;
+                        }
+                        true
+                    };
+
+                    if !guard_on {
+                        let released = release_or_alert(my_gen, app_wake.clone()).await;
+                        logger::log_info(
                             "wake_guard",
-                            "wake_preblock_window",
-                            None,
-                            format!(
-                                "检测到系统休眠唤醒（墙钟跳变 {}s），已启动最长 15 秒预阻断安全窗 (fw={applied})",
-                                delta.as_secs()
-                            ),
-                            Some(serde_json::json!({ "wallJumpSecs": delta.as_secs(), "firewallApplied": applied })),
+                            format!("唤醒预锁开关已关闭，已清理遗留唤醒防火墙规则 (released={released})"),
                         );
-                        // 休眠唤醒后延迟 60s 触发一次补偿更新自检（严格受 4h 持久化节流约束，未满 4h 零网络请求）
-                        spawn_delayed_silent_update_check(
-                            app_radar.clone(),
-                            crate::updater::UPDATE_WAKE_RECOVERY_DELAY_SECS,
-                        );
-                        // 等待 Clash 管道在线 + TUN 开启 + 非 Direct 模式就绪，最长保护 15 秒（防止超时裸放行）
-                        let mut recovered = false;
-                        for _ in 0..30 {
-                            if let Some(ep) = discover_endpoint().await {
-                                if let Ok(m_cfg) = fetch_configs(&ep).await {
-                                    if m_cfg.tun_enable
-                                        && !m_cfg.mode.eq_ignore_ascii_case("direct")
-                                    {
-                                        recovered = true;
-                                        break;
+                        return;
+                    }
+
+                    // R2-P0-3：若睡前 PBT_APMSUSPEND 已成功预挂唤醒锁，直接沿用不再 delete+add 撕开裸连窗；仅在未挂锁时补挂
+                    let already_locked = tokio::task::spawn_blocking(has_active_wake_rules)
+                        .await
+                        .unwrap_or(false);
+                    let applied = if power_resumed_event && already_locked {
+                        true
+                    } else {
+                        tokio::task::spawn_blocking(|| set_wake_preblock_rule(true))
+                            .await
+                            .unwrap_or(false)
+                    };
+                    logger::log_event(
+                        "WARN",
+                        "wake_guard",
+                        "wake_preblock_window",
+                        None,
+                        format!(
+                            "检测到系统休眠唤醒（{trigger_desc}），已启动异步最长 15 秒预阻断安全窗 (fw={applied}, gen={my_gen})"
+                        ),
+                        Some(serde_json::json!({ "trigger": trigger_desc, "firewallApplied": applied, "gen": my_gen })),
+                    );
+                    spawn_delayed_silent_update_check(
+                        app_wake.clone(),
+                        crate::updater::UPDATE_WAKE_RECOVERY_DELAY_SECS,
+                    );
+                    // 严格放行判据：Mihomo 在线 + TUN 开启 + Rule 模式 + Fake-IP + Claude-Fixed 非禁区非 DIRECT/REJECT
+                    let mut recovered = false;
+                    for _ in 0..30 {
+                        if crate::killswitch::current_wake_rule_generation() != my_gen {
+                            logger::log_info(
+                                "wake_guard",
+                                format!("旧唤醒恢复协程 (gen={my_gen}) 已被新一轮休眠/唤醒取代，安静退出"),
+                            );
+                            return;
+                        }
+                        if let Some(ep) = discover_endpoint().await {
+                            if let Ok(m_cfg) = fetch_configs(&ep).await {
+                                let cfg_ok = m_cfg.tun_enable
+                                    && m_cfg.mode.eq_ignore_ascii_case("rule")
+                                    && m_cfg.dns_enhanced_mode.eq_ignore_ascii_case("fake-ip");
+                                if cfg_ok {
+                                    if let Ok(proxies) = fetch_proxies_raw(&ep).await {
+                                        if let Some(g) = extract_proxy_group(&proxies, "Claude-Fixed") {
+                                            let safe = !g.now.is_empty()
+                                                && !is_blocked_node_name(&g.now)
+                                                && !g.now.eq_ignore_ascii_case("DIRECT")
+                                                && !g.now.eq_ignore_ascii_case("REJECT");
+                                            if safe {
+                                                recovered = true;
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            tokio::time::sleep(Duration::from_millis(500)).await;
                         }
-                        let wake_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    if crate::killswitch::current_wake_rule_generation() != my_gen {
+                        return;
+                    }
+                    let wake_procs =
+                        tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
                             .await
                             .unwrap_or(0);
+                    let released_ok = if let Some(st_wake) = app_wake.try_state::<AppState>() {
                         if !recovered && wake_procs > 0 {
-                            let (auto_ks_wake, anti_flush) = state
+                            let (auto_ks_wake, anti_flush) = st_wake
                                 .config
                                 .read()
                                 .map(|c| (c.auto_kill_switch, c.anti_upload_flush))
                                 .unwrap_or((true, true));
                             if auto_ks_wake {
                                 if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
-                                    let already = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+                                    let already = st_wake
+                                        .killswitch
+                                        .read()
+                                        .map(|k| k.active)
+                                        .unwrap_or(false);
                                     if !already {
                                         let ks = trigger_four_layer_killswitch(
-                                            "休眠唤醒 15 秒内代理 / TUN 仍未恢复且 Claude 进程存活，已自动转入正式 4 层熔断防裸连",
+                                            "休眠唤醒 15 秒内代理 / TUN / Fake-IP / 规则模式未全部恢复且 Claude 存活，已自动转入正式 4 层熔断防裸连",
                                             anti_flush,
                                         )
                                         .await;
-                                        acquire_killswitch_tx_once(&app_radar, &state, "休眠唤醒超时转 4 层熔断事务锁定");
-                                        let _ = tokio::task::spawn_blocking(|| set_wake_preblock_rule(false)).await;
-                                        if let Ok(mut guard) = state.killswitch.write() {
+                                        acquire_killswitch_tx_once(
+                                            &app_wake,
+                                            &st_wake,
+                                            "休眠唤醒超时转 4 层熔断事务锁定",
+                                        );
+                                        let rel = release_or_alert(my_gen, app_wake.clone()).await;
+                                        if let Ok(mut guard) = st_wake.killswitch.write() {
                                             *guard = ks.clone();
                                         }
-                                        let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
-                                            snap.kill_switch_active = true;
-                                            snap.health_level = "danger".into();
-                                            snap.status_label = "已自动熔断".into();
-                                            snap.bg_claude_procs = 0;
-                                            snap.kill_hold_active = true;
-                                            snap.kill_hold_tx_locked = true;
-                                            Some(snap.clone())
-                                        } else {
-                                            None
-                                        };
+                                        let snap_emit =
+                                            if let Ok(mut snap) = st_wake.snapshot.write() {
+                                                snap.kill_switch_active = true;
+                                                snap.health_level = "danger".into();
+                                                snap.status_label = "已自动熔断".into();
+                                                snap.bg_claude_procs = 0;
+                                                snap.kill_hold_active = true;
+                                                snap.kill_hold_tx_locked = true;
+                                                Some(snap.clone())
+                                            } else {
+                                                None
+                                            };
                                         if let Some(ref s) = snap_emit {
-                                            emit_killswitch_and_snapshot(&app_radar, &ks, s);
+                                            emit_killswitch_and_snapshot(&app_wake, &ks, s);
                                         } else {
-                                            let _ = app_radar.emit("guard://killswitch", ks.clone());
+                                            let _ =
+                                                app_wake.emit("guard://killswitch", ks.clone());
                                         }
                                         dispatch_killswitch_alert(
-                                            &app_radar,
-                                            &state,
+                                            &app_wake,
+                                            &st_wake,
                                             "wake_timeout",
                                             true,
                                             "休眠唤醒代理未恢复：已自动转入 4 层熔断",
-                                            "15 秒安全窗内 Clash / TUN 未就绪，已自动强杀 Claude 并锁死出站，恢复代理后再解除熔断。",
+                                            "15 秒安全窗内 Clash / TUN / Rule 模式未就绪，已自动强杀 Claude 并锁死出站，恢复代理后再解除熔断。",
                                         );
+                                        rel
                                     } else {
-                                        let _ = tokio::task::spawn_blocking(|| set_wake_preblock_rule(false)).await;
+                                        release_or_alert(my_gen, app_wake.clone()).await
                                     }
                                 } else {
-                                    let _ = tokio::task::spawn_blocking(|| set_wake_preblock_rule(false)).await;
+                                    release_or_alert(my_gen, app_wake.clone()).await
                                 }
                             } else {
-                                let _ = tokio::task::spawn_blocking(|| set_wake_preblock_rule(false)).await;
+                                let rel = release_or_alert(my_gen, app_wake.clone()).await;
                                 dispatch_native_alert(
-                                    &app_radar,
-                                    &state,
+                                    &app_wake,
+                                    &st_wake,
                                     "wake_timeout_warn_only",
                                     true,
                                     "休眠唤醒代理仍未恢复（未自动熔断）",
-                                    "15 秒安全窗结束但 Clash / TUN 仍未就绪，因已关闭「异常自动熔断」未强杀 Claude，请立即手动检查代理或手动熔断。",
+                                    "15 秒安全窗结束但 Clash / TUN / Rule 模式仍未就绪，因已关闭「异常自动熔断」未强杀 Claude，请立即手动检查代理或手动熔断。",
                                 );
+                                rel
                             }
                         } else {
-                            let _ = tokio::task::spawn_blocking(|| set_wake_preblock_rule(false)).await;
+                            release_or_alert(my_gen, app_wake.clone()).await
                         }
-                        logger::log_event(
-                            "INFO",
-                            "wake_guard",
-                            "wake_preblock_released",
-                            Some(wake_start.elapsed().as_millis() as u64),
-                            format!(
-                                "休眠唤醒安全窗复测完成 (clash_tun_recovered={recovered}, claude_procs={wake_procs})"
-                            ),
-                            Some(serde_json::json!({ "recovered": recovered, "claudeProcs": wake_procs })),
-                        );
-                    }
-                }
+                    } else {
+                        release_or_alert(my_gen, app_wake.clone()).await
+                    };
+                    logger::log_event(
+                        if released_ok { "INFO" } else { "WARN" },
+                        "wake_guard",
+                        if released_ok {
+                            "wake_preblock_released"
+                        } else {
+                            "wake_preblock_release_failed"
+                        },
+                        Some(wake_start.elapsed().as_millis() as u64),
+                        format!(
+                            "休眠唤醒安全窗复测完成 (clash_tun_rule_fakeip_recovered={recovered}, claude_procs={wake_procs}, released={released_ok})"
+                        ),
+                        Some(serde_json::json!({ "recovered": recovered, "claudeProcs": wake_procs, "released": released_ok })),
+                    );
+                });
             }
             // 1B. 事件级日志增量监听：磁盘指纹与扫盘全部移入 spawn_blocking；
             //     仅新增 level=="fail" 高危实锤事件时才重跑 17 项体检与触发 L2 遥测，普通 warn 仅刷新未读快照与本地提醒
@@ -5623,7 +5943,7 @@ fn spawn_background_engines(app: AppHandle) {
                 }
                 }
 
-                // 1B-3. 实时连接异常轻量同步（复用已发现 ep，避免重复 discover_endpoint）
+                // 1B-3. 实时连接异常轻量同步与高危泄漏自动毫秒级掐断（覆盖桌面端 + 纯网页端）
                 if let Some(ref ep) = ep_opt {
                     let prev_live_anom = state
                         .snapshot
@@ -5633,23 +5953,85 @@ fn spawn_background_engines(app: AppHandle) {
                     let procs_now = tokio::task::spawn_blocking(|| list_claude_processes().len())
                         .await
                         .unwrap_or(0);
-                    if procs_now > 0 || prev_live_anom > 0 {
+                    web_flow_poll_tick = web_flow_poll_tick.wrapping_add(1);
+                    // 客户端运行或存在未清异常时每拍全速巡检；纯网页端空闲态（procs_now == 0）每 2 拍（~4s）保活巡检，彻底消灭网页端盲区
+                    let should_scan_flows =
+                        procs_now > 0 || prev_live_anom > 0 || web_flow_poll_tick.is_multiple_of(2);
+                    if should_scan_flows {
                         let acked = state
                             .acked_flow_ids
                             .read()
                             .map(|s| s.clone())
                             .unwrap_or_default();
-                        let live_anom = get_live_claude_connections_on(ep)
-                            .await
+                        let auto_cut_enabled = state
+                            .config
+                            .read()
+                            .map(|c| c.auto_kill_switch)
+                            .unwrap_or(true);
+                        let live_conns = get_live_claude_connections_on(ep).await;
+                        let mut cut_summaries: Vec<String> = Vec::new();
+                        let mut cut_ids = std::collections::HashSet::<String>::new();
+                        if auto_cut_enabled {
+                            let has_severe = live_conns.iter().any(|c| c.anomaly && c.severe_leak);
+                            if has_severe {
+                                let (summaries, ids) =
+                                    auto_cut_severe_leaks_on(ep, &live_conns).await;
+                                cut_summaries = summaries;
+                                cut_ids = ids;
+                                if !cut_summaries.is_empty() {
+                                    let preview = cut_summaries
+                                        .iter()
+                                        .take(3)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join("；");
+                                    logger::log_warn(
+                                        "killswitch",
+                                        format!(
+                                            "实时防泄漏雷达自动掐断 {} 条高危直连/禁区连接: {preview}",
+                                            cut_summaries.len()
+                                        ),
+                                    );
+                                    dispatch_native_alert(
+                                        &app_radar,
+                                        &state,
+                                        "auto_cut_severe_leak",
+                                        true,
+                                        "FD Claude Guard 已自动掐断高危泄漏连接",
+                                        &format!(
+                                            "拦截 {} 条直连/禁区 Claude 相关连接：{preview}",
+                                            cut_summaries.len()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        // P2-4：仅按实际 DELETE 成功的连接 ID 精确隐藏，掐流失败的高危连接继续保持告警不漏报
+                        let live_anom = live_conns
                             .into_iter()
-                            .filter(|c| c.anomaly && !acked.contains(&c.id))
+                            .filter(|c| c.anomaly && !acked.contains(&c.id) && !cut_ids.contains(&c.id))
                             .count();
-                        if live_anom != prev_live_anom {
+                        if live_anom != prev_live_anom || !cut_summaries.is_empty() {
                             let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
                                 let node_issue =
                                     usize::from(snap.node_down || snap.node_drift_warn);
                                 snap.live_flow_anomalies = live_anom;
                                 snap.active_flow_anomalies = live_anom + node_issue;
+                                if !cut_summaries.is_empty() {
+                                    snap.hud_events.insert(
+                                        0,
+                                        HudEventLine {
+                                            message: format!(
+                                                "已自动掐断 {} 条直连/禁区泄漏连接",
+                                                cut_summaries.len()
+                                            ),
+                                            time: chrono::Local::now().format("%H:%M").to_string(),
+                                            level: "danger".into(),
+                                            target_tab: "nodes".into(),
+                                        },
+                                    );
+                                    snap.hud_events.truncate(4);
+                                }
                                 Some(snap.clone())
                             } else {
                                 None
@@ -6126,8 +6508,10 @@ async fn get_account_audit_history_report(
 
 #[tauri::command]
 async fn delete_account_audit_history(
+    window: tauri::WebviewWindow,
     org_prefix8: String,
 ) -> Result<Vec<crate::account_audit::ArchivedAccountSummary>, String> {
+    ensure_main_window_caller(&window, "delete_account_audit_history")?;
     let cache_path = crate::account_audit::default_audit_cache_path();
     tokio::task::spawn_blocking(move || {
         crate::account_audit::delete_account_history_entry(&cache_path, &org_prefix8)?;
@@ -6141,12 +6525,17 @@ async fn delete_account_audit_history(
 
 #[tauri::command]
 async fn verify_account_cloud_with_sk(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
-    raw_input: String,
+    mut raw_input: String,
     allow_switch_primary: Option<bool>,
 ) -> Result<crate::account_audit::AccountAuditReport, String> {
+    if window.label() != "main" {
+        crate::account_audit::cloud_probe::zeroize_string(&mut raw_input);
+        return Err("安全拦截：仅主控制台窗口允许执行账号云端核验".into());
+    }
     let mut runtime = build_runtime_guard_context(&state);
     if runtime.clash_online {
         runtime.clash_port = crate::preflight::resolve_active_mixed_port().await;
@@ -6161,15 +6550,17 @@ async fn verify_account_cloud_with_sk(
         },
     );
     let cache_path = crate::account_audit::default_audit_cache_path();
-    let report = crate::account_audit::run_desktop_cloud_verify(
+    let res = crate::account_audit::run_desktop_cloud_verify(
         &ctx,
         &cache_path,
         &raw_input,
         &runtime,
         allow_switch_primary.unwrap_or(false),
     )
-    .await
-    .map_err(|e| e.message)?;
+    .await;
+    // ACC-P1-5：用完即焚，立即清零 IPC 传入的整段 Copy as cURL / sessionKey 堆内存
+    crate::account_audit::cloud_probe::zeroize_string(&mut raw_input);
+    let report = res.map_err(|e| e.message)?;
 
     // 若云端核验确认当前唯一活跃单号无封禁且无跨端混登，自动写入本会话单号确认，避免控制台单号卫生锁重复卡 Warn
     let cloud_banned = report
@@ -6194,11 +6585,13 @@ async fn verify_account_cloud_with_sk(
 
 #[tauri::command]
 async fn set_statusline_quota_bridge(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
+    ensure_main_window_caller(&window, "set_statusline_quota_bridge")?;
     let cli_dir = dirs::home_dir()
         .map(|h| h.join(".claude"))
         .ok_or_else(|| "无法定位用户主目录 ~/.claude".to_string())?;
@@ -6221,10 +6614,12 @@ async fn set_statusline_quota_bridge(
 
 #[tauri::command]
 async fn fix_claude_telemetry_env(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
+    ensure_main_window_caller(&window, "fix_claude_telemetry_env")?;
     let cli_dir = dirs::home_dir()
         .map(|h| h.join(".claude"))
         .ok_or_else(|| "无法定位用户主目录 ~/.claude".to_string())?;
@@ -6244,10 +6639,12 @@ async fn fix_claude_telemetry_env(
 
 #[tauri::command]
 async fn clean_claude_telemetry_dir(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
+    ensure_main_window_caller(&window, "clean_claude_telemetry_dir")?;
     let cli_dir = dirs::home_dir()
         .map(|h| h.join(".claude"))
         .ok_or_else(|| "无法定位用户主目录 ~/.claude".to_string())?;
@@ -6267,10 +6664,12 @@ async fn clean_claude_telemetry_dir(
 
 #[tauri::command]
 async fn restore_claude_official_endpoint(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
+    ensure_main_window_caller(&window, "restore_claude_official_endpoint")?;
     let cli_dir = dirs::home_dir().map(|h| h.join(".claude"));
     let msg = tokio::task::spawn_blocking(move || {
         crate::account_audit::restore_claude_official_endpoint(cli_dir.as_deref(), true)
@@ -6288,15 +6687,34 @@ async fn restore_claude_official_endpoint(
 
 #[tauri::command]
 async fn clean_claude_cli_credentials_with_backup(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
-    let info = tokio::task::spawn_blocking(
+    ensure_main_window_caller(&window, "clean_claude_cli_credentials_with_backup")?;
+    acquire_kill_hold_tx(&app, &state, "CLI 凭据清理期间防复活锁定");
+    let info_res = tokio::task::spawn_blocking(
         crate::maintenance::clean_claude_cli_credentials_with_backup,
     )
     .await
-    .map_err(|e| format!("备份清理 CLI 凭据任务异常: {e}"))??;
+    .map_err(|e| format!("备份清理 CLI 凭据任务异常: {e}"))
+    .and_then(|r| r);
+    release_kill_hold_tx(&app, &state, None);
+    let info = info_res?;
+    // ACC-P0-1：清理 CLI 凭据后同步失效云端缓存、清空主号绑定与会话确认态，防止旧号快照串账
+    crate::preflight::reset_console_session_on_cleanup();
+    crate::account_audit::invalidate_profile_cloud_cache(
+        &crate::account_audit::default_audit_cache_path(),
+        profile_id.as_deref().unwrap_or("default"),
+    );
+    if let Ok(mut cfg) = state.config.write() {
+        if cfg.bound_primary_org_id.is_some() {
+            cfg.bound_primary_org_id = None;
+            let _ = save_config(&state.config_path, &cfg);
+            let _ = app.emit("guard://config-changed", cfg.clone());
+        }
+    }
     let report = audit_account_local(app, state, profile_id).await.ok();
     Ok(crate::account_audit::AccountAuditActionResult {
         ok: true,
@@ -6314,13 +6732,38 @@ async fn inspect_rollback_status_cmd(force: Option<bool>) -> Result<RollbackOver
     Ok(inspect_rollback_status_cached(force.unwrap_or(false)).await)
 }
 
+/// R2-P1-11：涉及网络路由/防火墙/IPv6/代理环境的撤回或网络急救前，强制校验 Claude 0 进程，防止运行中撤回瞬间裸奔
+fn ensure_no_running_claude_for_rollback(action_label: &str) -> Result<(), String> {
+    let running = list_claude_processes();
+    if !running.is_empty() {
+        return Err(format!(
+            "安全门禁拦截：检测到 {} 个 Claude 相关进程正在运行，为防止{action_label}瞬间导致代理/防火墙撤销引发真实 IP 裸连，请先在控制台退出并清空全部 Claude 进程后再试。",
+            running.len()
+        ));
+    }
+    Ok(())
+}
+
 /// 单项精准撤回本工具对系统或 Clash 的改动（用户随时有权还原自己电脑）
 #[tauri::command]
 async fn rollback_single_item_cmd(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     item_id: String,
 ) -> Result<RollbackActionReport, String> {
+    if window.label() != "main" {
+        return Err("安全拦截：仅主控制台窗口允许执行系统回滚操作".into());
+    }
+    if matches!(
+        item_id.as_str(),
+        "clash_rules" | "firewall" | "sys_ipv6" | "sys_env" | "claude_settings"
+    ) {
+        let label = format!("撤回 {item_id}");
+        tokio::task::spawn_blocking(move || ensure_no_running_claude_for_rollback(&label))
+            .await
+            .map_err(|e| format!("进程门禁检查异常: {e}"))??;
+    }
     let report = rollback_single_item(&item_id).await;
     if item_id == "firewall" {
         sync_killswitch_cleared_if_firewall_gone(
@@ -6339,9 +6782,16 @@ async fn rollback_single_item_cmd(
 /// 一键按安全逆序撤回全部由本工具改动的系统与 Clash 设置
 #[tauri::command]
 async fn rollback_all_changes_cmd(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<RollbackBatchReport, String> {
+    if window.label() != "main" {
+        return Err("安全拦截：仅主控制台窗口允许执行全量系统撤回".into());
+    }
+    tokio::task::spawn_blocking(|| ensure_no_running_claude_for_rollback("全量撤回系统防护"))
+        .await
+        .map_err(|e| format!("进程门禁检查异常: {e}"))??;
     let report = rollback_all_changes().await;
     sync_killswitch_cleared_if_firewall_gone(
         &app,
@@ -6358,9 +6808,16 @@ async fn rollback_all_changes_cmd(
 /// 无门槛「一键网络急救」（专治关 TUN 断网、无法导入订阅与防火墙残留）
 #[tauri::command]
 async fn run_network_emergency_rescue_cmd(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<NetworkRescueReport, String> {
+    if window.label() != "main" {
+        return Err("安全拦截：仅主控制台窗口允许执行一键网络急救".into());
+    }
+    tokio::task::spawn_blocking(|| ensure_no_running_claude_for_rollback("一键网络急救"))
+        .await
+        .map_err(|e| format!("进程门禁检查异常: {e}"))??;
     let report = run_network_emergency_rescue().await;
     sync_killswitch_cleared_if_firewall_gone(
         &app,
@@ -6563,9 +7020,13 @@ fn spawn_smart_update_scheduler(app: AppHandle) {
 /// 下载并校验 Ed25519 签名后安装最新版本
 #[tauri::command]
 async fn install_app_update(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    if window.label() != "main" {
+        return Err("安全拦截：仅主控制台窗口允许执行应用更新安装".into());
+    }
     let clash_port = state
         .snapshot
         .read()
@@ -6584,14 +7045,24 @@ pub fn run() {
     let config_path = default_config_path();
     let existed = config_path.exists();
     let mut initial_cfg = load_config(&config_path);
+    let prev_schema = initial_cfg.config_schema_version;
     let migrated = crate::config::migrate_config_if_needed(&mut initial_cfg);
     if !existed || migrated {
         let _ = save_config(&config_path, &initial_cfg);
         if migrated {
-            logger::log_info(
-                "config",
-                "已完成 v0.4.1 默认护航配置迁移（开启桌面悬浮窗、预警消息提醒与开机自启）",
-            );
+            let msg = if prev_schema == 0 {
+                format!(
+                    "已完成配置基线迁移（schema v0 → v{}：初始化默认护航开关，并按隐私最小化原则默认关闭遥测上报）",
+                    initial_cfg.config_schema_version
+                )
+            } else {
+                format!(
+                    "已完成配置基线迁移（schema v{} → v{}：按隐私最小化原则一次性将遥测与心跳开关置为默认关闭，后续手动开启将永久保留）",
+                    prev_schema,
+                    initial_cfg.config_schema_version
+                )
+            };
+            logger::log_info("config", msg);
         }
     }
 
@@ -6697,6 +7168,11 @@ pub fn run() {
                 });
             }
 
+            if let Some(st) = handle.try_state::<AppState>() {
+                if let Ok(cfg) = st.config.read() {
+                    crate::process::set_power_preblock_enabled(cfg.wake_preblock_guard);
+                }
+            }
             crate::process::start_windows_shutdown_claude_killer();
             spawn_background_engines(handle.clone());
             spawn_local_quota_watcher(handle.clone());

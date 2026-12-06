@@ -39,8 +39,8 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run contracts, typecheck and build frontend
-        run: npm run check:contracts && npm run build
+      - name: Run contracts, docs guard, typecheck and build frontend
+        run: npm run check:contracts && npm run check:docs && npm run build
 
       - name: Run frontend Vitest suite
         run: npm test
@@ -55,5 +55,5 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
-      - name: Run Rust Clippy correctness & perf gate
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D clippy::correctness -W clippy::suspicious -W clippy::perf -A clippy::style -A clippy::complexity
+      - name: Run Rust Clippy all-targets zero-warning gate
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

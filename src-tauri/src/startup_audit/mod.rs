@@ -12,8 +12,10 @@ pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
     }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -69,6 +71,12 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
     if enable {
         let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
         let exe_str = exe.to_string_lossy();
+        if !crate::killswitch::is_protected_program_files_exe(&exe_str) {
+            return Err(
+                "安全拦截：当前程序不在受系统 ACL 保护的 Program Files 目录内，已拒绝注册 RL HIGHEST 开机自启计划任务。请通过官方安装包安装后再启用开机自启。"
+                    .to_string(),
+            );
+        }
         let tr = format!("\"{exe_str}\" --autostart");
         let out = Command::new("schtasks")
             .creation_flags(CREATE_NO_WINDOW)

@@ -127,6 +127,24 @@ const embedCss = `
       bottom: 66px !important;
       right: 14px !important;
     }
+
+    /* 修复窄/中宽嵌入式画布下左上英雄卡压盖顶部战术条：左右锁定安全走廊，绝不重叠 */
+    .hero-hud-card {
+      left: 10px !important;
+      top: 10px !important;
+      width: 192px !important;
+      padding: 6px 10px !important;
+    }
+    .top-hud-stack {
+      top: 10px !important;
+      left: 214px !important;
+      right: 214px !important;
+      transform: none !important;
+      max-width: none !important;
+    }
+    .top-hud-stack .mission-guide-bar {
+      max-width: 100% !important;
+    }
   </style>`;
 
 html = html.replace("  </style>", embedCss);
@@ -154,6 +172,15 @@ gameScript = gameScript.replace(
   origThemeDecl,
   'let theme = (window.__FD_INITIAL_THEME === "light" || window.__FD_INITIAL_THEME === "dark") ? window.__FD_INITIAL_THEME : (document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark");'
 );
+
+// 5.1 下移寓言剧情浮幕基准高度，彻底避让左上角英雄状态卡（底缘约 88px），杜绝文字被盖
+const origBannerTop = 'const baseTop = (g.act === 3 && g.act3 && g.act3.active) ? 100 : 68;';
+if (gameScript.includes(origBannerTop)) {
+  gameScript = gameScript.replace(
+    origBannerTop,
+    'const baseTop = (g.act === 3 && g.act3 && g.act3.active) ? 112 : 98;'
+  );
+}
 
 // 6. 将全部静态 HTML 和 game.js 动态模板中的内联事件属性转换为 data-fd-* 事件委托（零 eval、100% 免疫任何严格 CSP）
 const SUPPORTED_CLICK_ACTIONS = new Set([

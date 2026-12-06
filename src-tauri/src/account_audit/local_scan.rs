@@ -218,7 +218,8 @@ pub fn read_tail_shared(path: &Path, max_bytes: u64) -> std::io::Result<String> 
 #[serde(rename_all = "camelCase")]
 struct CredentialsMetaRaw {
     claude_ai_oauth: Option<ClaudeAiOauthMetaRaw>,
-    mcp_oauth: Option<HashMap<String, Value>>,
+    /// ACC-P1-5：仅提取第三方 MCP 名称键，绝不把明文 OAuth Token 反序列化到堆内存
+    mcp_oauth: Option<HashMap<String, serde::de::IgnoredAny>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -388,6 +389,18 @@ pub struct DesktopLogsSummary {
     /// 明确在 `portal.anthropic.com/verify?org=...` 等行中解析出的受限组织 8 位前缀（用于精准按 orgId 联动，绝不张冠李戴）
     #[serde(default)]
     pub portal_org_prefixes: Vec<String>,
+    /// 本地日志最新一次命中 Portal/Persona 拦截的毫秒时间戳（用于与云端 `verified_at_ms` 严格比对先后顺序）
+    #[serde(default)]
+    pub portal_latest_at_ms: Option<i64>,
+    /// 按组织 8 位前缀记录的最新 Portal 命中毫秒时间戳
+    #[serde(default)]
+    pub portal_org_latest_at_ms: HashMap<String, i64>,
+    /// P0-8：标记是否存在时间戳解析失败的 Portal 命中行（若存在则保守拒绝判为「已过 Portal 恢复」）
+    #[serde(default)]
+    pub portal_has_unparsed_ts: bool,
+    /// P0-8：按组织 8 位前缀记录存在未解析时间戳 Portal 命中的组织集合
+    #[serde(default)]
+    pub portal_org_unparsed_ts: Vec<String>,
     pub cross_org_404_hits: usize,
     pub oauth_403_hits: usize,
     pub cookie_403_hits: usize,
@@ -751,14 +764,16 @@ pub fn scan_credentials_meta(cli_dir: Option<&Path>, now_ms: i64) -> Credentials
     if !path.exists() {
         return CredentialsMetaSummary::default();
     }
-    let Ok(raw) = read_text_shared(&path) else {
+    let Ok(mut raw) = read_text_shared(&path) else {
         return CredentialsMetaSummary {
             exists: true,
             ..Default::default()
         };
     };
-    let Ok(parsed) = serde_json::from_str::<CredentialsMetaRaw>(raw.trim_start_matches('\u{feff}'))
-    else {
+    let parsed_res = serde_json::from_str::<CredentialsMetaRaw>(raw.trim_start_matches('\u{feff}'));
+    // ACC-P1-5：.credentials.json 含明文 accessToken/refreshToken，解析完白名单字段后立即覆写清零堆内存
+    crate::account_audit::cloud_probe::zeroize_string(&mut raw);
+    let Ok(parsed) = parsed_res else {
         return CredentialsMetaSummary {
             exists: true,
             ..Default::default()
@@ -1666,14 +1681,89 @@ pub fn quota_files_fingerprint(ctx: &ProfileContext) -> String {
     parts.join("|")
 }
 
-/// 将 Claude 桌面端日志行首本地时间戳（`YYYY-MM-DD HH:MM:SS`）转换为 epoch 毫秒
-fn parse_local_log_ts_ms(ts: &str) -> Option<i64> {
-    use chrono::{Local, NaiveDateTime, TimeZone};
-    let naive = NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .map(|dt| dt.timestamp_millis())
+/// R2-P0-4：解析日志行首时间戳为 epoch 毫秒。
+/// 优先按完整 RFC3339（含 UTC `Z` 或 `±HH:MM` 时区偏移）精确转换，彻底根治 UTC+8 用户把 UTC 日志当本地时间解析倒退 8 小时的问题；
+/// 仅当原始时间戳不含时区后缀时才回退按本机 `Local` 解析。
+pub fn parse_local_log_ts_ms(ts: &str) -> Option<i64> {
+    use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+    let trimmed = ts
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches([':', '-', '+', '.']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp_millis());
+    }
+    // 兼容空格分隔但带时区的日志格式（如 "2026-04-06 14:22:10Z" / "2026-04-06 14:22:10.123+00:00"）
+    if trimmed.len() >= 20 && trimmed.as_bytes().get(10) == Some(&b' ') {
+        let mut rfc_cand = trimmed.to_string();
+        rfc_cand.replace_range(10..11, "T");
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&rfc_cand) {
+            return Some(dt.timestamp_millis());
+        }
+    }
+    // P0-8：兼容无冒号时区偏移格式（如 `2026-04-06T22:22:10+0800` / `2026-04-06 22:22:10.123+0800`）
+    for tz_fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S%.f%z",
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%d %H:%M:%S%z",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(trimmed, tz_fmt) {
+            return Some(dt.timestamp_millis());
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .map(|dt| dt.timestamp_millis());
+        }
+    }
+    None
+}
+
+/// R2-P0-4 / P0-8：从日志行首提取完整时间戳（支持前导 `[`、小数毫秒、`Z`、`±HH:MM` 与 `±HHMM` 时区后缀，遇 `Z` 立即终止防吞尾随 `:`），返回 `(展示用文本, epoch_ms)`
+pub fn extract_log_line_timestamp(trimmed: &str) -> Option<(String, Option<i64>)> {
+    let s = trimmed.strip_prefix('[').unwrap_or(trimmed);
+    let b = s.as_bytes();
+    if b.len() < 19
+        || !s.is_char_boundary(19)
+        || !b[..19].iter().all(|c| c.is_ascii())
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let mut end = 19usize;
+    while end < b.len() {
+        let ch = b[end];
+        if matches!(ch, b'Z' | b'z') {
+            end += 1;
+            break;
+        }
+        if ch.is_ascii_digit() || matches!(ch, b'.' | b'+' | b'-' | b':') {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let raw_token = s[..end].trim_end_matches([':', '-', '+', '.']);
+    let ts_ms = parse_local_log_ts_ms(raw_token);
+    let display = s[..19].replace(['T', 't'], " ");
+    Some((display, ts_ms))
 }
 
 /// 扫描桌面端日志（单文件尾读 <= 2MB，共享只读）
@@ -1699,8 +1789,9 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
     let mut summary = DesktopLogsSummary::default();
     let mut org_set: BTreeSet<String> = BTreeSet::new();
     let mut config_active_org: Option<String> = None;
-    let mut latest_log_org: Option<(String, String)> = None; // (ts_str, org_prefix8)
-    let mut latest_signed_plan: Option<(String, String)> = None; // (ts_str, plan_label)
+    // P1-C1：严格使用 epoch_ms (i64) 比较时序，彻底禁止截断去时区的字符串比较导致 UTC+8 倒退 8 小时
+    let mut latest_log_org: Option<(i64, String)> = None; // (epoch_ms, org_prefix8)
+    let mut latest_signed_plan: Option<(i64, String)> = None; // (epoch_ms, plan_label)
     let mut session_dir_set: BTreeSet<String> = BTreeSet::new();
     let mut sample_map: BTreeMap<String, LocalLogSample> = BTreeMap::new();
 
@@ -1821,40 +1912,49 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
 
             let is_mcp_log = fname.to_ascii_lowercase().contains("mcp");
             let mut last_ts = String::new();
+            let mut last_ts_ms: Option<i64> = None;
+            let mut lines_since_ts: usize = 0;
             for (idx, line) in text.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if trimmed.len() >= 19
-                    && trimmed.is_char_boundary(19)
-                    && trimmed.as_bytes()[..19].iter().all(|b| b.is_ascii())
-                    && trimmed.as_bytes()[4] == b'-'
-                    && trimmed.as_bytes()[13] == b':'
-                {
-                    last_ts = trimmed[..19].replace('T', " ");
+                if let Some((disp, ms)) = extract_log_line_timestamp(trimmed) {
+                    last_ts = disp;
+                    last_ts_ms = ms;
+                    lines_since_ts = 0;
+                } else {
+                    lines_since_ts = lines_since_ts.saturating_add(1);
+                    // 仅允许紧邻的最多 8 行堆栈/续行沿用上一行时间戳，避免无时间戳大段日志污染精准时序
+                    if lines_since_ts > 8 {
+                        last_ts_ms = None;
+                    }
                 }
                 let lower = trimmed.to_ascii_lowercase();
                 let line_no = idx + 1;
 
-                // 跟踪日志中最晚出现且非 Portal 历史跳转的活跃 orgId，确保新号切登后能立即压过字母序靠前的老号
+                // P1-C4：第三方 MCP 插件日志严格隔离，只统计 mcp_error_hits，绝不污染主账号封禁/Portal/403/429 判定
+                if is_mcp_log {
+                    if lower.contains("[error]") || lower.contains("error:") {
+                        summary.mcp_error_hits += 1;
+                    }
+                    continue;
+                }
+
+                // 跟踪日志中最晚出现且非 Portal 历史跳转的活跃 orgId（按 epoch_ms 精确比对）
                 if !lower.contains("portal.anthropic.com/verify") {
                     for caps in re_org.captures_iter(trimmed) {
                         if let Some(m) = caps.get(1) {
                             let p8: String = m.as_str().chars().take(8).collect();
                             let p8_low = p8.to_ascii_lowercase();
                             if p8_low.len() == 8 {
-                                let ts_key = if last_ts.is_empty() {
-                                    "0000-00-00 00:00:00".to_string()
-                                } else {
-                                    last_ts.clone()
-                                };
+                                let ts_val = last_ts_ms.unwrap_or(0);
                                 let should_update = latest_log_org
                                     .as_ref()
-                                    .map(|(prev_ts, _)| ts_key >= *prev_ts)
+                                    .map(|(prev_ms, _)| ts_val >= *prev_ms)
                                     .unwrap_or(true);
                                 if should_update {
-                                    latest_log_org = Some((ts_key, p8_low));
+                                    latest_log_org = Some((ts_val, p8_low));
                                 }
                             }
                         }
@@ -1873,24 +1973,20 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                             last_ts.clone()
                         },
                         file_ref: format!("{fname}:{line_no}"),
-                        raw_sanitized: sanitized,
+                        raw_sanitized: sanitized.clone(),
                         count: 0,
                     });
                     entry.count += 1;
+                    // P2-4：同文件同类事件保留最新命中的日志正文与行号，避免旧行盖住最新实锤
+                    entry.raw_sanitized = sanitized;
                     if !last_ts.is_empty() {
                         entry.time = last_ts.clone();
                     }
                     entry.file_ref = format!("{fname}:{line_no}");
                 };
 
-                // BUG-P1-16：与 watchdog/preflight 三方对齐全部封号与跨号残留特征
-                if lower.contains("account_banned")
-                    || lower.contains("account_suspended")
-                    || lower.contains("organization_disabled")
-                    || lower.contains("ban_evasion")
-                    || (lower.contains("permission_error")
-                        && (lower.contains("len=130") || lower.contains("len=123")))
-                {
+                // ACC-P1-1：复用 disambiguate 统一封号真源（与 watchdog/preflight 三方 100% 一致）
+                if crate::account_audit::disambiguate::is_confirmed_ban_log_line(&lower) {
                     summary.account_banned_hits += 1;
                     push_sample("account_banned", trimmed);
                 }
@@ -1899,12 +1995,38 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                     || lower.contains("withpersona.com")
                 {
                     summary.portal_verify_hits += 1;
+                    let hit_ts_ms = last_ts_ms;
+                    if let Some(ts_ms) = hit_ts_ms {
+                        if summary
+                            .portal_latest_at_ms
+                            .map(|prev| ts_ms > prev)
+                            .unwrap_or(true)
+                        {
+                            summary.portal_latest_at_ms = Some(ts_ms);
+                        }
+                    } else {
+                        summary.portal_has_unparsed_ts = true;
+                    }
                     for caps in re_org.captures_iter(trimmed) {
                         if let Some(m) = caps.get(1) {
                             let p8: String = m.as_str().chars().take(8).collect();
                             let p8_low = p8.to_ascii_lowercase();
-                            if p8_low.len() == 8 && !summary.portal_org_prefixes.contains(&p8_low) {
-                                summary.portal_org_prefixes.push(p8_low);
+                            if p8_low.len() == 8 {
+                                if !summary.portal_org_prefixes.contains(&p8_low) {
+                                    summary.portal_org_prefixes.push(p8_low.clone());
+                                }
+                                if let Some(ts_ms) = hit_ts_ms {
+                                    let prev = summary
+                                        .portal_org_latest_at_ms
+                                        .get(&p8_low)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    if ts_ms > prev {
+                                        summary.portal_org_latest_at_ms.insert(p8_low, ts_ms);
+                                    }
+                                } else if !summary.portal_org_unparsed_ts.contains(&p8_low) {
+                                    summary.portal_org_unparsed_ts.push(p8_low);
+                                }
                             }
                         }
                     }
@@ -1924,10 +2046,8 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                     summary.oauth_403_hits += 1;
                     push_sample("oauth_403", trimmed);
                 }
-                if (lower.contains("403")
-                    && lower.contains("credential: cookie")
-                    && lower.contains("withheld"))
-                    || lower.contains("credentialed upload refused")
+                if crate::account_audit::disambiguate::is_credentialed_403_log_line(&lower)
+                    && !lower.contains("credential: none")
                 {
                     summary.cookie_403_hits += 1;
                     push_sample("cookie_403", trimmed);
@@ -1946,17 +2066,13 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                 if let Some(caps) = re_signed_plan.captures(trimmed) {
                     if let Some(raw_plan) = caps.get(1).map(|m| m.as_str()) {
                         if let Some(norm_plan) = normalize_plan_label(Some(raw_plan), None, None) {
-                            let ts_key = if last_ts.is_empty() {
-                                "0000-00-00 00:00:00".to_string()
-                            } else {
-                                last_ts.clone()
-                            };
+                            let ts_val = last_ts_ms.unwrap_or(0);
                             let should_update = latest_signed_plan
                                 .as_ref()
-                                .map(|(prev_ts, _)| ts_key >= *prev_ts)
+                                .map(|(prev_ms, _)| ts_val >= *prev_ms)
                                 .unwrap_or(true);
                             if should_update {
-                                latest_signed_plan = Some((ts_key, norm_plan));
+                                latest_signed_plan = Some((ts_val, norm_plan));
                             }
                         }
                     }
@@ -2012,9 +2128,9 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
         .or(config_active_org)
         .or_else(|| summary.org_id_prefixes.first().cloned());
     summary.session_dir_org_prefixes = session_dir_set.into_iter().collect();
-    if let Some((plan_ts, plan_label)) = latest_signed_plan {
+    if let Some((plan_ts_ms, plan_label)) = latest_signed_plan {
         summary.detected_plan = Some(plan_label);
-        summary.detected_plan_at_ms = parse_local_log_ts_ms(&plan_ts);
+        summary.detected_plan_at_ms = (plan_ts_ms > 0).then_some(plan_ts_ms);
     }
     let usage_detail =
         scan_desktop_plan_usage_detail_for_org(roots, summary.latest_active_org_prefix.as_deref());
@@ -2240,5 +2356,54 @@ mod tests {
         assert!(report.claude_json.parse_error.is_some());
         assert!(!report.cross_client_org_mismatch);
         assert_eq!(report.hygiene.privacy_enabled_count, 0);
+    }
+
+    #[test]
+    fn r2_p0_4_rfc3339_utc_z_portal_timestamp_not_shifted_by_local_tz() {
+        let (disp_z, ms_z) = extract_log_line_timestamp(
+            "[2026-04-06T14:22:10.123Z] WARN portal.anthropic.com/verify?org=abcd1234",
+        )
+        .expect("should extract bracketed RFC3339 Z timestamp");
+        assert_eq!(disp_z, "2026-04-06 14:22:10");
+        let expected_ms = chrono::DateTime::parse_from_rfc3339("2026-04-06T14:22:10.123Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            ms_z,
+            Some(expected_ms),
+            "UTC Z 时间戳必须严格按 UTC 解析，绝不能被本机 UTC+8 偏移倒退 8 小时"
+        );
+
+        let (_, ms_offset) =
+            extract_log_line_timestamp("2026-04-06T22:22:10.123+08:00 INFO portal")
+                .expect("should extract +08:00 timestamp");
+        assert_eq!(ms_offset, Some(expected_ms));
+
+        // P0-8：遇 Z 立即截停防吞尾随冒号，且支持无冒号 +0800 偏移
+        let (_, ms_z_colon) =
+            extract_log_line_timestamp("2026-04-06T14:22:10.123Z: WARN portal.anthropic.com/verify")
+                .expect("should extract Z with trailing colon");
+        assert_eq!(ms_z_colon, Some(expected_ms));
+
+        let (_, ms_no_colon_tz) =
+            extract_log_line_timestamp("2026-04-06T22:22:10.123+0800 WARN portal.anthropic.com/verify")
+                .expect("should extract +0800 without colon");
+        assert_eq!(ms_no_colon_tz, Some(expected_ms));
+
+        // P1-C4：mcp-*.log 中的第三方 OAuth invalid_grant 绝不可污染主账号 account_banned_hits
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = tmp.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("mcp-server-github.log"),
+            "2026-04-06T14:22:10.123Z: [error] HTTP 400 invalid_grant oauth token revoked\n",
+        )
+        .unwrap();
+        let summary = scan_desktop_logs(&[DesktopDataRoot {
+            kind: "Test".into(),
+            dir: tmp.path().to_path_buf(),
+        }]);
+        assert_eq!(summary.account_banned_hits, 0, "MCP 插件日志绝不误杀主号永封");
+        assert_eq!(summary.mcp_error_hits, 1);
     }
 }

@@ -7,6 +7,105 @@
 
 ---
 
+## [0.4.26] - 2026-12-06
+
+### [发版终审收口] v0.4.24 存量 `Script.js` 漂移检测补盲、Schema v2 迁移日志精准化与 NSIS 路径规范化加固
+- **存量 `Script.js` 漂移检测与升级补盲（P2-A）**：`detect_script_js_drift` 新增「本机回环规则必须位于 `PROCESS-NAME,Claude.exe` 之前」与「标准内置脚本包含 `rewriteRuleTargetGroup` 无损重写函数」双项校验，`merge_clash_override_script_full` 同步触发标准脚本全量升级，确保从 v0.4.24 原地升级的存量用户第一时间感知漂移并一键更新至最新规则模板。
+- **配置 Schema 迁移日志准确化（P2-B）**：`src-tauri/src/lib.rs` 按实际迁移前后版本号区分 `schema v0 → v2` 与 `v1 → v2` 日志文案，消除将 v0.4.25 隐私默认关闭迁移误记为 v0.4.1 开启悬浮窗文案的排障误导。
+- **NSIS 安装路径规范化加固（P2-C）**：`src-tauri/nsis/hooks.nsh` 在校验受保护 `Program Files` 目录并注册高权限自启任务前，使用 NSIS 原生 `GetFullPathName` 解析并消除 `..` / `.` 路径穿越段，进一步堵死自定义安装路径绕过前缀校验的边界隐患。
+
+## [0.4.25] - 2026-12-06
+
+### [发布前红队终审系统性根治] 生产 CSP 同源 iframe 修复、Mihomo 规则语法改写与事务热重载、全仓零裸 `fs::write` 与全量反白名单 IPC 隔离
+- **生产包 CSP 与同源内嵌兼容（P0 根治）**：
+  - 将 `src-tauri/tauri.conf.json` 中的 `frame-ancestors 'none'` 修正为 `frame-ancestors 'self'; frame-src 'self'`，根治 Tauri v2 HTTP 响应头拦截生产包「AI 工具箱」（封号骑士传 + 功能祈愿池）同源 `<iframe>` 白屏的阻断缺陷，并固化为 `scripts/check-contracts.mjs` 第 14 维静态门禁（含 `public/aitools-game/index.html` 零内联脚本/事件校验）。
+- **Clash 规则语法单一原语、独立策略组硬隔离与事务性热重载（P0/P1 系统性收口）**：
+  - 抽取全仓唯一规则目标解析与改写原语（Rust `rewrite_clash_rule_target_group` / `rule_references_group` 与 `Script.js` 1:1 镜像），完整兼容 `,no-resolve`、`,src`、前后空白与 `AND/OR/NOT`/`MATCH` 语法，先完成全部规则改写并确认无残余引用后再移除冗余 `Google-Fixed` 组，彻底消除 Mihomo 配置加载报错断网风险；
+  - 将 `IP-CIDR,127.0.0.0/8,DIRECT,no-resolve` 与 `IP-CIDR6,::1/128,DIRECT,no-resolve` 上移至 Claude 域名规则之后、`PROCESS-NAME,Claude.exe` 之前，同步保护 Claude Desktop / CLI（本地 MCP Server、OAuth 本地回调）与 AGY 本地 LSP IPC 通信零绕代理；
+  - 抽取全仓唯一主策略组选择与独立分流组隔离原语 `pick_primary_user_selector_group`，切节点仅同步订阅唯一主 Selector 组，严格隔离 `Binance-Proxy` / `币安` / `OKX` / `交易所` / `Netflix` 等全部独立业务分流组；
+  - 新增 `has_valid_geosite_dat`（拦截 0 字节损坏文件与 `geodata-mode: false`）与事务性热重载：带 `GEOSITE` 重载失败自动剥离降级重试并同步更新 `Script.js`，最终失败无条件原子回滚磁盘 `clash-verge.yaml`（同步覆盖一键网络急救 4b 与 Fake-IP DNS 注入）；
+  - 收口重复清洗逻辑为唯一 `harden_dns_and_sniffer_in_yaml_value`，扩充清洗机场高频 Google/AGY 绕过项（`mtalk.google.com`/`+.gstatic.com`/`+.l.google.com`/`services.googleapis.cn`/`antigravity.google`）；`audit_claude_rules` 补齐运行态 v5 规则核验杜绝“磁盘更新未重载”假绿；撤回引擎扩展首次基线完整对称还原原 `Google-Fixed` 组与规则、回环规则、`fake-ip-filter-mode`、`fallback-filter.domain` 与 `sniffer.enable`。
+- **全仓零裸 `fs::write`、全量 IPC 反白名单隔离、配置 Schema v2 与发布管线同步**：
+  - 全仓生产源码关键落盘 100% 收敛至 `atomic_write_text_safe`（覆盖 `preflight`、`maintenance`、`telemetry`、`rollback`、`config`、`updater`、`mihomo`），并在 `check-contracts.mjs` 第 12 维全局禁绝裸 `fs::write`；
+  - 升级第 11 维为反白名单默认受控（全部 77 个 IPC 除显式只读/HUD 窗控外全部 48 个受控命令 100% 强接 `ensure_main_window_caller`），补齐 `quit_app` / `start_deep_node_audit` / `submit_wishlist_vote` 等 13 条命令主窗口隔离；
+  - `is_protected_program_files_exe` 补拦 PS 5.1 弯引号与控制字符、`install_firewall_helper_task` 改走 Base64 传参、NSIS `NSIS_HOOK_POSTINSTALL` 增加 `Program Files` 受保护目录校验；
+  - `CURRENT_CONFIG_SCHEMA_VERSION` 升至 `2`，确保 v0.4.13~17 老用户磁盘遗留 `true` 的遥测与心跳开关升级后一次性迁移为默认关闭；修复 `RiskModal` 单测 `act(...)` 警告达成 Gate 1 零警告；同步更新 `.github/workflows/ci.yml` 与 `release.yml`（全目标 Clippy 零警告门禁 + 最新 v5 发布日志）与 `SECURITY-AUDIT.md`。
+
+## [0.4.24] - 2026-12-06
+
+### [策略合一升级 · SCHEMA v5] Google 全系与 AGY（Google Antigravity）并入 `Claude-Fixed`，严格保留独立 `Binance-Proxy`
+- **优先级铁律（Claude 绝对第一顺位）**：`Claude-Fixed` 规则严格分层排序——Claude QUIC (UDP 443) 禁流 / 第 3 层纯遥测拦截 / 官方全家桶与 KYC / 可选 CF·Stripe·OAuth / 出口监测 / Claude 进程永远置顶第一顺位，绝不被任何新增 Google/AGY 规则干扰或遮蔽。
+- **AGY（Google Antigravity）与 Google 全系并入 `Claude-Fixed`**：
+  - 紧随 Claude 安全层之后，新增 AGY 精准进程遥测拦截（仅限 `Antigravity.exe` / `antigravity.exe` / `agy.exe` / `language_server.exe` / `language_server_windows_x64.exe` 访问 `play.googleapis.com` / `csp.withgoogle.com` / `businessaicode.googleapis.com` → `REJECT`，绝不误伤浏览器正常 Google 服务）；
+  - 并入 Google 防漏直连 7 域覆写（置顶并清理原订阅中指向 `DIRECT` 的同名冲突规则）、AGY/Google AI 核心域、Google 全生态与 YouTube 及云/开发者生态域，以及本机回环保护（`127.0.0.0/8`、`::1/128`）+ AGY 进程兜底；
+  - 仅在本地检测到 `geosite.dat` 存在时按需追加 `GEOSITE,google,Claude-Fixed` 与 `GEOSITE,youtube,Claude-Fixed`（缺失 `geosite.dat` 环境零报错）；无外部引用的冗余 `Google-Fixed` 策略组自动平滑合并移除。
+- **严格隔离 `Binance-Proxy` & DNS 加固**：
+  - `Script.js` 与运行态注入绝不触碰 `Binance-Proxy` 策略组与 Binance/AiCoin 规则；`sync_clash_selection_everywhere` 新增独立交易所策略组豁免，切 Claude 节点绝不串改 `Binance-Proxy`；
+  - `dns.fake-ip-filter` 新增清洗 `stun.*` 防 Google STUN 绕过 Fake-IP；若原订阅已配置 `dns.fallback-filter`，自动补充 `+.goog` / `+.googleapis.com` / `+.gstatic.com` / `+.gstatic.cn`（仍严禁凭空注入海外 DoH `fallback`）；撤回引擎同步支持对称剥离新增 AGY 精准遥测拦截规则。
+
+## [0.4.23] - 2026-12-06
+
+### [真机验收闭环修复] 一键网络急救双故障时序自愈、IPv6/DoH 漏检收口与敏感凭证即时清零
+- **一键网络急救（5 步）双故障时序收口**：统一抽取 `is_mihomo_global_direct_trap` 唯一判定原语，修复同时命中「旧版 DoH fallback 死锁 + `GLOBAL→DIRECT` 跌落陷阱」时，步骤 `4b` 热重载覆盖运行态导致步骤 `4c` 漏同步磁盘 `config.yaml`（`mode: rule`）与漏报自愈摘要的问题，真机闭环 `live_v048_network_rescue_5steps_deadlock_and_global_trap_audit` 全链路通过。
+- **IPv6 Teredo 旁路与浏览器缺省 DoH 检出加固**：`sys_ipv6` 正式将活跃 `Teredo` 隧道纳入拦截（未置 `0x21` 掩码且实测无泄漏时在证据栏如实标注不误红）；`detect_browsers_with_doh_enabled` 识别全新 Chromium 缺失 `dns_over_https.mode` 的默认自动 DoH 态，仅显式 `"off"` 放行。
+- **账户核验凭证零滞留**：`RiskModal` 新增取消/关闭回调 `onCancel`，用户在 `ORG_MISMATCH_CONFIRM` 跨端确认弹窗点取消、点遮罩、点关闭或按 `Esc` 放弃时立即清空内存中的 `skInput`。
+
+## [0.4.22] - 2026-12-06
+
+### [系统性架构收口与防复发门禁] 6 大底层原语收口、13 维跨界静态契约升级与全链路稳定性加固
+- **安全写盘与提权通道唯一原语**：
+  - 全仓关键配置落盘统一收敛至 `atomic_write_text_safe`（强制目标及各级父目录符号链接 / Windows NTFS Junction 重解析点校验 + Win32 `MoveFileExW` 真原子替换，删除不安全 `fs::write` 回退）；
+  - 彻底封堵 `rollback` 提权 PowerShell 5.1 Unicode 弯引号（`‘`/`’`）命令注入（管理员态直走原生 `winreg`，非管理员提权走纯 ASCII Base64 解码表达式，`sys_location` 强制 `Allow/Deny` 白名单）；`settings.json` 回滚增加环境变量键名白名单；
+  - 统一备份文件名安全校验（拦截 Windows 盘符 `:` 穿越），`ProgramFiles` 受保护目录校验改读 `HKLM` 权威键值防环境变量投毒并覆盖开机自启 `RL HIGHEST` 任务；换号清理兼容 `CLAUDE_CONFIG_DIR` 并收紧 MSIX 官方包名匹配，CLI 清理补齐循环 0 进程与事务防复活锁。
+- **IPC 权限边界与配置/更新/遥测契约唯一守卫**：
+  - 全仓 35 个高危/写操作 Tauri IPC 统一接入 `ensure_main_window_caller` 主窗口隔离，并固化进 `scripts/check-contracts.mjs`（第 11 维守卫）永久防漏；
+  - 移除 `AppConfig` 遥测字段残留的 `#[serde(default = "default_true")]`，确保全新安装与旧版升级后遥测与心跳均严格默认关闭；补齐 `updater` 直连回退下载白名单与官方仓库路径/443 端口校验、`telemetry` 严格主机边界校验防前缀绕过。
+- **休眠/熔断/卸载/Sidecar 单一状态机**：
+  - 修复 `src-tauri/nsis/hooks.nsh` 单引号内 `''` 词法分裂导致卸载通配清动态防火墙规则失效与栈失衡问题（改用反引号包裹并固化进静态契约守卫）；
+  - 启动即异步预热防火墙目标缓存并校验 30 分钟 TTL，睡前 2s 硬超时窗口严禁跑 PowerShell；重构 `WAKE_SESSION_GEN` 世代锁彻底隔离连续休眠与唤醒释放失败重试告警；非管理员态「一键网络急救」与「撤回防火墙」支持提权通配清理彻底打破自锁死循环；
+  - 实时连接雷达仅在存在活跃 Claude 会话/进程时自动掐断共享第三方基础设施域，防止空闲态误伤浏览器正常访问；`quota-bridge` 与 `statusline_bridge` 升级异步写 `stdin`、fail-closed 提权检测、环境变量防递归与超时清杀整棵子进程树。
+- **规则/节点/切点/撤回单一真源**：
+  - 修复 `Google-Fixed` 合组后撤回产生空 `proxies: []` 破坏 YAML 且静默吞错的缺陷（自动安全回填并确保热重载失败回滚磁盘且保留基线）；
+  - 校准禁区节点正则（放行 `CU9929/4837`、`Powered by`、`US-MO` 与海外直连，严格拦截裸 `🇨🇳` + 大陆/制裁国城市与裸 `CN2`）；运行态 YAML 注入统一同步加固 `sniffer` 与 `fake-ip-filter` 清洗；统一自定义 `Script.js` 判定防二次覆写与死循环；`node_group` 拦截 `REJECT` 假绿、`node_dns` 拦截公网 AAAA 双栈并在重载后保原节点、全部切节点路径前后并发掐旧连并刷新 DNS；Mihomo HTTP 模式按文件元数据缓存 `secret` 避免反复同步解析大 YAML。
+- **审计时序、KYC 全链路与脱敏引擎收口**：
+  - 修复日志时间戳提取遇 `Z` 吞尾随冒号与不认 `+0800` 的时序绕过缺陷，新增未解析时间戳保守阻断；`latest_log_org` 与 `latest_signed_plan` 统一采用 `epoch_ms` 比较消灭 UTC+8 升级 8 小时锁死；隔离 `mcp-*.log` 杜绝第三方 MCP 报错误杀主号永封；
+  - 解耦 `kyc_*` 与 `has_monitoring_notice` 消除 KYC 阻塞态重复扣 `-10`，`is_known_safe_free_org` 补齐 `kyc_probe_ok` 校验；升级脱敏引擎保留 JSON 引号结构且为 `re_ipv6` 补齐左边界防止 `node:2408:...` 完整公网 IPv6 逃逸；同步补全全仓前端兜底版本号（含 `Sidebar.tsx`）与 13 维静态契约门禁。
+
+---
+
+## [0.4.21] - 2026-12-06
+
+### [发版前深度视觉验收修复] 根治 4 项界面遮挡、语义冲突与硬裁切瑕疵
+- **全局 Toast 定位升级**：由右下角迁至右上角安全区（`top: 66px; right: 18px`），彻底消除 Toast 遮挡模态弹窗底部确认按钮、账户审计底部卡片与小游戏底部装备栏的问题；
+- **无痕换号清理危险态对齐**：勾选「无痕换号清理（跳过凭据明文 ZIP 备份）」后，顶栏提示、分项徽章（由绿色「先备份 ZIP」动态切为红色「无痕跳过备份」）、无痕选项卡与底部主确认按钮（切为危险红 `.guard-btn-danger-hero`）全链路联动警示，彻底消除与「预计备份 0 B」的语义矛盾；
+- **账户审计 4 列指标卡防裁切与对齐**：优化 `.audit-pstat` 内边距与内部文字 `min-width: 0` 省略号约束，标题强制单行齐平、状态行基线对齐，彻底根治 `Persona 实名 KYC` 硬裁切并统一历史评分空格格式；
+- **AI 工具箱小游戏防重叠**：在 `scripts/build-aitools-game.mjs` 嵌入式样式中将顶部战术条锁定于左右角卡安全走廊（`left: 214px; right: 214px`）并下移寓言浮幕基准高度，彻底消除左上角英雄状态卡压盖剧情横幅的碰撞。
+
+---
+
+## [0.4.20] - 2026-12-06
+
+### [安全里程碑] 两轮超规格双路红队深度加固、动态 100/110 评分体系、OAuth 同源合组与全链路防泄漏升级
+- **真机 Gate 2 发布前终验热修**：
+  - 修复将存量 `,Google-Fixed` 规则平滑并入 `Claude-Fixed` 时对含中文/Emoji 策略组名（如 `天悦云`、`🐟 漏网之鱼`）执行后缀字节切片触发 UTF-8 字符边界 Panic 的严重缺陷，改用安全 ASCII 字节后缀匹配并补齐中文/Emoji 回归单测；
+  - 补齐 `fd-quota-bridge` Windows Release 链接 `advapi32` 以确保 Win32 `TokenElevation` 提权拦截在生产 Sidecar 中正常链接生效。
+- **动态 100 / 110 分制安全评分与风控时序防伪**：
+  - 免 KYC 账号上限 100 分，过 Persona 实名或实证过 Portal 即刻解锁 `+10` 护城河（上限 110，高敏观察窗正常扣 `-4` 得 `106/110`）；拆清 `portal_hold ≤ 35`、`Persona KYC 待完成/过期 ≤ 55`（去除重复 `-10`），并按基础风险分定档防止实名 `+10` 掩盖跨洲扣分；
+  - 修复本地日志丢弃 UTC `Z` 后缀导致 UTC+8 用户 8 小时内新 Portal 被旧 `clear` 反杀的时序缺陷（优先按完整 RFC3339 解析）；`chat_restricted` 排除 `portal_hold` 防止 3xx/403 被误判为永久封号 `≤ 15`；新增 `kyc_probe_ok` 约束 `kyc_source` 与 Free 缓存防降噪。
+- **网络路由、OAuth 同源与防泄漏纵深加固（`Script.js` v4）**：
+  - 按「零泄露」标准将 `accounts.google.com`、`oauth2.googleapis.com`、`appleid.apple.com` 及旧 `Google-Fixed` 平滑并入 `Claude-Fixed`（含 QUIC UDP 443 禁用），同步补齐 `anthropic.ai`/`anthropic.org`/`claude.gg`/`persona.co`/`hcaptcha.com`/`hcaptcha.net`/`stripecdn.com`/`link.com`/`servd-anthropic-website.b-cdn.net`、`chrome-native-host.exe` 与 `cowork-svc.exe`；
+  - `Script.js` 节点为空改为 Fail-Closed `["REJECT"]` 绝不回退 `DIRECT`，默认开启安全版 Mihomo `sniffer`（确保 TLS 443 并清洗 `skip-domain`）+ `fake-ip-filter-mode: blacklist` 彻底清洗通配绕过，支持存量 v2/v3 标准模板零死循环一键升 v4；
+  - `GLOBAL` 模式改为强阻断红灯并支持一键切回 `rule` 模式；`audit_claude_rules` 补齐 `GEOSITE,category-ai-!cn`/`DOMAIN-WILDCARD`/`DOMAIN-REGEX`/`RULE-SET` 前置截胡检测与全类型 QUIC 顺序校验；禁区正则精确拦截 `HK01`/`HK-TW`/`RU-TW` 及全部制裁国同时放行 `🇺🇸 美国 CN2 GIA` 与 `🇨🇳台湾`；
+  - `node_dns` 并行实测 `claude.ai`/`api.anthropic.com`/`console.anthropic.com` 三域全落 `198.18.0.0/15`；`sys_ipv6` 升级 `DisabledComponents = 0x21`（同步禁用 Teredo/6to4/ISATAP 隧道，可一键撤回）+ 非 Clash 虚拟网卡全球单播 IPv6 提醒；只读检测浏览器 DoH 并提供小白 2 步手动关闭指引（不写浏览器注册表组策略）。
+- **4 层热熔断、休眠唤醒与切节点防双 IP 零竞态**：
+  - 接入 Win32 `WM_POWERBROADCAST` 睡前 0ms 读进程内缓存目标预挂防火墙锁 + 单调递增唤醒世代锁，彻底根治休眠 2s 硬超时竞态自锁与唤醒裸连窗；
+  - 修复多路径动态 `_<hash8>` 防火墙规则清理、单次前缀全扫状态检测、「一键网络急救」无条件清理及 NSIS 卸载通配清理，杜绝跨路径残留自锁；
+  - `switch_locked_node` 切节点后主动调用 Mihomo `DELETE /connections/{id}` 掐断旧 WebSocket/SSE/HTTP2 长连接并静默 `ipconfig /flushdns`；`safe_launch_claude` 拉起前同步刷新 DNS 缓存；实时连接雷达补齐纯网页端保活与 `DIRECT`/禁区连接毫秒级自动掐流。
+- **账号防连坐、提权注入封堵与隐私脱敏**：
+  - 新增「无痕换号清理（跳过凭据明文 ZIP 备份）」开关；`~/.claude.json` 白名单清洗彻底抹除 `machineID`/`userID`/`anonymousId`/`customApiKeyResponses`/`projects.*.lastSessionId`；补全 MSIX `*State`、`Claude-Data` 根级文件、`~/.claude/{debug,cache,statsig,session-env}` 与对称还原；
+  - 彻底封堵 `rollback/mod.rs` WebRTC/HKLM 环境变量/settings.json 软链回滚提权注入面，并对运行中回滚/网络急救强制执行「Claude 0 进程」门禁；`quota-bridge` 补 Win32 `TokenElevation` 提权拦截与独立线程读 `stdout` 防 4KB 管道死锁；
+  - `cloud_probe` 锁死 `%SystemRoot%\System32\curl.exe -q --noproxy ""` 并清空全部 `NO_PROXY`/`*_PROXY`/`SSLKEYLOGFILE` 环境变量；11 个高危 Tauri 命令校验 `window.label() == "main"`、`updater` 下载 URL 锁死 GitHub 官方 HTTPS 白名单、高权限计划任务校验程序位于 `Program Files` 受保护目录；前端 `sk` 输入改密码掩码、仅传提取的最小 `sk` 并核验后自动清理剪贴板残留；遥测默认关闭，补齐压缩 IPv6（含前导 `:` / 尾 `.` / `:port`）、`***@corp.com`、`lastActiveOrg`、`_cfuvid` 强脱敏。
+
 ## [0.4.17] - 2026-12-06
 
 ### 桌面端 Pro 升级与 v2 额度零 `sk` 自动识别、24h 支付敏感期预警与旧会话重登自动消解

@@ -5716,7 +5716,7 @@
         ctx.font = "500 13px sans-serif";
         const tw = ctx.measureText(fb.text).width;
         const bx = cw * 0.5 - tw / 2 - 20;
-        const baseTop = (g.act === 3 && g.act3 && g.act3.active) ? 100 : 68;
+        const baseTop = (g.act === 3 && g.act3 && g.act3.active) ? 112 : 98;
         const by = baseTop + driftY;
         ctx.fillStyle = isDark ? "rgba(15, 18, 28, 0.82)" : "rgba(255, 255, 255, 0.9)";
         ctx.strokeStyle = isDark ? "rgba(251, 191, 36, 0.36)" : "rgba(217, 119, 6, 0.34)";

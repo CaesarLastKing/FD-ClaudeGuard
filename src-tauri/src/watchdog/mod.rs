@@ -137,17 +137,45 @@ pub struct AccountLogAudit {
 }
 
 /// 识别并返回已知无关噪音的分类标签（None 表示非噪音）
+/// ACC-P1-1：严禁按文件名无条件吞掉 cowork_vm_node / chrome-native-host 整文件报错，必须命中具体噪音内容且排除高危风控词
 pub fn classify_ignored_log_noise(file_name: &str, lower: &str) -> Option<&'static str> {
     let fname = file_name.to_lowercase();
+    // 任何高危风控/封号/Portal/403/地区禁区实锤行一律绝不作为噪音丢弃
+    if lower.contains("account_banned")
+        || lower.contains("account_suspended")
+        || lower.contains("organization_disabled")
+        || lower.contains("ban_evasion")
+        || lower.contains("portal.anthropic.com/verify")
+        || lower.contains("withpersona.com")
+        || lower.contains("region_unavailable")
+        || lower.contains("permission_error")
+        || lower.contains("status code 403")
+        || lower.contains("returned 403")
+    {
+        return None;
+    }
     if fname.contains("custom3p-setup")
         || (lower.contains("bootstrap request failed") && lower.contains("503 service unavailable"))
     {
         return Some("第三方引导页 503 (custom3p-setup)");
     }
-    if fname.contains("cowork_vm_node") || lower.contains("sessiondata.vhdx") {
+    if lower.contains("sessiondata.vhdx")
+        || (fname.contains("cowork_vm_node")
+            && (lower.contains("vhdx")
+                || lower.contains("hyper-v")
+                || lower.contains("vm not running")
+                || lower.contains("bundle")
+                || lower.contains("enoent")))
+    {
         return Some("本地 Cowork VM 镜像缺失 (sessiondata.vhdx)");
     }
-    if fname.contains("chrome-native-host") || lower.contains("desktop not running") {
+    if lower.contains("desktop not running")
+        || (fname.contains("chrome-native-host")
+            && (lower.contains("pipe")
+                || lower.contains("econnrefused")
+                || lower.contains("disconnected")
+                || lower.contains("native messaging")))
+    {
         return Some("Desktop 未运行时插件探活 (chrome-native-host)");
     }
     if lower.contains("err_network_io_suspended") {
@@ -1177,8 +1205,33 @@ fn scan_log_text_with_context_detailed(
         }
     }
 
+    // ACC-P1-1：高危优先分桶截断——优先保留全部 fail/warn 异常事件（防 40 条普通心跳把封号/403 顶出）
     if events.len() > max_events {
-        events = events.split_off(events.len() - max_events);
+        let mut critical_idx: Vec<usize> = Vec::new();
+        let mut normal_idx: Vec<usize> = Vec::new();
+        for (i, ev) in events.iter().enumerate() {
+            if ev.anomaly || ev.level == "fail" || ev.level == "warn" {
+                critical_idx.push(i);
+            } else {
+                normal_idx.push(i);
+            }
+        }
+        let mut keep = std::collections::HashSet::<usize>::new();
+        // 异常事件按最新截断至多 max_events 条
+        for &i in critical_idx.iter().rev().take(max_events) {
+            keep.insert(i);
+        }
+        let rem = max_events.saturating_sub(keep.len());
+        if rem > 0 {
+            for &i in normal_idx.iter().rev().take(rem) {
+                keep.insert(i);
+            }
+        }
+        events = events
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, ev)| if keep.contains(&i) { Some(ev) } else { None })
+            .collect();
     }
     events.reverse();
     let tz_warn = detect_timezone_jump_in_text(text);
@@ -1457,10 +1510,19 @@ where
         return 0;
     }
 
-    let fallback_org = events
+    // ACC-P0-4：仅当整批日志中最多观测到 1 个组织时才允许使用 fallback_org；多组织混跑严禁把无 orgId 的 403 跨号归属给老 Free 号
+    let unique_orgs: std::collections::HashSet<String> = events
         .iter()
         .filter(|e| !e.simulated)
-        .find_map(|e| extract_org_prefix8_from_log_text(&e.context));
+        .filter_map(|e| extract_org_prefix8_from_log_text(&e.context))
+        .map(|o| o.to_ascii_lowercase())
+        .collect();
+    let has_any_org_in_batch = !unique_orgs.is_empty();
+    let fallback_org = if unique_orgs.len() == 1 {
+        unique_orgs.into_iter().next()
+    } else {
+        None
+    };
 
     let mut denoised_count = 0usize;
     for ev in events.iter_mut() {
@@ -1478,6 +1540,10 @@ where
 
         let org_hint = extract_org_prefix8_from_log_text(&ev.context)
             .or_else(|| fallback_org.clone());
+        // 多组织共存且该行本身不含 orgId 时直接跳过，绝不跨号放水
+        if org_hint.is_none() && has_any_org_in_batch {
+            continue;
+        }
         if is_safe_free_org(org_hint.as_deref()) {
             ev.anomaly = false;
             ev.acked = true;
@@ -2228,6 +2294,39 @@ mod tests {
         println!(
             "=== 72h 封号前置归因快照 ===\n{}",
             serde_json::to_string_pretty(&attr).unwrap()
+        );
+    }
+
+    #[test]
+    fn v0418_redteam_bucket_truncation_keeps_ban_above_40_normal_lines_and_cowork_403_not_swallowed() {
+        // ACC-P1-1：1 条 account_banned 后面跟着 50 条普通无害记录，截断 40 条时高危封号绝不得被顶掉
+        let mut lines = vec![
+            "2026-12-06 10:00:00.000 [error] API failed with error_code=account_banned".to_string(),
+        ];
+        for i in 0..50 {
+            lines.push(format!(
+                "2026-12-06 10:01:{:02}.000 [info] [OAuth] get_device_info ok seq={i}",
+                i % 60
+            ));
+        }
+        let text = lines.join("\n");
+        let (events, _, _, _) = scan_log_text_with_context_detailed("main.log", &text, 40);
+        assert!(
+            events.iter().any(|e| e.level == "fail" && e.tag == "账号封禁"),
+            "高危分桶截断必须保住 account_banned，绝不可被普通心跳顶出"
+        );
+
+        // ACC-P1-1：cowork_vm_node.log / chrome-native-host.log 里的真实封号与 403 绝不可按文件名一刀切吞掉
+        assert_eq!(
+            classify_ignored_log_noise("cowork_vm_node.log", "api returned 403 account_banned"),
+            None
+        );
+        assert_eq!(
+            classify_ignored_log_noise("chrome-native-host.log", "region_unavailable 403"),
+            None
+        );
+        assert!(
+            classify_ignored_log_noise("cowork_vm_node.log", "missing sessiondata.vhdx").is_some()
         );
     }
 }

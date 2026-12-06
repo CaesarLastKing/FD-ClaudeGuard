@@ -15,7 +15,7 @@ export function ToastStack() {
       style={{
         position: "fixed",
         right: 18,
-        bottom: 18,
+        top: 66,
         zIndex: 180,
         display: "flex",
         flexDirection: "column",
@@ -29,7 +29,7 @@ export function ToastStack() {
           className="toast-item-enter"
           onClick={() => dismiss(t.id)}
           style={{
-            width: 356,
+            width: "min(356px, calc(100vw - 36px))",
             pointerEvents: "auto",
             cursor: "pointer",
             background: "var(--bg-card)",

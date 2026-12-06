@@ -145,6 +145,8 @@ export function AiToolsPage({ visible = true }: AiToolsPageProps) {
         ref={iframeRef}
         src={iframeSrc}
         title="AI 工具箱 · 封号骑士传与功能祈愿池"
+        sandbox="allow-scripts allow-same-origin"
+        referrerPolicy="no-referrer"
         style={{
           flex: 1,
           width: "100%",

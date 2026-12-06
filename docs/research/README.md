@@ -17,8 +17,8 @@
 
 ## 配套实证代码与高保真效果图
 
-- **本地只读实测脚本（零网络、零解密）**：[local-audit-probe.mjs](../../session-analyzer-mvp/scripts/local-audit-probe.mjs)
-- **独立 7 维网页探测 MVP**：[session-analyzer-mvp](../../session-analyzer-mvp/README.md)
+- **本地只读实测脚本（零网络、零解密）**：原 `session-analyzer-mvp/scripts/local-audit-probe.mjs`（逻辑已并入 [`src-tauri/src/account_audit/local_scan.rs`](../../src-tauri/src/account_audit/local_scan.rs)）
+- **独立 7 维网页探测 MVP**：原 `session-analyzer-mvp` 历史原型（逻辑已并入 [`src-tauri/src/account_audit/cloud_probe.rs`](../../src-tauri/src/account_audit/cloud_probe.rs)）
 
 ---
 

@@ -69,8 +69,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   hudPosition: null,
   killHoldSeconds: 45,
   ackedLogIds: [],
-  telemetryToolDiagEnabled: true,
-  telemetryClaudeSummaryEnabled: true,
+  telemetryToolDiagEnabled: false,
+  telemetryClaudeSummaryEnabled: false,
   customClaudeDomains: [],
   customRejectDomains: [],
 };
@@ -121,7 +121,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
 
 export const FALLBACK_PREFLIGHT: PreflightReport = {
   checkedAt: "",
-  stage: "v0.4.16",
+  stage: "v0.4.26",
   items: [
     // 1. 代理与节点（改 Clash 配置 · 5 项）
     {
@@ -1474,13 +1474,24 @@ export const ipc = {
     return invoke<CleanupPlanPreview>("preview_claude_cleanup_plan_cmd");
   },
 
-  async backupAndCleanClaude(selectedCategories?: string[]): Promise<BackupInfo> {
+  async backupAndCleanClaude(selectedCategories?: string[], skipBackup?: boolean): Promise<BackupInfo> {
     if (!isTauriRuntime()) {
       const cats = selectedCategories && selectedCategories.length > 0
         ? selectedCategories
         : ["auth", "logs", "telemetry", "cache"];
       cats.forEach((c) => MOCK_CLEANED_CATS.add(c));
       const now = new Date();
+      if (skipBackup) {
+        return {
+          fileName: "无痕清理（未保留凭据明文 ZIP 备份）",
+          fullPath: "",
+          kind: "clean_traceless",
+          createdAt: now.toLocaleString("zh-CN", { hour12: false }),
+          createdTs: now.getTime(),
+          sizeBytes: 0,
+          sizeLabel: "0 B",
+        };
+      }
       const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(
         now.getDate()
       ).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(
@@ -1500,6 +1511,7 @@ export const ipc = {
     }
     return invoke<BackupInfo>("backup_and_clean_claude", {
       selectedCategories: selectedCategories ?? null,
+      skipBackup: Boolean(skipBackup),
     });
   },
 
@@ -2215,9 +2227,9 @@ export function buildMockAccountAuditReport(profileId = "default"): AccountAudit
   const telMissing = mockTelemetryEnvFixed
     ? []
     : ["DISABLE_TELEMETRY", "DISABLE_BUG_COMMAND"];
-  // 严格与 100 分权重模型一致：未核验封顶 85（100 - 10 混登 - 3 遥测 = 87 → 封顶 85）
+  // 严格与动态 100/110 权重模型一致：未核验本地盲区诚实封顶 76，已核验过实名上限 110
   const localRawScore = 100 - 10 - (telMissing.length > 0 ? 3 : 0);
-  const score = !verified ? Math.min(85, localRawScore) : secondVerify ? 98 : 69;
+  const score = !verified ? Math.min(76, localRawScore) : secondVerify ? 108 : 69;
 
   return {
     profileId,
@@ -2300,7 +2312,7 @@ export function buildMockAccountAuditReport(profileId = "default"): AccountAudit
     },
     scoreResult: {
       score,
-      maxScore: 100,
+      maxScore: verified ? 110 : 100,
       level: score >= 85 ? "safe" : score >= 70 ? "watch" : "mid_high",
       levelLabel: score >= 85 ? "低危稳健" : score >= 70 ? "建议优化" : "中高风险",
       colorToken: score >= 85 ? "green" : score >= 70 ? "amber" : "orange",
@@ -2364,12 +2376,12 @@ export function buildMockAccountAuditReport(profileId = "default"): AccountAudit
           ? [
               {
                 id: "persona_kyc_buffer",
-                weightMax: 5,
-                delta: 5,
-                deltaLabel: "+5",
+                weightMax: 10,
+                delta: 10,
+                deltaLabel: "+10",
                 tone: "ok",
-                title: "已通过 Persona 实名认证（护城河缓冲）",
-                desc: "已过 72h 稳定期，账号抗误杀能力显著高于白号",
+                title: "已通过 Persona 实名认证（护城河上限 110）",
+                desc: "实名通过即解锁 +10 护城河（总分上限升至 110），账号抗误杀能力显著高于白号",
               },
             ]
           : [

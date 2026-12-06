@@ -592,7 +592,7 @@
 }
 
 .audit-pstat {
-  padding: 10px 16px;
+  padding: 10px 12px;
   border-right: 1px solid var(--divider);
   display: flex;
   flex-direction: column;
@@ -611,6 +611,14 @@
   align-items: center;
   justify-content: space-between;
   gap: 4px;
+  min-width: 0;
+}
+
+.audit-pstat-k > span:first-child {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .audit-pstat-v {
@@ -620,9 +628,16 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
+}
+
+.audit-pstat-v > span:last-child {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .audit-pstat-v.muted {

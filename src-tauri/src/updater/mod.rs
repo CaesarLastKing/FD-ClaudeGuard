@@ -228,6 +228,34 @@ pub fn sanitize_release_notes(raw: Option<&str>) -> Option<String> {
     }
 }
 
+/// P2：严格校验 `latest.json` 返回的更新包下载 URL 必须为 HTTPS 且指向 GitHub 官方发布域，杜绝供应链/镜像源劫持
+pub fn is_allowed_update_download_url(raw: &str) -> bool {
+    let Ok(parsed) = tauri::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if !matches!(parsed.port(), None | Some(443)) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_low = host.to_ascii_lowercase();
+    match host_low.as_str() {
+        "github.com" => parsed
+            .path()
+            .to_ascii_lowercase()
+            .starts_with("/caesarlastking/fd-claudeguard/releases/download/"),
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => true,
+        _ => false,
+    }
+}
+
 /// 构造可选代理 URL（仅允许本机回环代理端口）
 pub fn build_local_proxy_url(clash_port: Option<u16>) -> Option<tauri::Url> {
     let port = clash_port.filter(|&p| p > 0)?;
@@ -467,6 +495,14 @@ pub async fn download_and_install_app_update(
         ));
     };
 
+    if !is_allowed_update_download_url(update.download_url.as_str()) {
+        logger::log_warn(
+            "updater",
+            format!("安全拦截：更新包下载地址不在 GitHub 官方白名单内 ({})", update.download_url),
+        );
+        return Err("安全拦截：更新包下载地址不属于官方 GitHub 域名，已中止下载安装。".into());
+    }
+
     let target_ver = update.version.clone();
     logger::log_info(
         "updater",
@@ -556,6 +592,19 @@ pub async fn download_and_install_app_update(
                     "直连回退检测到线上已发布更新版本 v{}（与此前确认的 v{} 不一致），为安全起见已取消本次下载，请重新点击「检查更新」查看新版说明后再更新。",
                     direct_update.version, target_ver
                 ));
+            }
+            if !is_allowed_update_download_url(direct_update.download_url.as_str()) {
+                logger::log_warn(
+                    "updater",
+                    format!(
+                        "安全拦截：直连回退更新包下载地址不在 GitHub 官方白名单内 ({})",
+                        direct_update.download_url
+                    ),
+                );
+                return Err(
+                    "安全拦截：直连回退更新包下载地址不属于官方 GitHub 域名，已中止下载安装。"
+                        .into(),
+                );
             }
             let app_for_direct_finish = app.clone();
             direct_update
@@ -723,5 +772,25 @@ mod tests {
         assert!(is_in_failure_backoff(Some(t0), t0 + Duration::from_secs(120)));
         assert!(is_in_failure_backoff(Some(t0), t0 + Duration::from_secs(599)));
         assert!(!is_in_failure_backoff(Some(t0), t0 + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn r2_p2_updater_download_url_allowlist() {
+        assert!(is_allowed_update_download_url(
+            "https://github.com/CaesarLastKing/FD-ClaudeGuard/releases/download/v0.4.18/setup.exe"
+        ));
+        assert!(is_allowed_update_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/12345"
+        ));
+        assert!(is_allowed_update_download_url(
+            "https://release-assets.githubusercontent.com/12345"
+        ));
+        assert!(!is_allowed_update_download_url(
+            "http://github.com/CaesarLastKing/FD-ClaudeGuard/releases/download/v0.4.18/setup.exe"
+        ));
+        assert!(!is_allowed_update_download_url("https://evil.example.com/setup.exe"));
+        assert!(!is_allowed_update_download_url(
+            "https://github.com@evil.example.com/setup.exe"
+        ));
     }
 }

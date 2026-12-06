@@ -6,7 +6,7 @@
 
 ## 一、全部外连域名白名单（Rust 后端 + 前端）
 
-本软件的所有外部网络请求均受静态契约门禁 [`scripts/check-contracts.mjs`](./scripts/check-contracts.mjs)（第 10 维 `OutboundDomainAllowlist`）强制约束：任何未登记在白名单中的 Rust 生产源码 `http://` / `https://` 目标域名，都会在 `npm run check:contracts` 阶段直接阻断构建。
+本软件的所有外部网络请求均受静态契约门禁 [`scripts/check-contracts.mjs`](./scripts/check-contracts.mjs)（14 维跨界静态安全守卫，含外连白名单、全量 77 IPC 反白名单主窗口隔离、全仓禁裸 `fs::write`、生产 CSP `frame-ancestors 'self'`、NSIS 词法校验与 PS 5.1 无引号注入守卫）强制约束：任何未登记在白名单中的 Rust 生产源码 `http://` / `https://` 目标域名，都会在 `npm run check:contracts` 阶段直接阻断构建。
 
 ### 1.1 Rust 后端生产代码外连白名单
 
@@ -42,8 +42,8 @@
 - **服务架构与源码可查**：后端为本仓库开源的 Cloudflare Worker + D1 服务，完整服务端代码位于仓库 [`diag-worker/`](./diag-worker/) 目录，故障诊断与遥测数据留存期 **14 天自动清理**，匿名日活统计明细留存 **180 天**。
 - **触发条件**：
   1. **主动排障工单（`POST /api/v1/feedback/report`）**：仅在用户手动点击「提交脱敏排障报告」后发送，返回脱敏工单号；
-  2. **高危日志静默遥测（`POST /api/v1/telemetry/batch`，可选）**：严格受用户设置开关控制，且仅采集非模拟的实锤高危事件（`level == "fail"`，详见 `src-tauri/src/telemetry/mod.rs:254-260`），绝不采集对话正文、凭据或普通 `warn`；
-  3. **极简匿名活跃心跳（`POST /api/v1/heartbeat`，可选）**：严格受同一设置开关控制，仅在启动后、每 30 分钟运行期间及正常退出前发送极简计数载荷（`install_id_hash`、`app_version`、`os_arch`、`event`、`guard_minutes`、`claude_minutes`），服务端对来源 IP 执行不可逆网段脱敏（IPv4 抹去末段为 `x.x.x.*`、IPv6 仅保留前三组前缀）且不关联任何账号或节点信息；
+  2. **高危日志静默遥测（`POST /api/v1/telemetry/batch`，默认关闭、可选开启）**：默认 `telemetryToolDiagEnabled = false` / `telemetryClaudeSummaryEnabled = false`（全新安装与旧版升级均默认关闭），仅在用户主动开启开关后采集非模拟实锤高危事件（`level == "fail"`），绝不采集对话正文、凭据或普通 `warn`；
+  3. **极简匿名活跃心跳（`POST /api/v1/heartbeat`，默认关闭、可选开启）**：严格受同一设置开关控制（默认关闭），仅在用户主动开启后发送极简计数载荷（`install_id_hash`、`app_version`、`os_arch`、`event`、`guard_minutes`、`claude_minutes`），服务端对来源 IP 执行不可逆网段脱敏（IPv4 抹去末段为 `x.x.x.*`、IPv6 仅保留前三组前缀）且不关联任何账号或节点信息；
   4. **功能祈愿池投票（`POST /api/v1/wishlist`）**：仅在用户于 AI 工具箱内主动点击祈愿提交时发送所选功能与自定义心愿。
 - **强脱敏规则**：发送前经 [`src-tauri/src/maintenance/mod.rs:116-175`](./src-tauri/src/maintenance/mod.rs) 与 [`src-tauri/src/telemetry/mod.rs`](./src-tauri/src/telemetry/mod.rs) 执行二次正则强脱敏，自动抹除 JWT、`sk-ant-*`、`sk-*`、`sessionKey` / `oauth_token` / `cookie` / `cf_clearance`、代理账密、Windows 用户名路径、IPv4/IPv6 与订阅 Token。
 - **彻底禁发或自托管覆盖**：除在 UI 关闭开关外，启动前设置环境变量 `FD_TELEMETRY_API_URL=off`（或 `none` / `disabled`）可在代码层彻底阻断一切请求（含心跳），或将其指向自托管 Worker 地址（`src-tauri/src/telemetry/mod.rs:73-86`）。
@@ -67,7 +67,8 @@
 | **系统环境变量冲突清理**（非官方 `ANTHROPIC_BASE_URL` 等） | 否（HKCU 环境变量） | `src-tauri/src/preflight/mod.rs:2629`、`src-tauri/src/account_audit/mod.rs:2994` | 改写前调用 `capture_sys_env_baseline_if_needed()`（`rollback/mod.rs:706`）备份原键值，可一键撤回。 |
 | **开机自启计划任务**（`schtasks`） | 否（当前用户登录触发） | `src-tauri/src/startup_audit/mod.rs:30-82` | 设置页开关或清理恢复页可随时删除对应计划任务。 |
 
-> **统一提权执行器审计**：所有提权 PowerShell 均经 `run_ps_elevated_checked`（`src-tauri/src/rollback/mod.rs:489`）采用 `-EncodedCommand` 与 `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` 执行，杜绝命令行注入与中文系统乱码。
+> **统一提权执行器与写盘审计**：全仓关键配置落盘 100% 经 `atomic_write_text_safe`（`src-tauri/src/config/mod.rs`）执行符号链接 / Windows NTFS Junction 重解析点校验 + Win32 `MoveFileExW` 真原子替换（生产源码 0 处裸 `fs::write`）；所有提权 PowerShell 经 `run_ps_elevated_checked` 采用 `-EncodedCommand`、UTF-8 编码头与 Base64 传参；全量 77 个 Tauri IPC 采用反白名单默认受控，全部写操作/外连/控制命令均受 `ensure_main_window_caller` 主窗口权限隔离。
+> **交易所策略组跨组提示**：`Claude-Fixed` 严格隔离且不触碰 `Binance-Proxy` 等独立交易所策略组；若你同时开启「锁定 Cloudflare / hCaptcha 至 Claude-Fixed」且 `Claude-Fixed` 锁定美国节点，浏览器或 `Binance.exe` 触发的第三方验证码域（`challenges.cloudflare.com` / `hcaptcha.com` / `recaptcha.net`）会走 `Claude-Fixed`，如遇交易所人机验证地区限制可在「系统设置 → 安全策略」中按需关闭可选同步锁或为交易所使用独立浏览器环境。
 
 ---
 

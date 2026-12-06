@@ -3,7 +3,7 @@
 > **迭代版本**：`v0.4.17`（本地运营工具链路，不影响客户端发版包体）  
 > **所属轨道**：标准轨（交付经理跟踪项：item 3）  
 > **当前阶段**：`已定稿·待开发（门禁 1 效果图已通过）`  
-> **1:1 视觉与交互真源**：[`mockup-dashboard-v1.html`](./mockup-dashboard-v1.html)（参考全站视觉规范 [`docs/ui-design-system.md`](../../../ui-design-system.md) v3.2）  
+> **1:1 视觉与交互真源**：[`mockup-dashboard-v1.html`](./mockup-dashboard-v1.html)（参考全站视觉规范 [`docs/ui-design-system.md`](../../../standards/ui-design-system.md) v3.2）  
 > **最后更新**：2026-12-03
 
 ---
@@ -88,7 +88,7 @@
   - **不配置任何开机自启项**，坚持「按需双击静默启动 → 看完网页一键关闭」的零常驻体验。
 
 ### 3.5 前端页面与视觉交互规范（严格对齐效果图）
-以 [`mockup-dashboard-v1.html`](./mockup-dashboard-v1.html) 与 [`docs/ui-design-system.md`](../../../ui-design-system.md) v3.2 为唯一视觉真源：
+以 [`mockup-dashboard-v1.html`](./mockup-dashboard-v1.html) 与 [`docs/ui-design-system.md`](../../../standards/ui-design-system.md) v3.2 为唯一视觉真源：
 1. **头部瘦身（单行 54px）**：左品牌 + 服务地址、中 3 工作区分段开关（运维与故障中心 / 功能祈愿与需求池 / 增长与活跃，带语义角标）、右「同步状态胶囊 + 立即刷新（全量）+ **关闭服务**（仅在线服务模式显示，离线 `file://` 自动隐藏）+ 浅/暗双主题切换」。
    - **「关闭服务」一点即关（不弹窗）**：紧挨「立即刷新」右侧放置克制描边按钮（`31px` 高）；点击后先立即 flush 防抖未落盘备注至 `/api/state`，再调 `POST /api/shutdown`；成功后页面**不白屏**，原地切为只读已关闭态（同步胶囊变灰 `本地服务已关闭`、「立即刷新」与「关闭服务」置灰、停止 60s 轮询，Toast 提示「本地服务已关闭，下次查看请双击快捷方式重新启动」）。
 2. **同步状态胶囊与健康浮层**：

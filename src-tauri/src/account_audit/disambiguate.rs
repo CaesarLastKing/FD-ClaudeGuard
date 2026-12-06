@@ -121,6 +121,37 @@ fn is_kyc_blocked(status: Option<&str>) -> bool {
     is_kyc_blocked_status(status)
 }
 
+/// 三方共享真源：判定日志行（已转小写）是否命中官方实锤封号 / 强制吊销特征
+pub fn is_confirmed_ban_log_line(lower: &str) -> bool {
+    lower.contains("account_banned")
+        || lower.contains("account_suspended")
+        || lower.contains("organization_disabled")
+        || lower.contains("ban_evasion")
+        || lower.contains("signups_disabled")
+        || lower.contains("oauth token revoked")
+        || lower.contains("forced_renewal")
+        || (lower.contains("400") && lower.contains("invalid_grant"))
+        || (lower.contains("permission_error")
+            && (lower.contains("len=130") || lower.contains("len=123")))
+}
+
+/// 三方共享真源：判定日志行（已转小写）是否命中带凭证 403 / 引导接口 403 高危特征
+pub fn is_credentialed_403_log_line(lower: &str) -> bool {
+    lower.contains("credentialed upload refused")
+        || (lower.contains("403")
+            && lower.contains("credential: cookie")
+            && (lower.contains("withheld")
+                || lower.contains("len=182")
+                || lower.contains("182 chars")
+                || lower.contains("len=270")
+                || lower.contains("270 chars")))
+        || (lower.contains("onquitcleanup") && lower.contains("403"))
+        || ((lower.contains("[plan-usage]")
+            || lower.contains("[growthbook]")
+            || lower.contains("[account]"))
+            && lower.contains("bootstrap returned 403"))
+}
+
 /// 纯函数：执行 7 类 403 精准消歧（绝不读磁盘、绝不发网、绝不把 unknown 误判为无害）
 pub fn disambiguate_403(input: &Log403Input<'_>, facts: &AccountFacts) -> DisambiguatedRisk {
     let lower = input.raw_line.to_ascii_lowercase();
@@ -130,13 +161,10 @@ pub fn disambiguate_403(input: &Log403Input<'_>, facts: &AccountFacts) -> Disamb
         .unwrap_or_default();
 
     // 7. 官方实锤封号（最高优先级）
-    let confirmed_ban = err_code_lower == "account_banned"
-        || lower.contains("account_banned")
-        || lower.contains("account_suspended")
-        || lower.contains("organization_disabled")
-        || lower.contains("ban_evasion")
-        || (lower.contains("permission_error")
-            && (lower.contains("len=130") || lower.contains("len=123")));
+    let confirmed_ban = matches!(
+        err_code_lower.as_str(),
+        "account_banned" | "account_suspended" | "organization_disabled" | "ban_evasion"
+    ) || is_confirmed_ban_log_line(&lower);
     if confirmed_ban {
         return DisambiguatedRisk {
             category: Http403Category::AccountBannedConfirmed,
@@ -170,15 +198,7 @@ pub fn disambiguate_403(input: &Log403Input<'_>, facts: &AccountFacts) -> Disamb
     }
 
     // 5. 退出回传 / 带 Cookie 403（高危泄露前兆）
-    let quit_cookie_403 = lower.contains("credentialed upload refused")
-        || (lower.contains("403")
-            && lower.contains("credential: cookie")
-            && (lower.contains("withheld")
-                || lower.contains("len=182")
-                || lower.contains("182 chars")
-                || lower.contains("len=270")
-                || lower.contains("270 chars")))
-        || (lower.contains("onquitcleanup") && lower.contains("403"));
+    let quit_cookie_403 = is_credentialed_403_log_line(&lower);
     if quit_cookie_403 && !lower.contains("credential: none") {
         return DisambiguatedRisk {
             category: Http403Category::QuitCookieLeak403,
@@ -233,28 +253,28 @@ pub fn disambiguate_403(input: &Log403Input<'_>, facts: &AccountFacts) -> Disamb
             && (lower.contains("len=164") || lower.contains("len=156")))
         || (lower.contains("subscription_details") && lower.contains("missing permissions"));
     if oauth_perm_403 {
-        let plan_known = facts.plan_source != DataSource::Unknown
+        let is_verified_free_plan = facts.plan_source == DataSource::OfficialProbe
             && facts
                 .plan
                 .as_deref()
-                .map(|p| !p.trim().is_empty() && p != "未知")
+                .map(|p| p.trim().eq_ignore_ascii_case("Free"))
                 .unwrap_or(false);
+        let kyc_verified_clear = facts.kyc_source == DataSource::OfficialProbe
+            && !is_kyc_blocked(facts.kyc_status.as_deref());
         let kyc_blocked = is_kyc_blocked(facts.kyc_status.as_deref());
         let banned_known = facts.is_banned == Some(true);
 
-        // 严格遵守状态诚实原则：仅当已知真实套餐事实、且未命中 KYC 阻塞与封号时才自动降噪
-        if plan_known && !kyc_blocked && !banned_known {
-            let plan_name = facts.plan.as_deref().unwrap_or("当前");
+        // ACC-P0-4：严格零放水——仅当官方云端探针实证当前为 Free 套餐、且已实证无 KYC 阻塞与封号时，才自动降噪为无害边界 403；
+        // Pro/Max 或未做官方云端 KYC 核验一律保守保留 Warn/High，绝不静默吞掉真实风控 403！
+        if is_verified_free_plan && kyc_verified_clear && !banned_known {
             return DisambiguatedRisk {
                 category: Http403Category::PlanBoundaryOAuth403,
                 risk_level: DisambiguatedRiskLevel::Benign,
                 denoised: true,
-                chip_label: "已自动降噪 · 背景 OAuth 403".into(),
-                title: "客户端背景轮询未开通特性接口返回 OAuth 403 (permission_error)".into(),
-                explanation: format!(
-                    "结合当前 {plan_name} 套餐事实已归类为正常特性权限边界（非 KYC、非封号），默认静默降噪。"
-                ),
-                basis_source: facts.plan_source,
+                chip_label: "已自动降噪 · Free 背景 OAuth 403".into(),
+                title: "Free 账号背景轮询付费特性接口返回 OAuth 403 (permission_error)".into(),
+                explanation: "已结合官方云端实测事实（Free 免费套餐 · 无 KYC 阻塞、无封号）归类为正常特性权限边界，默认静默降噪。".into(),
+                basis_source: DataSource::OfficialProbe,
             };
         }
 
@@ -346,8 +366,29 @@ mod tests {
         assert_eq!(r1.category, Http403Category::Unauthenticated403);
         assert!(r1.denoised);
 
-        // 2A. 已知套餐背景 OAuth 403 -> 自动降噪
+        // 2A. 仅当官方云端探针实证为安全 Free 套餐且已核验 KYC 无阻断时，背景 OAuth 403 才自动降噪
+        let verified_free_facts = AccountFacts {
+            plan: Some("Free".into()),
+            plan_source: DataSource::OfficialProbe,
+            kyc_status: None,
+            kyc_source: DataSource::OfficialProbe,
+            is_banned: Some(false),
+        };
         let r2a = disambiguate_403(
+            &Log403Input {
+                raw_line: "authorize returned 403 permission_error (len=164)",
+                status_code: Some(403),
+                cf_mitigated: None,
+                error_code: None,
+            },
+            &verified_free_facts,
+        );
+        assert_eq!(r2a.category, Http403Category::PlanBoundaryOAuth403);
+        assert!(r2a.denoised);
+        assert_eq!(r2a.risk_level, DisambiguatedRiskLevel::Benign);
+
+        // 2A-2. ACC-P0-4：Pro/Max 或未做官方云端 KYC 核验遇到 len=164 绝不放水降噪
+        let r2a_pro = disambiguate_403(
             &Log403Input {
                 raw_line: "authorize returned 403 permission_error (len=164)",
                 status_code: Some(403),
@@ -356,9 +397,9 @@ mod tests {
             },
             &pro_facts,
         );
-        assert_eq!(r2a.category, Http403Category::PlanBoundaryOAuth403);
-        assert!(r2a.denoised);
-        assert_eq!(r2a.risk_level, DisambiguatedRiskLevel::Benign);
+        assert_eq!(r2a_pro.category, Http403Category::PlanBoundaryOAuth403);
+        assert!(!r2a_pro.denoised);
+        assert_eq!(r2a_pro.risk_level, DisambiguatedRiskLevel::Warn);
 
         // 2B. 未知套餐(unknown)绝不误判为无害降噪
         let r2b = disambiguate_403(

@@ -34,11 +34,22 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; 全新安装时默认注册 Windows 管理员高权限登录开机自启任务（卸载钩子已包含完整清理；覆盖升级交由应用按用户配置幂等对齐）
+  ; 全新安装且规范化后的安装目录位于受系统 ACL 保护的 Program Files 目录时，默认注册 Windows 管理员高权限登录开机自启任务
+  ; 使用 GetFullPathName 解析并消除 .. / . 路径穿越，防止手工输入如 C:\Program Files\..\Users\foo 绕过前缀校验
   ${If} $UpdateMode <> 1
-    nsExec::ExecToStack 'schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$INSTDIR\fd-claude-guard.exe\" --autostart"'
-    Pop $0
-    Pop $1
+    GetFullPathName $6 "$INSTDIR"
+    StrLen $2 "$PROGRAMFILES64\"
+    StrCpy $3 "$6" $2
+    StrLen $4 "$PROGRAMFILES32\"
+    StrCpy $5 "$6" $4
+    ${If} $6 != ""
+      ${If} $3 == "$PROGRAMFILES64\"
+      ${OrIf} $5 == "$PROGRAMFILES32\"
+        nsExec::ExecToStack 'schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$6\fd-claude-guard.exe\" --autostart"'
+        Pop $0
+        Pop $1
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
   ; 安装进度条完成后自动跳到「安装完成」页，不再停留在 Completed 界面多点一次 Next
   SetAutoClose true
@@ -62,6 +73,12 @@
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_Cli"'
     Pop $0
     Pop $1
+    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_CoworkSvc"'
+    Pop $0
+    Pop $1
+    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_Helper"'
+    Pop $0
+    Pop $1
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow"'
     Pop $0
     Pop $1
@@ -71,10 +88,23 @@
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_Cli"'
     Pop $0
     Pop $1
+    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_CoworkSvc"'
+    Pop $0
+    Pop $1
+    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_Helper"'
+    Pop $0
+    Pop $1
+    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakePreBlock_Helper"'
+    Pop $0
+    Pop $1
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_Probe"'
     Pop $0
     Pop $1
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDGuard_Block_Claude_Out"'
+    Pop $0
+    Pop $1
+    ; R2-P0-1 / P0-3：必须使用 NSIS 反引号包裹命令，避免单引号内 '' 词法分裂导致参数截断与栈失衡；按统一前缀通配清理所有多路径动态哈希防火墙规则（FDClaudeGuard_KillSwitch_*_<hash8>）
+    nsExec::ExecToStack `powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-NetFirewallRule -DisplayName 'FDClaudeGuard_KillSwitch_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"`
     Pop $0
     Pop $1
     nsExec::ExecToStack 'schtasks /Delete /F /TN "FDClaudeGuard_FirewallHelper"'

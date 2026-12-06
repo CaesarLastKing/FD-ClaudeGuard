@@ -1,7 +1,7 @@
 # TDD 测试设计：FDtools 数据看板每 4 小时自动更新与页面优化
 
 > **迭代版本**：`v0.4.17`  
-> **关联文档**：[`SPEC.md`](./SPEC.md) · [`ACCEPTANCE.md`](./ACCEPTANCE.md) · [`mockup-dashboard-v1.html`](./mockup-dashboard-v1.html) · [`docs/ui-design-system.md`](../../../ui-design-system.md)  
+> **关联文档**：[`SPEC.md`](./SPEC.md) · [`ACCEPTANCE.md`](./ACCEPTANCE.md) · [`mockup-dashboard-v1.html`](./mockup-dashboard-v1.html) · [`docs/ui-design-system.md`](../../../standards/ui-design-system.md)  
 > **当前阶段**：阶段 2 · 门禁 2 已过审，按确认口径编码与测试验证  
 > **最后更新**：2026-12-03
 

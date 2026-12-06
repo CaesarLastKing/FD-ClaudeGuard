@@ -11,6 +11,11 @@ export function RiskModal() {
   const pushToast = useGuardStore((s) => s.pushToast);
   const [busyAction, setBusyAction] = useState<"primary" | "secondary" | "danger" | null>(null);
 
+  const dismiss = () => {
+    modal?.onCancel?.();
+    close();
+  };
+
   useEffect(() => {
     if (!modal?.open) {
       setBusyAction(null);
@@ -18,12 +23,13 @@ export function RiskModal() {
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !busyAction) {
+        modal.onCancel?.();
         close();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modal?.open, busyAction, close]);
+  }, [modal, busyAction, close]);
 
   if (!modal || !modal.open) return null;
 
@@ -72,7 +78,7 @@ export function RiskModal() {
       aria-label={modal.title}
       data-testid="risk-modal"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !busyAction) close();
+        if (e.target === e.currentTarget && !busyAction) dismiss();
       }}
       style={{
         position: "fixed",
@@ -157,7 +163,7 @@ export function RiskModal() {
             aria-label="关闭弹窗"
             disabled={busyAction !== null}
             className="modal-close-btn"
-            onClick={close}
+            onClick={dismiss}
           >
             <X size={14} strokeWidth={1.6} />
           </button>
@@ -318,7 +324,7 @@ export function RiskModal() {
               type="button"
               className="guard-btn guard-btn-flat guard-btn-sm"
               disabled={busyAction !== null}
-              onClick={close}
+              onClick={dismiss}
             >
               取消
             </button>

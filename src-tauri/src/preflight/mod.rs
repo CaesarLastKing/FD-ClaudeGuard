@@ -7,8 +7,11 @@ use crate::mihomo::{
     extract_region_code, fetch_configs, fetch_proxies_raw, fetch_rules_raw, fetch_version,
     is_blocked_country, is_blocked_node_name, patch_clash_mode_rule, patch_ipv6_disabled,
     patch_tun_enabled, reload_config_via_payload, select_proxy_in_group, ClaudeRuleAuditReport,
-    CrossGroupConflict, MihomoConfigs, MihomoEndpoint, CF_STRIPE_OPTIONAL_DOMAINS,
-    CLAUDE_CORE_DOMAINS, EXIT_PROBE_DOMAINS, QUIC_REJECT_RULES, TELEMETRY_REJECT_DOMAINS,
+    CrossGroupConflict, MihomoConfigs, MihomoEndpoint, AGY_GOOGLE_AI_DOMAINS, AGY_PROCESS_NAMES,
+    AGY_TELEMETRY_DOMAINS, CF_STRIPE_OPTIONAL_DOMAINS, CF_STRIPE_OPTIONAL_QUIC_REJECT_RULES,
+    CLAUDE_CORE_DOMAINS, EXIT_PROBE_DOMAINS, GOOGLE_ANTI_DIRECT_DOMAINS,
+    GOOGLE_CLOUD_DEV_DOMAINS, GOOGLE_ECOSYSTEM_DOMAINS, GOOGLE_FALLBACK_FILTER_DOMAINS,
+    QUIC_REJECT_RULES, TELEMETRY_REJECT_DOMAINS,
 };
 use crate::protocol::{
     FD_ERR_IPV6_LEAK, FD_ERR_LOG_POLLUTE, FD_ERR_PROXY_OFFLINE, FD_ERR_RULE_DRIFT,
@@ -950,20 +953,22 @@ fn probe_group_and_rules_with_script(
                 g.now = audit_prog.original_node;
             }
             let is_selector = g.group_type.eq_ignore_ascii_case("Selector");
-            let blocked = is_blocked_node_name(&g.now) || g.now.eq_ignore_ascii_case("DIRECT");
+            let blocked = is_blocked_node_name(&g.now)
+                || g.now.eq_ignore_ascii_case("DIRECT")
+                || g.now.eq_ignore_ascii_case("REJECT")
+                || g.now.eq_ignore_ascii_case("REJECT-DROP")
+                || g.now.eq_ignore_ascii_case("COMPATIBLE")
+                || g.now.eq_ignore_ascii_case("PASS");
 
             // 严格策略组与全量规则门禁（根治旧脚本假绿灯）：
             // 1) Direct 模式直接禁行（全直连裸奔）；
-            // 2) Global 模式下必须由 GLOBAL 指向 Claude-Fixed，并校验 dns.ipv6:false；
-            // 3) Rule 模式下要求自上而下首命中覆盖核心 8 域（含 KYC）、3 项出口监测、14 条遥测拦截、3 项桥接进程、find-process-mode!=off、dns.ipv6:false，及开启开关时的 CF 盾/Stripe 同源。
+            // 2) Global 模式强阻断红灯（GLOBAL 模式会绕过全部 14 条遥测拦截与 QUIC 禁用规则，必须一键切回 rule 规则模式）；
+            // 3) Rule 模式下要求自上而下首命中覆盖核心全家桶/KYC、3 项出口监测、14 条遥测拦截、4 项桥接/服务进程、QUIC UDP 443 禁用、find-process-mode!=off、dns.ipv6:false，及开启开关时的 CF 盾/hCaptcha/Stripe 同源。
             let mode_direct_fail = clash_mode == "direct";
-            let global_escaped = clash_mode == "global" && !global_now.eq_ignore_ascii_case("Claude-Fixed");
-            let hard_rule_fail = clash_mode != "global" && audit.has_hard_core_failure();
-            let upgrade_rule_gap = if clash_mode == "global" {
-                audit.dns_ipv6_enabled || audit.script_drift_reason.is_some()
-            } else {
-                !hard_rule_fail && audit.has_required_upgrade_gap()
-            };
+            let mode_global_fail = clash_mode == "global";
+            let global_escaped = mode_global_fail && !global_now.eq_ignore_ascii_case("Claude-Fixed");
+            let hard_rule_fail = !mode_global_fail && audit.has_hard_core_failure();
+            let upgrade_rule_gap = !mode_global_fail && !hard_rule_fail && audit.has_required_upgrade_gap();
             let gap_msgs = audit.required_gap_messages();
 
             let passed = is_selector
@@ -971,14 +976,14 @@ fn probe_group_and_rules_with_script(
                 && !g.now.is_empty()
                 && mihomo_ipv6_off
                 && !mode_direct_fail
-                && !global_escaped
+                && !mode_global_fail
                 && !hard_rule_fail
                 && !upgrade_rule_gap;
 
             let status = if passed {
                 CheckStatus::Ok
             } else if mode_direct_fail
-                || global_escaped
+                || mode_global_fail
                 || blocked
                 || !is_selector
                 || !mihomo_ipv6_off
@@ -992,7 +997,7 @@ fn probe_group_and_rules_with_script(
             };
 
             let mode_label = match clash_mode.as_str() {
-                "global" => format!("GLOBAL 全局模式 → {global_now}"),
+                "global" => format!("GLOBAL 全局模式（已旁路遥测/QUIC拦截 → {global_now}）"),
                 "direct" => "DIRECT 全局直连模式（高危）".into(),
                 _ => format!("Rule 规则模式（命中 {rule_count} 条规则）"),
             };
@@ -1001,8 +1006,12 @@ fn probe_group_and_rules_with_script(
                 format!("[{FD_ERR_RULE_DRIFT}] Clash 当前处于全局直连模式（DIRECT），所有流量将裸奔出网！")
             } else if global_escaped {
                 format!(
-                    "[{FD_ERR_RULE_DRIFT}] Clash 全局模式当前指向「{}」，已脱离 Claude-Fixed 策略组保护！",
+                    "[{FD_ERR_RULE_DRIFT}] Clash 全局模式当前指向「{}」，已脱离 Claude-Fixed 且绕过全部遥测/QUIC 防护！请一键切回规则模式",
                     if global_now.is_empty() { "未选择" } else { global_now }
+                )
+            } else if mode_global_fail {
+                format!(
+                    "[{FD_ERR_RULE_DRIFT}] Clash 当前处于全局模式（GLOBAL），14 条遥测拦截与 QUIC 禁用规则全部失效！请一键切回规则 (Rule) 模式"
                 )
             } else if blocked {
                 format!("[{FD_ERR_RULE_DRIFT}] Claude-Fixed 当前落入禁区/直连节点：{}！请立即切换", g.now)
@@ -1025,18 +1034,16 @@ fn probe_group_and_rules_with_script(
                 format!(
                     "手动固定单节点已锁定 {} · {} · ipv6:false",
                     g.now,
-                    if clash_mode == "global" {
-                        "GLOBAL → Claude-Fixed"
-                    } else if lock_cf_and_stripe {
-                        "全家桶/遥测/CF盾同源已校验"
+                    if lock_cf_and_stripe {
+                        "全家桶/遥测/QUIC/CF盾同源已校验"
                     } else {
-                        "全家桶与 14 项遥测拦截已校验"
+                        "全家桶与 14 项遥测/QUIC 拦截已校验"
                     }
                 )
             };
 
-            let telemetry_line = if clash_mode == "global" {
-                "GLOBAL 托管".to_string()
+            let telemetry_line = if mode_global_fail {
+                "GLOBAL 模式已旁路失效 (FAIL)".to_string()
             } else if audit.telemetry_escape_items.is_empty() {
                 "14/14 REJECT 已拦截 (OK)".to_string()
             } else {
@@ -1053,8 +1060,8 @@ fn probe_group_and_rules_with_script(
                 )
             };
 
-            let cf_stripe_line = if clash_mode == "global" {
-                "GLOBAL 托管".to_string()
+            let cf_stripe_line = if mode_global_fail {
+                "GLOBAL 模式已旁路 (需切回 Rule)".to_string()
             } else if lock_cf_and_stripe {
                 if audit.optional_cf_stripe_missing.is_empty()
                     && !audit.cross_group_conflicts.iter().any(|c| c.required)
@@ -1090,24 +1097,28 @@ fn probe_group_and_rules_with_script(
                 "Clash Mode: {mode_label}\nGroup: Claude-Fixed (手动固定单节点={is_selector}) → {}\nNode Safe: {} | Claude Rules: {rule_count} | Core/KYC: {} | Exit Probe: {}\nTelemetry REJECT: {telemetry_line}\nCF Shield & Stripe: {cf_stripe_line} | Cross-Group: {cross_conflict_line}\nProcesses: {} | find-process-mode: {} | ipv6: {} | dns.ipv6: {}",
                 if g.now.is_empty() { "<empty>" } else { &g.now },
                 if blocked { format!("BLOCKED ({FD_ERR_RULE_DRIFT})") } else { "Safe (合规范围)".into() },
-                if clash_mode == "global" {
-                    "GLOBAL 托管".into()
+                if mode_global_fail {
+                    "GLOBAL 已旁路 (FAIL)".into()
                 } else if audit.core_domains_missing.is_empty() && audit.core_domains_hijacked.is_empty() {
-                    "8/8 OK".into()
+                    format!("{}/{} OK", CLAUDE_CORE_DOMAINS.len(), CLAUDE_CORE_DOMAINS.len())
                 } else {
                     format!("缺 {} / 截胡 {}", audit.core_domains_missing.len(), audit.core_domains_hijacked.len())
                 },
-                if clash_mode == "global" {
-                    "GLOBAL 托管".into()
+                if mode_global_fail {
+                    "GLOBAL 已旁路".into()
                 } else if audit.exit_probe_missing.is_empty() {
                     "3/3 同源 OK".into()
                 } else {
                     format!("缺 {}", audit.exit_probe_missing.join(", "))
                 },
-                if clash_mode == "global" {
-                    "GLOBAL 托管".into()
+                if mode_global_fail {
+                    "GLOBAL 已旁路".into()
                 } else if audit.missing_processes.is_empty() {
-                    "3/3 OK".into()
+                    format!(
+                        "{}/{} OK",
+                        crate::mihomo::REQUIRED_CLAUDE_PROCESSES.len(),
+                        crate::mihomo::REQUIRED_CLAUDE_PROCESSES.len()
+                    )
                 } else {
                     format!("缺 {}", audit.missing_processes.join(", "))
                 },
@@ -1118,10 +1129,8 @@ fn probe_group_and_rules_with_script(
 
             let fix_label = if passed {
                 None
-            } else if mode_direct_fail {
+            } else if mode_direct_fail || mode_global_fail {
                 Some("一键切回 Rule 规则模式并复测".into())
-            } else if global_escaped {
-                Some("一键将 GLOBAL 锁回 Claude-Fixed 策略组".into())
             } else if blocked {
                 Some("一键切回安全节点并实测恢复".into())
             } else if !mihomo_ipv6_off && is_selector && !hard_rule_fail && !upgrade_rule_gap {
@@ -1134,10 +1143,8 @@ fn probe_group_and_rules_with_script(
 
             let guide = if mode_direct_fail {
                 "当前 Clash 为全局直连模式，Claude 流量未被策略组接管。点击下方按钮一键切回规则模式（同步更新内核与 config.yaml）并立即实测验收。".into()
-            } else if global_escaped {
-                format!(
-                    "当前 Clash 为全局模式且选了「{global_now}」，已超出 Claude-Fixed 策略组范围。点击下方一键将 GLOBAL 切回 Claude-Fixed，此后在软件内或 Clash 的 Claude-Fixed 组内切节点均可自动同步识别。"
-                )
+            } else if mode_global_fail {
+                "全局模式（GLOBAL）会直接绕过全部 14 条第三方遥测 REJECT 与 QUIC (UDP 443) 禁用规则，极易触发遥测回传或双出口分裂。点击下方一键切换为「规则 (Rule)」模式并同步校验全家桶规则；若手动切回全局模式，系统将再次红灯阻断保护。".into()
             } else if hard_rule_fail || upgrade_rule_gap {
                 format!(
                     "检测到规则缺口：{}。点击下方将直接热注入最新版 Claude 分流、14 项第三方遥测防回传与进程兜底规则并立即生效；同时对全局 Script.js 执行标记块无损升级（完整保留你自定义的 AGY/Google 等其他扩展规则）。",
@@ -2082,12 +2089,17 @@ pub async fn probe_geo_via_proxy(proxy_url: &str) -> Result<GeoProbeInfo, String
     Err("多源出口 IP 探测均未成功响应（api.ipapi.is / ipinfo.io / api.country.is）".into())
 }
 
-/// 增量 16：仅检查并修复 Windows 物理网卡 IPv6 绑定与外网 IPv6 探针（自动排除受 Mihomo ipv6:false 管控的 Clash TUN 虚拟网卡）
+/// 增量 16 + R2-P1-13：检查并修复 Windows 物理网卡 IPv6 绑定、非 Clash 虚拟网卡全球单播 IPv6、Teredo 隧道与外网 IPv6 探针
 async fn probe_ipv6_windows_only() -> PreflightItem {
-    let (enabled_adapters, ignored_tun_adapters, reg_disabled_components) =
-        tokio::task::spawn_blocking(inspect_windows_ipv6)
-            .await
-            .unwrap_or_else(|_| (Vec::new(), Vec::new(), None));
+    let (
+        enabled_adapters,
+        ignored_tun_adapters,
+        non_clash_global_v6_adapters,
+        teredo_enabled,
+        reg_disabled_components,
+    ) = tokio::task::spawn_blocking(inspect_windows_ipv6)
+        .await
+        .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new(), false, None));
 
     let ipv6_reachable = tokio::task::spawn_blocking(|| {
         let target: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
@@ -2098,7 +2110,8 @@ async fn probe_ipv6_windows_only() -> PreflightItem {
 
     let layer_adapter_ok = enabled_adapters.is_empty();
     let layer_probe_ok = !ipv6_reachable;
-    let passed = layer_adapter_ok && layer_probe_ok;
+    // 物理网卡已禁 + 外网 IPv6 探针不可达 + Teredo 隧道未活跃，三者同时满足方判定通过
+    let passed = layer_adapter_ok && layer_probe_ok && !teredo_enabled;
 
     let adapter_str = if enabled_adapters.is_empty() {
         "All Physical Adapters Disabled (OK)".into()
@@ -2113,14 +2126,38 @@ async fn probe_ipv6_windows_only() -> PreflightItem {
             ignored_tun_adapters.join(", ")
         )
     };
-    let reg_str = reg_disabled_components
-        .map(|v| format!("0x{v:02x} ({v})"))
-        .unwrap_or_else(|| "Not Set".into());
+    let virtual_v6_note = if non_clash_global_v6_adapters.is_empty() {
+        "未检出非 Clash 虚拟网卡全球单播 IPv6 (OK)".into()
+    } else {
+        format!(
+            "警告：检测到非 Clash 虚拟网卡存在全球单播 IPv6 ({})，请确认其未旁路直连",
+            non_clash_global_v6_adapters.join(", ")
+        )
+    };
+    let teredo_note: &str = if teredo_enabled {
+        "Enabled（建议点击一键修复将 DisabledComponents 升级为 0x21 并禁用 Teredo）"
+    } else {
+        "Disabled / Inactive (OK)"
+    };
+    let reg_str = match reg_disabled_components {
+        Some(v) if (v & 0x21) == 0x21 || v == 0xff => format!("0x{v:02x} ({v}) (OK)"),
+        Some(v) => format!("0x{v:02x} ({v})（未置 0x21 IPv4 优先+禁隧道掩码，实测无泄漏仅作记录）"),
+        None => "Not Set".into(),
+    };
 
     let summary = if passed {
-        "物理网卡 IPv6 已禁用且真实外网 IPv6 探测不可达".into()
+        if !non_clash_global_v6_adapters.is_empty() {
+            format!(
+                "物理网卡 IPv6 已禁用且外网不可达（提醒：虚拟网卡 {} 含全球单播 IPv6）",
+                non_clash_global_v6_adapters[0]
+            )
+        } else {
+            "物理网卡 IPv6 已禁用且真实外网 IPv6 探测不可达".into()
+        }
     } else if ipv6_reachable {
         format!("[{FD_ERR_IPV6_LEAK}] 严重：真实外网 IPv6 探针可直连出网，存在真实本地 IP 泄漏风险！")
+    } else if teredo_enabled {
+        format!("[{FD_ERR_IPV6_LEAK}] 检测到 Windows Teredo IPv6 隧道仍处于活跃状态，可能绕过物理网卡禁用发生 IPv6 旁路泄漏")
     } else {
         format!(
             "[{FD_ERR_IPV6_LEAK}] 检测到 {} 个物理网卡仍启用 ms_tcpip6（{}），存在 IPv6 直连风险",
@@ -2130,9 +2167,11 @@ async fn probe_ipv6_windows_only() -> PreflightItem {
     };
 
     let evidence = format!(
-        "1. 物理网卡 ms_tcpip6: {}\n2. 虚拟网卡豁免: {}\n3. 注册表 Tcpip6 DisabledComponents: {}\n4. 外网 IPv6 连通探针 (2606:4700::1111): {}",
+        "1. 物理网卡 ms_tcpip6: {}\n2. 虚拟网卡豁免: {}\n3. 非 Clash 虚拟网卡全球单播 IPv6: {}\n4. Teredo 隧道状态: {}\n5. 注册表 Tcpip6 DisabledComponents: {}\n6. 外网 IPv6 连通探针 (2606:4700::1111): {}",
         adapter_str,
         tun_note,
+        virtual_v6_note,
+        teredo_note,
         reg_str,
         if layer_probe_ok { "Blocked / Unreachable (OK)" } else { "REACHABLE (LEAK!)" }
     );
@@ -2154,7 +2193,7 @@ async fn probe_ipv6_windows_only() -> PreflightItem {
         guide: if passed {
             "Windows 物理网卡 ms_tcpip6 绑定与外网 IPv6 探针均已验证 0 泄漏（Mihomo 虚拟网卡由 Clash ipv6:false 独立管控，重载不会误报）。".into()
         } else {
-            "仅对 Windows 物理网卡禁用 ms_tcpip6 绑定并设置 IPv4 优先（不改 Clash 规则、不碰 Claude 目录），随后真实发起外网 IPv6 探测确认无法出网才变绿。".into()
+            "仅对 Windows 物理网卡禁用 ms_tcpip6 绑定、禁用 Teredo/6to4/ISATAP 隧道并写入 DisabledComponents=0x21（IPv4 优先，不改 Clash 规则、不碰 Claude 目录），随后真实发起外网 IPv6 探测确认无法出网才变绿。".into()
         },
         fix_label: if passed {
             None
@@ -2234,6 +2273,27 @@ pub fn is_local_proxy_matching_port(raw: &str, expected_port: u16) -> bool {
     seg_count > 0
 }
 
+/// 判断 NO_PROXY / WinINET ProxyOverride 列表是否包含通配 "*" 或 Claude/KYC/支付直连豁免
+fn has_dangerous_no_proxy_bypass(raw: &str) -> bool {
+    raw.split([',', ';', ' ', '\t'])
+        .map(|tok| tok.trim().to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            tok == "*"
+                || tok == "*.*"
+                || tok == ".*"
+                || tok.contains("anthropic.com")
+                || tok.contains("anthropic.ai")
+                || tok.contains("claude.ai")
+                || tok.contains("claude.com")
+                || tok.contains("clau.de")
+                || tok.contains("withpersona.com")
+                || tok.contains("persona.co")
+                || tok.contains("hcaptcha.com")
+                || tok.contains("stripe.com")
+        })
+}
+
 /// 纯函数：判定单个代理环境变量是否与 Clash 当前真实端口冲突而需要备份清理（供生产与单元测试共用）
 pub fn should_clear_proxy_env_var(key: &str, val: &str, expected_port: u16) -> bool {
     let trimmed = val.trim();
@@ -2250,8 +2310,7 @@ pub fn should_clear_proxy_env_var(key: &str, val: &str, expected_port: u16) -> b
     ) {
         is_third_party_base_url(trimmed)
     } else if upper_k == "NO_PROXY" {
-        let l = trimmed.to_lowercase();
-        l.contains("anthropic.com") || l.contains("claude.ai") || l.contains("claude.com")
+        has_dangerous_no_proxy_bypass(trimmed)
     } else if matches!(upper_k.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY") {
         !is_local_proxy_matching_port(trimmed, expected_port)
     } else {
@@ -2374,9 +2433,10 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
                 conflicts.push(format!("{scope} {key}={trimmed} (第三方反代高危)"));
             }
         } else if upper_k == "NO_PROXY" {
-            let l = trimmed.to_lowercase();
-            if l.contains("anthropic.com") || l.contains("claude.ai") || l.contains("claude.com") {
-                conflicts.push(format!("{scope} NO_PROXY 包含 Anthropic 直连豁免: {trimmed}"));
+            if has_dangerous_no_proxy_bypass(trimmed) {
+                conflicts.push(format!(
+                    "{scope} NO_PROXY 包含通配 * 或 Anthropic/KYC 直连豁免: {trimmed}"
+                ));
             }
         } else if matches!(upper_k.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY")
             && !is_local_proxy_matching_port(trimmed, expected_port) {
@@ -2431,6 +2491,13 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
         {
             let enabled: u32 = inet.get_value("ProxyEnable").unwrap_or(0);
             let server: String = inet.get_value("ProxyServer").unwrap_or_default();
+            let auto_cfg_url: String = inet.get_value("AutoConfigURL").unwrap_or_default();
+            let proxy_override: String = inet.get_value("ProxyOverride").unwrap_or_default();
+            if !auto_cfg_url.trim().is_empty() {
+                conflicts.push(format!(
+                    "WinINET AutoConfigURL (PAC 自动代理脚本)={auto_cfg_url}（可能劫持浏览器/系统流量绕过 Clash）"
+                ));
+            }
             if enabled == 1 && !server.trim().is_empty() {
                 if is_local_proxy_matching_port(&server, expected_port) {
                     wininet_summary = format!("{server} (端口一致 · 三端同 IP)");
@@ -2438,6 +2505,11 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
                     wininet_summary = format!("{server} (与本机 Clash 端口 {expected_port} 不一致)");
                     conflicts.push(format!(
                         "WinINET ProxyServer={server} (与本机 Clash 端口 {expected_port} 冲突)"
+                    ));
+                }
+                if has_dangerous_no_proxy_bypass(&proxy_override) {
+                    conflicts.push(format!(
+                        "WinINET ProxyOverride 包含通配或 Claude 直连例外: {proxy_override}"
                     ));
                 }
             }
@@ -2597,6 +2669,30 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                     reg_changed = true;
                 }
             }
+            let auto_cfg: String = inet.get_value("AutoConfigURL").unwrap_or_default();
+            if !auto_cfg.trim().is_empty() {
+                backed_up.insert("wininet:AutoConfigURL".into(), Value::String(auto_cfg));
+                if inet.delete_value("AutoConfigURL").is_ok() {
+                    reg_changed = true;
+                }
+            }
+            let proxy_override: String = inet.get_value("ProxyOverride").unwrap_or_default();
+            if enabled == 1 && has_dangerous_no_proxy_bypass(&proxy_override) {
+                backed_up.insert("wininet:ProxyOverride".into(), Value::String(proxy_override.clone()));
+                let cleaned: Vec<&str> = proxy_override
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|seg| !seg.is_empty() && !has_dangerous_no_proxy_bypass(seg))
+                    .collect();
+                let new_val = if cleaned.is_empty() {
+                    "localhost;127.*;<local>".to_string()
+                } else {
+                    cleaned.join(";")
+                };
+                if inet.set_value("ProxyOverride", &new_val).is_ok() {
+                    reg_changed = true;
+                }
+            }
         }
         // 自动恢复物理网卡被 Clash 卸载残留写死的 127.0.0.1 DNS 为 DHCP 自动获取，按纯数字 InterfaceIndex 执行 100% 免疫中文乱码
         let broken_dns_adapters = detect_physical_adapters_with_loopback_dns();
@@ -2636,7 +2732,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                             backed_up.insert("settings:ANTHROPIC_BASE_URL".into(), Value::String(base_url));
                             env_map.remove("ANTHROPIC_BASE_URL");
                             if let Ok(serialized) = serde_json::to_string_pretty(&val) {
-                                let _ = fs::write(&settings_path, serialized);
+                                let _ = atomic_write_text(&settings_path, &serialized);
                             }
                         }
                     }
@@ -2659,10 +2755,9 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
             let dir = home.join(".fd-claude-guard");
             let _ = fs::create_dir_all(&dir);
             let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let _ = fs::write(
-                dir.join(format!("env-backup-{ts}.json")),
-                serde_json::to_string_pretty(&Value::Object(backed_up)).unwrap_or_default(),
-            );
+            let backup_json =
+                serde_json::to_string_pretty(&Value::Object(backed_up)).unwrap_or_default();
+            let _ = atomic_write_text(&dir.join(format!("env-backup-{ts}.json")), &backup_json);
         }
     }
 
@@ -2913,7 +3008,7 @@ pub fn is_clash_tun_virtual_adapter(name: &str, description: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Option<u32>) {
+fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Option<u32>) {
     use std::os::windows::process::CommandExt;
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
@@ -2930,12 +3025,13 @@ fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Option<u32>) {
         .args([
             "-NoProfile",
             "-Command",
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { $a = $_; $b = ($a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true } | Select-Object -First 1); if ($b) { \"$($a.Name)|$($a.InterfaceDescription)\" } }",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { $a = $_; $b = ($a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true } | Select-Object -First 1); if ($b) { \"PHYS|$($a.Name)|$($a.InterfaceDescription)\" } }; Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -match '^[23][0-9a-fA-F]{3}:' } | ForEach-Object { $ad = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; if ($ad -and (-not $ad.HardwareInterface)) { \"VIRT|$($ad.Name)|$($ad.InterfaceDescription)\" } }",
         ])
         .output();
 
     let mut physical_enabled = Vec::new();
     let mut tun_ignored = Vec::new();
+    let mut non_clash_global_v6 = Vec::new();
     if let Ok(out) = output {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -2943,27 +3039,60 @@ fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Option<u32>) {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let (name, desc) = trimmed.split_once('|').unwrap_or((trimmed, ""));
-                let name = name.trim();
-                let desc = desc.trim();
+                let mut parts = trimmed.splitn(3, '|');
+                let kind = parts.next().unwrap_or("");
+                let name = parts.next().unwrap_or("").trim();
+                let desc = parts.next().unwrap_or("").trim();
                 if name.is_empty() {
                     continue;
                 }
-                if is_clash_tun_virtual_adapter(name, desc) {
-                    tun_ignored.push(name.to_string());
-                } else {
-                    physical_enabled.push(name.to_string());
+                match kind {
+                    "PHYS" => {
+                        if is_clash_tun_virtual_adapter(name, desc) {
+                            tun_ignored.push(name.to_string());
+                        } else {
+                            physical_enabled.push(name.to_string());
+                        }
+                    }
+                    "VIRT"
+                        if !is_clash_tun_virtual_adapter(name, desc)
+                            && !non_clash_global_v6.iter().any(|x| x == name) =>
+                    {
+                        non_clash_global_v6.push(name.to_string());
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    (physical_enabled, tun_ignored, reg_val)
+    let teredo_enabled = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["interface", "teredo", "show", "state"])
+        .output()
+        .ok()
+        .map(|o| {
+            let txt = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+            // 仅当状态为 qualified / enterpriseclient / client 且不含 disabled/offline 时判定为启用
+            (txt.contains("qualified") || txt.contains("client"))
+                && !txt.contains("disabled")
+                && !txt.contains("offline")
+                && !txt.contains("dormant")
+        })
+        .unwrap_or(false);
+
+    (
+        physical_enabled,
+        tun_ignored,
+        non_clash_global_v6,
+        teredo_enabled,
+        reg_val,
+    )
 }
 
 #[cfg(not(windows))]
-fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Option<u32>) {
-    (Vec::new(), Vec::new(), None)
+fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Option<u32>) {
+    (Vec::new(), Vec::new(), Vec::new(), false, None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3192,43 +3321,170 @@ fn inspect_wintun_adapter() -> Option<String> {
     None
 }
 
-/// 增量 1：独立实测 DNS 防泄漏（Fake-IP：实测 claude.ai 解析落入 198.18.0.0/15）
+/// 解析 Chromium `Local State` 中的 DoH 配置模式：
+/// 仅显式 `"off"` 表示已关闭；`"secure"` / `"automatic"` 以及缺省字段均视为开启 DoH
+fn classify_chromium_doh_mode(doc: &Value) -> Option<&'static str> {
+    let mode = doc
+        .get("dns_over_https")
+        .and_then(|v| v.get("mode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match mode.as_str() {
+        "off" => None,
+        "secure" => Some("secure"),
+        "automatic" => Some("automatic"),
+        // Chromium 有效 Local State 缺失 dns_over_https.mode 时默认启用自动 DoH
+        "" => Some("automatic-default"),
+        _ => None,
+    }
+}
+
+/// 只读检测常见 Chromium 浏览器是否开启了内置安全 DNS (DoH)，零写操作不改注册表
+fn detect_browsers_with_doh_enabled() -> Vec<String> {
+    let Some(local_app) = dirs::data_local_dir() else {
+        return Vec::new();
+    };
+    let candidates = [
+        ("Chrome", local_app.join(r"Google\Chrome\User Data\Local State")),
+        ("Edge", local_app.join(r"Microsoft\Edge\User Data\Local State")),
+        ("Brave", local_app.join(r"BraveSoftware\Brave-Browser\User Data\Local State")),
+        ("Vivaldi", local_app.join(r"Vivaldi\User Data\Local State")),
+    ];
+    let mut hits = Vec::new();
+    for (name, path) in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(mode) = classify_chromium_doh_mode(&doc) {
+            hits.push(format!("{name}({mode})"));
+        }
+    }
+    hits
+}
+
+/// 增量 1 + R2-P1-14：独立实测 DNS 防泄漏（Fake-IP：并行校验 claude.ai / api.anthropic.com / console.anthropic.com 全落入 198.18.0.0/15，并只读附带浏览器 DoH 温馨提醒）
 async fn probe_dns_fake_ip(mihomo_cfg: Option<&MihomoConfigs>) -> PreflightItem {
     let enhanced_mode = mihomo_cfg
         .map(|c| c.dns_enhanced_mode.clone())
         .unwrap_or_else(|| "unknown".into());
 
-    let resolved: Vec<IpAddr> = match tokio::net::lookup_host("claude.ai:443").await {
-        Ok(iter) => iter.map(|sa| sa.ip()).collect(),
-        Err(_) => Vec::new(),
-    };
+    let (res_web, res_api, res_console, doh_browsers) = tokio::join!(
+        tokio::net::lookup_host("claude.ai:443"),
+        tokio::net::lookup_host("api.anthropic.com:443"),
+        tokio::net::lookup_host("console.anthropic.com:443"),
+        async {
+            tokio::task::spawn_blocking(detect_browsers_with_doh_enabled)
+                .await
+                .unwrap_or_default()
+        }
+    );
 
-    let fake_ip_hit = resolved.iter().find_map(|ip| match ip {
-        IpAddr::V4(v4) if is_fake_ip_v4(*v4) => Some(*v4),
-        _ => None,
-    });
+    let probe_results: [(&str, Vec<IpAddr>); 3] = [
+        (
+            "claude.ai",
+            res_web
+                .map(|it| it.map(|sa| sa.ip()).collect())
+                .unwrap_or_default(),
+        ),
+        (
+            "api.anthropic.com",
+            res_api
+                .map(|it| it.map(|sa| sa.ip()).collect())
+                .unwrap_or_default(),
+        ),
+        (
+            "console.anthropic.com",
+            res_console
+                .map(|it| it.map(|sa| sa.ip()).collect())
+                .unwrap_or_default(),
+        ),
+    ];
 
-    let passed = fake_ip_hit.is_some();
-    let ips_preview = if resolved.is_empty() {
-        "解析失败".into()
-    } else {
-        resolved
-            .iter()
-            .take(3)
-            .map(|ip| ip.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let mut fake_hits: Vec<(&str, Option<Ipv4Addr>, bool, String)> = Vec::with_capacity(3);
+    for (host, ips) in &probe_results {
+        let hit = ips.iter().find_map(|ip| match ip {
+            IpAddr::V4(v4) if is_fake_ip_v4(*v4) => Some(*v4),
+            _ => None,
+        });
+        // P1-A5：若同时解析出真实公网 IPv6 AAAA 记录，说明仍存在双栈 IPv6 逃逸风险，绝不假绿
+        let has_real_v6 = ips.iter().any(|ip| match ip {
+            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
+            _ => false,
+        });
+        let preview = if ips.is_empty() {
+            "解析失败".into()
+        } else {
+            ips.iter()
+                .take(2)
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        fake_hits.push((host, hit, has_real_v6, preview));
+    }
+
+    let passed = fake_hits
+        .iter()
+        .all(|(_, hit, has_v6, _)| hit.is_some() && !*has_v6);
+    let first_hit_ip = fake_hits[0].1;
+    let failed_hosts: Vec<String> = fake_hits
+        .iter()
+        .filter(|(_, hit, has_v6, _)| hit.is_none() || *has_v6)
+        .map(|(host, _, _, preview)| format!("{host} -> {preview}"))
+        .collect();
 
     let summary = if passed {
-        format!("Fake-IP 生效 · 实测 claude.ai 解析为 {}", fake_ip_hit.unwrap())
+        if doh_browsers.is_empty() {
+            format!(
+                "Fake-IP 生效 · 实测 3 组核心域全落 Fake-IP（claude.ai = {}）",
+                first_hit_ip.unwrap()
+            )
+        } else {
+            format!(
+                "Fake-IP 生效 ({}) · 提醒：{} 开启了安全 DNS（建议网页版在浏览器设置里关闭）",
+                first_hit_ip.unwrap(),
+                doh_browsers.join(" / ")
+            )
+        }
     } else {
-        format!("实测 claude.ai 解析为 {ips_preview}（未落入 198.18.0.0/15 Fake-IP 网段）")
+        format!(
+            "核心域未全部落入 198.18.0.0/15 Fake-IP 网段（{}）",
+            failed_hosts.join("；")
+        )
     };
 
+    let doh_line = if doh_browsers.is_empty() {
+        "未检出强制 DoH 绕过".to_string()
+    } else {
+        format!(
+            "检测到 {} 开启安全 DNS（已启用 Clash 域名嗅探兜底；使用网页版 Claude 建议 2 步关闭：浏览器设置 → 隐私和安全 → 安全 → 关闭「使用安全 DNS」）",
+            doh_browsers.join(", ")
+        )
+    };
+    let probe_lines: Vec<String> = fake_hits
+        .iter()
+        .map(|(host, hit, has_v6, preview)| {
+            format!(
+                "Real DNS Probe ({host}): {preview} [{}]",
+                if hit.is_some() && !*has_v6 {
+                    "Fake-IP OK"
+                } else if *has_v6 {
+                    "IPv6 AAAA LEAK"
+                } else {
+                    "NOT MATCHED"
+                }
+            )
+        })
+        .collect();
     let evidence = format!(
-        "Mihomo dns.enhanced-mode: {enhanced_mode}\nReal DNS Probe (claude.ai): {ips_preview}\nFake-IP (198.18.0.0/15): {}",
-        if fake_ip_hit.is_some() { "MATCHED (OK)" } else { "NOT MATCHED" }
+        "Mihomo dns.enhanced-mode: {enhanced_mode}\n{}\nFake-IP (198.18.0.0/15): {}\nBrowser DoH Audit (Read-Only): {doh_line}",
+        probe_lines.join("\n"),
+        if passed { "ALL 3 MATCHED (OK)" } else { "PARTIAL / NOT MATCHED" }
     );
 
     PreflightItem {
@@ -3246,9 +3502,16 @@ async fn probe_dns_fake_ip(mihomo_cfg: Option<&MihomoConfigs>) -> PreflightItem 
         summary,
         evidence,
         guide: if passed {
-            "已通过真实 DNS 解析探针验收，无本地宽带 DNS 泄漏。".into()
+            if doh_browsers.is_empty() {
+                "已通过 claude.ai / api.anthropic.com / console.anthropic.com 三域真实 Fake-IP 探针验收，无本地宽带 DNS 泄漏。".into()
+            } else {
+                format!(
+                    "系统级 Fake-IP 与 Mihomo 域名嗅探已就绪。检测到 {} 开启了浏览器内置安全 DNS (DoH)，使用网页版 Claude 时建议手动 2 步关闭（浏览器设置 → 隐私和安全 → 安全 → 关闭「使用安全 DNS」），可彻底避免 ECH 绕过代理且不触发「由组织管理」提示。",
+                    doh_browsers.join(" / ")
+                )
+            }
         } else {
-            "仅将 Fake-IP DNS 段写入 Clash 覆写配置，重载后工具真实解析 claude.ai 确认返回 198.18.x.x 才变绿。".into()
+            "仅将 Fake-IP DNS 与安全域名嗅探段写入 Clash 覆写配置，重载后工具真实解析 3 组核心域全返回 198.18.x.x 才变绿。".into()
         },
         fix_label: if passed {
             None
@@ -4091,7 +4354,7 @@ fn query_sntp_drift() -> Result<(f64, &'static str), String> {
 
 /// 增量 16 & 问题 10：防火墙 Kill Switch 权限就绪（检测免 UAC 守护计划任务 + FDClaudeGuard_KillSwitch_* 规则读写闭环）
 async fn probe_firewall_ready() -> PreflightItem {
-    let (_task_installed, probe_writable, detail) =
+    let (task_installed, probe_writable, detail) =
         tokio::task::spawn_blocking(crate::killswitch::check_firewall_helper_ready)
             .await
             .unwrap_or_else(|_| (false, false, "Probe error".into()));
@@ -4112,9 +4375,11 @@ async fn probe_firewall_ready() -> PreflightItem {
             CheckStatus::Warn
         },
         summary: if ready {
-            "MSIX 路径已追踪 · 实测可无感读写 FDClaudeGuard_KillSwitch_* 规则".into()
+            "全系路径已追踪 · 实测可无感读写 FDClaudeGuard_KillSwitch_* 规则".into()
+        } else if task_installed {
+            "当前为普通权限无法直写防火墙（紧急熔断仅强杀+掐流）；建议以管理员身份运行启用防火墙锁".into()
         } else {
-            "尚未安装免 UAC 守护计划任务，紧急断流可能触发系统弹窗确认".into()
+            "尚未获取管理员防火墙写权限，紧急熔断将仅执行强杀+掐流".into()
         },
         evidence: detail,
         guide: if ready {
@@ -4132,12 +4397,22 @@ async fn probe_firewall_ready() -> PreflightItem {
     }
 }
 
-/// 检查本机已安装的 Chrome / Edge 是否已锁定 WebRTC 防泄露官方策略（disable_non_proxied_udp）
+/// 检查本机已安装的 Chrome / Edge / Brave / Vivaldi 是否已锁定 WebRTC 防泄露官方策略（disable_non_proxied_udp），
+/// 并只读提醒 Firefox / Arc / Opera / Zen 等非受 Chromium 组策略管控的浏览器
 async fn probe_browser_webrtc_policy() -> PreflightItem {
     let report = tokio::task::spawn_blocking(inspect_browser_webrtc_sync)
         .await
-        .unwrap_or_else(|_| (true, vec!["浏览器策略探测线程异常".into()], 0));
-    let (all_locked, lines, unlocked_count) = report;
+        .unwrap_or_else(|_| (true, vec!["浏览器策略探测线程异常".into()], 0, Vec::new()));
+    let (all_locked, lines, unlocked_count, unmanaged_browsers) = report;
+
+    let unmanaged_tip = if unmanaged_browsers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "（另检测到未受 Chromium 组策略管控的 {}，若用其打开网页版 Claude 请手动禁用 WebRTC 或改用 Chrome/Edge）",
+            unmanaged_browsers.join(" / ")
+        )
+    };
 
     PreflightItem {
         id: "opt_webrtc".into(),
@@ -4152,7 +4427,14 @@ async fn probe_browser_webrtc_policy() -> PreflightItem {
             CheckStatus::Warn
         },
         summary: if all_locked {
-            "本机已安装的 Chrome / Edge 均已锁定 WebRTC 防直连 UDP 泄露策略".into()
+            if unmanaged_browsers.is_empty() {
+                "本机已安装的 Chromium 浏览器均已锁定 WebRTC 防直连 UDP 泄露策略".into()
+            } else {
+                format!(
+                    "Chromium 浏览器已锁定 WebRTC 防泄露；提醒：检测到 {}",
+                    unmanaged_browsers.join(" / ")
+                )
+            }
         } else {
             format!(
                 "检测到 {unlocked_count} 款浏览器未锁定 disable_non_proxied_udp，网页登录存在 IP 泄露风险"
@@ -4160,18 +4442,55 @@ async fn probe_browser_webrtc_policy() -> PreflightItem {
         },
         evidence: lines.join("\n"),
         guide: if all_locked {
-            "Chrome / Edge 已锁定 WebRtcIPHandling = disable_non_proxied_udp，OAuth 回调与网页版访问 claude.ai 不会经直连 UDP 暴露真实本地或公网 IP。".into()
+            format!(
+                "已锁定 WebRtcIPHandling = disable_non_proxied_udp，OAuth 回调与网页版访问 claude.ai 不会经直连 UDP 暴露真实本地或公网 IP。{unmanaged_tip}"
+            )
         } else {
-            "写入 Chrome / Edge 官方策略 WebRtcIPHandling = disable_non_proxied_udp（如 HKCU 受系统权限限制将自动提权写入 HKLM，重启浏览器即生效并自动复测变绿）。".into()
+            format!(
+                "写入 Chrome / Edge / Brave / Vivaldi 官方策略 WebRtcIPHandling = disable_non_proxied_udp（如 HKCU 受系统权限限制将自动提权写入 HKLM，重启浏览器即生效并自动复测变绿）。{unmanaged_tip}"
+            )
         },
         fix_label: if all_locked {
             None
         } else {
-            Some("一键锁死 Chrome / Edge WebRTC 防泄露".into())
+            Some("一键锁死浏览器 WebRTC 防泄露".into())
         },
         is_kill_item: false,
         is_failover: false,
     }
+}
+
+#[cfg(windows)]
+fn detect_unmanaged_browsers_for_webrtc() -> Vec<&'static str> {
+    let mut found = Vec::new();
+    let local_app = dirs::data_local_dir().unwrap_or_default();
+    let roaming_app = dirs::config_dir().unwrap_or_default();
+    let prog_files = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let prog_x86 =
+        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+
+    if roaming_app.join(r"Mozilla\Firefox\Profiles").exists()
+        || Path::new(&prog_files).join(r"Mozilla Firefox\firefox.exe").exists()
+        || Path::new(&prog_x86).join(r"Mozilla Firefox\firefox.exe").exists()
+    {
+        found.push("Firefox");
+    }
+    if local_app.join(r"Packages\TheBrowserCompany.Arc_ttt1ap7aakyb4").exists()
+        || local_app.join(r"Arc\User Data").exists()
+    {
+        found.push("Arc");
+    }
+    if roaming_app.join(r"Opera Software\Opera Stable").exists()
+        || local_app.join(r"Programs\Opera\opera.exe").exists()
+    {
+        found.push("Opera");
+    }
+    if roaming_app.join(r"zen\Profiles").exists()
+        || Path::new(&prog_files).join(r"Zen Browser\zen.exe").exists()
+    {
+        found.push("Zen Browser");
+    }
+    found
 }
 
 #[cfg(windows)]
@@ -4195,21 +4514,38 @@ fn detect_installed_chromium_browsers() -> Vec<(&'static str, &'static str)> {
     if edge_installed {
         found.push(("Microsoft Edge", r"Software\Policies\Microsoft\Edge"));
     }
+
+    let brave_installed = local_app.join(r"BraveSoftware\Brave-Browser\User Data").exists()
+        || Path::new(&prog_files).join(r"BraveSoftware\Brave-Browser\Application\brave.exe").exists();
+    if brave_installed {
+        found.push(("Brave Browser", r"Software\Policies\BraveSoftware\Brave"));
+    }
+
+    let vivaldi_installed = local_app.join(r"Vivaldi\User Data").exists()
+        || local_app.join(r"Vivaldi\Application\vivaldi.exe").exists()
+        || Path::new(&prog_files).join(r"Vivaldi\Application\vivaldi.exe").exists();
+    if vivaldi_installed {
+        found.push(("Vivaldi", r"Software\Policies\Vivaldi"));
+    }
     found
 }
 
 #[cfg(windows)]
-fn inspect_browser_webrtc_sync() -> (bool, Vec<String>, usize) {
+fn inspect_browser_webrtc_sync() -> (bool, Vec<String>, usize, Vec<&'static str>) {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use winreg::RegKey;
 
     let browsers = detect_installed_chromium_browsers();
+    let unmanaged = detect_unmanaged_browsers_for_webrtc();
     if browsers.is_empty() {
-        return (
-            true,
-            vec!["未检测到本机安装 Chrome 或 Edge，无需配置 WebRTC 策略。".into()],
-            0,
-        );
+        let mut lines = vec!["未检测到本机安装受控 Chromium 浏览器，无需配置注册表 WebRTC 策略。".into()];
+        if !unmanaged.is_empty() {
+            lines.push(format!(
+                "非受控浏览器提醒: {}（需在浏览器内手动关闭 WebRTC 防泄露，如 Firefox about:config -> media.peerconnection.enabled = false）",
+                unmanaged.join(", ")
+            ));
+        }
+        return (true, lines, 0, unmanaged);
     }
 
     let mut lines = Vec::new();
@@ -4238,13 +4574,19 @@ fn inspect_browser_webrtc_sync() -> (bool, Vec<String>, usize) {
             effective.unwrap_or_else(|| "Not Set (未锁定)".into())
         ));
     }
-    lines.push(r"策略路径: HKLM / HKCU\Software\Policies\{Google\Chrome, Microsoft\Edge}".into());
-    (unlocked == 0, lines, unlocked)
+    if !unmanaged.is_empty() {
+        lines.push(format!(
+            "非受控浏览器提醒: {}（不支持 Chromium 组策略，如使用网页版请手动关闭 WebRTC）",
+            unmanaged.join(", ")
+        ));
+    }
+    lines.push(r"策略路径: HKLM / HKCU\Software\Policies\{Google\Chrome, Microsoft\Edge, BraveSoftware\Brave, Vivaldi}".into());
+    (unlocked == 0, lines, unlocked, unmanaged)
 }
 
 #[cfg(not(windows))]
-fn inspect_browser_webrtc_sync() -> (bool, Vec<String>, usize) {
-    (true, vec!["Non-Windows host".into()], 0)
+fn inspect_browser_webrtc_sync() -> (bool, Vec<String>, usize, Vec<&'static str>) {
+    (true, vec!["Non-Windows host".into()], 0, Vec::new())
 }
 
 fn fix_browser_webrtc_policy() -> Result<String, String> {
@@ -4312,7 +4654,7 @@ fn fix_browser_webrtc_policy() -> Result<String, String> {
         }
 
         // 3. 写入后立刻真实回读验证（若用户点取消 UAC 绝不报假成功）
-        let (all_locked, _, remaining) = inspect_browser_webrtc_sync();
+        let (all_locked, _, remaining, _) = inspect_browser_webrtc_sync();
         if !all_locked {
             return Err(format!(
                 "未能写入浏览器 WebRTC 策略（仍有 {remaining} 款浏览器未锁定，请确认已同意 UAC 管理员授权）。"
@@ -4802,7 +5144,7 @@ pub async fn execute_fix_item(
             let ep_opt = discover_endpoint().await;
             if let Some(ep) = ep_opt.as_ref() {
                 let m_cfg = fetch_configs(ep).await.ok();
-                let mut clash_mode = m_cfg
+                let clash_mode = m_cfg
                     .as_ref()
                     .map(|c| c.mode.to_ascii_lowercase())
                     .unwrap_or_else(|| "rule".to_string());
@@ -4811,12 +5153,12 @@ pub async fn execute_fix_item(
                     let _ = sync_clash_ipv6_to_disk(false);
                     quick_actions.push("已关闭 Clash ipv6:false 并持久化至 config.yaml".into());
                 }
-                if clash_mode == "direct" {
-                    // BUG-P1-15：切回 rule 模式后不再短路跳过 Claude-Fixed / 规则表检查，保证一次点修复全修完
+                if clash_mode == "direct" || clash_mode == "global" {
+                    // 无论直连还是全局模式，均强制切回 Rule 规则模式（防全局绕过 14 条遥测 REJECT 与 QUIC 禁用），并继续检查规则表
                     patch_clash_mode_rule(ep).await?;
                     let _ = sync_clash_mode_to_disk("rule");
-                    clash_mode = "rule".to_string();
-                    quick_actions.push("已将 Clash 代理模式切回「规则 (Rule)」".into());
+                    let prev_label = if clash_mode == "global" { "全局 (GLOBAL)" } else { "直连 (DIRECT)" };
+                    quick_actions.push(format!("已将 Clash 从「{prev_label}」切回「规则 (Rule)」模式"));
                 }
                 if let Ok(proxies) = fetch_proxies_raw(ep).await {
                     let rules = fetch_rules_raw(ep).await.ok();
@@ -4840,19 +5182,12 @@ pub async fn execute_fix_item(
                     );
 
                     if let Some(g) = extract_proxy_group(&proxies, "Claude-Fixed") {
-                        // 1) 若处于 GLOBAL 模式且指向了 Claude-Fixed 之外的组/节点，一键把 GLOBAL 锁回 Claude-Fixed
-                        if clash_mode == "global" {
-                            let global_now = extract_proxy_group(&proxies, "GLOBAL")
-                                .map(|gg| gg.now)
-                                .unwrap_or_default();
-                            if !global_now.eq_ignore_ascii_case("Claude-Fixed") {
-                                select_proxy_in_group(ep, "GLOBAL", "Claude-Fixed").await?;
-                                quick_actions.push("已将 Clash GLOBAL 模式锁回「Claude-Fixed」策略组".into());
-                            }
-                        }
-
-                        // 2) 若 Claude-Fixed 当前误选禁区或 DIRECT，自动切回最优安全白名单节点
-                        if is_blocked_node_name(&g.now) || g.now.eq_ignore_ascii_case("DIRECT") {
+                        // 1) 若 Claude-Fixed 当前误选禁区或 DIRECT/REJECT，自动切回最优安全白名单节点并掐断旧连接
+                        if is_blocked_node_name(&g.now)
+                            || g.now.eq_ignore_ascii_case("DIRECT")
+                            || g.now.eq_ignore_ascii_case("REJECT")
+                            || g.now.eq_ignore_ascii_case("REJECT-DROP")
+                        {
                             let safe_candidates: Vec<String> = g
                                 .all
                                 .iter()
@@ -4864,18 +5199,18 @@ pub async fn execute_fix_item(
                                 .cloned()
                                 .collect();
                             if let Some(safe) = pick_best_compliant_node(&safe_candidates) {
+                                let _ = crate::killswitch::close_all_live_claude_connections_on(ep).await;
                                 select_proxy_in_group(ep, "Claude-Fixed", &safe).await?;
+                                let _ = crate::killswitch::close_all_live_claude_connections_except_node_on(ep, Some(&safe)).await;
                                 quick_actions.push(format!("已将 Claude-Fixed 自动切回合规节点「{safe}」"));
                             } else {
                                 need_full_inject = true;
                             }
                         }
 
-                        // 3) 若策略组不是 Selector 或存在任何规则/遥测/进程/CF盾/dns.ipv6/Script.js 缺口，均走完整无损注入热重载
+                        // 2) 若策略组不是 Selector 或存在任何规则/遥测/QUIC/进程/CF盾/dns.ipv6/Script.js 缺口，均走完整无损注入热重载
                         if !g.group_type.eq_ignore_ascii_case("Selector")
-                            || (clash_mode == "global"
-                                && (audit.dns_ipv6_enabled || audit.script_drift_reason.is_some()))
-                            || (clash_mode != "global" && audit.has_required_upgrade_gap())
+                            || audit.has_required_upgrade_gap()
                         {
                             need_full_inject = true;
                         }
@@ -4952,9 +5287,23 @@ pub async fn execute_fix_item(
                             .cloned()
                             .collect();
                         if let Some(safe) = pick_best_compliant_node(&others) {
+                            let _ = crate::killswitch::close_all_live_claude_connections_on(&ep).await;
                             let _ = sync_clash_selection_everywhere(&ep, &safe).await;
+                            let _ = crate::killswitch::close_all_live_claude_connections_except_node_on(&ep, Some(&safe)).await;
+                            #[cfg(windows)]
+                            {
+                                let _ = tokio::task::spawn_blocking(|| {
+                                    use std::os::windows::process::CommandExt;
+                                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                                    let _ = Command::new("ipconfig")
+                                        .creation_flags(CREATE_NO_WINDOW)
+                                        .arg("/flushdns")
+                                        .status();
+                                })
+                                .await;
+                            }
                             crate::mihomo::reset_node_drift_history(&safe);
-                            message = format!("已从「{}」切换至最优合规备选节点「{safe}」，正在重测出口 IP 与 Anthropic 可达性。", g.now);
+                            message = format!("已从「{}」切换至最优合规备选节点「{safe}」，并已掐断旧连接与刷新 DNS 缓存，正在重测出口 IP 与 Anthropic 可达性。", g.now);
                         } else {
                             requires_manual_step = true;
                             message = "Claude-Fixed 中未找到其他可用的非禁区备选节点，请在 Clash 订阅中补充白名单节点。".into();
@@ -4994,14 +5343,14 @@ pub async fn execute_fix_item(
             // 先锁定 First-Write-Wins 物理网卡 IPv6 与 DisabledComponents 原值基线，供随时撤回（防取消 UAC 产生幽灵基线）
             let had_ipv6_baseline = crate::rollback::has_ipv6_baseline();
             crate::rollback::capture_ipv6_baseline_if_needed();
-            // 仅操作 Windows 物理网卡 IPv6 绑定（绝不误伤 WSL / Hyper-V / VPN 虚拟网卡），与基线捕获/撤回 100% 同口径
+            // 仅操作 Windows 物理网卡 IPv6 绑定 + DisabledComponents=0x21 (33：IPv4 优先 + 禁 Teredo/6to4/ISATAP 隧道)，不误伤虚拟网卡
             let ipv6_res = crate::rollback::run_ps_elevated_checked(
-                "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object {$_.Enabled} | Disable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:$false; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -Value 32 -Type DWord -ErrorAction SilentlyContinue",
-                "禁用物理网卡 IPv6 绑定",
+                "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object {$_.Enabled} | Disable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:$false; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -Value 33 -Type DWord -ErrorAction SilentlyContinue; netsh interface teredo set state disabled 2>$null | Out-Null",
+                "禁用物理网卡 IPv6 绑定与 Teredo 隧道",
             );
             match ipv6_res {
                 Ok(_) => {
-                    message = "已禁用 Windows 网卡 ms_tcpip6 绑定并设置 IPv4 优先（可随时在「系统设置 → 清理恢复」一键撤回）。".into();
+                    message = "已禁用 Windows 物理网卡 ms_tcpip6 绑定与 Teredo/6to4/ISATAP 隧道，并写入 DisabledComponents=0x21（可随时在「系统设置 → 清理恢复」一键撤回）。".into();
                 }
                 Err(err) => {
                     if !had_ipv6_baseline {
@@ -5475,16 +5824,35 @@ fn fix_claude_privacy_and_telemetry() -> Result<(), String> {
     Ok(())
 }
 
-/// 与 clash-scripts/claude-verge-override.js 保持 100% 一致的默认 Claude 全家桶、ND-01 QUIC 拦截、第 3 层遥测拦截、CF/Stripe 与出口监测规则（严禁干扰 AGY 或其他应用）
+/// 与 clash-scripts/claude-verge-override.js 保持 100% 一致的默认分流规则（Claude 安全规则永远绝对第一顺位，随后并入 AGY 与 Google 全系）
 const FD_CLAUDE_FIXED_RULES: &[&str] = &[
-    // ND-01：精准禁用 Claude 主站/API 与客户端进程的 QUIC (UDP 443)
+    // 【第 1 优先级 · Claude 绝对安全层】ND-01 精准禁用 Claude 主站/API、KYC 与客户端进程的 QUIC (UDP 443)
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,anthropic.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,anthropic.ai)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,anthropic.org)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.ai)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.com)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claudeusercontent.com)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,clau.de)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,claude.gg)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,servd-anthropic-website.b-cdn.net)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,withpersona.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,persona.co)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Claude.exe)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    // 可选增强域 QUIC (UDP 443) 禁用（随 lock_cf_and_stripe_to_claude 同步启用/移除）
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,challenges.cloudflare.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,hcaptcha.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,hcaptcha.net)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,stripe.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,stripe.network)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,stripecdn.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,link.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,accounts.google.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,oauth2.googleapis.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,appleid.apple.com)),REJECT",
     // 第 3 层防回传：拦截第三方纯遥测上报域名（刻意不拦 statsig.anthropic.com）
     "DOMAIN-SUFFIX,sentry.io,REJECT",
     "DOMAIN-SUFFIX,datadoghq.com,REJECT",
@@ -5502,27 +5870,133 @@ const FD_CLAUDE_FIXED_RULES: &[&str] = &[
     "DOMAIN-SUFFIX,honeycomb.io,REJECT",
     // Claude 官方全家桶 & KYC 核验域强制锁死 Claude-Fixed
     "DOMAIN-SUFFIX,anthropic.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,anthropic.ai,Claude-Fixed",
     "DOMAIN-SUFFIX,claude.ai,Claude-Fixed",
     "DOMAIN-SUFFIX,claude.com,Claude-Fixed",
     "DOMAIN-SUFFIX,claudeusercontent.com,Claude-Fixed",
     "DOMAIN-SUFFIX,anthropic.org,Claude-Fixed",
     "DOMAIN-SUFFIX,clau.de,Claude-Fixed",
+    "DOMAIN-SUFFIX,claude.gg,Claude-Fixed",
     "DOMAIN-SUFFIX,servd-anthropic-website.b-cdn.net,Claude-Fixed",
     "DOMAIN-SUFFIX,withpersona.com,Claude-Fixed",
-    // Cloudflare 人机盾 & Stripe 支付同源（默认包含，受守卫配置 lock_cf_and_stripe_to_claude 控制）
+    "DOMAIN-SUFFIX,persona.co,Claude-Fixed",
+    // Cloudflare / hCaptcha 人机盾、Stripe 支付 & Google/Apple OAuth 登录同源（默认包含，受守卫配置 lock_cf_and_stripe_to_claude 控制）
     "DOMAIN-SUFFIX,challenges.cloudflare.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,hcaptcha.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,hcaptcha.net,Claude-Fixed",
     "DOMAIN-SUFFIX,stripe.com,Claude-Fixed",
     "DOMAIN-SUFFIX,stripe.network,Claude-Fixed",
+    "DOMAIN-SUFFIX,stripecdn.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,link.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,accounts.google.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,oauth2.googleapis.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,appleid.apple.com,Claude-Fixed",
     // 出口 IP 合规监测域名
     "DOMAIN-SUFFIX,ip-api.com,Claude-Fixed",
     "DOMAIN-SUFFIX,ipapi.is,Claude-Fixed",
     "DOMAIN-SUFFIX,ipinfo.io,Claude-Fixed",
-    // 进程级兜底（补齐官方 Chrome 桥接宿主，刻意不锁 node.exe）
+    // 本机回环保护（置于所有进程级兜底之前，防止 Claude/MCP/OAuth 本地回调与 AGY 本地 LSP IPC 被进程规则误代理）
+    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR6,::1/128,DIRECT,no-resolve",
+    // Claude 进程级兜底（补齐官方 Chrome 桥接宿主与 Cowork 后台服务，刻意不锁 node.exe）
     "PROCESS-NAME,Claude.exe,Claude-Fixed",
     "PROCESS-NAME,claude.exe,Claude-Fixed",
     "PROCESS-NAME,chrome-native-host.exe,Claude-Fixed",
+    "PROCESS-NAME,cowork-svc.exe,Claude-Fixed",
     "PROCESS-NAME,FD Claude Guard.exe,Claude-Fixed",
     "PROCESS-NAME,fd-claude-guard.exe,Claude-Fixed",
+    // 【第 2 优先级 · AGY 精准遥测拦截】严格仅限 AGY 进程，不误伤 Claude 与浏览器正常 Google 服务
+    "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,Antigravity.exe)),REJECT",
+    "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,antigravity.exe)),REJECT",
+    "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,agy.exe)),REJECT",
+    "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,language_server.exe)),REJECT",
+    "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,language_server_windows_x64.exe)),REJECT",
+    "AND,((DOMAIN,csp.withgoogle.com),(PROCESS-NAME,Antigravity.exe)),REJECT",
+    "AND,((DOMAIN,csp.withgoogle.com),(PROCESS-NAME,antigravity.exe)),REJECT",
+    "AND,((DOMAIN,csp.withgoogle.com),(PROCESS-NAME,agy.exe)),REJECT",
+    "AND,((DOMAIN,csp.withgoogle.com),(PROCESS-NAME,language_server.exe)),REJECT",
+    "AND,((DOMAIN,csp.withgoogle.com),(PROCESS-NAME,language_server_windows_x64.exe)),REJECT",
+    "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,Antigravity.exe)),REJECT",
+    "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,antigravity.exe)),REJECT",
+    "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,agy.exe)),REJECT",
+    "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,language_server.exe)),REJECT",
+    "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,language_server_windows_x64.exe)),REJECT",
+    // 【第 3 优先级 · Google 防漏直连覆写 + AGY / Google AI + Google 全系 & YouTube & 开发者云生态】统一并入 Claude-Fixed
+    "DOMAIN-SUFFIX,mtalk.google.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,dl.google.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,dl.l.google.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,lens.l.google.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,stun.l.google.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,services.googleapis.cn,Claude-Fixed",
+    "DOMAIN-SUFFIX,googletraveladservices.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,antigravity.google,Claude-Fixed",
+    "DOMAIN-SUFFIX,cloudcode-pa.googleapis.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,daily-cloudcode-pa.sandbox.googleapis.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,generativelanguage.googleapis.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,aistudio.google.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gemini.google.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,ai.google.dev,Claude-Fixed",
+    "DOMAIN-SUFFIX,ai.dev,Claude-Fixed",
+    "DOMAIN-SUFFIX,deepmind.google,Claude-Fixed",
+    "DOMAIN-SUFFIX,deepmind.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,google.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,google.com.hk,Claude-Fixed",
+    "DOMAIN-SUFFIX,google.co.jp,Claude-Fixed",
+    "DOMAIN-SUFFIX,google.co.uk,Claude-Fixed",
+    "DOMAIN-SUFFIX,googleapis.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gstatic.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gstatic.cn,Claude-Fixed",
+    "DOMAIN-SUFFIX,googleusercontent.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,ggpht.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,ggpht.cn,Claude-Fixed",
+    "DOMAIN-SUFFIX,goog,Claude-Fixed",
+    "DOMAIN-SUFFIX,withgoogle.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,g.cn,Claude-Fixed",
+    "DOMAIN-SUFFIX,g.co,Claude-Fixed",
+    "DOMAIN-SUFFIX,goo.gl,Claude-Fixed",
+    "DOMAIN-SUFFIX,1e100.net,Claude-Fixed",
+    "DOMAIN-SUFFIX,265.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gvt0.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gvt1.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gvt2.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gvt3.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gvt5.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gvt6.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gvt9.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gvt10.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,gmail.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,googlemail.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,youtube.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,youtu.be,Claude-Fixed",
+    "DOMAIN-SUFFIX,ytimg.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,googlevideo.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,chrome.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,chromium.org,Claude-Fixed",
+    "DOMAIN-SUFFIX,android.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,recaptcha.net,Claude-Fixed",
+    "DOMAIN-SUFFIX,blogger.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,blogspot.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,google.dev,Claude-Fixed",
+    "DOMAIN-SUFFIX,web.dev,Claude-Fixed",
+    "DOMAIN-SUFFIX,web.app,Claude-Fixed",
+    "DOMAIN-SUFFIX,run.app,Claude-Fixed",
+    "DOMAIN-SUFFIX,go.dev,Claude-Fixed",
+    "DOMAIN-SUFFIX,dart.dev,Claude-Fixed",
+    "DOMAIN-SUFFIX,flutter.dev,Claude-Fixed",
+    "DOMAIN-SUFFIX,pub.dev,Claude-Fixed",
+    "DOMAIN-SUFFIX,pkg.dev,Claude-Fixed",
+    "DOMAIN-SUFFIX,gcr.io,Claude-Fixed",
+    "DOMAIN-SUFFIX,firebase.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,firebaseapp.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,firebaseio.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,cloudfunctions.net,Claude-Fixed",
+    "DOMAIN-SUFFIX,kaggle.com,Claude-Fixed",
+    // 【第 4 优先级 · AGY 进程兜底】（本机回环已在 Claude 进程规则前放行，防止 AGY 本地 LSP IPC 被误代理）
+    "PROCESS-NAME,Antigravity.exe,Claude-Fixed",
+    "PROCESS-NAME,antigravity.exe,Claude-Fixed",
+    "PROCESS-NAME,agy.exe,Claude-Fixed",
+    "PROCESS-NAME,language_server.exe,Claude-Fixed",
+    "PROCESS-NAME,language_server_windows_x64.exe,Claude-Fixed",
 ];
 
 /// 按守卫配置动态生成唯一真源分流规则列表（与 clash-scripts/claude-verge-override.js 100% 同步）
@@ -5530,14 +6004,32 @@ pub fn build_claude_fixed_rules(lock_cf_and_stripe: bool) -> Vec<String> {
     build_claude_fixed_rules_with_custom(lock_cf_and_stripe, &[], &[])
 }
 
-/// ND-01 + ND-05：生成完整分流规则（内置 QUIC 禁用 + 遥测拦截 + 用户自定义拦截 + 核心全家桶 + 用户自定义业务锁死 + 进程兜底）
+/// ND-01 + ND-05：生成完整分流规则（默认不含 GEOSITE，确保无 geosite.dat 机器零报错）
 pub fn build_claude_fixed_rules_with_custom(
     lock_cf_and_stripe: bool,
     custom_claude_domains: &[String],
     custom_reject_domains: &[String],
 ) -> Vec<String> {
+    build_claude_fixed_rules_full(
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+        false,
+    )
+}
+
+/// 完整版分流规则生成器：
+/// - 优先级铁律：Claude 核心安全策略永远置顶第一顺位；
+/// - 紧随其后：AGY 精准进程遥测拦截 → Google 防漏直连 / AGY & Google AI / Google 全系 & YouTube & 开发者云 → 本机回环放行 → AGY 进程兜底；
+/// - `include_google_geosite` 仅当检测到本地存在 `geosite.dat` 时开启，在最末追加 `GEOSITE,google` / `GEOSITE,youtube` 兜底冷门子域
+pub fn build_claude_fixed_rules_full(
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+    include_google_geosite: bool,
+) -> Vec<String> {
     let mut rules = Vec::with_capacity(
-        FD_CLAUDE_FIXED_RULES.len() + custom_claude_domains.len() + custom_reject_domains.len(),
+        FD_CLAUDE_FIXED_RULES.len() + custom_claude_domains.len() + custom_reject_domains.len() + 4,
     );
     let mut seen = std::collections::HashSet::<String>::new();
     let mut push_unique = |rule: String| {
@@ -5545,8 +6037,21 @@ pub fn build_claude_fixed_rules_with_custom(
             rules.push(rule);
         }
     };
+    // 1. Claude 绝对安全层（QUIC 禁用 + 遥测防回传 + 核心全家桶/KYC + 可选 CF/Stripe/OAuth + 出口监测 + Claude 进程）
     for &r in QUIC_REJECT_RULES {
         push_unique(r.to_string());
+    }
+    if lock_cf_and_stripe {
+        for &r in CF_STRIPE_OPTIONAL_QUIC_REJECT_RULES {
+            push_unique(r.to_string());
+        }
+    }
+    for d in custom_claude_domains {
+        if let Ok(norm) = crate::mihomo::normalize_and_validate_custom_domain(d, "claude_fixed") {
+            push_unique(format!(
+                "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{norm})),REJECT"
+            ));
+        }
     }
     for &d in TELEMETRY_REJECT_DOMAINS {
         push_unique(format!("DOMAIN-SUFFIX,{d},REJECT"));
@@ -5572,20 +6077,50 @@ pub fn build_claude_fixed_rules_with_custom(
     for &d in EXIT_PROBE_DOMAINS {
         push_unique(format!("DOMAIN-SUFFIX,{d},Claude-Fixed"));
     }
+    // 本机回环保护（置于全部进程级兜底之前，保障 Claude/MCP/OAuth 本地回调与 AGY 本地 LSP IPC 直连不绕代理）
+    push_unique("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve".into());
+    push_unique("IP-CIDR6,::1/128,DIRECT,no-resolve".into());
     for proc_name in [
         "Claude.exe",
         "claude.exe",
         "chrome-native-host.exe",
+        "cowork-svc.exe",
         "FD Claude Guard.exe",
         "fd-claude-guard.exe",
     ] {
         push_unique(format!("PROCESS-NAME,{proc_name},Claude-Fixed"));
     }
+    // 2. AGY 精准进程遥测拦截（严格限定 AGY 进程，不误伤 Claude 与正常 Google 服务）
+    for &dom in AGY_TELEMETRY_DOMAINS {
+        for &proc_name in AGY_PROCESS_NAMES {
+            push_unique(format!(
+                "AND,((DOMAIN,{dom}),(PROCESS-NAME,{proc_name})),REJECT"
+            ));
+        }
+    }
+    // 3. Google 防漏直连覆写 + AGY / Google AI 核心域 + Google 全系 & YouTube & 云/开发者生态
+    for &d in GOOGLE_ANTI_DIRECT_DOMAINS
+        .iter()
+        .chain(AGY_GOOGLE_AI_DOMAINS.iter())
+        .chain(GOOGLE_ECOSYSTEM_DOMAINS.iter())
+        .chain(GOOGLE_CLOUD_DEV_DOMAINS.iter())
+    {
+        push_unique(format!("DOMAIN-SUFFIX,{d},Claude-Fixed"));
+    }
+    // 4. AGY 进程兜底（本机回环已前置放行）
+    for &proc_name in AGY_PROCESS_NAMES {
+        push_unique(format!("PROCESS-NAME,{proc_name},Claude-Fixed"));
+    }
+    // 5. 仅在本地存在 geosite.dat 时追加 GEOSITE 兜底冷门 Google/YouTube 子域（防缺文件机器热重载报错）
+    if include_google_geosite {
+        push_unique("GEOSITE,google,Claude-Fixed".into());
+        push_unique("GEOSITE,youtube,Claude-Fixed".into());
+    }
     rules
 }
 
-/// 禁区节点 exclude-filter 正则（用于 proxy-providers 节点池订阅过滤 HK/MO/CN/RU/BY/KP/IR/SY/CU；移除裸 🇨🇳 避免误杀 🇨🇳台湾 合规节点，100% 兼容 Go RE2）
-pub const CLAUDE_BLOCKED_EXCLUDE_FILTER: &str = r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|MO|CN|RU|BY|KP|IR|SY|CU)(?:[^a-z]|$))";
+/// 禁区节点 exclude-filter 正则（用于 proxy-providers 节点池订阅过滤；保护台湾与国内运营商海外专线，100% 兼容 Go RE2）
+pub const CLAUDE_BLOCKED_EXCLUDE_FILTER: &str = r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))";
 
 const SCRIPT_BLOCKED_BEGIN: &str = "// === FD-CLAUDE-GUARD:BLOCKED-REGION:BEGIN ===";
 const SCRIPT_BLOCKED_END: &str = "// === FD-CLAUDE-GUARD:BLOCKED-REGION:END ===";
@@ -5604,18 +6139,26 @@ pub enum ScriptMergeMode {
 fn render_blocked_region_js_block() -> String {
     format!(
         r#"{SCRIPT_BLOCKED_BEGIN}
-const BLOCKED_REGION_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|MO|CN|RU|BY|KP|IR|SY|CU)(?:[^a-z]|$))/i;
-const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|MO|CN|RU|BY|KP|IR|SY|CU)(?:[^a-z]|$))";
+const BLOCKED_REGION_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))/i;
+const BLOCKED_CITY_OR_FLAG_RE = /(🇨🇳|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus)/i;
+const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))";
 const TAIWAN_SAFE_RE = /(台湾|臺灣|Taiwan|🇹🇼)/i;
-const CARRIER_PREFIX_RE = /(中国移动|中國移動|中国联通|中國聯通|中国电信|中國電信|中国广电|中國廣電)/gi;
+const CARRIER_PREFIX_RE = /(中国移动|中國移動|中国联通|中國聯通|中国电信|中國電信|中国广电|中國廣電|CU(?:\s|-)?(?:9929|4837|VIP))/gi;
 const SAFE_OVERSEAS_HINT_RE = /(新加坡|Singapore|🇸🇬|美国|美國|United\s*States|USA|🇺🇸|日本|Japan|🇯🇵|台湾|臺灣|Taiwan|🇹🇼|韩国|韓國|Korea|🇰🇷|英国|英國|United\s*Kingdom|🇬🇧|德国|德國|Germany|🇩🇪|澳大利亚|澳大利亞|澳洲|Australia|🇦🇺|加拿大|Canada|🇨🇦|法国|法國|France|🇫🇷|荷兰|荷蘭|Netherlands|🇳🇱|印度|India|🇮🇳|泰国|泰國|Thailand|🇹🇭|马来|馬來|Malaysia|🇲🇾|越南|Vietnam|🇻🇳|印尼|Indonesia|🇮🇩|菲律宾|菲律賓|Philippines|🇵🇭|(?:^|[^a-z])(SG|US|JP|TW|KR|GB|UK|DE|AU|CA|FR|NL|IN|TH|MY|VN|ID|PH)(?:[^a-z]|$))/i;
-const BLOCKED_HARD_CONFLICT_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国大陆|中國大陸|国内|直连|中转|回国|回國|China\s*Mainland)/i;
+const BLOCKED_HARD_CONFLICT_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国大陆|中國大陸|国内|回国|回國|China\s*Mainland|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$))/i;
+const BLOCKED_UPPER_AMBIG_ISO_RE = /(?:^|[^A-Za-z])(BY|CU|MO)(?:[^A-Za-z]|$)/;
 function isBlockedClaudeNodeName(name) {{
   if (typeof name !== "string" || !name) return false;
   if (BLOCKED_HARD_CONFLICT_RE.test(name)) return true;
   if (TAIWAN_SAFE_RE.test(name)) return false;
-  const stripped = name.replace(CARRIER_PREFIX_RE, "");
-  if (stripped !== name && SAFE_OVERSEAS_HINT_RE.test(stripped) && !BLOCKED_REGION_RE.test(stripped)) {{
+  const cleaned = name.replace(CARRIER_PREFIX_RE, "");
+  const hasOverseas = SAFE_OVERSEAS_HINT_RE.test(cleaned);
+  if (/直连/.test(cleaned) && !hasOverseas) return true;
+  if (BLOCKED_CITY_OR_FLAG_RE.test(cleaned)) return true;
+  const cleanedNoUsState = cleaned.replace(/\bUS[-_\s]?MO\b/gi, "US");
+  if (BLOCKED_UPPER_AMBIG_ISO_RE.test(cleanedNoUsState) && !hasOverseas) return true;
+  if (/(?:^|[^a-z])CN2(?:[^a-z]|$)/i.test(cleaned) && !hasOverseas) return true;
+  if (cleaned !== name && hasOverseas && !BLOCKED_REGION_RE.test(cleaned)) {{
     return false;
   }}
   return BLOCKED_REGION_RE.test(name);
@@ -5629,15 +6172,17 @@ fn render_claude_rules_js_block(lock_cf_and_stripe: bool) -> String {
     render_claude_rules_js_block_with_custom(lock_cf_and_stripe, &[], &[])
 }
 
-fn render_claude_rules_js_block_with_custom(
+fn render_claude_rules_js_block_with_custom_and_geosite(
     lock_cf_and_stripe: bool,
     custom_claude_domains: &[String],
     custom_reject_domains: &[String],
+    include_google_geosite: bool,
 ) -> String {
-    let rules = build_claude_fixed_rules_with_custom(
+    let rules = build_claude_fixed_rules_full(
         lock_cf_and_stripe,
         custom_claude_domains,
         custom_reject_domains,
+        include_google_geosite,
     );
     let mut body = String::new();
     body.push_str(SCRIPT_RULES_BEGIN);
@@ -5649,6 +6194,20 @@ fn render_claude_rules_js_block_with_custom(
     body.push_str("];\n");
     body.push_str(SCRIPT_RULES_END);
     body
+}
+
+#[cfg(test)]
+fn render_claude_rules_js_block_with_custom(
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+) -> String {
+    render_claude_rules_js_block_with_custom_and_geosite(
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+        false,
+    )
 }
 
 fn replace_marker_block(src: &str, begin: &str, end: &str, replacement: &str) -> Option<String> {
@@ -5663,23 +6222,29 @@ fn replace_marker_block(src: &str, begin: &str, end: &str, replacement: &str) ->
     Some(out)
 }
 
-fn render_full_override_script_with_custom(
+fn render_full_override_script_with_custom_and_geosite(
     lock_cf_and_stripe: bool,
     custom_claude_domains: &[String],
     custom_reject_domains: &[String],
+    include_google_geosite: bool,
 ) -> String {
     let base_script = include_str!("../../../clash-scripts/claude-verge-override.js");
-    if lock_cf_and_stripe && custom_claude_domains.is_empty() && custom_reject_domains.is_empty() {
+    if lock_cf_and_stripe
+        && custom_claude_domains.is_empty()
+        && custom_reject_domains.is_empty()
+        && !include_google_geosite
+    {
         base_script.to_string()
     } else {
         replace_marker_block(
             base_script,
             SCRIPT_RULES_BEGIN,
             SCRIPT_RULES_END,
-            &render_claude_rules_js_block_with_custom(
+            &render_claude_rules_js_block_with_custom_and_geosite(
                 lock_cf_and_stripe,
                 custom_claude_domains,
                 custom_reject_domains,
+                include_google_geosite,
             ),
         )
         .unwrap_or_else(|| base_script.to_string())
@@ -5769,53 +6334,92 @@ pub fn detect_script_js_drift(script_raw: Option<&str>, lock_cf_and_stripe: bool
     let Some(raw) = script_raw.filter(|s| !s.trim().is_empty()) else {
         return Some("全局覆写脚本 Script.js 尚未写入（更新订阅后规则会丢失）".into());
     };
+    // 剥离单行与块注释行，防止注释文字欺骗关键字检测或触发误报
+    let code_only: String = raw
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("//") && !trimmed.starts_with('*') && !trimmed.starts_with("/*")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
     let mut missing = Vec::new();
     for needle in [
         "browser-intake-datadoghq.com",
         "withpersona.com",
+        "persona.co",
         "chrome-native-host.exe",
+        "cowork-svc.exe",
         "isBlockedClaudeNodeName",
+        "antigravity.google",
+        "lens.l.google.com",
+        "play.googleapis.com",
     ] {
-        if !raw.contains(needle) {
+        if !code_only.contains(needle) {
             missing.push(needle);
         }
     }
     if lock_cf_and_stripe {
-        for needle in ["challenges.cloudflare.com", "stripe.com"] {
-            if !raw.contains(needle) {
+        for needle in [
+            "challenges.cloudflare.com",
+            "hcaptcha.com",
+            "stripe.com",
+            "stripecdn.com",
+            "accounts.google.com",
+        ] {
+            if !code_only.contains(needle) {
                 missing.push(needle);
             }
         }
     }
-    // 仅扫描非注释代码行，避免新版脚本头部注释中的说明文字（如「绝不误杀 🇨🇳台湾」）误触发漂移预警
-    let mut has_bare_cn_flag_in_code = false;
-    let mut has_legacy_deadlock_fallback_in_code = false;
-    for line in raw.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
-            continue;
-        }
-        if trimmed.contains("🇨🇳") {
-            has_bare_cn_flag_in_code = true;
-        }
-        if trimmed.contains("config.dns.fallback")
-            && trimmed.contains("1.1.1.1/dns-query")
-            && trimmed.contains("8.8.8.8/dns-query")
-        {
-            has_legacy_deadlock_fallback_in_code = true;
-        }
-    }
-    if has_bare_cn_flag_in_code {
+    // 仅当旧版 BLOCKED_REGION_RE 正则本身含裸 🇨🇳 时判定漂移（新版已安全放在台湾白名单之后的 BLOCKED_CITY_OR_FLAG_RE 中）
+    let legacy_bare_cn_flag_in_main_re = code_only.lines().any(|l| {
+        (l.contains("BLOCKED_REGION_RE") || l.contains("BLOCKED_EXCLUDE_FILTER"))
+            && l.contains("🇨🇳")
+    });
+    if legacy_bare_cn_flag_in_main_re {
         missing.push("移除误杀台湾的裸🇨🇳正则");
     }
+    let has_legacy_deadlock_fallback_in_code = code_only.lines().any(|trimmed| {
+        trimmed.contains("config.dns.fallback")
+            && trimmed.contains("1.1.1.1/dns-query")
+            && trimmed.contains("8.8.8.8/dns-query")
+    });
     if has_legacy_deadlock_fallback_in_code {
         missing.push("移除引发 DNS 死锁的海外 DoH fallback 注入");
     }
-    if !raw.contains("CARRIER_PREFIX_RE") {
+    if code_only.contains("claudeGroup.proxies = [\"DIRECT\"]")
+        || code_only.contains("claudeGroup.proxies = ['DIRECT']")
+    {
+        missing.push("无节点 Fail-Closed 改为 REJECT 防裸奔");
+    }
+    if !code_only.contains("CARRIER_PREFIX_RE") {
         missing.push("运营商海外专线白名单保护");
     }
-    if !(raw.contains("NETWORK,UDP") && raw.contains("DST-PORT,443") && raw.contains("claude.ai")) {
+    if !(code_only.contains("NETWORK,UDP") && code_only.contains("DST-PORT,443") && code_only.contains("claude.ai")) {
         missing.push("禁用 QUIC UDP 443 防双出口分裂");
+    }
+    // 统一自定义脚本判定原语（与合并引擎 100% 同源，防止二次修复误覆写用户自定义脚本）
+    let is_custom_user_script = is_custom_user_override_script(&code_only);
+    // P2-A：检出 v0.4.24 及更早版本把本机回环规则写在 Claude 进程兜底之后的顺序缺陷（防 Claude/MCP/OAuth 本地回调误代理）
+    let loopback_pos = code_only.find("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
+    let claude_proc_pos = code_only.find("PROCESS-NAME,Claude.exe,Claude-Fixed");
+    let loopback_before_claude = match (loopback_pos, claude_proc_pos) {
+        (Some(lb), Some(cp)) => lb < cp,
+        _ => false,
+    };
+    if !loopback_before_claude {
+        missing.push("本机回环保护前置（防 Claude 本地回调误代理）");
+    }
+    if !is_custom_user_script && !code_only.contains("rewriteRuleTargetGroup") {
+        missing.push("无损保留尾缀参数的规则重写函数");
+    }
+    if !is_custom_user_script && !code_only.contains("config.sniffer") {
+        missing.push("启用安全版 Mihomo 域名嗅探反制 DoH");
+    }
+    if !is_custom_user_script && !code_only.contains("fake-ip-filter-mode") {
+        missing.push("加固 Fake-IP 黑名单清洗");
     }
     if missing.is_empty() {
         None
@@ -5833,6 +6437,113 @@ pub fn detect_script_js_drift(script_raw: Option<&str>, lock_cf_and_stripe: bool
     }
 }
 
+/// 唯一用户自定义 Script.js 判定原语（供漂移检测与合并引擎共享，杜绝两套口径导致二次修复覆写用户脚本）
+fn is_custom_user_override_script(raw: &str) -> bool {
+    if raw.contains("AGY_TELEMETRY_RULES")
+        || raw.contains("resolveMainProxyGroup")
+        || raw.contains("buildMainProxyFixRules")
+    {
+        return true;
+    }
+    let code_only = strip_js_comments_preserving_strings(raw);
+    code_only.lines().any(|l| {
+        let t = l.trim();
+        let is_builtin_fn = t.starts_with("function main(")
+            || t.starts_with("function isBlockedClaudeNodeName(");
+        let is_builtin_const = t.starts_with("const BLOCKED_REGION_RE")
+            || t.starts_with("const BLOCKED_CITY_OR_FLAG_RE")
+            || t.starts_with("const BLOCKED_EXCLUDE_FILTER")
+            || t.starts_with("const TAIWAN_SAFE_RE")
+            || t.starts_with("const CARRIER_PREFIX_RE")
+            || t.starts_with("const SAFE_OVERSEAS_HINT_RE")
+            || t.starts_with("const BLOCKED_HARD_CONFLICT_RE")
+            || t.starts_with("const BLOCKED_UPPER_AMBIG_ISO_RE")
+            || t.starts_with("const CLAUDE_RULES")
+            || t.starts_with("const isUnsafeFakeIpBypass")
+            || t.starts_with("const prevPorts")
+            || t.starts_with("const proxies")
+            || t.starts_with("const safeNodes")
+            || t.starts_with("const providerNames")
+            || t.starts_with("const hasProviders")
+            || t.starts_with("const existingIdx")
+            || t.starts_with("const claudeGroup")
+            || t.starts_with("const googleGroupIdx")
+            || t.starts_with("const googleGroupName")
+            || t.starts_with("const referencedByOtherGroup")
+            || t.starts_with("const referencedByRule")
+            || t.starts_with("const rewriteRuleTargetGroup")
+            || t.starts_with("const ruleReferencesGroup")
+            || t.starts_with("const topCommas")
+            || t.starts_with("const ch")
+            || t.starts_with("const firstType")
+            || t.starts_with("const rawSeg")
+            || t.starts_with("const trimmed")
+            || t.starts_with("const leadLen")
+            || t.starts_with("const actualStart")
+            || t.starts_with("const actualEnd")
+            || t.starts_with("const managedKeys")
+            || t.starts_with("const oldRules")
+            || t.starts_with("const normalizedOld")
+            || t.starts_with("const dedupedOld")
+            || t.starts_with("const seen")
+            || t.starts_with("const keptOld")
+            || t.starts_with("const normalized")
+            || t.starts_with("const parts")
+            || t.starts_with("const kType")
+            || t.starts_with("const kVal")
+            || t.starts_with("const target")
+            || t.starts_with("const ruleKey")
+            || t.starts_with("const groups")
+            || t.starts_with("const existing")
+            || t.starts_with("const merged")
+            || t.starts_with("const cleaned")
+            || t.starts_with("const hasOverseas")
+            || t.starts_with("const cleanedNoUsState")
+            || t.starts_with("const stripped")
+            || t.starts_with("const low");
+        (t.starts_with("function ") && !is_builtin_fn)
+            || (t.starts_with("const ") && !is_builtin_const)
+    })
+}
+
+/// 原地修补用户自定义脚本中的旧版 Fail-Open 与海外 DoH fallback 死锁（不摧毁用户自定义代码）
+fn patch_legacy_hazards_in_custom_script(script: &str) -> String {
+    let mut out = script
+        .replace(
+            "claudeGroup.proxies = [\"DIRECT\"]",
+            "claudeGroup.proxies = [\"REJECT\"]",
+        )
+        .replace(
+            "claudeGroup.proxies = ['DIRECT']",
+            "claudeGroup.proxies = [\"REJECT\"]",
+        );
+    if out.contains("config.dns.fallback")
+        && out.contains("1.1.1.1/dns-query")
+        && out.contains("8.8.8.8/dns-query")
+    {
+        let mut fixed_lines = Vec::new();
+        for line in out.lines() {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with("//")
+                && trimmed.contains("config.dns.fallback")
+                && trimmed.contains("1.1.1.1/dns-query")
+                && trimmed.contains("8.8.8.8/dns-query")
+            {
+                fixed_lines.push(
+                    "  // [FD Claude Guard] 已自动移除引发 DNS 死锁的海外 DoH fallback 注入".to_string(),
+                );
+            } else {
+                fixed_lines.push(line.to_string());
+            }
+        }
+        out = fixed_lines.join("\n");
+        if script.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// 纯函数：Script.js 标记块无损增量合并引擎（完整保护用户的 AGY / Google 等自定义扩展段）
 pub fn merge_clash_override_script(
     existing: Option<&str>,
@@ -5841,17 +6552,35 @@ pub fn merge_clash_override_script(
     merge_clash_override_script_with_custom(existing, lock_cf_and_stripe, &[], &[])
 }
 
-/// ND-05 可扩展版：按守卫配置与自定义域名清单无损合并 Script.js 标记块
+/// ND-05 可扩展版：按守卫配置与自定义域名清单无损合并 Script.js 标记块（默认不含 GEOSITE）
 pub fn merge_clash_override_script_with_custom(
     existing: Option<&str>,
     lock_cf_and_stripe: bool,
     custom_claude_domains: &[String],
     custom_reject_domains: &[String],
 ) -> (String, ScriptMergeMode) {
-    let full = render_full_override_script_with_custom(
+    merge_clash_override_script_full(
+        existing,
         lock_cf_and_stripe,
         custom_claude_domains,
         custom_reject_domains,
+        false,
+    )
+}
+
+/// 完整版 Script.js 合并引擎：支持按本地 `geosite.dat` 探测结果决定是否追加 GEOSITE 兜底规则
+pub fn merge_clash_override_script_full(
+    existing: Option<&str>,
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+    include_google_geosite: bool,
+) -> (String, ScriptMergeMode) {
+    let full = render_full_override_script_with_custom_and_geosite(
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+        include_google_geosite,
     );
     let Some(raw) = existing.filter(|s| !s.trim().is_empty()) else {
         return (full, ScriptMergeMode::FreshWrite);
@@ -5866,8 +6595,9 @@ pub fn merge_clash_override_script_with_custom(
         || raw.contains(SCRIPT_RULES_BEGIN)
         || raw.contains(SCRIPT_RULES_END);
 
-    // 1) 已有完整标记块 → 先判断是否为旧版标准模板含 DNS fallback 死锁代码（无用户自定义扩展时应整模板升级到 v3）
+    // 1) 已有完整标记块 → 使用与漂移检测同源的 is_custom_user_override_script，绝不二次覆写用户脚本，也绝不陷入死循环
     if has_any_marker {
+        let is_custom_user_script = is_custom_user_override_script(raw);
         let has_legacy_fallback_injection = raw.lines().any(|line| {
             let trimmed = line.trim_start();
             !trimmed.starts_with("//")
@@ -5877,12 +6607,15 @@ pub fn merge_clash_override_script_with_custom(
                 && trimmed.contains("1.1.1.1/dns-query")
                 && trimmed.contains("8.8.8.8/dns-query")
         });
-        let is_pure_legacy_standard = has_legacy_fallback_injection
-            && raw.contains("FD-CLAUDE-GUARD-SCHEMA: v2")
-            && !raw.contains("AGY_TELEMETRY_RULES")
-            && !raw.contains("resolveMainProxyGroup")
-            && !raw.contains("buildMainProxyFixRules");
-        if is_pure_legacy_standard {
+        let needs_full_standard_upgrade = !is_custom_user_script
+            && (!raw.contains("FD-CLAUDE-GUARD-SCHEMA: v5")
+                || !raw.contains("rewriteRuleTargetGroup")
+                || !raw.contains("config.sniffer")
+                || !raw.contains("fake-ip-filter-mode")
+                || raw.contains("claudeGroup.proxies = [\"DIRECT\"]")
+                || raw.contains("claudeGroup.proxies = ['DIRECT']")
+                || has_legacy_fallback_injection);
+        if needs_full_standard_upgrade {
             return (full, ScriptMergeMode::FallbackReplaced);
         }
         if let Some(step1) = replace_marker_block(
@@ -5895,12 +6628,14 @@ pub fn merge_clash_override_script_with_custom(
                 &step1,
                 SCRIPT_RULES_BEGIN,
                 SCRIPT_RULES_END,
-                &render_claude_rules_js_block_with_custom(
+                &render_claude_rules_js_block_with_custom_and_geosite(
                     lock_cf_and_stripe,
                     custom_claude_domains,
                     custom_reject_domains,
+                    include_google_geosite,
                 ),
             ) {
+                let step2 = patch_legacy_hazards_in_custom_script(&step2);
                 if step2 == raw {
                     return (step2, ScriptMergeMode::Unchanged);
                 }
@@ -5912,19 +6647,7 @@ pub fn merge_clash_override_script_with_custom(
     }
 
     // 2) 尚无标记块，但检测到用户自定义扩展（如 AGY_TELEMETRY_RULES / 自定义函数）
-    let has_user_custom = raw.contains("AGY_TELEMETRY_RULES")
-        || raw.contains("resolveMainProxyGroup")
-        || raw.contains("buildMainProxyFixRules")
-        || raw
-            .lines()
-            .any(|l| {
-                let t = l.trim();
-                (t.starts_with("function ") && !t.starts_with("function main("))
-                    || (t.starts_with("const ")
-                        && !t.starts_with("const BLOCKED_REGION_RE")
-                        && !t.starts_with("const BLOCKED_EXCLUDE_FILTER")
-                        && !t.starts_with("const CLAUDE_RULES"))
-            });
+    let has_user_custom = is_custom_user_override_script(raw);
 
     if has_user_custom {
         if let (Some((b1_s, b1_e)), Some((b2_s, b2_e)), Some((r_s, r_e))) = (
@@ -5932,7 +6655,6 @@ pub fn merge_clash_override_script_with_custom(
             find_js_const_stmt_span(raw, "BLOCKED_EXCLUDE_FILTER"),
             find_js_const_stmt_span(raw, "CLAUDE_RULES"),
         ) {
-            // 确保 BLOCKED_REGION_RE 与 BLOCKED_EXCLUDE_FILTER 紧邻（之间仅有空白或注释）
             let between_blocked = if b1_e <= b2_s {
                 &raw[b1_e..b2_s]
             } else {
@@ -5947,16 +6669,18 @@ pub fn merge_clash_override_script_with_custom(
                 merged.push_str(&raw[..b1_s]);
                 merged.push_str(&render_blocked_region_js_block());
                 merged.push_str(&raw[b2_e..r_s]);
-                merged.push_str(&render_claude_rules_js_block_with_custom(
+                merged.push_str(&render_claude_rules_js_block_with_custom_and_geosite(
                     lock_cf_and_stripe,
                     custom_claude_domains,
                     custom_reject_domains,
+                    include_google_geosite,
                 ));
                 let tail = raw[r_e..].replace(
                     "!BLOCKED_REGION_RE.test(name)",
                     "!isBlockedClaudeNodeName(name)",
                 );
                 merged.push_str(&tail);
+                let merged = patch_legacy_hazards_in_custom_script(&merged);
                 return (merged, ScriptMergeMode::CustomPreservedInPlace);
             }
         }
@@ -6026,9 +6750,27 @@ fn ensure_global_script_registered_in_profiles_yaml(dir: &Path) -> Result<bool, 
     }
     let serialized = serde_yaml::to_string(&doc)
         .map_err(|e| format!("序列化 profiles.yaml 失败: {e}"))?;
-    fs::write(&profiles_yaml_path, serialized)
+    atomic_write_text(&profiles_yaml_path, &serialized)
         .map_err(|e| format!("写入 profiles.yaml 失败: {e}"))?;
     Ok(true)
+}
+
+/// 唯一原语：判断 Clash 目录是否存在有效 `geosite.dat` 且配置未显式关闭 `geodata-mode`（拦截 0 字节/损坏空壳文件防热重载崩溃）
+fn has_valid_geosite_dat(dir: &Path, yaml_doc: Option<&serde_yaml::Value>) -> bool {
+    const MIN_VALID_GEOSITE_BYTES: u64 = 64 * 1024;
+    if let Some(doc) = yaml_doc {
+        if doc
+            .get("geodata-mode")
+            .and_then(|v| v.as_bool())
+            == Some(false)
+        {
+            return false;
+        }
+    }
+    let path = dir.join("geosite.dat");
+    fs::metadata(&path)
+        .map(|m| m.is_file() && m.len() >= MIN_VALID_GEOSITE_BYTES)
+        .unwrap_or(false)
 }
 
 pub fn write_clash_override_script_with_options(lock_cf_and_stripe: bool) -> Result<String, String> {
@@ -6039,6 +6781,20 @@ pub fn write_clash_override_script_with_custom(
     lock_cf_and_stripe: bool,
     custom_claude_domains: &[String],
     custom_reject_domains: &[String],
+) -> Result<String, String> {
+    write_clash_override_script_with_custom_and_geosite(
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+        None,
+    )
+}
+
+fn write_clash_override_script_with_custom_and_geosite(
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+    geosite_override: Option<bool>,
 ) -> Result<String, String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
@@ -6060,11 +6816,13 @@ pub fn write_clash_override_script_with_custom(
     } else {
         None
     };
-    let (script_content, mode) = merge_clash_override_script_with_custom(
+    let has_geosite_dat = geosite_override.unwrap_or_else(|| has_valid_geosite_dat(&dir, None));
+    let (script_content, mode) = merge_clash_override_script_full(
         existing.as_deref(),
         lock_cf_and_stripe,
         custom_claude_domains,
         custom_reject_domains,
+        has_geosite_dat,
     );
 
     match mode {
@@ -6072,7 +6830,7 @@ pub fn write_clash_override_script_with_custom(
             Ok(format!("全局覆写脚本 Script.js 已是最新{reg_note}"))
         }
         ScriptMergeMode::FreshWrite => {
-            fs::write(&target, &script_content)
+            atomic_write_text(&target, &script_content)
                 .map_err(|e| format!("写入 Script.js 失败: {e}"))?;
             Ok(format!(
                 "已写入 Clash Verge 全局覆写脚本 profiles\\Script.js{reg_note}"
@@ -6082,7 +6840,7 @@ pub fn write_clash_override_script_with_custom(
             let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let backup_path = profiles_dir.join(format!("Script.js.bak-{ts}"));
             let _ = fs::copy(&target, &backup_path);
-            fs::write(&target, &script_content)
+            atomic_write_text(&target, &script_content)
                 .map_err(|e| format!("更新 Script.js 失败: {e}"))?;
             let mode_desc = if mode == ScriptMergeMode::CustomPreservedInPlace {
                 "已无损原地升级 FD 规则块并完整保留你的自定义扩展段"
@@ -6097,7 +6855,7 @@ pub fn write_clash_override_script_with_custom(
             let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let backup_path = profiles_dir.join(format!("Script.js.bak-{ts}"));
             fs::copy(&target, &backup_path).map_err(|e| format!("备份原 Script.js 失败: {e}"))?;
-            fs::write(&target, &script_content)
+            atomic_write_text(&target, &script_content)
                 .map_err(|e| format!("写入 Script.js 失败: {e}"))?;
             Ok(format!(
                 "已备份原脚本至 Script.js.bak-{ts} 并更新全局覆写脚本 Script.js{reg_note}"
@@ -6256,7 +7014,7 @@ fn repair_broken_active_profile_script(dir: &Path) -> (Option<String>, Option<St
         if !bak.exists() {
             let _ = fs::copy(&script_path, &bak);
         }
-        if fs::write(&script_path, fixed).is_ok() {
+        if atomic_write_text(&script_path, &fixed).is_ok() {
             return (
                 Some(format!("已自动修复当前订阅损坏的空脚本 {file_name}（补全 return config）")),
                 saved_node,
@@ -6280,13 +7038,32 @@ pub fn inject_claude_fixed_into_yaml_value_with_options(
     inject_claude_fixed_into_yaml_value_with_custom(doc, lock_cf_and_stripe, &[], &[], &[])
 }
 
-/// ND-05 完整版纯函数：支持自定义业务域/遥测拦截域注入，并在移除旧自定义域时同步从 YAML 清理
+/// ND-05 完整版纯函数：支持自定义业务域/遥测拦截域注入，并在移除旧自定义域时同步从 YAML 清理（默认不含 GEOSITE）
 pub fn inject_claude_fixed_into_yaml_value_with_custom(
     doc: &mut serde_yaml::Value,
     lock_cf_and_stripe: bool,
     custom_claude_domains: &[String],
     custom_reject_domains: &[String],
     removed_rules: &[String],
+) -> Result<usize, String> {
+    inject_claude_fixed_into_yaml_value_full(
+        doc,
+        lock_cf_and_stripe,
+        custom_claude_domains,
+        custom_reject_domains,
+        removed_rules,
+        false,
+    )
+}
+
+/// 全量版 YAML 注入纯函数：支持按本地 `geosite.dat` 存在性决定是否追加 `GEOSITE,google/youtube`
+pub fn inject_claude_fixed_into_yaml_value_full(
+    doc: &mut serde_yaml::Value,
+    lock_cf_and_stripe: bool,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+    removed_rules: &[String],
+    include_google_geosite: bool,
 ) -> Result<usize, String> {
     let map = doc
         .as_mapping_mut()
@@ -6399,48 +7176,136 @@ pub fn inject_claude_fixed_into_yaml_value_with_custom(
     } else {
         groups_seq.insert(0, fixed_group_val);
     }
-    map.insert(pg_key, serde_yaml::Value::Sequence(groups_seq));
 
-    // 3. 在 rules 最顶部前置注入最新规则（精确去重；若关闭 CF/Stripe 开关则同步移除旧写入的对应 3 条 Claude-Fixed 规则）
+    // 3. 在 rules 最顶部前置注入最新规则（Claude 永远第一顺位；按 Mihomo 规则语法改写 Google-Fixed 并兼容 ,no-resolve/空格；严格保留 Binance-Proxy）
     let rules_key = serde_yaml::Value::String("rules".into());
     let existing_rules: Vec<serde_yaml::Value> = map
         .get(&rules_key)
         .and_then(|v| v.as_sequence())
         .cloned()
         .unwrap_or_default();
-    let desired_rules = build_claude_fixed_rules_with_custom(
+    let desired_rules = build_claude_fixed_rules_full(
         lock_cf_and_stripe,
         custom_claude_domains,
         custom_reject_domains,
+        include_google_geosite,
     );
     let desired_set: std::collections::HashSet<&str> =
         desired_rules.iter().map(String::as_str).collect();
+    // 仅清理原订阅中与 Google 防漏直连 7 域冲突的旧规则（如原订阅前置 DIRECT），保留机场原有代理分流与 Binance-Proxy 保障完全可逆
+    let mut managed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for &d in GOOGLE_ANTI_DIRECT_DOMAINS {
+        let low = d.to_ascii_lowercase();
+        managed_keys.insert(format!("domain,{low}"));
+        managed_keys.insert(format!("domain-suffix,{low}"));
+    }
     let mut removable_rules: std::collections::HashSet<String> = if lock_cf_and_stripe {
         std::collections::HashSet::new()
     } else {
         CF_STRIPE_OPTIONAL_DOMAINS
             .iter()
             .map(|d| format!("DOMAIN-SUFFIX,{d},Claude-Fixed"))
+            .chain(
+                CF_STRIPE_OPTIONAL_QUIC_REJECT_RULES
+                    .iter()
+                    .map(|r| (*r).to_string()),
+            )
             .collect()
     };
     for rr in removed_rules {
         removable_rules.insert(rr.clone());
+        // 同步清理自定义 Claude 域自动配套生成的 QUIC UDP 443 REJECT 规则，避免移除后残留
+        if let Some(rest) = rr.strip_prefix("DOMAIN-SUFFIX,") {
+            if let Some(domain) = rest.strip_suffix(",Claude-Fixed") {
+                removable_rules.insert(format!(
+                    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{domain})),REJECT"
+                ));
+            }
+        }
     }
     let mut new_rules: Vec<serde_yaml::Value> = desired_rules
         .iter()
         .map(|r| serde_yaml::Value::String(r.clone()))
         .collect();
+    let mut emitted_rules: std::collections::HashSet<String> =
+        desired_rules.iter().cloned().collect();
     for r in existing_rules {
         if let Some(s) = r.as_str() {
-            if desired_set.contains(s) || removable_rules.contains(s) {
+            let (normalized, _) =
+                crate::mihomo::rewrite_clash_rule_target_group(s, "Google-Fixed", "Claude-Fixed");
+            if desired_set.contains(normalized.as_str())
+                || removable_rules.contains(normalized.as_str())
+            {
                 continue;
             }
+            let is_binance_rule = crate::mihomo::rule_references_group(&normalized, "Binance-Proxy");
+            let parts: Vec<&str> = normalized.split(',').collect();
+            if !is_binance_rule && !normalized.starts_with("AND,") && parts.len() >= 3 {
+                let rule_key = format!(
+                    "{},{}",
+                    parts[0].trim().to_ascii_lowercase(),
+                    parts[1].trim().to_ascii_lowercase()
+                );
+                if managed_keys.contains(&rule_key) {
+                    continue;
+                }
+            }
+            if !emitted_rules.insert(normalized.clone()) {
+                continue;
+            }
+            new_rules.push(serde_yaml::Value::String(normalized));
+            continue;
         }
         new_rules.push(r);
     }
+
+    // 3b. 先完成全部规则改写，再决定移除或保留旧 Google-Fixed 组（仅当无其他组且无残余规则引用时才删除，绝不触发 Mihomo 校验失败）
+    if let Some(gpos) = groups_seq.iter().position(|g| {
+        g.get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("google-fixed"))
+    }) {
+        let orig_name = groups_seq[gpos]
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("Google-Fixed")
+            .to_string();
+        let referenced_by_other_group = groups_seq.iter().enumerate().any(|(idx, g)| {
+            idx != gpos
+                && g.get("proxies")
+                    .and_then(|v| v.as_sequence())
+                    .is_some_and(|seq| {
+                        seq.iter()
+                            .any(|p| p.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&orig_name)))
+                    })
+        });
+        let referenced_by_rule = new_rules.iter().any(|r| {
+            r.as_str()
+                .is_some_and(|s| crate::mihomo::rule_references_group(s, &orig_name))
+        });
+        if referenced_by_other_group || referenced_by_rule {
+            let mut merged_google = serde_yaml::Mapping::new();
+            merged_google.insert(
+                serde_yaml::Value::String("name".into()),
+                serde_yaml::Value::String(orig_name),
+            );
+            merged_google.insert(
+                serde_yaml::Value::String("type".into()),
+                serde_yaml::Value::String("select".into()),
+            );
+            merged_google.insert(
+                serde_yaml::Value::String("proxies".into()),
+                serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("Claude-Fixed".into())]),
+            );
+            groups_seq[gpos] = serde_yaml::Value::Mapping(merged_google);
+        } else {
+            groups_seq.remove(gpos);
+        }
+    }
+    map.insert(pg_key, serde_yaml::Value::Sequence(groups_seq));
     map.insert(rules_key, serde_yaml::Value::Sequence(new_rules));
 
-    // 4. 强制关闭 Clash 内核 IPv6 与 DNS 侧 IPv6 防泄漏，并自动排雷旧版注入的海外 DoH fallback DNS 死锁
+    // 4. 强制关闭 Clash 内核 IPv6 与 DNS 侧 IPv6 防泄漏，同步加固运行态 sniffer 与 fake-ip-filter 清洗，并排雷旧版海外 DoH fallback DNS 死锁
     map.insert(
         serde_yaml::Value::String("ipv6".into()),
         serde_yaml::Value::Bool(false),
@@ -6452,6 +7317,7 @@ pub fn inject_claude_fixed_into_yaml_value_with_custom(
             serde_yaml::Value::Bool(false),
         );
     }
+    let _ = harden_sniffer_and_fake_ip_filter_in_yaml_value(doc);
     let _ = sanitize_clash_dns_deadlock_in_yaml_value(doc, true);
 
     Ok(safe_count)
@@ -6590,14 +7456,14 @@ pub fn sync_clash_profiles_selected(dir: &Path, target_node: &str, synced_groups
     let path = dir.join("profiles.yaml");
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(patched) = patch_profiles_yaml_selected(&raw, target_node, synced_groups) {
-            let _ = fs::write(&path, patched);
+            let _ = atomic_write_text(&path, &patched);
         }
     }
 }
 
 /// T-102 核心双向同步引擎：
 /// 1) 在 Mihomo 内核将 Claude-Fixed 切换到 `target_node`；
-/// 2) 同步将包含 `target_node` 的顶层主 Selector 组（如「DemoAirport」）切到同一节点，确保 Clash 首页与工具显示 100% 一致；
+/// 2) 仅同步订阅唯一主 Selector 组（由 `pick_primary_user_selector_group` 选出，严格隔离 Binance/币安/OKX/交易所/流媒体等全部独立分流组）；
 /// 3) 若处于 GLOBAL 模式，自动把 GLOBAL 锁回 Claude-Fixed；
 /// 4) 回写磁盘 `profiles.yaml`，将 `Claude-Fixed` 置于 `selected[0]`。
 pub async fn sync_clash_selection_everywhere(
@@ -6608,30 +7474,20 @@ pub async fn sync_clash_selection_everywhere(
     let _ = select_proxy_in_group(endpoint, "Claude-Fixed", target_node).await;
 
     if let Ok(proxies) = fetch_proxies_raw(endpoint).await {
-        for (group_name, v) in &proxies {
-            if group_name == "Claude-Fixed"
-                || group_name == "GLOBAL"
-                || group_name == "DIRECT"
-                || group_name == "REJECT"
-            {
-                continue;
-            }
-            let is_sel = v.get("type").and_then(|t| t.as_str()) == Some("Selector");
-            let is_hidden = v.get("hidden").and_then(|h| h.as_bool()).unwrap_or(false);
-            if !is_sel || is_hidden {
-                continue;
-            }
-            let contains_target = v
-                .get("all")
-                .and_then(|a| a.as_array())
-                .map(|arr| arr.iter().any(|x| x.as_str() == Some(target_node)))
-                .unwrap_or(false);
-            if contains_target {
-                let cur_now = v.get("now").and_then(|n| n.as_str()).unwrap_or("");
-                if cur_now != target_node {
-                    let _ = select_proxy_in_group(endpoint, group_name, target_node).await;
+        if let Some(primary_group) = crate::mihomo::pick_primary_user_selector_group(&proxies) {
+            if let Some(v) = proxies.get(&primary_group) {
+                let contains_target = v
+                    .get("all")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| arr.iter().any(|x| x.as_str() == Some(target_node)))
+                    .unwrap_or(false);
+                if contains_target {
+                    let cur_now = v.get("now").and_then(|n| n.as_str()).unwrap_or("");
+                    if cur_now != target_node {
+                        let _ = select_proxy_in_group(endpoint, &primary_group, target_node).await;
+                    }
+                    synced_groups.push(primary_group);
                 }
-                synced_groups.push(group_name.clone());
             }
         }
         if let Ok(m_cfg) = fetch_configs(endpoint).await {
@@ -6693,21 +7549,25 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
         })
         .or(saved_profile_node);
 
-    // 4. 直接读取并合并写入 clash-verge.yaml
+    // 4. 直接读取并合并写入 clash-verge.yaml（事务性热重载：带 GEOSITE 失败自动剥离降级重试，仍失败则无条件回滚原磁盘文件）
     let runtime_yaml = dir.join("clash-verge.yaml");
     if !runtime_yaml.exists() {
         return Err("未找到 clash-verge.yaml 生效配置文件".to_string());
     }
     let raw_yaml = fs::read_to_string(&runtime_yaml)
         .map_err(|e| format!("读取 clash-verge.yaml 失败: {e}"))?;
-    let mut doc: serde_yaml::Value = serde_yaml::from_str(&raw_yaml)
-        .map_err(|e| format!("解析 clash-verge.yaml 失败: {e}"))?;
-    let safe_count = inject_claude_fixed_into_yaml_value_with_custom(
+    let base_doc: serde_yaml::Value =
+        serde_yaml::from_str(raw_yaml.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("解析 clash-verge.yaml 失败: {e}"))?;
+    let mut doc = base_doc.clone();
+    let has_geosite_dat = has_valid_geosite_dat(&dir, Some(&base_doc));
+    let safe_count = inject_claude_fixed_into_yaml_value_full(
         &mut doc,
         lock_cf_and_stripe,
         custom_claude_domains,
         custom_reject_domains,
         removed_rules,
+        has_geosite_dat,
     )?;
 
     let bak_yaml = dir.join("clash-verge.yaml.fd-bak");
@@ -6716,13 +7576,54 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
     }
     let merged_yaml = serde_yaml::to_string(&doc)
         .map_err(|e| format!("序列化 clash-verge.yaml 失败: {e}"))?;
-    fs::write(&runtime_yaml, &merged_yaml)
+    atomic_write_text(&runtime_yaml, &merged_yaml)
         .map_err(|e| format!("写入 clash-verge.yaml 失败: {e}"))?;
-    // 同步持久化关闭 config.yaml 顶层 ipv6: false，防止 Clash Verge 重启或开启 TUN 服务模式重载配置时覆盖回 ipv6: true
-    let _ = sync_clash_ipv6_to_disk(false);
 
-    // 5. 通过 Mihomo API 直接提交完整 YAML payload 强制热重载生效（兼容服务模式 SAFE_PATHS，0 手动重载）
-    reload_config_via_payload(endpoint, &merged_yaml).await?;
+    // 5. 通过 Mihomo API 直接提交完整 YAML payload 强制热重载生效（失败自动降级去 GEOSITE 重试，最终失败无条件回滚磁盘）
+    let mut script_note = script_note;
+    if let Err(first_err) = reload_config_via_payload(endpoint, &merged_yaml).await {
+        let mut recovered = false;
+        if has_geosite_dat {
+            let mut fallback_doc = base_doc;
+            if inject_claude_fixed_into_yaml_value_full(
+                &mut fallback_doc,
+                lock_cf_and_stripe,
+                custom_claude_domains,
+                custom_reject_domains,
+                removed_rules,
+                false,
+            )
+            .is_ok()
+            {
+                if let Ok(fallback_yaml) = serde_yaml::to_string(&fallback_doc) {
+                    if atomic_write_text(&runtime_yaml, &fallback_yaml).is_ok()
+                        && reload_config_via_payload(endpoint, &fallback_yaml)
+                            .await
+                            .is_ok()
+                    {
+                        recovered = true;
+                        let _ = write_clash_override_script_with_custom_and_geosite(
+                            lock_cf_and_stripe,
+                            custom_claude_domains,
+                            custom_reject_domains,
+                            Some(false),
+                        );
+                        script_note = format!(
+                            "{script_note}；检测到 geosite.dat 不兼容已自动降级为纯域名规则并热重载成功"
+                        );
+                    }
+                }
+            }
+        }
+        if !recovered {
+            let _ = atomic_write_text(&runtime_yaml, &raw_yaml);
+            return Err(format!(
+                "Mihomo 热重载拒绝了配置文件（已自动原子回滚磁盘 clash-verge.yaml 原文件）：{first_err}"
+            ));
+        }
+    }
+    // 热重载成功后再持久化关闭 config.yaml 顶层 ipv6: false
+    let _ = sync_clash_ipv6_to_disk(false);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // 6. 恢复 Claude-Fixed 历史合规节点；若是首次建组，按最佳合规节点算法择优，并同步 Clash 主组与 profiles.yaml selected[0]=Claude-Fixed
@@ -6909,87 +7810,333 @@ pub fn sanitize_clash_dns_deadlock_in_yaml_value(
     changed
 }
 
-/// 纯函数（BUG-P0-11 + E3 + DNS 死锁根治）：将 Fake-IP DNS 段安全写入 Clash 配置 YAML，
-/// 关闭 `dns.ipv6`、保留用户原有 `nameserver`/`fallback`/`fake-ip-filter`，绝不强行注入海外 DoH `fallback` 触发 DNS 死锁。
-pub fn inject_fake_ip_dns_into_yaml_value(doc: &mut serde_yaml::Value) -> Result<(), String> {
-    let map = doc
-        .as_mapping_mut()
-        .ok_or_else(|| "clash-verge.yaml 根节点不是有效的 YAML 映射".to_string())?;
+/// 唯一原语：判定 `dns.fake-ip-filter` 条目是否会令 Claude/KYC/支付/OAuth/Google/AGY/STUN/探针域绕过 Fake-IP
+fn is_unsafe_fake_ip_bypass_entry(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    let is_wildcard_bypass = matches!(
+        low.as_str(),
+        "*" | "+" | "+.*" | "*.*"
+            | "+.com" | "*.com" | "+.ai" | "*.ai"
+            | "+.net" | "*.net" | "+.org" | "*.org"
+            | "+.de" | "*.de" | "+.gg" | "*.gg"
+            | "+.co" | "*.co" | "+.io" | "*.io"
+            | "+.goog" | "*.goog"
+            | "+.google.com" | "*.google.com"
+            | "+.googleapis.com" | "*.googleapis.com"
+            | "+.googleapis.cn" | "*.googleapis.cn"
+            | "+.gstatic.com" | "*.gstatic.com"
+            | "+.gstatic.cn" | "*.gstatic.cn"
+            | "+.l.google.com" | "*.l.google.com"
+            | "+.apple.com" | "*.apple.com"
+            | "geosite:google" | "geosite:youtube" | "geosite:apple" | "geosite:category-ai-!cn"
+    ) || low.starts_with("geosite:geolocation-!cn")
+        || low.starts_with("rule-set:")
+        || low.contains("stun.");
+    let is_sensitive_domain = low.contains("claude")
+        || low.contains("anthropic")
+        || low.contains("clau.de")
+        || low.contains("withpersona")
+        || low.contains("persona.co")
+        || low.contains("hcaptcha")
+        || low.contains("stripe")
+        || low.contains("cloudflare")
+        || low.contains("link.com")
+        || low.contains("b-cdn.net")
+        || low.contains("ip-api")
+        || low.contains("ipapi")
+        || low.contains("ipinfo")
+        || low.contains("accounts.google.com")
+        || low.contains("oauth2.googleapis.com")
+        || low.contains("appleid.apple.com")
+        || low.contains("mtalk.google.com")
+        || low.contains("dl.google.com")
+        || low.contains("dl.l.google.com")
+        || low.contains("lens.l.google.com")
+        || low.contains("services.googleapis.cn")
+        || low.contains("gstatic.com")
+        || low.contains("gstatic.cn")
+        || low.contains("antigravity.google")
+        || low.contains("youtube.com")
+        || low.contains("googlevideo.com");
+    is_wildcard_bypass || is_sensitive_domain
+}
+
+/// 唯一原语：判定 `sniffer.skip-domain` 条目是否会令关键域名跳过 Mihomo TLS 嗅探
+fn is_unsafe_sniffer_skip_entry(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "*" | "+" | "+.com" | "*.com" | "+.ai" | "*.ai" | "+.co" | "*.co"
+            | "+.io" | "*.io" | "+.goog" | "*.goog"
+            | "+.google.com" | "*.google.com"
+            | "+.googleapis.com" | "*.googleapis.com"
+            | "+.googleapis.cn" | "*.googleapis.cn"
+            | "+.gstatic.com" | "*.gstatic.com"
+            | "+.gstatic.cn" | "*.gstatic.cn"
+            | "+.l.google.com" | "*.l.google.com"
+            | "+.apple.com" | "*.apple.com"
+    ) || low.contains("claude")
+        || low.contains("anthropic")
+        || low.contains("clau.de")
+        || low.contains("withpersona")
+        || low.contains("persona.co")
+        || low.contains("stripe")
+        || low.contains("hcaptcha")
+        || low.contains("cloudflare")
+        || low.contains("link.com")
+        || low.contains("b-cdn.net")
+        || low.contains("ip-api")
+        || low.contains("ipapi")
+        || low.contains("ipinfo")
+        || low.contains("accounts.google.com")
+        || low.contains("oauth2.googleapis.com")
+        || low.contains("appleid.apple.com")
+        || low.contains("mtalk.google.com")
+        || low.contains("dl.google.com")
+        || low.contains("lens.l.google.com")
+        || low.contains("services.googleapis.cn")
+        || low.contains("antigravity.google")
+}
+
+/// 唯一原语：统一加固 Clash YAML 中的 `dns`（fake-ip-filter / fallback-filter）与 `sniffer`（消除两处重复逻辑）
+fn harden_dns_and_sniffer_in_yaml_value(
+    doc: &mut serde_yaml::Value,
+    ensure_full_fake_ip_dns: bool,
+) -> Result<(), String> {
+    let Some(map) = doc.as_mapping_mut() else {
+        return if ensure_full_fake_ip_dns {
+            Err("clash-verge.yaml 根节点不是有效的 YAML 映射".to_string())
+        } else {
+            Ok(())
+        };
+    };
     let dns_key = serde_yaml::Value::String("dns".into());
-    let mut dns_map = map
-        .get(&dns_key)
+    if ensure_full_fake_ip_dns || map.get(&dns_key).and_then(|v| v.as_mapping()).is_some() {
+        let mut dns_map = map
+            .get(&dns_key)
+            .and_then(|v| v.as_mapping())
+            .cloned()
+            .unwrap_or_default();
+        if ensure_full_fake_ip_dns {
+            dns_map.insert(
+                serde_yaml::Value::String("enable".into()),
+                serde_yaml::Value::Bool(true),
+            );
+            dns_map.insert(
+                serde_yaml::Value::String("ipv6".into()),
+                serde_yaml::Value::Bool(false),
+            );
+            dns_map.insert(
+                serde_yaml::Value::String("enhanced-mode".into()),
+                serde_yaml::Value::String("fake-ip".into()),
+            );
+            let range_key = serde_yaml::Value::String("fake-ip-range".into());
+            if dns_map
+                .get(&range_key)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                dns_map.insert(
+                    range_key,
+                    serde_yaml::Value::String("198.18.0.1/16".into()),
+                );
+            }
+            let ns_key = serde_yaml::Value::String("nameserver".into());
+            let has_ns = dns_map
+                .get(&ns_key)
+                .and_then(|v| v.as_sequence())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            if !has_ns {
+                dns_map.insert(
+                    ns_key,
+                    serde_yaml::Value::Sequence(vec![
+                        serde_yaml::Value::String("223.5.5.5".into()),
+                        serde_yaml::Value::String("119.29.29.29".into()),
+                    ]),
+                );
+            }
+        }
+        dns_map.insert(
+            serde_yaml::Value::String("fake-ip-filter-mode".into()),
+            serde_yaml::Value::String("blacklist".into()),
+        );
+        let fip_filter_key = serde_yaml::Value::String("fake-ip-filter".into());
+        let existing_fip_filter = dns_map
+            .get(&fip_filter_key)
+            .and_then(|v| v.as_sequence())
+            .cloned();
+        if let Some(seq) = existing_fip_filter.filter(|s| !s.is_empty()) {
+            let cleaned: Vec<serde_yaml::Value> = seq
+                .into_iter()
+                .filter(|item| {
+                    item.as_str()
+                        .map(|s| !is_unsafe_fake_ip_bypass_entry(s))
+                        .unwrap_or(true)
+                })
+                .collect();
+            dns_map.insert(fip_filter_key, serde_yaml::Value::Sequence(cleaned));
+        } else if ensure_full_fake_ip_dns {
+            dns_map.insert(
+                fip_filter_key,
+                serde_yaml::Value::Sequence(
+                    [
+                        "*.lan",
+                        "*.local",
+                        "localhost.ptlogin2.qq.com",
+                        "time.windows.com",
+                        "time.nist.gov",
+                        "ntp.*.com",
+                    ]
+                    .into_iter()
+                    .map(|s| serde_yaml::Value::String(s.into()))
+                    .collect(),
+                ),
+            );
+        }
+        // 若原订阅已配置 dns.fallback-filter，补充 Google 后缀防国内 DNS 污染（绝不凭空创建 fallback）
+        let ff_key = serde_yaml::Value::String("fallback-filter".into());
+        if let Some(ff_map) = dns_map.get_mut(&ff_key).and_then(|v| v.as_mapping_mut()) {
+            let dom_key = serde_yaml::Value::String("domain".into());
+            let mut dom_seq = ff_map
+                .get(&dom_key)
+                .and_then(|v| v.as_sequence())
+                .cloned()
+                .unwrap_or_default();
+            for &suffix in GOOGLE_FALLBACK_FILTER_DOMAINS {
+                if !dom_seq.iter().any(|v| v.as_str() == Some(suffix)) {
+                    dom_seq.push(serde_yaml::Value::String(suffix.into()));
+                }
+            }
+            ff_map.insert(dom_key, serde_yaml::Value::Sequence(dom_seq));
+        }
+        map.insert(dns_key, serde_yaml::Value::Mapping(dns_map));
+    }
+
+    // 默认开启安全版 Mihomo sniffer（反制常规浏览器 DoH 域名丢失，强制清洗 skip-domain 并确保 TLS 443 开启）
+    let sniffer_key = serde_yaml::Value::String("sniffer".into());
+    let mut sniffer_map = map
+        .get(&sniffer_key)
         .and_then(|v| v.as_mapping())
         .cloned()
         .unwrap_or_default();
-    dns_map.insert(
+    sniffer_map.insert(
         serde_yaml::Value::String("enable".into()),
         serde_yaml::Value::Bool(true),
     );
-    dns_map.insert(
-        serde_yaml::Value::String("ipv6".into()),
-        serde_yaml::Value::Bool(false),
+    sniffer_map.insert(
+        serde_yaml::Value::String("force-dns-mapping".into()),
+        serde_yaml::Value::Bool(true),
     );
-    dns_map.insert(
-        serde_yaml::Value::String("enhanced-mode".into()),
-        serde_yaml::Value::String("fake-ip".into()),
+    sniffer_map.insert(
+        serde_yaml::Value::String("parse-pure-ip".into()),
+        serde_yaml::Value::Bool(true),
     );
-    let range_key = serde_yaml::Value::String("fake-ip-range".into());
-    if dns_map
-        .get(&range_key)
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().is_empty())
-        .unwrap_or(true)
-    {
-        dns_map.insert(
-            range_key,
-            serde_yaml::Value::String("198.18.0.1/16".into()),
-        );
+    let override_dest_key = serde_yaml::Value::String("override-destination".into());
+    if !sniffer_map.contains_key(&override_dest_key) {
+        sniffer_map.insert(override_dest_key, serde_yaml::Value::Bool(false));
     }
-    let ns_key = serde_yaml::Value::String("nameserver".into());
-    let has_ns = dns_map
-        .get(&ns_key)
-        .and_then(|v| v.as_sequence())
-        .map(|s| !s.is_empty())
-        .unwrap_or(false);
-    if !has_ns {
-        dns_map.insert(
-            ns_key,
-            serde_yaml::Value::Sequence(vec![
-                serde_yaml::Value::String("223.5.5.5".into()),
-                serde_yaml::Value::String("119.29.29.29".into()),
-            ]),
-        );
+    let sniff_key = serde_yaml::Value::String("sniff".into());
+    let mut sniff_protocols = sniffer_map
+        .get(&sniff_key)
+        .and_then(|v| v.as_mapping())
+        .cloned()
+        .unwrap_or_default();
+    if ensure_full_fake_ip_dns {
+        let http_key = serde_yaml::Value::String("HTTP".into());
+        let http_has_ports = sniff_protocols
+            .get(&http_key)
+            .and_then(|v| v.get("ports"))
+            .and_then(|v| v.as_sequence())
+            .is_some_and(|s| !s.is_empty());
+        if !http_has_ports {
+            let mut http_cfg = serde_yaml::Mapping::new();
+            http_cfg.insert(
+                serde_yaml::Value::String("ports".into()),
+                serde_yaml::Value::Sequence(vec![
+                    serde_yaml::Value::Number(80.into()),
+                    serde_yaml::Value::String("8080-8880".into()),
+                ]),
+            );
+            sniff_protocols.insert(http_key, serde_yaml::Value::Mapping(http_cfg));
+        }
     }
-    let fip_filter_key = serde_yaml::Value::String("fake-ip-filter".into());
-    let has_fip_filter = dns_map
-        .get(&fip_filter_key)
+    let tls_key = serde_yaml::Value::String("TLS".into());
+    let mut tls_ports: Vec<serde_yaml::Value> = sniff_protocols
+        .get(&tls_key)
+        .and_then(|v| v.get("ports"))
         .and_then(|v| v.as_sequence())
-        .map(|s| !s.is_empty())
-        .unwrap_or(false);
-    if !has_fip_filter {
-        dns_map.insert(
-            fip_filter_key,
+        .cloned()
+        .unwrap_or_default();
+    let has_443 = tls_ports.iter().any(|p| {
+        p.as_u64() == Some(443) || p.as_str().map(|s| s.trim() == "443").unwrap_or(false)
+    });
+    if !has_443 {
+        tls_ports.insert(0, serde_yaml::Value::Number(443.into()));
+        if ensure_full_fake_ip_dns && tls_ports.len() == 1 {
+            tls_ports.push(serde_yaml::Value::Number(8443.into()));
+        }
+        let mut tls_cfg = sniff_protocols
+            .get(&tls_key)
+            .and_then(|v| v.as_mapping())
+            .cloned()
+            .unwrap_or_default();
+        tls_cfg.insert(
+            serde_yaml::Value::String("ports".into()),
+            serde_yaml::Value::Sequence(tls_ports),
+        );
+        sniff_protocols.insert(tls_key, serde_yaml::Value::Mapping(tls_cfg));
+    }
+    sniffer_map.insert(sniff_key, serde_yaml::Value::Mapping(sniff_protocols));
+
+    let skip_domain_key = serde_yaml::Value::String("skip-domain".into());
+    let existing_skip = sniffer_map
+        .get(&skip_domain_key)
+        .and_then(|v| v.as_sequence())
+        .cloned();
+    if let Some(seq) = existing_skip.filter(|s| !s.is_empty()) {
+        let cleaned_skip: Vec<serde_yaml::Value> = seq
+            .into_iter()
+            .filter(|item| {
+                item.as_str()
+                    .map(|s| !is_unsafe_sniffer_skip_entry(s))
+                    .unwrap_or(true)
+            })
+            .collect();
+        sniffer_map.insert(skip_domain_key, serde_yaml::Value::Sequence(cleaned_skip));
+    } else if ensure_full_fake_ip_dns {
+        sniffer_map.insert(
+            skip_domain_key,
             serde_yaml::Value::Sequence(
-                [
-                    "*.lan",
-                    "*.local",
-                    "localhost.ptlogin2.qq.com",
-                    "time.windows.com",
-                    "time.nist.gov",
-                    "ntp.*.com",
-                ]
-                .into_iter()
-                .map(|s| serde_yaml::Value::String(s.into()))
-                .collect(),
+                ["Mijia Cloud", "+.push.apple.com", "+.lan", "+.local"]
+                    .into_iter()
+                    .map(|s| serde_yaml::Value::String(s.into()))
+                    .collect(),
             ),
         );
     }
-    map.insert(dns_key, serde_yaml::Value::Mapping(dns_map));
-    let _ = sanitize_clash_dns_deadlock_in_yaml_value(doc, true);
+    map.insert(sniffer_key, serde_yaml::Value::Mapping(sniffer_map));
+    if ensure_full_fake_ip_dns {
+        let _ = sanitize_clash_dns_deadlock_in_yaml_value(doc, true);
+    }
     Ok(())
 }
 
-/// 一键向 clash-verge.yaml 与全局 Script.js 写入 Fake-IP DNS 配置并热重载 Mihomo + 刷新 Windows DNS 缓存
+/// 纯函数（BUG-P0-11 + E3 + DNS 死锁根治）：将 Fake-IP DNS 段安全写入 Clash 配置 YAML，
+/// 关闭 `dns.ipv6`、保留用户原有 `nameserver`/`fallback`/`fake-ip-filter`，绝不强行注入海外 DoH `fallback` 触发 DNS 死锁。
+pub fn inject_fake_ip_dns_into_yaml_value(doc: &mut serde_yaml::Value) -> Result<(), String> {
+    harden_dns_and_sniffer_in_yaml_value(doc, true)
+}
+
+/// 供 `node_group` 运行态 YAML 注入复用的 sniffer + fake-ip-filter 加固原语（不破坏用户原有 nameserver）
+fn harden_sniffer_and_fake_ip_filter_in_yaml_value(
+    doc: &mut serde_yaml::Value,
+) -> Result<(), String> {
+    harden_dns_and_sniffer_in_yaml_value(doc, false)
+}
+
+/// 一键向 clash-verge.yaml 与全局 Script.js 写入 Fake-IP DNS 配置并热重载 Mihomo + 刷新 Windows DNS 缓存（重载前后自动保留 Claude-Fixed 原选节点）
 async fn apply_fake_ip_dns_and_reload_with_options(
     lock_cf_and_stripe: bool,
 ) -> Result<String, String> {
@@ -7019,7 +8166,22 @@ async fn apply_fake_ip_dns_and_reload_with_options(
         .map_err(|e| format!("写入 clash-verge.yaml 失败: {e}"))?;
 
     if let Some(ep) = discover_endpoint().await {
-        reload_config_via_payload(&ep, &merged_yaml).await?;
+        // P1-A5：热重载前快照当前 Claude-Fixed 锁定节点，重载后立即恢复，防止节点静默跳回首项
+        let prev_selected = fetch_proxies_raw(&ep)
+            .await
+            .ok()
+            .and_then(|p| extract_proxy_group(&p, "Claude-Fixed"))
+            .map(|g| g.now)
+            .filter(|n| !n.is_empty() && !is_blocked_node_name(n));
+        if let Err(reload_err) = reload_config_via_payload(&ep, &merged_yaml).await {
+            let _ = atomic_write_text(&runtime_yaml, &raw_yaml);
+            return Err(format!(
+                "Fake-IP DNS 热重载失败（已自动回滚磁盘 clash-verge.yaml 原文件）：{reload_err}"
+            ));
+        }
+        if let Some(prev) = prev_selected {
+            let _ = select_proxy_in_group(&ep, "Claude-Fixed", &prev).await;
+        }
         #[cfg(windows)]
         {
             let _ = tokio::task::spawn_blocking(|| {
@@ -7039,22 +8201,9 @@ async fn apply_fake_ip_dns_and_reload_with_options(
     }
 }
 
-/// 原子写文本文件（先写同目录临时文件再覆盖重命名，防止中断写坏 YAML）
+/// 原子写文本文件（全仓统一委托至 crate::config::atomic_write_text_safe：重解析点防护 + Win32 MoveFileExW）
 fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
-    let tmp = path.with_extension(format!(
-        "tmp.{}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    fs::write(&tmp, content).map_err(|e| format!("写临时文件失败: {e}"))?;
-    fs::rename(&tmp, path)
-        .or_else(|_| {
-            let _ = fs::remove_file(path);
-            fs::rename(&tmp, path)
-        })
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("覆盖目标文件失败: {e}")
-        })
+    crate::config::atomic_write_text_safe(path, content, "原子写入配置文件失败")
 }
 
 /// 同步更新 Clash Verge 磁盘配置中的 mode 字段（config.yaml / clash-verge.yaml），剥离 UTF-8 BOM 并原子落盘（不触发基线写入，供撤回与急救复用）
@@ -7106,7 +8255,7 @@ fn sync_clash_ipv6_to_disk(ipv6_enabled: bool) -> Result<(), String> {
             if crate::rollback::read_top_level_yaml_bool(&raw, "ipv6") != Some(ipv6_enabled) {
                 let updated =
                     crate::rollback::patch_top_level_yaml_bool(&raw, "ipv6", ipv6_enabled);
-                let _ = fs::write(&path, updated);
+                let _ = atomic_write_text(&path, &updated);
             }
         }
     }
@@ -7173,7 +8322,7 @@ fn sync_clash_verge_tun_yaml(enabled: bool) -> Result<(), String> {
     let path = dir.join("verge.yaml");
     if let Ok(raw) = fs::read_to_string(&path) {
         let updated = patch_verge_yaml_tun_and_sysproxy(&raw, enabled, enabled);
-        fs::write(&path, updated).map_err(|e| format!("更新 verge.yaml 失败: {e}"))?;
+        atomic_write_text(&path, &updated).map_err(|e| format!("更新 verge.yaml 失败: {e}"))?;
     }
     if enabled {
         disable_windows_system_proxy_registry();
@@ -7555,7 +8704,7 @@ mod tests {
         ];
         assert!(verify_exit_probe_rules(&new_rules));
 
-        // 3. GLOBAL 模式脱组必须标红 Fail；GLOBAL -> Claude-Fixed 必须绿灯 Ok
+        // 3. GLOBAL 模式无论指向何处均强阻断标红 Fail（防止 14 条遥测 REJECT 与 QUIC 禁用被 GLOBAL 架空）
         let mut proxies = std::collections::HashMap::new();
         proxies.insert(
             "Claude-Fixed".to_string(),
@@ -7574,7 +8723,6 @@ mod tests {
             dns_ipv6: false,
             find_process_mode: "strict".into(),
         };
-        // 使用现成模板构造最新 Script.js 显式注入，避免依赖 CI / 宿主机真实的 Clash Verge 磁盘目录
         let (fresh_script, _) = merge_clash_override_script(None, true);
         let (escaped_item, _, escaped_ok, escaped_danger, _) = probe_group_and_rules_with_script(
             Some(&proxies),
@@ -7589,12 +8737,12 @@ mod tests {
         assert!(escaped_danger);
         assert!(escaped_item.summary.contains("脱离 Claude-Fixed"));
 
-        // 切回 GLOBAL -> Claude-Fixed，且 Claude-Fixed 内从 日本1 切到了 日本2（符合 3A 自动跟随绿灯）
+        // 即使 GLOBAL -> Claude-Fixed，全局模式依然架空了遥测与 QUIC 拦截规则，必须强阻断标红 Fail 并引导一键切回 Rule
         proxies.insert(
             "GLOBAL".to_string(),
             json!({"name": "GLOBAL", "type": "Selector", "now": "Claude-Fixed", "all": ["Claude-Fixed", "DemoAirport"]}),
         );
-        let (ok_item, cur_node, ok_pass, ok_danger, _) = probe_group_and_rules_with_script(
+        let (global_item, cur_node, global_pass, global_danger, _) = probe_group_and_rules_with_script(
             Some(&proxies),
             Some(&new_rules),
             Some(&cfg_global),
@@ -7602,16 +8750,67 @@ mod tests {
             true,
             Some(&fresh_script),
         );
-        assert_eq!(ok_item.status, CheckStatus::Ok);
-        assert!(ok_pass);
-        assert!(!ok_danger);
+        assert_eq!(global_item.status, CheckStatus::Fail);
+        assert!(!global_pass);
+        assert!(!global_danger);
+        assert!(global_item.summary.contains("GLOBAL"));
+        assert!(global_item
+            .fix_label
+            .as_deref()
+            .unwrap_or("")
+            .contains("Rule"));
         assert_eq!(cur_node, "🇯🇵日本2|流媒体AI");
 
-        // 干净机器未写入持久化 Script.js 时，即使 GLOBAL -> Claude-Fixed 也必须报 Warn 提醒写入
+        // 切回 Rule 模式且具备完整规则 + 最新 Script.js 才放行绿灯 Ok
+        let cfg_rule = MihomoConfigs {
+            mode: "rule".into(),
+            ..cfg_global
+        };
+        let full_rules: Vec<Value> = build_claude_fixed_rules(true)
+            .into_iter()
+            .filter_map(|line| {
+                let parts: Vec<&str> = line.splitn(3, ',').collect();
+                if parts.len() == 3 {
+                    Some(json!({"type": parts[0], "payload": parts[1], "proxy": parts[2]}))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        // 注意 AND 规则有内部逗号，按首位与末位逗号拆分还原真实 Mihomo /rules 结构
+        let full_rules_exact: Vec<Value> = build_claude_fixed_rules(true)
+            .into_iter()
+            .filter_map(|line| {
+                let first = line.find(',')?;
+                let last = line.rfind(',')?;
+                if last <= first {
+                    return None;
+                }
+                Some(json!({
+                    "type": &line[..first],
+                    "payload": &line[first + 1..last],
+                    "proxy": &line[last + 1..]
+                }))
+            })
+            .collect();
+        let _ = full_rules;
+        let (ok_item, _, ok_pass, ok_danger, _) = probe_group_and_rules_with_script(
+            Some(&proxies),
+            Some(&full_rules_exact),
+            Some(&cfg_rule),
+            Some("🇯🇵日本1|流媒体AI"),
+            true,
+            Some(&fresh_script),
+        );
+        assert_eq!(ok_item.status, CheckStatus::Ok, "rule 模式完整规则应绿灯: {}", ok_item.summary);
+        assert!(ok_pass);
+        assert!(!ok_danger);
+
+        // 干净机器未写入持久化 Script.js 时，在 Rule 模式下必须报 Warn 提醒写入
         let (missing_script_item, _, missing_pass, _, _) = probe_group_and_rules_with_script(
             Some(&proxies),
-            Some(&new_rules),
-            Some(&cfg_global),
+            Some(&full_rules_exact),
+            Some(&cfg_rule),
             Some("🇯🇵日本1|流媒体AI"),
             true,
             None,
@@ -8273,8 +9472,8 @@ dns:
             "clash-scripts/claude-verge-override.js 的 CLAUDE_RULES 必须与 Rust 单真源逐条 100% 一致"
         );
 
-        // 守住第三档红线：严禁拦截 statsig.anthropic.com、严禁锁死 accounts.google.com 与 node.exe
-        for forbidden in ["statsig.anthropic.com", "accounts.google.com", "node.exe"] {
+        // 守住第三档红线：严禁拦截 statsig.anthropic.com、严禁锁死 node.exe（OAuth 域已按用户拍板并入 Claude-Fixed 同源保护）
+        for forbidden in ["statsig.anthropic.com", "node.exe"] {
             assert!(
                 !built.iter().any(|r| r.contains(forbidden)),
                 "不得在默认规则中包含第三档禁用项: {forbidden}"
@@ -8365,6 +9564,38 @@ function main(config) {
         assert!(detect_script_js_drift(Some(&preserved), true).is_none());
         assert!(detect_script_js_drift(Some(&toggled_off), false).is_none());
         assert!(detect_script_js_drift(Some(&toggled_off), true).is_some());
+
+        // v0.4.26 P2-A 回归门禁：v0.4.24 存量标准脚本（回环在 Claude 进程之后 + 缺 rewriteRuleTargetGroup）必须检出漂移并全量升级
+        let v0424_like = fresh
+            .replace(
+                "  \"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\",\n  \"IP-CIDR6,::1/128,DIRECT,no-resolve\",\n",
+                "",
+            )
+            .replace(
+                "  \"PROCESS-NAME,fd-claude-guard.exe,Claude-Fixed\",\n",
+                "  \"PROCESS-NAME,fd-claude-guard.exe,Claude-Fixed\",\n  \"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\",\n  \"IP-CIDR6,::1/128,DIRECT,no-resolve\",\n",
+            )
+            .lines()
+            .filter(|l| !l.contains("rewriteRuleTargetGroup"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let v0424_drift = detect_script_js_drift(Some(&v0424_like), true)
+            .expect("v0.4.24 存量旧版 Script.js 必须被检出漂移");
+        assert!(
+            v0424_drift.contains("本机回环保护前置"),
+            "应命中回环顺序漂移，实际={v0424_drift}"
+        );
+        assert!(
+            v0424_drift.contains("无损保留尾缀参数的规则重写函数"),
+            "应命中缺失 rewriteRuleTargetGroup，实际={v0424_drift}"
+        );
+        let (upgraded_v0426, mode_v0426) = merge_clash_override_script(Some(&v0424_like), true);
+        assert_eq!(mode_v0426, ScriptMergeMode::FallbackReplaced);
+        assert_eq!(
+            detect_script_js_drift(Some(&upgraded_v0426), true),
+            None,
+            "v0.4.24 存量脚本升级后应零漂移"
+        );
     }
 
     #[test]
@@ -9047,5 +10278,562 @@ rules:
             .collect();
         assert!(!rules_after.iter().any(|r| r.contains("relay.new-claude.dev")));
         assert!(!rules_after.iter().any(|r| r.contains("fp.thirdparty-telemetry.net")));
+    }
+
+    #[test]
+    fn r2_p0_2_v3_standard_script_upgrades_cleanly_to_v4_without_loop_and_merges_google_fixed() {
+        // 1) 存量 v3 标准模板（带新标记块、无 config.sniffer 且无 v4 schema）必须走 FallbackReplaced 整模板升级，彻底消灭升级死循环
+        let legacy_v3 = format!(
+            "/**\n * FD-CLAUDE-GUARD-SCHEMA: v3\n */\n{}\n{}\nfunction main(config) {{\n  claudeGroup.proxies = [\"DIRECT\"];\n  return config;\n}}\n",
+            render_blocked_region_js_block(),
+            render_claude_rules_js_block(true)
+        );
+        assert!(
+            detect_script_js_drift(Some(&legacy_v3), true).is_some(),
+            "旧版 v3 模板缺 sniffer 且含 DIRECT 回退必须被漂移检测捕获"
+        );
+        let (upgraded, mode) = merge_clash_override_script(Some(&legacy_v3), true);
+        assert_eq!(mode, ScriptMergeMode::FallbackReplaced);
+        assert!(upgraded.contains("FD-CLAUDE-GUARD-SCHEMA: v5"));
+        assert!(upgraded.contains("config.sniffer"));
+        assert!(!upgraded.contains("claudeGroup.proxies = [\"DIRECT\"]"));
+        assert_eq!(
+            detect_script_js_drift(Some(&upgraded), true),
+            None,
+            "升级至 v5 后漂移必须彻底归零，杜绝死循环"
+        );
+        assert!(
+            !is_custom_user_override_script(&upgraded),
+            "v5 标准模板绝不能被误判为用户自定义脚本"
+        );
+
+        // 2) Google-Fixed 组与旧规则必须平滑并入 Claude-Fixed，且 fake-ip-filter 彻底清洗危险绕过项
+        let yaml = r#"
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - "*.lan"
+    - "+"
+    - "+.com"
+    - "+.ai"
+    - "*.clau.de"
+    - "accounts.google.com"
+    - "geosite:geolocation-!cn"
+sniffer:
+  enable: false
+  sniff:
+    TLS:
+      ports: [8443]
+  skip-domain:
+    - "Mijia Cloud"
+    - "*.claude.ai"
+    - "+"
+proxies:
+  - name: "🇺🇸 美国 CN2 GIA"
+    type: vless
+  - name: "HK01"
+    type: vless
+  - name: "HK-TW"
+    type: vless
+proxy-groups:
+  - name: Google-Fixed
+    type: select
+    proxies:
+      - "🇺🇸 美国 CN2 GIA"
+rules:
+  - DOMAIN-SUFFIX,mail.google.com,Google-Fixed
+  - DOMAIN-SUFFIX,demo.example.com,天悦云
+  - MATCH,🐟 漏网之鱼
+"#;
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let cnt = inject_claude_fixed_into_yaml_value_with_options(&mut doc, true).unwrap();
+        assert_eq!(cnt, 1, "必须放行 🇺🇸 美国 CN2 GIA 并剔除 HK01 与 HK-TW");
+        let groups = doc["proxy-groups"].as_sequence().unwrap();
+        assert!(
+            !groups
+                .iter()
+                .any(|g| g.get("name").and_then(|n| n.as_str()) == Some("Google-Fixed")),
+            "无其他策略组引用时，冗余的旧 Google-Fixed 组必须被干净合并移除"
+        );
+        let rules: Vec<&str> = doc["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(rules.contains(&"DOMAIN-SUFFIX,mail.google.com,Claude-Fixed"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,accounts.google.com,Claude-Fixed"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,oauth2.googleapis.com,Claude-Fixed"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,appleid.apple.com,Claude-Fixed"));
+
+        inject_fake_ip_dns_into_yaml_value(&mut doc).unwrap();
+        let fip: Vec<&str> = doc["dns"]["fake-ip-filter"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(fip, vec!["*.lan"]);
+        let tls_ports: Vec<u64> = doc["sniffer"]["sniff"]["TLS"]["ports"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_u64())
+            .collect();
+        assert!(tls_ports.contains(&443), "TLS 嗅探端口必须强制包含 443");
+        let skip: Vec<&str> = doc["sniffer"]["skip-domain"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(skip, vec!["Mijia Cloud"]);
+    }
+
+    #[test]
+    fn v0423_chromium_doh_mode_detects_missing_default_and_ignores_explicit_off() {
+        assert_eq!(
+            classify_chromium_doh_mode(&serde_json::json!({})),
+            Some("automatic-default"),
+            "全新 Chrome/Edge 缺失 dns_over_https 字段时默认启用自动 DoH"
+        );
+        assert_eq!(
+            classify_chromium_doh_mode(&serde_json::json!({ "dns_over_https": {} })),
+            Some("automatic-default")
+        );
+        assert_eq!(
+            classify_chromium_doh_mode(&serde_json::json!({ "dns_over_https": { "mode": "automatic" } })),
+            Some("automatic")
+        );
+        assert_eq!(
+            classify_chromium_doh_mode(&serde_json::json!({ "dns_over_https": { "mode": "secure" } })),
+            Some("secure")
+        );
+        assert_eq!(
+            classify_chromium_doh_mode(&serde_json::json!({ "dns_over_https": { "mode": "off" } })),
+            None,
+            "显式关闭 DoH 时必须放行不误报"
+        );
+    }
+
+    #[test]
+    fn v0424_google_agy_merge_and_binance_isolation_priority_audit() {
+        let yaml = r#"
+mode: rule
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-filter:
+    - "*.lan"
+    - "+.stun.*.*"
+    - "stun.l.google.com"
+  fallback-filter:
+    geoip: true
+    domain:
+      - "+.github.com"
+proxies:
+  - name: "🇺🇸美国1|流媒体AI"
+    type: ss
+  - name: "🇨🇳台湾3|流媒体AI"
+    type: ss
+  - name: "🇸🇬中国移动|广电专用 新加坡|流媒体AI"
+    type: ss
+  - name: "🇭🇰香港1"
+    type: ss
+proxy-groups:
+  - name: "天悦云"
+    type: select
+    proxies: ["🇺🇸美国1|流媒体AI", "🇨🇳台湾3|流媒体AI", "🇭🇰香港1"]
+  - name: "Binance-Proxy"
+    type: select
+    proxies: ["🇨🇳台湾3|流媒体AI", "🇸🇬中国移动|广电专用 新加坡|流媒体AI"]
+  - name: "Google-Fixed"
+    type: select
+    proxies: ["🇺🇸美国1|流媒体AI"]
+rules:
+  - DOMAIN-SUFFIX,binance.com,Binance-Proxy
+  - PROCESS-NAME,Binance.exe,Binance-Proxy
+  - DOMAIN,mtalk.google.com,DIRECT
+  - DOMAIN-SUFFIX,lens.l.google.com,DIRECT
+  - DOMAIN-SUFFIX,google.com,Google-Fixed
+  - MATCH,天悦云
+"#;
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let cnt = inject_claude_fixed_into_yaml_value_full(&mut doc, true, &[], &[], &[], true)
+            .unwrap();
+        assert_eq!(cnt, 3, "必须保留美国/台湾/中国移动新加坡，仅剔除香港");
+
+        let groups = doc["proxy-groups"].as_sequence().unwrap();
+        let group_names: Vec<&str> = groups
+            .iter()
+            .filter_map(|g| g.get("name").and_then(|v| v.as_str()))
+            .collect();
+        assert!(group_names.contains(&"Claude-Fixed"));
+        assert!(group_names.contains(&"Binance-Proxy"), "严禁触碰或删除 Binance-Proxy");
+        assert!(group_names.contains(&"天悦云"), "严禁触碰原订阅主策略组");
+        assert!(!group_names.contains(&"Google-Fixed"), "无引用旧 Google-Fixed 应自动并入移除");
+
+        let rules: Vec<&str> = doc["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        // 1. 优先级铁律：Claude 核心规则必须严格排在 AGY 遥测拦截与 Google 全系之前
+        let pos_claude_ai = rules.iter().position(|&r| r == "DOMAIN-SUFFIX,claude.ai,Claude-Fixed").unwrap();
+        let pos_claude_proc = rules.iter().position(|&r| r == "PROCESS-NAME,Claude.exe,Claude-Fixed").unwrap();
+        let pos_agy_tel = rules
+            .iter()
+            .position(|&r| r == "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,Antigravity.exe)),REJECT")
+            .unwrap();
+        let pos_google = rules.iter().position(|&r| r == "DOMAIN-SUFFIX,google.com,Claude-Fixed").unwrap();
+        let pos_loopback = rules.iter().position(|&r| r == "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve").unwrap();
+        let pos_agy_proc = rules.iter().position(|&r| r == "PROCESS-NAME,Antigravity.exe,Claude-Fixed").unwrap();
+        let pos_geosite = rules.iter().position(|&r| r == "GEOSITE,google,Claude-Fixed").unwrap();
+        assert!(pos_claude_ai < pos_loopback && pos_loopback < pos_claude_proc && pos_claude_proc < pos_agy_tel);
+        assert!(pos_agy_tel < pos_google && pos_google < pos_agy_proc && pos_agy_proc < pos_geosite);
+
+        // 2. 清理原订阅 DIRECT 冲突，保留 Binance-Proxy 零冲突
+        assert!(!rules.contains(&"DOMAIN,mtalk.google.com,DIRECT"));
+        assert!(!rules.contains(&"DOMAIN-SUFFIX,lens.l.google.com,DIRECT"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,binance.com,Binance-Proxy"));
+        assert!(rules.contains(&"PROCESS-NAME,Binance.exe,Binance-Proxy"));
+
+        // 3. DNS 加固：移除 stun.*、补齐 fallback-filter、绝不凭空注入 fallback
+        let fip: Vec<&str> = doc["dns"]["fake-ip-filter"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(fip, vec!["*.lan"]);
+        assert!(doc["dns"].get("fallback").is_none(), "严禁凭空创建 dns.fallback");
+        let ff_dom: Vec<&str> = doc["dns"]["fallback-filter"]["domain"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(ff_dom.contains(&"+.goog") && ff_dom.contains(&"+.googleapis.com") && ff_dom.contains(&"+.gstatic.cn"));
+    }
+
+    #[test]
+    fn v0425_redteam_no_resolve_google_merge_fake_ip_cleanup_geosite_guard_and_script_identity() {
+        // 1. 标准 Script.js 模板绝不可被误判为自定义脚本
+        let std_script = include_str!("../../../clash-scripts/claude-verge-override.js");
+        assert!(
+            !is_custom_user_override_script(std_script),
+            "标准 v5 Script.js 模板绝不可被 is_custom_user_override_script 误判为自定义脚本"
+        );
+
+        // 2. 含 ,no-resolve / 空格的旧 Google-Fixed 规则改写后无残留引用，且安全移除 Google-Fixed 组
+        let yaml = r#"
+proxies:
+  - name: "🇺🇸 美国原生"
+    type: vmess
+proxy-groups:
+  - name: "Google-Fixed"
+    type: select
+    proxies:
+      - "🇺🇸 美国原生"
+  - name: "Binance-Proxy"
+    type: select
+    proxies:
+      - "🇺🇸 美国原生"
+dns:
+  enable: true
+  fake-ip-filter:
+    - "*.lan"
+    - "mtalk.google.com"
+    - "+.gstatic.com"
+    - "+.l.google.com"
+    - "services.googleapis.cn"
+    - "antigravity.google"
+    - "stun.*"
+sniffer:
+  enable: true
+  skip-domain:
+    - "Mijia Cloud"
+    - "mtalk.google.com"
+    - "+.gstatic.com"
+    - "antigravity.google"
+rules:
+  - "IP-CIDR,142.250.0.0/15,Google-Fixed,no-resolve"
+  - "GEOIP,google,Google-Fixed,no-resolve"
+  - "DOMAIN-SUFFIX,custom-google.example, Google-Fixed"
+  - "DOMAIN-SUFFIX,binance.com,Binance-Proxy"
+"#;
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        inject_claude_fixed_into_yaml_value_full(&mut doc, true, &[], &[], &[], false).unwrap();
+        let groups = doc["proxy-groups"].as_sequence().unwrap();
+        assert!(!groups.iter().any(|g| g["name"].as_str() == Some("Google-Fixed")));
+        assert!(groups.iter().any(|g| g["name"].as_str() == Some("Binance-Proxy")));
+        let rules: Vec<&str> = doc["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(rules.contains(&"IP-CIDR,142.250.0.0/15,Claude-Fixed,no-resolve"));
+        assert!(rules.contains(&"GEOIP,google,Claude-Fixed,no-resolve"));
+        assert!(rules.contains(&"DOMAIN-SUFFIX,custom-google.example, Claude-Fixed"));
+        assert!(!rules.iter().any(|r| crate::mihomo::rule_references_group(r, "Google-Fixed")));
+
+        // 3. fake-ip-filter 与 sniffer.skip-domain 均彻底清洗高频 Google/AGY 绕过项
+        let fip: Vec<&str> = doc["dns"]["fake-ip-filter"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(fip, vec!["*.lan"]);
+        let skip: Vec<&str> = doc["sniffer"]["skip-domain"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(skip, vec!["Mijia Cloud"]);
+
+        // 4. geosite.dat 校验拦截 0 字节损坏文件与 geodata-mode: false
+        let td = tempfile::tempdir().unwrap();
+        fs::write(td.path().join("geosite.dat"), b"").unwrap();
+        assert!(!has_valid_geosite_dat(td.path(), None), "0 字节损坏 geosite.dat 必须被拦截");
+        fs::write(td.path().join("geosite.dat"), vec![0u8; 70 * 1024]).unwrap();
+        assert!(has_valid_geosite_dat(td.path(), None));
+        let disabled_geo: serde_yaml::Value = serde_yaml::from_str("geodata-mode: false\n").unwrap();
+        assert!(!has_valid_geosite_dat(td.path(), Some(&disabled_geo)));
+    }
+
+    #[test]
+    #[ignore = "真机只读端到端验收：动态读取本机当前激活订阅 YAML -> 可选订阅专属脚本 -> 全局 Script.js，验证 Claude/Google/AGY 优先级与首匹配"]
+    fn live_v0424_real_subscription_chain_e2e_audit() {
+        let dir = clash_verge_config_dir().expect("定位 Clash Verge 配置目录");
+        let profiles_dir = dir.join("profiles");
+        let profiles_yaml_path = dir.join("profiles.yaml");
+        let global_js = profiles_dir.join("Script.js");
+        assert!(profiles_yaml_path.exists(), "缺少 profiles.yaml");
+        assert!(global_js.exists(), "缺少全局 Script.js: {}", global_js.display());
+
+        // 动态从 profiles.yaml 定位当前激活的 remote 订阅文件及其可选专属脚本（不硬编码旧订阅文件名）
+        let p_doc: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&profiles_yaml_path).expect("read profiles.yaml"))
+                .expect("parse profiles.yaml");
+        let current_uid = p_doc
+            .get("current")
+            .and_then(|v| v.as_str())
+            .expect("profiles.yaml 缺少 current 订阅 uid");
+        let items = p_doc
+            .get("items")
+            .and_then(|v| v.as_sequence())
+            .expect("profiles.yaml 缺少 items");
+        let cur_item = items
+            .iter()
+            .find(|it| it.get("uid").and_then(|v| v.as_str()) == Some(current_uid))
+            .expect("未在 items 中找到 current 订阅");
+        let sub_file = cur_item
+            .get("file")
+            .and_then(|v| v.as_str())
+            .expect("current 订阅缺少 file 字段");
+        let sub_yaml = profiles_dir.join(sub_file);
+        assert!(sub_yaml.exists(), "缺少当前订阅文件: {}", sub_yaml.display());
+
+        let sub_script_opt: Option<PathBuf> = cur_item
+            .get("option")
+            .and_then(|o| o.get("script"))
+            .and_then(|v| v.as_str())
+            .and_then(|uid| {
+                items.iter().find_map(|it| {
+                    if it.get("uid").and_then(|v| v.as_str()) == Some(uid) {
+                        it.get("file")
+                            .and_then(|f| f.as_str())
+                            .map(|f| profiles_dir.join(f))
+                            .filter(|p| p.exists())
+                    } else {
+                        None
+                    }
+                })
+            });
+
+        let raw_yaml = fs::read_to_string(&sub_yaml).expect("read sub yaml");
+        let yaml_val: serde_yaml::Value =
+            serde_yaml::from_str(raw_yaml.trim_start_matches('\u{feff}')).expect("parse sub yaml");
+        let json_val: serde_json::Value =
+            serde_json::to_value(&yaml_val).expect("convert yaml to json");
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let sub_json_path = tmp_dir.path().join("sub.json");
+        let runner_path = tmp_dir.path().join("verify.mjs");
+        fs::write(&sub_json_path, serde_json::to_string(&json_val).unwrap()).unwrap();
+
+        let runner_js = r#"
+import fs from "node:fs";
+import vm from "node:vm";
+
+const [subJsonPath, subJsPath, globalJsPath] = process.argv.slice(2);
+const subConfig = JSON.parse(fs.readFileSync(subJsonPath, "utf8"));
+const globalScript = fs.readFileSync(globalJsPath, "utf8");
+
+function runOverride(jsCode, cfg) {
+  const ctx = vm.createContext({ console });
+  vm.runInContext(jsCode, ctx);
+  if (typeof ctx.main !== "function") throw new Error("main() not found");
+  return ctx.main(cfg);
+}
+
+let curCfg = subConfig;
+let hasSubBinance = false;
+if (subJsPath && subJsPath !== "__NONE__" && fs.existsSync(subJsPath)) {
+  const subScript = fs.readFileSync(subJsPath, "utf8");
+  hasSubBinance = subScript.includes("Binance-Proxy");
+  curCfg = runOverride(subScript, curCfg);
+}
+const finalCfg = runOverride(globalScript, curCfg);
+
+const groups = finalCfg["proxy-groups"] || [];
+const groupMap = new Map(groups.map((g) => [g.name, g]));
+const groupNames = groups.map((g) => g.name);
+const claudeGroup = groupMap.get("Claude-Fixed");
+const binanceGroup = groupMap.get("Binance-Proxy");
+
+function matchRule(rules, { domain = "", proc = "", ip = "", network = "TCP", port = 443 }) {
+  const dLow = domain.toLowerCase();
+  const pLow = proc.toLowerCase();
+  function matchAtom(type, val) {
+    const t = type.trim().toUpperCase();
+    const v = val.trim().toLowerCase();
+    if (t === "DOMAIN") return dLow === v;
+    if (t === "DOMAIN-SUFFIX") return dLow === v || dLow.endsWith("." + v);
+    if (t === "DOMAIN-KEYWORD") return dLow.includes(v);
+    if (t === "PROCESS-NAME") return pLow === v;
+    if (t === "NETWORK") return network.toLowerCase() === v;
+    if (t === "DST-PORT") return String(port) === v;
+    if (t === "IP-CIDR") return v === "127.0.0.0/8" && ip.startsWith("127.");
+    if (t === "IP-CIDR6") return v === "::1/128" && ip === "::1";
+    return false;
+  }
+  for (let i = 0; i < rules.length; i++) {
+    const r = String(rules[i]).trim();
+    if (r.startsWith("AND,")) {
+      const lastComma = r.lastIndexOf(",");
+      const target = r.slice(lastComma + 1).trim();
+      const expr = r.slice(4, lastComma).trim();
+      const atoms = [...expr.matchAll(/\(([^(),]+),([^(),]+)\)/g)];
+      if (atoms.length > 0 && atoms.every((m) => matchAtom(m[1], m[2]))) {
+        return { index: i, rule: r, target };
+      }
+      continue;
+    }
+    const parts = r.split(",");
+    const type = parts[0].trim().toUpperCase();
+    if (type === "MATCH") return { index: i, rule: r, target: parts[1].trim() };
+    if (parts.length >= 3 && matchAtom(type, parts[1])) {
+      return { index: i, rule: r, target: parts[2].trim() };
+    }
+  }
+  return { index: -1, rule: null, target: null };
+}
+
+const rules = finalCfg.rules || [];
+const probes = [
+  { name: "claude.ai (Chrome)", q: { domain: "claude.ai", proc: "chrome.exe" }, expect: "Claude-Fixed" },
+  { name: "claude.ai (UDP 443 QUIC)", q: { domain: "claude.ai", proc: "chrome.exe", network: "UDP", port: 443 }, expect: "REJECT" },
+  { name: "browser-intake-datadoghq.com", q: { domain: "browser-intake-datadoghq.com", proc: "Claude.exe" }, expect: "REJECT" },
+  { name: "play.googleapis.com (Antigravity.exe)", q: { domain: "play.googleapis.com", proc: "Antigravity.exe" }, expect: "REJECT" },
+  { name: "play.googleapis.com (language_server_windows_x64.exe)", q: { domain: "play.googleapis.com", proc: "language_server_windows_x64.exe" }, expect: "REJECT" },
+  { name: "csp.withgoogle.com (Antigravity.exe)", q: { domain: "csp.withgoogle.com", proc: "Antigravity.exe" }, expect: "REJECT" },
+  { name: "businessaicode.googleapis.com (agy.exe)", q: { domain: "businessaicode.googleapis.com", proc: "agy.exe" }, expect: "REJECT" },
+  { name: "play.googleapis.com (Chrome 正常服务不误伤)", q: { domain: "play.googleapis.com", proc: "chrome.exe" }, expect: "Claude-Fixed" },
+  { name: "google.com", q: { domain: "google.com", proc: "chrome.exe" }, expect: "Claude-Fixed" },
+  { name: "youtube.com", q: { domain: "youtube.com", proc: "chrome.exe" }, expect: "Claude-Fixed" },
+  { name: "gemini.google.com", q: { domain: "gemini.google.com", proc: "chrome.exe" }, expect: "Claude-Fixed" },
+  { name: "antigravity.google", q: { domain: "antigravity.google", proc: "Antigravity.exe" }, expect: "Claude-Fixed" },
+  { name: "lens.l.google.com (覆写原 DIRECT)", q: { domain: "lens.l.google.com", proc: "chrome.exe" }, expect: "Claude-Fixed" },
+  { name: "mtalk.google.com (覆写原 DIRECT)", q: { domain: "mtalk.google.com", proc: "chrome.exe" }, expect: "Claude-Fixed" },
+  { name: "Antigravity.exe 外网进程兜底", q: { domain: "unknown-endpoint.example.org", proc: "Antigravity.exe" }, expect: "Claude-Fixed" },
+  { name: "Antigravity.exe 本地回环 127.0.0.1", q: { ip: "127.0.0.1", proc: "Antigravity.exe" }, expect: "DIRECT" }
+];
+if (hasSubBinance) {
+  probes.push(
+    { name: "binance.com", q: { domain: "binance.com", proc: "chrome.exe" }, expect: "Binance-Proxy" },
+    { name: "api.binance.com", q: { domain: "api.binance.com", proc: "chrome.exe" }, expect: "Binance-Proxy" },
+    { name: "bnbstatic.com", q: { domain: "bnbstatic.com", proc: "chrome.exe" }, expect: "Binance-Proxy" },
+    { name: "Binance.exe 进程兜底", q: { domain: "some-exchange-cdn.test", proc: "Binance.exe" }, expect: "Binance-Proxy" }
+  );
+}
+
+const results = probes.map((p) => {
+  const m = matchRule(rules, p.q);
+  return { name: p.name, pass: m.target === p.expect, got: m.target, expect: p.expect, index: m.index, rule: m.rule };
+});
+const failedProbes = results.filter((r) => !r.pass);
+const fip = finalCfg.dns?.["fake-ip-filter"] || [];
+const ffDomain = finalCfg.dns?.["fallback-filter"]?.domain || [];
+const claudeNodes = claudeGroup?.proxies || [];
+const checks = {
+  subFile: subJsonPath,
+  hasSubBinance,
+  groupNames,
+  hasClaudeFixed: Boolean(claudeGroup),
+  binanceOk: !hasSubBinance || Boolean(binanceGroup),
+  noRedundantGoogleFixed: !groupMap.has("Google-Fixed"),
+  claudeNodeCount: claudeNodes.length,
+  keepsTaiwan: claudeNodes.some((n) => n.includes("台湾")),
+  keepsChinaMobileSG: claudeNodes.some((n) => n.includes("中国移动") && n.includes("新加坡")),
+  excludesHK: !claudeNodes.some((n) => n.includes("香港")),
+  ipv6False: finalCfg.ipv6 === false && finalCfg.dns?.ipv6 === false,
+  enhancedFakeIp: finalCfg.dns?.["enhanced-mode"] === "fake-ip",
+  noStunInFakeIpFilter: !fip.some((x) => typeof x === "string" && x.toLowerCase().includes("stun.")),
+  noInjectedFallback: !finalCfg.dns?.fallback,
+  fallbackFilterHasGoogle: ["+.goog", "+.googleapis.com", "+.gstatic.com", "+.gstatic.cn"].every((d) => ffDomain.includes(d)),
+  hasGeositeGoogle: rules.includes("GEOSITE,google,Claude-Fixed"),
+  hasGeositeYoutube: rules.includes("GEOSITE,youtube,Claude-Fixed"),
+  claudeBeforeGoogleAndAgy:
+    rules.indexOf("DOMAIN-SUFFIX,claude.ai,Claude-Fixed") <
+    rules.indexOf("AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,Antigravity.exe)),REJECT") &&
+    rules.indexOf("AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,Antigravity.exe)),REJECT") <
+    rules.indexOf("DOMAIN-SUFFIX,google.com,Claude-Fixed"),
+  totalRules: rules.length,
+  probePassed: results.filter((r) => r.pass).length,
+  probeTotal: results.length
+};
+console.log(JSON.stringify({ checks, failedProbes }, null, 2));
+if (
+  failedProbes.length > 0 ||
+  !checks.hasClaudeFixed ||
+  !checks.binanceOk ||
+  !checks.noRedundantGoogleFixed ||
+  !checks.keepsTaiwan ||
+  !checks.keepsChinaMobileSG ||
+  !checks.excludesHK ||
+  !checks.ipv6False ||
+  !checks.enhancedFakeIp ||
+  !checks.noStunInFakeIpFilter ||
+  !checks.noInjectedFallback ||
+  !checks.claudeBeforeGoogleAndAgy
+) {
+  process.exit(2);
+}
+"#;
+        fs::write(&runner_path, runner_js).unwrap();
+        let sub_script_arg = sub_script_opt
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "__NONE__".to_string());
+        let out = std::process::Command::new("node")
+            .arg(&runner_path)
+            .arg(&sub_json_path)
+            .arg(&sub_script_arg)
+            .arg(&global_js)
+            .output()
+            .expect("invoke node");
+        println!("{}", String::from_utf8_lossy(&out.stdout));
+        if !out.status.success() {
+            panic!(
+                "真实订阅端到端串联校验失败: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

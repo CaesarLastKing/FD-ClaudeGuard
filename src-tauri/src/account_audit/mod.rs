@@ -348,22 +348,35 @@ pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&st
                 })
             })
     } else {
+        // ACC-P0-4：无明确 org_prefix8 时，若缓存存在多个历史组织，严禁跨号借用老 Free 快照静默降噪
+        if store.org_snapshots.len() > 1 || store.known_accounts.len() > 1 {
+            return false;
+        }
         store
             .profiles
             .get("default")
             .and_then(|p| p.last_snapshot.as_ref())
             .or_else(|| {
-                store
-                    .org_snapshots
-                    .values()
-                    .filter_map(|c| c.last_snapshot.as_ref())
-                    .max_by_key(|s| s.verified_at_ms)
+                if store.org_snapshots.len() == 1 {
+                    store
+                        .org_snapshots
+                        .values()
+                        .next()
+                        .and_then(|c| c.last_snapshot.as_ref())
+                } else {
+                    None
+                }
             })
     };
 
     let Some(snap) = snap_opt else {
         return false;
     };
+    // ACC-P0-4：强制校验 7 天 TTL，过期 Free 快照永久失效，绝不压制后续新发生的真实 403
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if snap.verified_at_ms <= 0 || now_ms.saturating_sub(snap.verified_at_ms) > CLOUD_CACHE_TTL_MS {
+        return false;
+    }
     if !snap.plan.eq_ignore_ascii_case("Free") {
         return false;
     }
@@ -384,7 +397,13 @@ pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&st
             }
         }
     }
-    if snap.is_banned || snap.portal_hold || snap.appeals_redirect_enabled {
+    if snap.is_banned
+        || snap.portal_hold
+        || snap.appeals_redirect_enabled
+        || !snap.chat_available
+        || !snap.kyc_probe_ok
+        || has_severe_cloud_flag(&snap.active_flag_types)
+    {
         return false;
     }
     if disambiguate::is_kyc_blocked_status(snap.persona_kyc_status.as_deref()) {
@@ -587,8 +606,11 @@ pub fn upsert_account_history_from_report(
             );
         }
 
-        // 同步维护脱敏元数据索引（已有更完整脱敏邮箱时不降级覆盖）
-        let entry_email = if !snap_report.email_masked.starts_with("桌面端账号")
+        // 同步维护脱敏元数据索引（仅当包含真实脱敏邮箱 `@` 且非占位标签时才更新，绝不拿占位文案覆盖已有真脱敏邮箱）
+        let entry_email = if snap_report.email_masked.contains('@')
+            && !snap_report.email_masked.starts_with("桌面端账号")
+            && !snap_report.email_masked.starts_with("桌面端+CLI 账号")
+            && !snap_report.email_masked.starts_with("已核验账号")
             && !snap_report.email_masked.starts_with("CLI 账号")
             && snap_report.email_masked != "未检测到本机账号"
         {
@@ -1732,10 +1754,14 @@ pub fn build_account_audit_report_with_known(
         (Some(co), Some(de)) => co.eq_ignore_ascii_case(de),
         _ => false,
     };
-    // 只有当云端快照与本机当前活跃桌面账号一致（或本机桌面端未登录、属网页端/CLI 主力）时，才采用云端缓存作为主档案；
-    // 若本地桌面端新登录了与旧云端缓存不同的 orgId，绝不再用老号缓存锁死覆写新号！
-    let cloud_applies_to_primary =
-        cloud_verified && (desktop_first_org.is_none() || cloud_matches_desktop);
+    // 只有当云端快照与本机当前活跃桌面账号一致（或桌面未登录且与 CLI 一致/无 CLI 冲突）时，才采用云端缓存作为主档案；
+    // 若本地桌面端或 CLI 新登录了与旧云端缓存不同的 orgId，绝不用老号缓存锁死覆写新号！
+    let cloud_applies_to_primary = cloud_verified
+        && (if desktop_first_org.is_some() {
+            cloud_matches_desktop
+        } else {
+            cli_org.is_none() || cloud_matches_cli
+        });
 
     let desktop_known = desktop_first_org
         .as_deref()
@@ -1889,13 +1915,13 @@ pub fn build_account_audit_report_with_known(
         cloud_is_free && (desktop_plan_newer_than_cloud || upgrade_usage_newer_than_cloud);
 
     // 本地观测到的精确升级时间（优先 plan-usage-history.json 的 Free→付费 跃迁时间戳，次选晚于旧 Free 云端核验的套餐日志时间戳）
-    let inferred_local_upgrade_at_ms = local.desktop.inferred_paid_upgrade_at_ms.or_else(|| {
+    let inferred_local_upgrade_at_ms = local.desktop.inferred_paid_upgrade_at_ms.or(
         if local_paid_overrides_cloud_free {
             local.desktop.detected_plan_at_ms
         } else {
             None
-        }
-    });
+        },
+    );
 
     let plan = if local_paid_overrides_cloud_free {
         desktop_detected_paid
@@ -2156,7 +2182,12 @@ pub fn build_account_audit_report_with_known(
         kyc_status: cloud_snap
             .as_ref()
             .and_then(|s| s.persona_kyc_status.clone()),
-        kyc_source: if cloud_verified {
+        kyc_source: if cloud_verified
+            && cloud_snap
+                .as_ref()
+                .map(|s| s.kyc_probe_ok)
+                .unwrap_or(false)
+        {
             DataSource::OfficialProbe
         } else {
             DataSource::Unknown
@@ -2274,24 +2305,61 @@ pub fn build_account_audit_report_with_known(
         || (local.desktop.portal_verify_hits > 0
             && local.desktop.portal_org_prefixes.is_empty()
             && local.all_observed_org_prefixes.len() <= 1);
+    // ACC-P0-3：严格比对本地 Portal 日志时间戳与云端核验 verified_at_ms 先后顺序：
+    // - 仅当云端 `clear` 严格晚于本地 Portal 命中（且本地确实有有效时间戳）时，才判定「已通过 Portal 身份验证」并解锁 +10；
+    // - 若本地 Portal 命中晚于/等于旧云端 `clear` 快照，或无时间戳可证明云端更新，强制判 `portal_hold = true`（硬封顶 <=35），绝不反手加分！
+    let local_portal_ts_ms: Option<i64> = org_id_prefix8
+        .as_deref()
+        .and_then(|cur| {
+            local
+                .desktop
+                .portal_org_latest_at_ms
+                .get(&cur.to_ascii_lowercase())
+                .copied()
+        })
+        .or(if local_portal_matches_primary {
+            local.desktop.portal_latest_at_ms
+        } else {
+            None
+        });
+    let local_portal_has_unparsed_ts = org_id_prefix8
+        .as_deref()
+        .map(|cur| {
+            local
+                .desktop
+                .portal_org_unparsed_ts
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(cur))
+        })
+        .unwrap_or(false)
+        || (local_portal_matches_primary && local.desktop.portal_has_unparsed_ts);
+    let cloud_clear_strictly_newer_than_portal = !local_portal_has_unparsed_ts
+        && cloud_snap
+            .as_ref()
+            .map(|s| {
+                s.portal_state == "clear"
+                    && !s.portal_hold
+                    && s.chat_available
+                    && !s.is_banned
+                    && local_portal_ts_ms
+                        .map(|p_ts| p_ts > 0 && s.verified_at_ms > p_ts)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+
     let mut cloud_snap = cloud_snap;
-    if local_portal_matches_primary {
+    if local_portal_matches_primary && !cloud_clear_strictly_newer_than_portal {
         if let Some(ref mut snap) = cloud_snap {
-            if !snap.portal_hold && snap.portal_state != "clear" {
-                snap.portal_hold = true;
-                snap.portal_state = "local_hold".into();
-            }
+            snap.portal_hold = true;
+            snap.portal_state = "local_hold".into();
         }
     }
     let portal_hold = cloud_snap.as_ref().map(|s| s.portal_hold).unwrap_or(false)
-        || (local_portal_matches_primary
-            && cloud_snap
-                .as_ref()
-                .map(|s| s.portal_state != "clear")
-                .unwrap_or(true));
+        || (local_portal_matches_primary && !cloud_clear_strictly_newer_than_portal);
+    // R2-P1-4：Portal 挂起态（portal_hold）往往导致 chat_conversations 返回 3xx/403，必须排除 portal_hold 避免反杀成永封 ≤15
     let chat_restricted = cloud_snap
         .as_ref()
-        .map(|s| !s.chat_available && !s.is_banned)
+        .map(|s| !s.chat_available && !s.is_banned && !portal_hold)
         .unwrap_or(false);
 
     let in_new_acct_window = account_age_days.map(|d| d < 7).unwrap_or(false);
@@ -2319,18 +2387,31 @@ pub fn build_account_audit_report_with_known(
         None
     };
 
+    // 过完 Persona 实名即解锁 +10 护城河（上限 110）；72h 复核观察期仍走 in_kyc_72h_window 扣 -4（得 106/110）
     let persona_kyc_verified_over_72h = cloud_snap
         .as_ref()
-        .map(|s| {
-            s.persona_kyc_status.as_deref() == Some("verified")
-                && s.persona_kyc_age_hours.map(|h| h > 72).unwrap_or(true)
-        })
+        .map(|s| s.persona_kyc_status.as_deref() == Some("verified"))
         .unwrap_or(false);
+    // ACC-P0-3：仅当云端 `clear` 严格晚于本机日志中的 Portal 拦截时间戳且对话可用时，才实证已过 Portal 并解锁 +10
+    let portal_verified_passed =
+        local_portal_matches_primary && cloud_clear_strictly_newer_than_portal;
 
     let non_official_endpoint = local.hygiene.settings_non_official_endpoint.is_some()
         || !local.hygiene.system_env_endpoint_conflicts.is_empty();
+    // 若当前主号已实证通过 Portal（云端 clear 严格晚于本地 Portal 时间戳且对话可用），且无任何真实封号/跨号竞态/其他受限组织残留，
+    // 则不应把当前号已解封的历史 Portal 日志继续当作「封号污染残留」硬封顶 ≤55
+    let only_primary_cleared_portal = portal_verified_passed
+        && local.desktop.account_banned_hits == 0
+        && local.desktop.cross_org_404_hits == 0
+        && local.desktop.portal_org_prefixes.iter().all(|p| {
+            org_id_prefix8
+                .as_deref()
+                .map(|cur| p.eq_ignore_ascii_case(cur))
+                .unwrap_or(false)
+        });
     let ban_residue_or_cross_org_404 =
-        topology.hygiene_state == AccountHygieneState::HighRiskBanContamination;
+        topology.hygiene_state == AccountHygieneState::HighRiskBanContamination
+            && !only_primary_cleared_portal;
     let cross_client_or_multi_org_mix =
         topology.hygiene_state == AccountHygieneState::CrossSurfaceMix;
     let stale_or_polluted_cli_residue =
@@ -2432,7 +2513,10 @@ pub fn build_account_audit_report_with_known(
         cloud_severe_flag_active,
         cloud_warning_active: cloud_snap
             .as_ref()
-            .map(|s| s.has_monitoring_notice)
+            .map(|s| {
+                s.has_monitoring_notice
+                    && s.active_flag_types.iter().any(|f| !f.starts_with("kyc_"))
+            })
             .unwrap_or(false),
         cloud_warning_detail: cloud_snap
             .as_ref()
@@ -2461,6 +2545,7 @@ pub fn build_account_audit_report_with_known(
         },
         telemetry_dir_bytes: local.hygiene.telemetry_total_bytes,
         persona_kyc_verified_over_72h,
+        portal_verified_passed,
     };
 
     let score_result = compute_risk_score(&score_input);
@@ -2611,6 +2696,8 @@ fn build_quota_summary(
             (Some(want), Some(got)) if !want.is_empty() && !got.is_empty() => {
                 want.eq_ignore_ascii_case(got)
             }
+            // P1-C7：当存在跨端多号混登且已明确主号 orgPrefix8 时，拒绝无标签旧缓存跨号串账
+            (Some(want), None) if !want.is_empty() && local.cross_client_org_mismatch => false,
             _ => true,
         }
     };
@@ -2683,9 +2770,11 @@ fn build_quota_summary(
         }
     }
 
-    // 源 4：历史手动云端核验快照（不再无条件霸占更新的本地缓存，严格按时间戳竞争）
+    // 源 4：历史手动云端核验快照（不再无条件霸占更新的本地缓存，严格按 org_matches 与时间戳竞争）
     if let (Some(snap), Some(v_ms)) = (cloud_snap, last_verified_ms) {
-        if snap.five_hour_pct.is_some() || snap.seven_day_pct.is_some() {
+        if (snap.five_hour_pct.is_some() || snap.seven_day_pct.is_some())
+            && org_matches(snap.org_id_prefix8.as_deref())
+        {
             candidates.push(QuotaCandidate {
                 priority_rank: 3,
                 fetched_at_ms: v_ms,
@@ -2855,14 +2944,11 @@ pub fn collect_quick_hud_quota(ctx: &ProfileContext, cache_path: &Path) -> Quota
         .desktop
         .latest_active_org_prefix
         .as_deref()
-        .or(local.claude_json.org_uuid_prefix8.as_deref())
-        .or_else(|| cloud_snap.and_then(|s| s.org_id_prefix8.as_deref()));
+        .or_else(|| cloud_snap.and_then(|s| s.org_id_prefix8.as_deref()))
+        .or(local.claude_json.org_uuid_prefix8.as_deref());
 
-    let primary_matches_cli = match (
-        local.claude_json.org_uuid_prefix8.as_deref(),
-        local.desktop.latest_active_org_prefix.as_deref(),
-    ) {
-        (Some(c), Some(d)) => c.eq_ignore_ascii_case(d),
+    let primary_matches_cli = match (local.claude_json.org_uuid_prefix8.as_deref(), active_org) {
+        (Some(c), Some(a)) => c.eq_ignore_ascii_case(a),
         _ => true,
     };
     let cli_plan_is_free = local
@@ -2870,7 +2956,10 @@ pub fn collect_quick_hud_quota(ctx: &ProfileContext, cache_path: &Path) -> Quota
         .plan_label
         .as_deref()
         .map(|s| s.eq_ignore_ascii_case("Free"))
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || cloud_snap
+            .map(|s| s.plan.eq_ignore_ascii_case("Free"))
+            .unwrap_or(false);
     let allow_cli = !cli_plan_is_free && primary_matches_cli;
 
     build_quota_summary(
@@ -2970,6 +3059,23 @@ pub fn rollback_settings_json_env_keys(
     let env_map = env_val.as_object_mut().expect("env map");
 
     for (k, orig) in original_env {
+        // 仅允许回滚本工具管理的隐私降噪与官方端点白名单键，防止篡改 system-baseline.json 注入 NODE_OPTIONS 等任意 CLI 环境变量
+        let allowed = matches!(
+            k.trim(),
+            "DISABLE_TELEMETRY"
+                | "DISABLE_ERROR_REPORTING"
+                | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
+                | "DISABLE_BUG_COMMAND"
+                | "ANTHROPIC_BASE_URL"
+                | "ANTHROPIC_API_BASE_URL"
+                | "CLAUDE_CODE_API_BASE_URL"
+                | "CLAUDE_API_BASE_URL"
+        );
+        if !allowed {
+            return Err(format!(
+                "安全拦截：拒绝向 settings.json 回滚非白名单环境变量键 ({k})"
+            ));
+        }
         match orig {
             Some(v) => {
                 env_map.insert(k.clone(), Value::String(v.clone()));
@@ -3500,9 +3606,9 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
         snap.edge_country.as_deref(),
     );
     let in_high_risk_window = snap.account_age_days.map(|d| d < 7).unwrap_or(false)
+        || snap.subscription_age_days.map(|d| d <= 1).unwrap_or(false)
         || snap.persona_kyc_age_hours.map(|h| h <= 72).unwrap_or(false);
-    let persona_kyc_verified_over_72h = snap.persona_kyc_status.as_deref() == Some("verified")
-        && snap.persona_kyc_age_hours.map(|h| h > 72).unwrap_or(true);
+    let persona_kyc_verified_over_72h = snap.persona_kyc_status.as_deref() == Some("verified");
 
     let cloud_severe_flag_active = has_severe_cloud_flag(&snap.active_flag_types);
     let persona_kyc_pending_or_expired =
@@ -3512,7 +3618,7 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
         confidence_mode: Some(ScoreConfidenceMode::CloudOnly),
         account_banned: snap.is_banned,
         portal_hold: snap.portal_hold,
-        chat_restricted: !snap.chat_available && !snap.is_banned,
+        chat_restricted: !snap.chat_available && !snap.is_banned && !snap.portal_hold,
         geo_cross_continent_mismatch: geo_cmp == GeoConsistency::CrossContinentMismatch,
         geo_mismatch_detail: if geo_cmp == GeoConsistency::CrossContinentMismatch {
             Some(format!(
@@ -3528,7 +3634,8 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
             None
         },
         cloud_severe_flag_active,
-        cloud_warning_active: snap.has_monitoring_notice,
+        cloud_warning_active: snap.has_monitoring_notice
+            && snap.active_flag_types.iter().any(|f| !f.starts_with("kyc_")),
         cloud_warning_detail: snap.warning_summary_zh.clone(),
         persona_kyc_pending_or_expired,
         in_high_risk_window,
@@ -3693,6 +3800,7 @@ mod tests {
             active_flag_types: vec!["monitoring_notice".into()],
             warning_summary_zh: Some("后台观察标".into()),
             persona_kyc_status: Some("verified".into()),
+            kyc_probe_ok: true,
             persona_kyc_completed_at: Some("2026-10-24T00:00:00Z".into()),
             persona_kyc_age_hours: Some(720),
             portal_hold: false,
@@ -3710,7 +3818,8 @@ mod tests {
         assert_eq!(resp.account.org_id_prefix.as_deref(), Some("7aacf131"));
         assert_eq!(resp.usage.five_hour_pct, Some(34));
         assert_eq!(resp.usage.seven_day_pct, Some(64));
-        assert_eq!(resp.score_result.score, 75);
+        assert_eq!(resp.score_result.score, 80);
+        assert_eq!(resp.score_result.max_score, 110);
         assert_eq!(resp.score_result.level, "watch");
         assert_eq!(resp.score_result.confidence, "cloud_only");
     }
@@ -3918,6 +4027,7 @@ mod tests {
             active_flag_types: Vec::new(),
             warning_summary_zh: None,
             persona_kyc_status: None,
+            kyc_probe_ok: true,
             persona_kyc_completed_at: None,
             persona_kyc_age_hours: None,
             portal_hold: false,
@@ -4429,6 +4539,7 @@ mod tests {
             active_flag_types: Vec::new(),
             warning_summary_zh: None,
             persona_kyc_status: None,
+            kyc_probe_ok: true,
             persona_kyc_completed_at: None,
             persona_kyc_age_hours: None,
             portal_hold: false,
@@ -4458,10 +4569,11 @@ mod tests {
         assert!(merged_snap.portal_hold, "同 org 本地 Portal 实锤必须穿透云端 unknown");
         assert_eq!(merged_snap.portal_state, "local_hold");
         assert!(
-            rep_same.score_result.score <= 15,
-            "命中 local_hold 必须触发致命熔断 <=15，实得 {}",
+            rep_same.score_result.score <= 35,
+            "命中 local_hold 必须触发 Portal 挂起硬封顶 <=35，实得 {}",
             rep_same.score_result.score
         );
+        assert_eq!(rep_same.score_result.max_score, 100);
         assert!(rep_same.has_danger_issue);
 
         // 场景 B：当前主号切换为 ce65bc28，本地只有 bce33885 的 Portal 记录 -> 绝不张冠李戴误判为 ce65bc28 的 local_hold
@@ -4519,6 +4631,7 @@ mod tests {
             active_flag_types: Vec::new(),
             warning_summary_zh: None,
             persona_kyc_status: Some("verified".into()),
+            kyc_probe_ok: true,
             persona_kyc_completed_at: None,
             persona_kyc_age_hours: Some(61),
             portal_hold: false,
@@ -4673,6 +4786,7 @@ mod tests {
             active_flag_types: vec![],
             warning_summary_zh: None,
             persona_kyc_status: Some("verified".into()),
+            kyc_probe_ok: true,
             persona_kyc_completed_at: Some("2026-11-24T06:02:33Z".into()),
             persona_kyc_age_hours: Some(61),
             portal_hold: false,
@@ -4748,6 +4862,7 @@ mod tests {
             active_flag_types: vec!["access_block".into(), "api_disabled:kyc_pending".into()],
             warning_summary_zh: Some("访问封锁 · API 受限(kyc_pending)".into()),
             persona_kyc_status: Some("expired".into()),
+            kyc_probe_ok: true,
             persona_kyc_completed_at: None,
             persona_kyc_age_hours: None,
             portal_hold: false,
@@ -4989,6 +5104,7 @@ mod tests {
             active_flag_types: Vec::new(),
             warning_summary_zh: None,
             persona_kyc_status: Some("verified".into()),
+            kyc_probe_ok: true,
             persona_kyc_completed_at: Some("2026-10-20T00:00:00Z".into()),
             persona_kyc_age_hours: Some(900),
             portal_hold: false,
@@ -5069,6 +5185,7 @@ mod tests {
             active_flag_types: Vec::new(),
             warning_summary_zh: None,
             persona_kyc_status: Some("verified".into()),
+            kyc_probe_ok: true,
             persona_kyc_completed_at: None,
             persona_kyc_age_hours: Some(500),
             portal_hold: false,
@@ -5160,7 +5277,8 @@ mod tests {
                 active_flag_types: Vec::new(),
                 warning_summary_zh: None,
                 persona_kyc_status: Some("verified".into()),
-                persona_kyc_completed_at: None,
+                kyc_probe_ok: true,
+            persona_kyc_completed_at: None,
                 persona_kyc_age_hours: Some(200),
                 portal_hold: false,
                 portal_state: "clear".into(),
@@ -5229,9 +5347,10 @@ mod tests {
     fn t_free_org_cache_safety_filter_only_allows_clean_free() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("account-audit-cache.json");
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let make_snap = |org: &str, plan: &str, kyc: Option<&str>, banned: bool| CloudProbeSnapshot {
-            verified_at_ms: 1_795_953_137_463,
-            checked_at_iso: "2026-11-29T11:52:17Z".into(),
+            verified_at_ms: now_ms - 3_600_000,
+            checked_at_iso: chrono::Utc::now().to_rfc3339(),
             email_masked: Some("test***@gmail.com".into()),
             org_id_prefix8: Some(org.into()),
             plan: plan.into(),
@@ -5251,6 +5370,7 @@ mod tests {
             active_flag_types: Vec::new(),
             warning_summary_zh: None,
             persona_kyc_status: kyc.map(ToString::to_string),
+            kyc_probe_ok: true,
             persona_kyc_completed_at: None,
             persona_kyc_age_hours: Some(120),
             portal_hold: false,
@@ -5393,7 +5513,8 @@ mod tests {
                 active_flag_types: Vec::new(),
                 warning_summary_zh: None,
                 persona_kyc_status: Some("verified".into()),
-                persona_kyc_completed_at: None,
+                kyc_probe_ok: true,
+            persona_kyc_completed_at: None,
                 persona_kyc_age_hours: Some(200),
                 portal_hold: false,
                 portal_state: "unknown".into(),
@@ -5435,6 +5556,8 @@ mod tests {
                 .any(|d| d.id == "high_risk_window"),
             "24h 内 Free→Pro 升级必须自动点亮高敏观察窗"
         );
+        assert_eq!(report.score_result.score, 106, "已过实名 + 24h 敏感期(-4) 应为 106 / 110");
+        assert_eq!(report.score_result.max_score, 110);
 
         // 4. 反向防误报验证：老 Pro 号从未出现过 u:{} 空样本，绝不误报 inferred_paid_upgrade_at_ms
         let old_pro_dir = dir.path().join("old-pro");
@@ -5461,5 +5584,120 @@ mod tests {
             old_pro_scan.latest_usage.as_ref().and_then(|u| u.five_hour_pct),
             Some(15.0)
         );
+    }
+
+    #[test]
+    fn v0418_redteam_stale_clear_cache_never_overrides_newer_local_portal_or_grants_110() {
+        let day1_ms = 1_796_000_000_000i64;
+        let day3_portal_ms = day1_ms + 2 * 86_400_000;
+        let day4_clear_ms = day1_ms + 3 * 86_400_000;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = local_scan::ProfileContext {
+            profile_id: "default".into(),
+            cli_config_dir: None,
+            claude_json_path: None,
+            desktop_data_dirs: vec![local_scan::DesktopDataRoot {
+                kind: "Claude-Data".into(),
+                dir: dir.path().to_path_buf(),
+            }],
+            expected_geo: Some("US".into()),
+            bound_proxy_port: Some(7897),
+            scan_system_env: false,
+        };
+        let mut local = local_scan::scan_local_profile_at(&ctx, day3_portal_ms + 10_000);
+        local.desktop.org_id_prefixes = vec!["cafe1234".into()];
+        local.desktop.latest_active_org_prefix = Some("cafe1234".into());
+        local.desktop.portal_verify_hits = 1;
+        local.desktop.portal_org_prefixes = vec!["cafe1234".into()];
+        local.desktop.portal_latest_at_ms = Some(day3_portal_ms);
+        local
+            .desktop
+            .portal_org_latest_at_ms
+            .insert("cafe1234".into(), day3_portal_ms);
+        local.all_observed_org_prefixes = vec!["cafe1234".into()];
+
+        let runtime = RuntimeGuardContext {
+            clash_online: true,
+            clash_port: 7897,
+            tun_online: true,
+            group_rules_ok: true,
+            fake_ip_dns_ok: true,
+            auto_kill_switch_enabled: true,
+            current_node: Some("🇺🇸美国1".into()),
+            exit_country: Some("US".into()),
+            ..Default::default()
+        };
+
+        let make_clear_cache = |verified_ms: i64| ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("cafe1234".into()),
+            verify_count: 1,
+            last_verified_at_ms: Some(verified_ms),
+            last_snapshot: Some(CloudProbeSnapshot {
+                verified_at_ms: verified_ms,
+                checked_at_iso: "2026-12-01T00:00:00Z".into(),
+                email_masked: Some("demo***01@gmail.com".into()),
+                org_id_prefix8: Some("cafe1234".into()),
+                plan: "Pro".into(),
+                merchant_channel: Some("Stripe".into()),
+                workspace_geo: Some("US".into()),
+                edge_country: Some("US".into()),
+                edge_colo: Some("SJC".into()),
+                account_age_days: Some(90),
+                account_created_at: None,
+                subscription_age_days: Some(30),
+                subscription_created_at: None,
+                subscription_ends_at: None,
+                chat_available: true,
+                is_banned: false,
+                appeals_redirect_enabled: false,
+                has_monitoring_notice: false,
+                active_flag_types: Vec::new(),
+                warning_summary_zh: None,
+                persona_kyc_status: None,
+                kyc_probe_ok: true,
+            persona_kyc_completed_at: None,
+                persona_kyc_age_hours: None,
+                portal_hold: false,
+                portal_state: "clear".into(),
+                five_hour_pct: Some(10.0),
+                five_hour_resets_at: None,
+                seven_day_pct: Some(20.0),
+                seven_day_resets_at: None,
+                warnings: Vec::new(),
+            }),
+        };
+
+        // 1) 第 1 天的旧 clear 快照，遇到第 3 天本地新发生的 Portal 拦截：必须判 portal_hold=true、硬封顶 <=35、max_score=100
+        let stale_clear_cache = make_clear_cache(day1_ms);
+        let rep_blocked = build_account_audit_report_with_known(
+            local.clone(),
+            Some(&stale_clear_cache),
+            &runtime,
+            &HashMap::new(),
+        );
+        assert!(
+            rep_blocked.score_result.score <= 35,
+            "旧 clear 快照绝不可压死新本地 Portal 拦截: score={}",
+            rep_blocked.score_result.score
+        );
+        assert_eq!(
+            rep_blocked.score_result.max_score, 100,
+            "正在被 Portal 锁定的账号绝不可反手解锁 110 上限"
+        );
+
+        // 2) 第 4 天重新用 sk 云端核验确认恢复 clear（严格晚于第 3 天 Portal）→ 实证过 Portal 解锁 +10（上限 110）
+        let fresh_clear_cache = make_clear_cache(day4_clear_ms);
+        local.scanned_at_ms = day4_clear_ms + 1_000;
+        let rep_passed = build_account_audit_report_with_known(
+            local,
+            Some(&fresh_clear_cache),
+            &runtime,
+            &HashMap::new(),
+        );
+        assert_eq!(rep_passed.score_result.max_score, 110);
+        assert!(rep_passed.score_result.score > 100);
     }
 }

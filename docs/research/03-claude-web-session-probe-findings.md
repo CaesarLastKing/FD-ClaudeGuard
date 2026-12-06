@@ -1,6 +1,6 @@
 # 03 · Claude 网页端 `sessionKey` 探测原理、竞品拆解与真机实证记录
 
-> **用途**：沉淀 `ssessionkeytester.zeabur.app` 逆向分析成果，以及自建独立只读原型 [session-analyzer-mvp](../../session-analyzer-mvp/README.md) 跑通真实账号（含正常 Free+KYC 已验多组织号、官方实锤封号 `account_banned` 号）的核心技术发现，作为未来并入 `FDtools` Rust 探针的协议真源。
+> **用途**：沉淀 `ssessionkeytester.zeabur.app` 逆向分析成果，以及自建独立只读原型 `session-analyzer-mvp`（历史独立原型目录，核心逻辑已并入 `src-tauri/src/account_audit/`）跑通真实账号（含正常 Free+KYC 已验多组织号、官方实锤封号 `account_banned` 号）的核心技术发现，作为未来并入 `FDtools` Rust 探针的协议真源。
 
 ---
 

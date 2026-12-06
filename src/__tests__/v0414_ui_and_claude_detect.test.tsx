@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 import { DEFAULT_CONFIG, FALLBACK_PREFLIGHT, FALLBACK_SNAPSHOT, ipc } from "@/lib/ipc";
@@ -122,6 +122,9 @@ describe("v0.4.14 发布前回归：UI 规范对齐、Clash 卡片跳转、Claud
 
   it("控制台右侧遵循 v3.2 字阶规范：主标题对齐左 1（12.5px/500）、卡 2 扁平且异常仅左侧圆点", async () => {
     render(<App />);
+    await act(async () => {
+      await Promise.resolve();
+    });
     // 选中「虚拟网卡接管」查看含异常/待实测 KV 行
     fireEvent.click(screen.getByText("虚拟网卡接管（Clash TUN）"));
 
@@ -140,6 +143,9 @@ describe("v0.4.14 发布前回归：UI 规范对齐、Clash 卡片跳转、Claud
     expect(rawBtn).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(rawBtn);
     expect(rawBtn).toHaveAttribute("aria-expanded", "true");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
   });
 
   it("账户审计左栏包含「日志监控」分组头并与「实时异常日志流」成组", async () => {

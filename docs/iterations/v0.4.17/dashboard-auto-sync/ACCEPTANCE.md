@@ -1,7 +1,7 @@
 # 验收清单：FDtools 数据看板每 4 小时自动更新与页面优化
 
 > **对应规格书**：[`SPEC.md`](./SPEC.md)  
-> **视觉真源**：[`mockup-dashboard-v1.html`](./mockup-dashboard-v1.html) & [`docs/ui-design-system.md`](../../../ui-design-system.md)  
+> **视觉真源**：[`mockup-dashboard-v1.html`](./mockup-dashboard-v1.html) & [`docs/ui-design-system.md`](../../../standards/ui-design-system.md)  
 > **执行顺序**：测试初验（功能/调度/降级/单测） → 产品经理二次验收（视觉 1:1 还原 + 交互边界） → 老板终验
 
 ---

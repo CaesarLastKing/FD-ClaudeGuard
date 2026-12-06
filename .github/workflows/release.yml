@@ -43,11 +43,12 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run frontend contracts, typecheck and unit tests
-        run: npm run check:contracts && npm run build && npm test
+      - name: Run frontend contracts, docs guard, typecheck and unit tests
+        run: npm run check:contracts && npm run check:docs && npm run build && npm test
 
       - name: Build and test non-UAC quota bridge sidecar
         run: |
+          cargo clippy --manifest-path src-tauri/quota-bridge/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path src-tauri/quota-bridge/Cargo.toml
           cargo build --release --manifest-path src-tauri/quota-bridge/Cargo.toml
           New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
@@ -56,7 +57,7 @@ jobs:
       - name: Run Rust backend tests and Clippy gate
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml
-          cargo clippy --manifest-path src-tauri/Cargo.toml --lib -- -D clippy::correctness -W clippy::suspicious -W clippy::perf -A clippy::style -A clippy::complexity
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Build and publish signed Tauri release
         uses: tauri-apps/tauri-action@v0
@@ -70,14 +71,15 @@ jobs:
           releaseBody: |
             ## FD Claude Guard v__VERSION__
 
-            - **桌面端套餐升级与 v2 额度零 `sk` 自动识别**：
-              - 修复 Claude Desktop `plan-usage-history.json` v2 缩写键名（`fh` / `sd`）漏读问题，纯桌面端订阅 Pro/Max 无需登录 CLI 或手动输 `sk` 即可实时显示 5h / 7d 额度；
-              - 新增解析桌面端 `main.log` 的 `the signed-in plan (...)` 信号，本地观测到新升级付费且晚于旧 `Free` 云端缓存时，自动解除旧 `Free` 缓存锁死并刷新为 Pro/Max（手动 `sk` 核验后无缝切换为官方精确账单值）。
-            - **零 `sk` 24h 支付敏感期自动预警（防误报）**：
-              - 自动捕捉同组织 `plan-usage-history.json` 从 `Free (u:{})` 跃迁为付费的采样时间戳，自动点亮账户审计「高敏观察窗（支付复审 ≤24h）」、给出带 `~` 的估算续费日并触发日志页「套餐变更 / 24h 冷静保护」提醒（老 Pro 号无 Free 前态绝不误报）。
-            - **日志分析 `session_stale_relogin` 文案拆分与重登恢复自动消解**：
-              - 将旧会话过期（`session_stale_relogin`）与 `auth_error` 独立区分文案，不再误导为 403/鉴权报错；并在检测到重新登录恢复令牌后，自动把重登前的旧告警降级归档。
-            - **完整延续 `v0.4.16` 及之前全部核心能力**：含双主题像素级对齐、3 轮红队安全审计加固、Claude Desktop 微软商店直达、4 层纵深防护与 2 秒热熔断、Clash DNS 死锁自愈与 5 步一键网络急救、节点纵深防线 `ND-01 ~ ND-07`。
+            - **策略合一升级（`Script.js` SCHEMA v5）& 独立分流组硬隔离**：
+              - **优先级铁律（Claude 绝对第一顺位）**：Claude QUIC (UDP 443) 禁流 / 第 3 层纯遥测拦截 / 官方全家桶与 KYC / 可选 CF·Stripe·OAuth / 出口监测 / 本机回环保护（置于进程规则之前，保障 Claude/MCP/OAuth 本地回调与 AGY 本地 LSP 通信直连）永远置顶。
+              - **Google 全系与 AGY（Google Antigravity）平滑并入 `Claude-Fixed`**：新增 AGY 精准进程遥测拦截（严格仅限 AGY 进程，绝不误伤浏览器正常 Google 服务）、Google 防漏直连 7 域覆写与全生态/YouTube/云开发者域；按 Mihomo 规则语法完整兼容 `,no-resolve` 与空白字符改写原 `Google-Fixed` 规则并在确认零引用后安全移除冗余组；仅在本地 `geosite.dat` 有效且配置允许时按需追加 `GEOSITE,google/youtube`，遇不兼容自动剥离降级重试且热重载失败无条件原子回滚磁盘。
+              - **独立交易所与业务策略组硬隔离**：切节点仅同步订阅唯一主 Selector 组，绝不串改 `Binance-Proxy` / `币安` / `OKX` / `交易所` / `Netflix` 等独立分流组；`dns.fake-ip-filter` 与 `sniffer.skip-domain` 同步清洗 `stun.*` 与 Google/AGY 高频绕过项，并在已有 `dns.fallback-filter` 中补齐 Google 后缀（绝不凭空注入海外 DoH `fallback`）。
+            - **发布前系统性红队纵深加固与 14 维静态契约锁死**：
+              - **生产 CSP 与同源内嵌兼容**：强化 `script-src 'self' / object-src 'none' / base-uri 'none' / frame-ancestors 'self' / frame-src 'self'`，彻底修复 `frame-ancestors 'none'` 拦截生产包「AI 工具箱」同源 iframe 问题并固化进静态契约守卫。
+              - **全仓零裸 `fs::write` + 全量 IPC 反白名单主窗口隔离**：全仓关键配置与 Clash 落盘 100% 收口至 `atomic_write_text_safe`（重解析点/NTFS Junction 防护 + `MoveFileExW` 真原子替换）；全量 77 个 IPC 改为反白名单默认受控（48 个写/外连/控制命令 100% 主窗口强隔离）；NSIS 开机自启安装钩子与防火墙守护任务同步受 `Program Files` 受保护目录与 Base64 无引号提权约束。
+              - **100% 对称可逆撤回与隐私合规迁移（Schema v2）**：撤回引擎完整按首次基线对称还原原 `Google-Fixed` 策略组与规则、回环规则、DNS 与 `sniffer` 字段；一键网络急救（5 步）收口双故障时序自愈与失败回滚；`configSchemaVersion` 升级至 v2，确保全新安装与旧版升级后遥测与心跳严格默认关闭；IPv6 Teredo 隧道与 Chromium 缺省 DoH 纳入精准检出；`ORG_MISMATCH_CONFIRM` 取消即时清零内存 `skInput`。
+            - **动态 100 / 110 评分体系、视觉精修与完整延续 `v0.4.17` 全部核心能力**：含实名/过 Portal `+10` 护城河、无痕换号清理危险态红标联动、右上角安全区 Toast、纯桌面端 v2 额度零 `sk` 识别与 4 层热熔断。
             - 详见仓库 [CHANGELOG.md](https://github.com/CaesarLastKing/FD-ClaudeGuard/blob/main/CHANGELOG.md)
             - 本发布包含 `latest.json` 与 Ed25519 签名文件（`.sig`），客户端可在顶栏更新提示或「系统设置 → 版本更新」一键验证升级。
             - 注：本开源软件暂未购买商业 Authenticode 代码签名证书，首次运行若出现 Windows SmartScreen 提示，点「更多信息 → 仍要运行」即可。

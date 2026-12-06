@@ -8,7 +8,7 @@
 
 ## 一、纯非侵入识别本地配置，目前到底能识别到哪些东西？（Windows 真机实证）
 
-已基于 Windows 真机实测脚本 [local-audit-probe.mjs](../../session-analyzer-mvp/scripts/local-audit-probe.mjs) 实证通过，无需联网、无需用户提供 `sessionKey`，纯读本机明文文件即可拿到以下 5 大类管控数据：
+已基于 Windows 真机实测脚本 `local-audit-probe.mjs`（原 `session-analyzer-mvp` 独立原型，现逻辑已并入 `src-tauri/src/account_audit/local_scan.rs`）实证通过，无需联网、无需用户提供 `sessionKey`，纯读本机明文文件即可拿到以下 5 大类管控数据：
 
 ### 1. `%USERPROFILE%\.claude.json`（账号与管控元数据核心库）
 - **账号与组织身份（`oauthAccount`）**：

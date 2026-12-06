@@ -125,9 +125,15 @@ fn extract_rate_bucket(bucket: Option<&Value>) -> (Option<f64>, Option<String>) 
     (pct, resets)
 }
 
-/// 从本机 `~/.claude.json` 快速读取当前 `oauthAccount.organizationUuid` 前 8 位（防跨号串账）
+/// 从本机 `CLAUDE_CONFIG_DIR/.claude.json` 或 `~/.claude.json` 快速读取当前 `oauthAccount.organizationUuid` 前 8 位（防多号串账）
 fn read_current_cli_org_prefix8() -> Option<String> {
-    let path = dirs::home_dir()?.join(".claude.json");
+    let path = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|dir| std::path::PathBuf::from(dir).join(".claude.json"))
+        .filter(|p| p.exists())
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude.json")))?;
     let raw = fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let org = val
@@ -178,7 +184,11 @@ pub fn parse_statusline_stdin_payload(
 }
 
 /// 若用户原本配置了自定义 `statusLine` 命令，将其透明链式转发并回传 `stdout`
+/// ACC-P1-4：若当前进程处于管理员提权态，严禁执行用户可写目录里的链式命令（阻断普通用户→管理员提权跳板）
 fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
+    if crate::rollback::is_current_process_elevated() {
+        return;
+    }
     let Ok(raw_chain) = fs::read_to_string(chain_path) else {
         return;
     };
@@ -188,10 +198,16 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
     let Some(orig_cmd) = cfg.original_command.as_deref().map(str::trim) else {
         return;
     };
-    if orig_cmd.is_empty() || orig_cmd.contains(STATUSLINE_BRIDGE_ARG) {
+    if orig_cmd.is_empty()
+        || orig_cmd.contains(STATUSLINE_BRIDGE_ARG)
+        || orig_cmd.to_ascii_lowercase().contains("fd-quota-bridge")
+    {
         return;
     }
 
+    if std::env::var_os("FD_QUOTA_BRIDGE_CHAIN").is_some() {
+        return;
+    }
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
@@ -208,6 +224,7 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
     };
 
     let Ok(mut child) = cmd
+        .env("FD_QUOTA_BRIDGE_CHAIN", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -216,24 +233,46 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
         return;
     };
 
+    // P2-1 + P1-B7：独立线程异步排空 stdout 与写入 stdin，彻底消除 >4KB 双向管道死锁
+    let stdout_reader = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
     if let Some(mut child_in) = child.stdin.take() {
-        let _ = child_in.write_all(raw_stdin.as_bytes());
+        let payload = raw_stdin.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = child_in.write_all(&payload);
+        });
     }
+    let child_pid = child.id();
     // 最长等待 4 秒，防止用户原 statusLine 外部脚本卡死拖垮 Claude Code 状态栏刷新
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                if let Ok(output) = child.wait_with_output() {
-                    if !output.stdout.is_empty() {
-                        let _ = std::io::stdout().write_all(&output.stdout);
-                        let _ = std::io::stdout().flush();
-                    }
+                let bytes = stdout_reader
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                if !bytes.is_empty() {
+                    let _ = std::io::stdout().write_all(&bytes);
+                    let _ = std::io::stdout().flush();
                 }
                 break;
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        let _ = Command::new("taskkill")
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
+                            .output();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
@@ -345,11 +384,14 @@ pub fn patch_settings_json_statusline_bridge(
         .ok_or_else(|| "settings.json 根节点不是 JSON 对象".to_string())?;
 
     let prev_sl = obj.get("statusLine").cloned();
-    // 若原先已经指向本工具桥接，则不覆盖原始用户配置（仅刷新可执行路径）
+    // 若原先已经指向本工具桥接（含 fd-quota-bridge sidecar），则不覆盖原始用户配置（仅刷新可执行路径）
     let orig_to_record = match &prev_sl {
         Some(v)
             if extract_statusline_command(v)
-                .map(|c| c.contains(STATUSLINE_BRIDGE_ARG))
+                .map(|c| {
+                    c.contains(STATUSLINE_BRIDGE_ARG)
+                        || c.to_ascii_lowercase().contains("fd-quota-bridge")
+                })
                 .unwrap_or(false) =>
         {
             None
@@ -380,6 +422,19 @@ pub fn unpatch_settings_json_statusline_bridge(
     let obj = root
         .as_object_mut()
         .ok_or_else(|| "settings.json 根节点不是 JSON 对象".to_string())?;
+
+    // 仅当当前 settings.json 中的 statusLine 仍指向本工具桥接时才执行还原，绝不静默覆盖用户中途手动换上的第三方 statusLine
+    let current_is_ours = obj
+        .get("statusLine")
+        .and_then(extract_statusline_command)
+        .map(|c| {
+            c.contains(STATUSLINE_BRIDGE_ARG) || c.to_ascii_lowercase().contains("fd-quota-bridge")
+        })
+        .unwrap_or(false);
+    if !current_is_ours {
+        return serde_json::to_string_pretty(&root)
+            .map_err(|e| format!("序列化 settings.json 失败: {e}"));
+    }
 
     match original_statusline {
         Some(orig) => {
@@ -457,13 +512,14 @@ pub fn set_claude_statusline_quota_bridge(
             .and_then(|s| s.original_statusline.as_ref());
 
         if settings_path.exists() {
-            let raw = fs::read_to_string(&settings_path)
+            let raw = crate::account_audit::read_text_shared_strict(&settings_path)
                 .map_err(|e| format!("读取 settings.json 失败: {e}"))?;
             let restored = unpatch_settings_json_statusline_bridge(&raw, orig_val)?;
             atomic_write_text(&settings_path, &restored, "写回 settings.json 失败")?;
         }
 
         let _ = fs::remove_file(&chain_path);
+        let _ = fs::remove_file(default_statusline_quota_path());
         crate::rollback::clear_claude_statusline_baseline();
         Ok("已关闭 Claude Code 实时额度桥接，并精准还原 ~/.claude/settings.json 原配置。".into())
     }

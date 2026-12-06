@@ -2282,6 +2282,24 @@
       bottom: 66px !important;
       right: 14px !important;
     }
+
+    /* 修复窄/中宽嵌入式画布下左上英雄卡压盖顶部战术条：左右锁定安全走廊，绝不重叠 */
+    .hero-hud-card {
+      left: 10px !important;
+      top: 10px !important;
+      width: 192px !important;
+      padding: 6px 10px !important;
+    }
+    .top-hud-stack {
+      top: 10px !important;
+      left: 214px !important;
+      right: 214px !important;
+      transform: none !important;
+      max-width: none !important;
+    }
+    .top-hud-stack .mission-guide-bar {
+      max-width: 100% !important;
+    }
   </style>
 </head>
 <body>

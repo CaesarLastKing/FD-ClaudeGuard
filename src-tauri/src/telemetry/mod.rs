@@ -118,8 +118,7 @@ pub fn anonymous_install_short_id() -> String {
                     let now = chrono::Local::now().timestamp_nanos_opt().unwrap_or(0);
                     let pid = std::process::id();
                     let generated = format!("oss-{now:x}-{pid:x}");
-                    let _ = fs::create_dir_all(&base);
-                    let _ = fs::write(&id_path, &generated);
+                    let _ = crate::config::atomic_write_text_safe(&id_path, &generated, "写入匿名安装 ID 失败");
                     generated
                 });
             let mut hash: u64 = 0xcbf29ce484222325;
@@ -148,11 +147,7 @@ pub fn telemetry_api_endpoint() -> Option<String> {
         {
             return None;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        let is_safe_scheme = lower.starts_with("https://")
-            || lower.starts_with("http://127.0.0.1")
-            || lower.starts_with("http://localhost");
-        if !is_safe_scheme {
+        if !is_allowed_telemetry_base_url(&trimmed) {
             crate::logger::log_warn(
                 "telemetry",
                 "忽略非 HTTPS 的 FD_TELEMETRY_API_URL 覆盖（仅允许 https:// 或本机回环地址）",
@@ -162,6 +157,26 @@ pub fn telemetry_api_endpoint() -> Option<String> {
         return Some(trimmed);
     }
     Some(DEFAULT_DIAG_TELEMETRY_API_URL.to_string())
+}
+
+/// 严格校验遥测/Worker 端点 URL：仅允许无 userinfo 的 `https://` 或精确回环主机（`http://127.0.0.1` / `http://localhost` / `http://[::1]`），
+/// 彻底封堵 `http://localhost.evil.com` 与 `http://127.0.0.1@evil.com` 等前缀绕过。
+pub(crate) fn is_allowed_telemetry_base_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" => matches!(
+            parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+            Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")
+        ),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -182,6 +197,7 @@ fn telemetry_http_client() -> &'static reqwest::Client {
     TELEMETRY_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -191,6 +207,7 @@ fn feedback_http_client() -> &'static reqwest::Client {
     FEEDBACK_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -308,9 +325,10 @@ pub struct FeedbackReportResult {
 }
 
 /// 从现有授权服务 API URL（如 `https://xxx/api/v1/activate`）推导同源 Worker 根路径
+/// ACC-P0-6：强制要求 HTTPS（仅回环测试地址允许 http://，防明文降级外泄）
 pub fn derive_worker_base_url(activate_endpoint: Option<&str>) -> Option<String> {
     let raw = activate_endpoint?.trim();
-    if raw.is_empty() || !raw.starts_with("http") {
+    if raw.is_empty() || !is_allowed_telemetry_base_url(raw) {
         return None;
     }
     let trimmed = raw.trim_end_matches('/');
@@ -735,8 +753,12 @@ pub async fn send_anonymous_heartbeat(
     let url = format!("{}/api/v1/heartbeat", base.trim_end_matches('/'));
     let timeout = Duration::from_millis(timeout_ms.clamp(600, 6000));
 
-    // 1) 优先直连快发（低延迟不依赖代理）
-    if let Ok(client) = reqwest::Client::builder().timeout(timeout).build() {
+    // 1) 优先直连快发（低延迟不依赖代理，禁自动重定向）
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
         if let Ok(resp) = client.post(&url).json(&payload).send().await {
             if resp.status().is_success() {
                 return true;
@@ -744,13 +766,14 @@ pub async fn send_anonymous_heartbeat(
         }
     }
 
-    // 2) 非退出场景直连失败且本机代理在线时，安静通过代理兜底一次
+    // 2) 非退出场景直连失败且本机代理在线时，安静通过代理兜底一次（禁自动重定向）
     if event != "stop" {
         if let Some(port) = clash_port.filter(|p| *p > 0) {
             if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
                 if let Ok(client) = reqwest::Client::builder()
                     .proxy(proxy)
                     .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                 {
                     if let Ok(resp) = client.post(&url).json(&payload).send().await {

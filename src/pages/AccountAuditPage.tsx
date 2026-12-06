@@ -302,6 +302,13 @@ export function AccountAuditPage() {
 
   const extractedSk = useMemo(() => extractSkFromInput(skInput), [skInput]);
 
+  // R2-P1-14：页面卸载时确保清空内存中的 sessionKey 输入态
+  useEffect(() => {
+    return () => {
+      setSkInput("");
+    };
+  }, []);
+
   const focusCloudVerifyInput = () => {
     setGuideOpen(false);
     setSubTab("audit");
@@ -313,21 +320,38 @@ export function AccountAuditPage() {
   const handleVerifyCloud = async (allowSwitchPrimary = false) => {
     if (!extractedSk || busyKey) return;
     setBusyKey("verify_sk");
+    let keepSkForMismatchConfirm = false;
     try {
-      const updated = await ipc.verifyAccountCloudWithSk(skInput, undefined, allowSwitchPrimary);
+      // R2-P1-14：仅把正则提取出的最小 sessionKey 传入 IPC，避免整段 Copy as cURL 附带其他 Cookie/请求头穿过 IPC
+      const updated = await ipc.verifyAccountCloudWithSk(extractedSk, undefined, allowSwitchPrimary);
       setSkInput("");
       setForceSkInputMode(false);
       setAccountAudit(updated);
       setOpenGroupId("g-cloud");
+      let clipboardCleared = false;
+      try {
+        if (navigator.clipboard?.readText && navigator.clipboard?.writeText) {
+          const clipText = await navigator.clipboard.readText();
+          if (clipText && clipText.includes("sk-ant-sid")) {
+            await navigator.clipboard.writeText("");
+            clipboardCleared = true;
+          }
+        }
+      } catch {
+        // 浏览器/WebView 剪贴板权限拒绝时静默跳过，不打断核验主流程
+      }
       pushToast(
         `云端核验完成（第 ${Math.max(1, updated.verifyCount)} 次，明文已清零）`,
-        "已同步顶部账号状态、官方属地与实时额度窗口。",
+        clipboardCleared
+          ? "已同步顶部账号状态、官方属地与实时额度窗口，并自动清空剪贴板中的 sessionKey 残留。"
+          : "已同步顶部账号状态、官方属地与实时额度窗口。",
         "ok"
       );
       void refreshPreflight(true);
     } catch (err) {
       const msg = String(err);
       if (!allowSwitchPrimary && msg.includes("[ORG_MISMATCH_CONFIRM]")) {
+        keepSkForMismatchConfirm = true;
         const cleanMsg = msg.replace(/^.*\[ORG_MISMATCH_CONFIRM\]\s*/, "");
         openRiskModal({
           tone: "warn",
@@ -351,11 +375,18 @@ export function AccountAuditPage() {
           onPrimary: async () => {
             await handleVerifyCloud(true);
           },
+          onCancel: () => {
+            // 用户放弃跨端切换确认时立即清空内存中的 sessionKey，杜绝凭证滞留
+            setSkInput("");
+          },
         });
       } else {
         pushToast("云端核验未通过", msg, "danger");
       }
     } finally {
+      if (!keepSkForMismatchConfirm) {
+        setSkInput("");
+      }
       setBusyKey(null);
     }
   };
@@ -579,8 +610,8 @@ export function AccountAuditPage() {
             ? formatKycPendingDetail(kycStatusRaw)
             : kycVerified
             ? inKycWindow
-              ? `距今 ${kycHours} 小时（建议满 72h）`
-              : "已过 3 天 · 实名护城河 +5"
+              ? `距今 ${kycHours} 小时（实名护城河 +10 · 建议满 72h）`
+              : "已过 3 天 · 实名护城河 +10"
             : kycNotReq
             ? "未触发实名抽检（无需复核）"
             : "未返回 KYC 记录（待核）",
@@ -1445,7 +1476,7 @@ export function AccountAuditPage() {
                       ref={skInputRef}
                       data-testid="audit-sk-input"
                       className="audit-sk-input"
-                      type="text"
+                      type="password"
                       autoComplete="off"
                       spellCheck={false}
                       value={skInput}
@@ -1861,11 +1892,19 @@ export function AccountAuditPage() {
             {!stale && (
               <span className={`guard-dot ${kycBlocked ? "warn" : ""}`} />
             )}
-            <span>
+            <span
+              title={
+                kycVerified
+                  ? "已通过 Persona 实名认证 (verified)"
+                  : kycNotReq
+                  ? "当前账号无需实名验证"
+                  : undefined
+              }
+            >
               {kycVerified
                 ? stale
                   ? `已通过${staleTag}`
-                  : "已通过 (verified)"
+                  : "已通过 (KYC)"
                 : kycNotReq
                 ? stale
                   ? `无需验证${staleTag}`
@@ -2362,8 +2401,8 @@ export function AccountAuditPage() {
                           : item.hasMonitoringNotice
                           ? "有警告标"
                           : item.cloudVerified
-                          ? `${item.score}分`
-                          : `${item.score}分·估`;
+                          ? `${item.score} 分`
+                          : `${item.score} 分 · 估`;
                         return (
                           <div
                             key={item.orgPrefix8}
@@ -3058,7 +3097,7 @@ export function AccountAuditPage() {
                 >
                   <div>
                     <div style={{ fontSize: 11.5, color: "var(--text-3)" }}>
-                      当前账户防御参考分（基准 100 · 非官方黑盒分）
+                      当前账户防御参考分（基础 100 · 过实名/Portal 解锁 110 · 非官方黑盒分）
                     </div>
                     <div
                       style={{
@@ -3079,7 +3118,7 @@ export function AccountAuditPage() {
                         {scoreResult.score}
                       </span>
                       <span style={{ fontSize: 12, color: "var(--text-2)" }}>
-                        / 100 · <span style={{ color: "var(--text-strong)", fontWeight: 500 }}>{scoreResult.levelLabel}</span>
+                        / {scoreResult.maxScore || 100} · <span style={{ color: "var(--text-strong)", fontWeight: 500 }}>{scoreResult.levelLabel}</span>
                       </span>
                     </div>
                   </div>
@@ -3105,7 +3144,13 @@ export function AccountAuditPage() {
                 <div className="audit-score-track">
                   <div
                     className="audit-score-bar"
-                    style={{ width: `${scoreResult.score}%`, background: barColor }}
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.max(0, Math.round((scoreResult.score / (scoreResult.maxScore || 100)) * 100))
+                      )}%`,
+                      background: barColor,
+                    }}
                   />
                 </div>
 
@@ -3487,7 +3532,7 @@ export function AccountAuditPage() {
                   className="audit-weight-btn"
                   onClick={() => setWeightTableOpen((v) => !v)}
                 >
-                  <span>查看 100 分制评分权重明细（6 项可测总分 = 100 分）</span>
+                  <span>查看 100/110 分制评分权重明细（6 项基础 100 分 + 实名/过 Portal +10 分）</span>
                   <span style={{ color: "var(--text-3)", fontSize: 12 }}>
                     {weightTableOpen ? "收起 ▴" : "展开 ▾"}
                   </span>
@@ -3507,7 +3552,7 @@ export function AccountAuditPage() {
                       <span className="audit-w-pill w-high">占 18 分</span>
                     </div>
                     <div className="audit-weight-row">
-                      <span>云端本体状态与风控标（封号/Portal ≤15 · 严重限制 ≤50 · KYC 过期 ≤60）</span>
+                      <span>云端本体状态与风控标（封号 ≤15 · Portal 挂起 ≤35 · 严重限制 ≤50 · KYC 过期 ≤55）</span>
                       <span className="audit-w-pill w-high">占 16 分</span>
                     </div>
                     <div className="audit-weight-row">
@@ -3519,8 +3564,8 @@ export function AccountAuditPage() {
                       <span className="audit-w-pill w-low">占 6 分</span>
                     </div>
                     <div className="audit-weight-row">
-                      <span>Persona 实名护城河（过 72h 额外缓冲，封顶 100）</span>
-                      <span className="audit-w-pill w-ok">额外 +5 分</span>
+                      <span>Persona 实名 / 过 Portal 护城河（过验即解锁上限 110；免 KYC 上限 100）</span>
+                      <span className="audit-w-pill w-ok">上限 +10 分</span>
                     </div>
                     <div className="audit-weight-row">
                       <span>未完成 sk 云端核验（存在云端盲区诚实封顶）</span>

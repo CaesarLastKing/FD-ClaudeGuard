@@ -1,6 +1,6 @@
-//! 100 分制纯函数安全评分引擎（无状态、零 I/O、桌面端与外部 `POST /v1/audit/check-sk` 共用）。
+//! 动态 100 / 110 分制纯函数安全评分引擎（无状态、零 I/O、桌面端与外部 `POST /v1/audit/check-sk` 共用）。
 //!
-//! 严格权重总和（6 项可实测总分 = 100 分）：
+//! 严格基础权重总和（6 项可实测基础分 = 100 分，只扣不加）：
 //! 1. 出口属地与 IP 质量/漂移：26 分
 //! 2. 多号连坐与额度用尽接替：24 分
 //! 3. 官方 API 端点防反代：18 分
@@ -8,15 +8,17 @@
 //! 5. 人机节律与断连防漏：10 分
 //! 6. 高敏观察窗与隐私降噪：6 分
 //!
-//! 合计 = 26 + 24 + 18 + 16 + 10 + 6 = 100 分。
+//! 合计 = 26 + 24 + 18 + 16 + 10 + 6 = 100 分（免 KYC 账号上限为 100 分）。
 //!
-//! 附加硬封顶与护城河规则：
-//! - 致命熔断：`account_banned` / `portal_hold` / `chat_restricted` → 总分一票触底 `<= 15`；
-//! - 严重限制标：`cloud_severe_flag_active` → 硬封顶 `<= 50`；
-//! - 封号残留 / 跨 Org 连坐：`ban_residue_or_cross_org_404` → 硬封顶 `<= 55`；
-//! - 非官方反代 / Persona KYC 待验或过期 → 硬封顶 `<= 60`；
-//! - 实名护城河：`persona_kyc_verified_over_72h` → `+5`（总分封顶 100，不突破硬封顶，致命态不加分）；
-//! - 信息盲区诚实封顶：`LocalOnly`（未核验 `sk`）或 `Stale7d`（超 7 天衰减）→ 上限封顶 `76`。
+//! 身份认证护城河与硬封顶梯度：
+//! - 致命熔断：`account_banned` / `chat_restricted` → 一票锁死 `≤ 15 / 100`；
+//! - Portal 身份认证挂起：`portal_hold` → 硬封顶 `≤ 35 / 100`（高危待验证，与永久封号拆开）；
+//! - 严重限制标：`cloud_severe_flag_active` → 硬封顶 `≤ 50 / 100`；
+//! - 封号残留 / 跨 Org 连坐：`ban_residue_or_cross_org_404` → 硬封顶 `≤ 55 / 100`；
+//! - Persona KYC 待完成或过期：`persona_kyc_pending_or_expired` → 单条硬封顶 `≤ 55 / 100`（无重复扣分）；
+//! - 非官方 API 反代：`non_official_endpoint` → 硬封顶 `≤ 60 / 100`；
+//! - 实名 / 过 Portal 护城河：已通过 Persona KYC（`verified`）或实证过 Portal 恢复 → 立即 `+10` 并解锁上限至 `110`（无硬封顶且无云端盲区时生效；刚过验 72h 或刚订阅 24h 高敏窗正常扣 `-4` 得 `106 / 110`）；
+//! - 信息盲区诚实封顶：`LocalOnly`（未核验 `sk`）或 `Stale7d`（超 7 天衰减）→ 上限封顶 `76 / 100`。
 
 use serde::{Deserialize, Serialize};
 
@@ -27,12 +29,16 @@ pub const WEIGHT_CLOUD_STATUS: i32 = 16;
 pub const WEIGHT_RHYTHM_AND_DISCONNECT: i32 = 10;
 pub const WEIGHT_WINDOW_AND_PRIVACY: i32 = 6;
 
-pub const KYC_BUFFER_BONUS: i32 = 5;
+pub const BASE_MAX_SCORE: i32 = 100;
+pub const KYC_BUFFER_BONUS: i32 = 10;
+pub const VERIFIED_MAX_SCORE: i32 = BASE_MAX_SCORE + KYC_BUFFER_BONUS;
 pub const LOCAL_BLIND_SPOT_CAP: i32 = 76;
 pub const FATAL_MELTDOWN_CAP: i32 = 15;
+pub const PORTAL_HOLD_CAP: i32 = 35;
 pub const SEVERE_FLAG_CAP: i32 = 50;
 pub const BAN_RESIDUE_CAP: i32 = 55;
-pub const PROXY_OR_KYC_CAP: i32 = 60;
+pub const KYC_PENDING_CAP: i32 = 55;
+pub const PROXY_ENDPOINT_CAP: i32 = 60;
 
 /// 评估置信度模式（桌面端本地估 / 桌面端云端超 7 天衰减 / 桌面端完整综合 / 外部纯云端 API）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +101,7 @@ pub struct RiskScoreInput {
     pub cloud_severe_flag_active: bool,
     pub cloud_warning_active: bool,
     pub cloud_warning_detail: Option<String>,
-    /// Persona KYC 待验证或已过期（-10，且硬封顶 <= 60）
+    /// Persona KYC 待验证或已过期（仅触发单条硬封顶 <= 55，不重复扣分）
     #[serde(default)]
     pub persona_kyc_pending_or_expired: bool,
 
@@ -115,8 +121,11 @@ pub struct RiskScoreInput {
     pub telemetry_env_missing_count: usize,
     pub telemetry_dir_bytes: u64,
 
-    // 实名护城河缓冲（+5 分，封顶 100 且不突破硬封顶）
+    // 实名 / 过 Portal 护城河（通过即 +10 并解锁上限 110，不突破硬封顶与云端盲区）
     pub persona_kyc_verified_over_72h: bool,
+    /// 本机历史实证曾触发 Portal 验证并已恢复 clear 且对话可用（与 Persona 实名同享 +10 护城河，不重复叠加）
+    #[serde(default)]
+    pub portal_verified_passed: bool,
 }
 
 /// 单条扣分 / 加分 / 封顶明细
@@ -401,19 +410,6 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
         });
     }
 
-    if input.persona_kyc_pending_or_expired {
-        cloud_deducted += 10;
-        deductions.push(ScoreDeductionItem {
-            id: "persona_kyc_pending_or_expired".into(),
-            weight_max: WEIGHT_CLOUD_STATUS,
-            delta: -10,
-            delta_label: "-10".into(),
-            tone: "danger".into(),
-            title: "Persona 实名 KYC 待核验或已过期".into(),
-            desc: "检测到实名核验未完成或链接已过期，触发硬封顶 ≤60，请尽快按官方指引完成核验"
-                .into(),
-        });
-    }
     score -= cloud_deducted.min(WEIGHT_CLOUD_STATUS);
 
     // =========================================================================
@@ -580,29 +576,46 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
     score -= win_priv_deducted.min(WEIGHT_WINDOW_AND_PRIVACY);
 
     // =========================================================================
-    // 致命熔断与实名护城河 / 硬封顶
+    // 致命熔断、身份/风险硬封顶与实名/过 Portal 护城河（动态上限 100 / 110）
     // =========================================================================
-    let fatal = input.account_banned || input.portal_hold || input.chat_restricted;
-    if fatal {
+    let fatal_banned = input.account_banned || input.chat_restricted;
+    let hit_portal_hold = !fatal_banned && input.portal_hold;
+    let hit_severe_flag = input.cloud_severe_flag_active;
+    let hit_ban_residue = !is_cloud_only && input.ban_residue_or_cross_org_404;
+    let hit_kyc_pending = input.persona_kyc_pending_or_expired;
+    let hit_proxy_endpoint = !is_cloud_only && input.non_official_endpoint;
+    let hit_any_hard_cap = fatal_banned
+        || hit_portal_hold
+        || hit_severe_flag
+        || hit_ban_residue
+        || hit_kyc_pending
+        || hit_proxy_endpoint;
+    let is_blind_spot = matches!(
+        mode,
+        ScoreConfidenceMode::LocalOnly | ScoreConfidenceMode::Stale7d
+    );
+    let verified_moat = input.persona_kyc_verified_over_72h || input.portal_verified_passed;
+
+    let mut max_score: i32 = BASE_MAX_SCORE;
+    // P2：记录加实名 +10 护城河前的基础得分，保证分档严格反映风险本身（如实名 +10 绝不把跨洲 -20 基础分 80 洗成「低危稳健」绿灯）
+    let base_score_before_bonus = score.clamp(0, BASE_MAX_SCORE);
+
+    if fatal_banned {
         score = score.min(FATAL_MELTDOWN_CAP);
         deductions.insert(
             0,
             ScoreDeductionItem {
                 id: if input.account_banned {
                     "fatal_account_banned".into()
-                } else if input.portal_hold {
-                    "fatal_portal_hold".into()
                 } else {
                     "fatal_chat_restricted".into()
                 },
-                weight_max: 100,
-                delta: -(100 - score),
-                delta_label: "锁死 ≤15".into(),
+                weight_max: BASE_MAX_SCORE,
+                delta: -(BASE_MAX_SCORE - score),
+                delta_label: format!("锁死 ≤{FATAL_MELTDOWN_CAP}"),
                 tone: "danger".into(),
                 title: if input.account_banned {
                     "致命熔断：官方实锤封号 (account_banned)".into()
-                } else if input.portal_hold {
-                    "致命熔断：Portal 风控门户挂起 (hold_notice / verify)".into()
                 } else {
                     "致命熔断：官方对话域拒绝访问（半封号/受限）".into()
                 },
@@ -610,23 +623,49 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
                     .into(),
             },
         );
+    } else if hit_portal_hold {
+        score = score.min(PORTAL_HOLD_CAP);
+        deductions.insert(
+            0,
+            ScoreDeductionItem {
+                id: "hard_cap_portal_hold".into(),
+                weight_max: PORTAL_HOLD_CAP,
+                delta: 0,
+                delta_label: format!("封顶 ≤{PORTAL_HOLD_CAP}"),
+                tone: "danger".into(),
+                title: "Portal 身份认证挂起（高危待核验）".into(),
+                desc: "账号已触发官方 Portal 身份验证拦截（hold_notice / verify），评分硬封顶 ≤35；保持单一纯净节点完成验证后可恢复正常".into(),
+            },
+        );
     } else {
-        if input.persona_kyc_verified_over_72h {
-            // Persona 实名护城河缓冲（+5 分，总分封顶 100，后续仍受硬封顶约束）
-            score = (score + KYC_BUFFER_BONUS).min(100);
+        // 仅在无高危硬封顶且无云端盲区时，通过 Persona 实名或实证过 Portal 即刻解锁 +10 护城河（上限 110）
+        if verified_moat && !hit_any_hard_cap && !is_blind_spot {
+            max_score = VERIFIED_MAX_SCORE;
+            score = (score + KYC_BUFFER_BONUS).min(VERIFIED_MAX_SCORE);
+            let (title, desc) = if input.persona_kyc_verified_over_72h {
+                (
+                    "已通过 Persona 实名认证（护城河上限 110）",
+                    "实名通过即解锁 +10 护城河（总分上限升至 110）；若处于 72h 复核或 24h 支付高敏窗仍正常扣减，不会抵消掩盖风险",
+                )
+            } else {
+                (
+                    "已通过 Portal 身份验证（护城河上限 110）",
+                    "历史实证已过官方 Portal 身份核验并恢复可用，解锁 +10 护城河（总分上限升至 110）",
+                )
+            };
             deductions.push(ScoreDeductionItem {
                 id: "persona_kyc_buffer".into(),
                 weight_max: KYC_BUFFER_BONUS,
                 delta: KYC_BUFFER_BONUS,
-                delta_label: "+5".into(),
+                delta_label: format!("+{KYC_BUFFER_BONUS}"),
                 tone: "ok".into(),
-                title: "已通过 Persona 实名认证（护城河缓冲）".into(),
-                desc: "已过 72h 稳定期，账号抗误杀能力显著高于白号".into(),
+                title: title.into(),
+                desc: desc.into(),
             });
         }
 
         // 硬封顶：严重限制标 <= 50
-        if input.cloud_severe_flag_active && score > SEVERE_FLAG_CAP {
+        if hit_severe_flag && score > SEVERE_FLAG_CAP {
             score = SEVERE_FLAG_CAP;
             deductions.push(ScoreDeductionItem {
                 id: "hard_cap_severe_flag".into(),
@@ -640,7 +679,7 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
         }
 
         // 硬封顶：封号残留 / 跨 Org 连坐 <= 55
-        if !is_cloud_only && input.ban_residue_or_cross_org_404 && score > BAN_RESIDUE_CAP {
+        if hit_ban_residue && score > BAN_RESIDUE_CAP {
             score = BAN_RESIDUE_CAP;
             deductions.push(ScoreDeductionItem {
                 id: "hard_cap_ban_residue".into(),
@@ -653,26 +692,40 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
             });
         }
 
-        // 硬封顶：非官方反代 / Persona KYC 待验或过期 <= 60
-        let hit_proxy_or_kyc_cap = (!is_cloud_only && input.non_official_endpoint)
-            || input.persona_kyc_pending_or_expired;
-        if hit_proxy_or_kyc_cap && score > PROXY_OR_KYC_CAP {
-            score = PROXY_OR_KYC_CAP;
+        // 硬封顶：Persona KYC 待核验或已过期 <= 55（单条硬封顶不重复 -10；即使当前分数已 <=55 仍必须显式列出该项）
+        if hit_kyc_pending {
+            if score > KYC_PENDING_CAP {
+                score = KYC_PENDING_CAP;
+            }
             deductions.push(ScoreDeductionItem {
-                id: "hard_cap_proxy_or_kyc".into(),
-                weight_max: PROXY_OR_KYC_CAP,
+                id: "persona_kyc_pending_or_expired".into(),
+                weight_max: KYC_PENDING_CAP,
                 delta: 0,
-                delta_label: format!("封顶 ≤{PROXY_OR_KYC_CAP}"),
+                delta_label: format!("封顶 ≤{KYC_PENDING_CAP}"),
                 tone: "danger".into(),
-                title: "反代端点或 KYC 待核验硬封顶".into(),
-                desc: "存在非官方 API 反代改写或 Persona 实名核验待处理，评分硬封顶 ≤60".into(),
+                title: "Persona 实名 KYC 待核验或已过期".into(),
+                desc: "检测到实名核验未完成或链接已过期，评分硬封顶 ≤55；请保持单一干净节点尽快完成认证".into(),
+            });
+        }
+
+        // 硬封顶：非官方 API 反代 <= 60
+        if hit_proxy_endpoint && score > PROXY_ENDPOINT_CAP {
+            score = PROXY_ENDPOINT_CAP;
+            deductions.push(ScoreDeductionItem {
+                id: "hard_cap_proxy_endpoint".into(),
+                weight_max: PROXY_ENDPOINT_CAP,
+                delta: 0,
+                delta_label: format!("封顶 ≤{PROXY_ENDPOINT_CAP}"),
+                tone: "danger".into(),
+                title: "非官方 API 反代硬封顶".into(),
+                desc: "存在非官方 API 反代改写，评分硬封顶 ≤60，强烈建议还原官方原生端点".into(),
             });
         }
     }
 
     // 信息盲区诚实封顶（未核验 sk 或超 7 天衰减，上限 76）
     let mut blind_spot_note = None;
-    if !fatal {
+    if !fatal_banned && !hit_portal_hold {
         match mode {
             ScoreConfidenceMode::LocalOnly => {
                 if score > LOCAL_BLIND_SPOT_CAP {
@@ -715,13 +768,15 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
         }
     }
 
-    score = score.clamp(0, 100);
+    score = score.clamp(0, max_score);
 
-    let (level, level_label, color_token) = if score < 45 {
+    // P2：110 分制按基础风险分与最终封顶分中的较低者定档，实名 +10 只提升抗风控总分上限，绝不掩盖跨洲/混登等已有扣分隐患
+    let level_score = base_score_before_bonus.min(score);
+    let (level, level_label, color_token) = if level_score < 45 {
         ("critical", "高危警报", "red")
-    } else if score < 70 {
+    } else if level_score < 70 {
         ("mid_high", "中高风险", "orange")
-    } else if score < 85 {
+    } else if level_score < 85 {
         ("watch", "建议优化", "amber")
     } else {
         ("safe", "低危稳健", "green")
@@ -752,7 +807,7 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
 
     ScoreResult {
         score,
-        max_score: 100,
+        max_score,
         level: level.into(),
         level_label: level_label.into(),
         color_token: color_token.into(),
@@ -853,16 +908,16 @@ mod tests {
     }
 
     #[test]
-    fn hard_caps_enforce_upper_bounds_even_with_kyc_buffer() {
-        // 严重限制标：硬封顶 <= 50（即使有 +5 KYC 护城河也不突破）
+    fn hard_caps_enforce_upper_bounds_and_disable_kyc_moat() {
+        // 严重限制标：硬封顶 <= 50（取消 +10 护城河，分母回落 100）
         let severe_flag = compute_risk_score(&RiskScoreInput {
             confidence_mode: Some(ScoreConfidenceMode::FullCombined),
             cloud_severe_flag_active: true,
             persona_kyc_verified_over_72h: true,
             ..Default::default()
         });
-        assert!(severe_flag.score <= 50);
         assert_eq!(severe_flag.score, 50);
+        assert_eq!(severe_flag.max_score, 100);
 
         // 封号残留 / 跨 Org 连坐：硬封顶 <= 55
         let ban_residue = compute_risk_score(&RiskScoreInput {
@@ -871,8 +926,8 @@ mod tests {
             persona_kyc_verified_over_72h: true,
             ..Default::default()
         });
-        assert!(ban_residue.score <= 55);
         assert_eq!(ban_residue.score, 55);
+        assert_eq!(ban_residue.max_score, 100);
 
         // 非官方反代：硬封顶 <= 60
         let proxy_endpoint = compute_risk_score(&RiskScoreInput {
@@ -881,17 +936,74 @@ mod tests {
             persona_kyc_verified_over_72h: true,
             ..Default::default()
         });
-        assert!(proxy_endpoint.score <= 60);
         assert_eq!(proxy_endpoint.score, 60);
+        assert_eq!(proxy_endpoint.max_score, 100);
 
-        // Persona KYC 待验或过期：硬封顶 <= 60
+        // Persona KYC 待验或过期：仅单条硬封顶 <= 55（无冗余 -10 重复扣分）
         let kyc_expired = compute_risk_score(&RiskScoreInput {
             confidence_mode: Some(ScoreConfidenceMode::FullCombined),
             persona_kyc_pending_or_expired: true,
             ..Default::default()
         });
-        assert!(kyc_expired.score <= 60);
-        assert_eq!(kyc_expired.score, 60);
+        assert_eq!(kyc_expired.score, 55);
+        assert_eq!(kyc_expired.max_score, 100);
+        assert_eq!(
+            kyc_expired
+                .deductions
+                .iter()
+                .filter(|d| d.id == "persona_kyc_pending_or_expired")
+                .count(),
+            1
+        );
+        assert!(
+            kyc_expired
+                .deductions
+                .iter()
+                .all(|d| d.delta != -10),
+            "KYC 待核验/过期不应同时再叠加冗余 -10 扣分"
+        );
+    }
+
+    #[test]
+    fn verified_kyc_or_portal_unlocks_110_cap_and_shows_106_in_high_risk_window() {
+        // 1. 免 KYC 全绿账号：上限 100，满配 100/100
+        let clean_no_kyc = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            ..Default::default()
+        });
+        assert_eq!(clean_no_kyc.score, 100);
+        assert_eq!(clean_no_kyc.max_score, 100);
+
+        // 2. 已过实名 + 处于 24h 支付/72h 复核高敏观察窗(-4)：100 - 4 + 10 = 106 / 110
+        let verified_in_window = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            in_high_risk_window: true,
+            persona_kyc_verified_over_72h: true,
+            ..Default::default()
+        });
+        assert_eq!(verified_in_window.score, 106);
+        assert_eq!(verified_in_window.max_score, 110);
+        assert_eq!(verified_in_window.level, "safe");
+
+        // 3. 已过实名全绿无敏感期：110 / 110
+        let verified_clean = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            persona_kyc_verified_over_72h: true,
+            ..Default::default()
+        });
+        assert_eq!(verified_clean.score, 110);
+        assert_eq!(verified_clean.max_score, 110);
+
+        // 4. 实证过 Portal 恢复：同样解锁 +10 上限 110（且与 KYC 同时为 true 时不重复 +20）
+        let portal_passed = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            portal_verified_passed: true,
+            persona_kyc_verified_over_72h: true,
+            in_high_risk_window: true,
+            ..Default::default()
+        });
+        assert_eq!(portal_passed.score, 106);
+        assert_eq!(portal_passed.max_score, 110);
     }
 
     #[test]
@@ -909,8 +1021,8 @@ mod tests {
     }
 
     #[test]
-    fn cloud_only_ignores_local_dimensions_and_applies_kyc_buffer() {
-        // 100 - 20(跨洲) - 10(静默观察标) + 5(过KYC>72h) = 75 (watch / amber)
+    fn cloud_only_ignores_local_dimensions_and_applies_kyc_moat() {
+        // 100 - 20(跨洲) - 10(静默观察标) + 10(过实名护城河) = 80 / 110 (watch / amber)
         let res = compute_risk_score(&RiskScoreInput {
             confidence_mode: Some(ScoreConfidenceMode::CloudOnly),
             geo_cross_continent_mismatch: true,
@@ -922,13 +1034,14 @@ mod tests {
             telemetry_env_missing_count: 4,
             ..Default::default()
         });
-        assert_eq!(res.score, 75);
+        assert_eq!(res.score, 80);
+        assert_eq!(res.max_score, 110);
         assert_eq!(res.level, "watch");
         assert_eq!(res.confidence, "cloud_only");
     }
 
     #[test]
-    fn fatal_meltdown_locks_score_at_or_below_15() {
+    fn fatal_meltdown_locks_15_and_portal_hold_caps_35() {
         let banned = compute_risk_score(&RiskScoreInput {
             confidence_mode: Some(ScoreConfidenceMode::FullCombined),
             account_banned: true,
@@ -936,6 +1049,7 @@ mod tests {
             ..Default::default()
         });
         assert!(banned.score <= 15);
+        assert_eq!(banned.max_score, 100);
         assert_eq!(banned.level, "critical");
         assert_eq!(banned.color_token, "red");
 
@@ -944,7 +1058,8 @@ mod tests {
             portal_hold: true,
             ..Default::default()
         });
-        assert!(portal.score <= 15);
+        assert_eq!(portal.score, 35);
+        assert_eq!(portal.max_score, 100);
         assert_eq!(portal.level, "critical");
 
         let chat_restricted = compute_risk_score(&RiskScoreInput {
@@ -954,6 +1069,7 @@ mod tests {
             ..Default::default()
         });
         assert!(chat_restricted.score <= 15);
+        assert_eq!(chat_restricted.max_score, 100);
         assert_eq!(chat_restricted.level, "critical");
         assert_eq!(chat_restricted.color_token, "red");
     }
@@ -967,6 +1083,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(res.score, 76);
+        assert_eq!(res.max_score, 100);
         assert_eq!(res.confidence, "stale_7d");
         assert!(res.blind_spot_note.unwrap().contains("12 天前"));
     }

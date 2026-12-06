@@ -307,7 +307,13 @@ describe("v0.2.9 真机回归：熔断与盯防联动、无锁文案清理与出
     expect(screen.getByTestId("portal-unverified-value")).toHaveTextContent("待 sk 实证");
   });
 
-  it("顶栏显示新版本发布徽章，守卫配置页展示「立即更新 / 已是最新版本」与「GitHub 官网」按钮", () => {
+  it("顶栏显示新版本发布徽章，守卫配置页展示「立即更新 / 已是最新版本」与「GitHub 官网」按钮", async () => {
+    const detectSpy = vi.spyOn(ipc, "inspectClaudeDesktopInstall").mockResolvedValue({
+      installed: true,
+      version: "v0.10.28",
+      installKind: "msix",
+      exePath: "C:\\Program Files\\WindowsApps\\Claude\\claude.exe",
+    });
     useGuardStore.setState({
       updateInfo: {
         currentVersion: "0.3.0",
@@ -340,6 +346,8 @@ describe("v0.2.9 真机回归：熔断与盯防联动、无锁文案清理与出
     expect(
       within(screen.getByTestId("settings-updater-card")).getByRole("button", { name: /GitHub 官网/ })
     ).toBeInTheDocument();
+    await waitFor(() => expect(detectSpy).toHaveBeenCalledTimes(1));
+    await screen.findByText("v0.10.28 · MSIX");
     unmountSettings();
 
     // 无新版本时：设置弹窗显示只读「已是最新」徽章与单一「检查更新」按钮
@@ -362,6 +370,8 @@ describe("v0.2.9 真机回归：熔断与盯防联动、无锁文案清理与出
     expect(
       within(screen.getByTestId("settings-updater-card")).getByRole("button", { name: /GitHub 官网/ })
     ).toBeInTheDocument();
+    await waitFor(() => expect(detectSpy).toHaveBeenCalledTimes(2));
+    await screen.findByText("v0.10.28 · MSIX");
   });
 
   it("桌面端清空但 CLI 残留失效凭据/跨号缓存时：绝不报「纯净无混」，且清理 CLI 按钮保持可点击", () => {

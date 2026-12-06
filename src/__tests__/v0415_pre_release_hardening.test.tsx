@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 import { HudCard } from "@/components/HudCard";
@@ -216,5 +216,42 @@ describe("v0.4.15 上线前红队深度排查核心回归（P0 / P1 全闭环）
     const css = fs.readFileSync(path.resolve(process.cwd(), "src/styles/theme.css"), "utf8");
     expect(css).not.toMatch(/:root\s+\.guard-btn-flat:disabled/);
     expect(css).toMatch(/\[data-theme="light"\]\s+\.guard-btn-flat:disabled\s*\{[\s\S]*?border-color:\s*var\(--divider-strong\)/);
+  });
+
+  it("v0.4.23：RiskModal 取消/关闭触发 onCancel 清空敏感草稿，点确认按钮不误触 onCancel", async () => {
+    const onCancel = vi.fn();
+    const onPrimary = vi.fn();
+    useGuardStore.getState().openRiskModal({
+      tone: "warn",
+      title: "跨端账号确认测试",
+      rows: [{ label: "说明", value: "测试取消回调" }],
+      primaryLabel: "确认继续",
+      onPrimary,
+      onCancel,
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText("取消"));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onPrimary).not.toHaveBeenCalled();
+
+    // 再次打开并点主确认按钮：必须执行 onPrimary 且绝不触发 onCancel
+    const onCancel2 = vi.fn();
+    const onPrimary2 = vi.fn();
+    act(() => {
+      useGuardStore.getState().openRiskModal({
+        tone: "warn",
+        title: "跨端账号确认测试2",
+        rows: [{ label: "说明", value: "测试确认路径" }],
+        primaryLabel: "确认继续2",
+        onPrimary: onPrimary2,
+        onCancel: onCancel2,
+      });
+    });
+    fireEvent.click(await screen.findByText("确认继续2"));
+    await waitFor(() => {
+      expect(onPrimary2).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId("risk-modal")).not.toBeInTheDocument();
+    });
+    expect(onCancel2).not.toHaveBeenCalled();
   });
 });

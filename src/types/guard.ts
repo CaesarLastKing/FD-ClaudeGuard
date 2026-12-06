@@ -224,6 +224,8 @@ export interface RiskModalState {
   onSecondary?: () => void;
   dangerLabel?: string;
   onDanger?: () => void;
+  /** 用户取消/按 Esc/点遮罩或关闭按钮放弃弹窗时的清理回调（执行操作按钮时不触发） */
+  onCancel?: () => void;
 }
 
 export interface FixResult {
@@ -320,6 +322,8 @@ export interface ClaudeConn {
   clientSurface?: "desktop" | "cli" | "web" | "unknown";
   /** 连接来源端紧凑中文标签：客户端 / CLI / 网页端 / 未识别 */
   clientSurfaceLabel?: string;
+  /** 是否属于高危直连/禁区泄漏（命中 DIRECT 或禁区节点且未被 REJECT） */
+  severeLeak?: boolean;
 }
 
 export interface KillReport {

@@ -8,11 +8,13 @@
 
 | 层级 | 目录 / 文件 | 职责定位 | 含已完成项？ | AI 日常读取规则 |
 | :--- | :--- | :--- | :---: | :--- |
-| **1. 活跃跟踪表（热区）** | [`docs/active/feature-backlog.md`](./active/feature-backlog.md) | **需求表**：只记录未完成的新功能、重构优化、专项调研与生态规划 | ❌ 否 | **必读**（开工/排期/同步进度） |
+| **1. 活跃跟踪表（热区）** | [`docs/INDEX.md`](./INDEX.md) | **AI 速查总索引**：活跃热表、长期真源、代码守卫入口一屏速查 | ❌ 否 | **开工首读** |
+| | [`docs/LESSONS.md`](./LESSONS.md) | **项目专属教训库**：防封/解析/Windows/UI 踩坑与设计铁律 | 长期有效 | **开发/排障必读** |
+| | [`docs/active/feature-backlog.md`](./active/feature-backlog.md) | **需求表**：只记录未完成的新功能、重构优化、专项调研与生态规划 | ❌ 否 | **必读**（开工/排期/同步进度） |
 | | [`docs/active/bug-tracker.md`](./active/bug-tracker.md) | **Bug 表**：只记录未发布关闭的缺陷与待验收/待打包确认项 | ❌ 否 | **必读**（修 Bug/验收/发版前） |
 | | [`docs/active/decisions-open.md`](./active/decisions-open.md) | **待拍板决策表**：只记录卡住开发的开放选择题（Q 池） | ❌ 否 | **按需必读**（拍板后即移出） |
 | | [`docs/active/remaining-backlog-ranked.md`](./active/remaining-backlog-ranked.md) | **剩余待办排序总表**：`v0.4.16` 遗留项与优先级对照 | ❌ 否 | **按需参考** |
-| **2. 需求方案细节库（防失忆区）** | [`docs/specs/`](./specs/README.md) | **需求方案与讨论细节库**：进行中的复杂需求 `SPEC-<ID>-<slug>.md`，实时记录边界、否决项与增量 | 仅进行中方案（上线后迁 `archive/specs/`） | **讨论/开发该专题时必读必写** |
+| **2. 需求方案细节库（防失忆区）** | [`docs/specs/`](./specs/README.md) · `docs/iterations/` | **需求方案与迭代记录**：进行中的 `SPEC-<ID>-<slug>.md` 与按版本沉淀的迭代记录（如 `v0.4.17/dashboard-auto-sync/`） | 仅进行中方案（上线后迁 `archive/specs/`） | **讨论/开发该专题时必读必写** |
 | **3. 协作底座（预留区）** | `docs/sop/`（预留，暂不创建） | **多智能体协作 SOP 与状态**：为 `CaesarLastKing/sterlet` 分支合入预留的 `WORKFLOW.md` / `state.json` 空间 | — | **严禁手工占用或提前建目录** |
 | **4. 长期规范真源区** | [`docs/standards/`](./standards/) | **工程/UI/协议规范**：[`engineering-lifecycle-sop.md`](./standards/engineering-lifecycle-sop.md)、[`engineering-workflow.md`](./standards/engineering-workflow.md)、[`development-standard.md`](./standards/development-standard.md)、[`testing-standard.md`](./standards/testing-standard.md)、[`acceptance-checklist.md`](./standards/acceptance-checklist.md)、[`ui-design-system.md`](./standards/ui-design-system.md)、[`protocol-constants.md`](./standards/protocol-constants.md) | 长期有效 | 修改对应领域前按需读取 |
 | **5. 架构与核心知识** | [`docs/architecture/`](./architecture/) | **产品架构与防封知识库**：[`architecture-and-design.md`](./architecture/architecture-and-design.md)、[`anti-ban-playbook.md`](./architecture/anti-ban-playbook.md)、[`design-lessons-and-reflections.md`](./architecture/design-lessons-and-reflections.md)、[`reversible-safety-and-qa-plan.md`](./architecture/reversible-safety-and-qa-plan.md) | 长期有效 | 按需查阅 |

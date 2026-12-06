@@ -98,7 +98,13 @@ fn extract_rate_bucket(bucket: Option<&Value>) -> (Option<f64>, Option<String>) 
 }
 
 fn read_current_cli_org_prefix8() -> Option<String> {
-    let path = dirs::home_dir()?.join(".claude.json");
+    let path = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|dir| PathBuf::from(dir).join(".claude.json"))
+        .filter(|p| p.exists())
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude.json")))?;
     let raw = fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let org = val
@@ -143,25 +149,152 @@ fn parse_stdin_payload(raw: &str, now_ms: i64) -> Option<StatusLineQuotaFile> {
     })
 }
 
+#[cfg(windows)]
+fn atomic_replace_file_win32(src: &Path, dst: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    extern "system" {
+        fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32)
+            -> i32;
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        ) != 0
+    }
+}
+
+fn is_reparse_or_symlink_path(path: &Path) -> bool {
+    fn check(p: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+    if check(path) {
+        return true;
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.parent().is_none() || dir.as_os_str().is_empty() {
+            break;
+        }
+        if check(dir) {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
 fn atomic_write_text(path: &Path, text: &str) {
+    if is_reparse_or_symlink_path(path) {
+        return;
+    }
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    if is_reparse_or_symlink_path(path) {
+        return;
+    }
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if fs::write(&tmp, text.as_bytes()).is_ok()
-        && fs::rename(&tmp, path).is_err() {
-            let _ = fs::write(path, text.as_bytes());
+    if fs::write(&tmp, text.as_bytes()).is_ok() {
+        #[cfg(windows)]
+        let moved = atomic_replace_file_win32(&tmp, path);
+        #[cfg(not(windows))]
+        let moved = fs::rename(&tmp, path).is_ok();
+        if !moved {
             let _ = fs::remove_file(&tmp);
         }
+    }
+}
+
+#[cfg(windows)]
+fn is_current_process_elevated() -> bool {
+    use std::ffi::c_void;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            // Fail-Closed：无法确认非提权态时保守拒绝链式执行用户命令
+            return true;
+        }
+        let mut elevation = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            (&mut elevation as *mut TokenElevation).cast::<c_void>(),
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok == 0 || elevation.token_is_elevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn is_current_process_elevated() -> bool {
+    false
 }
 
 fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<String> {
+    // 环境变量深度守卫防短名/包装脚本自递归
+    if std::env::var_os("FD_QUOTA_BRIDGE_CHAIN").is_some() {
+        return None;
+    }
+    // R2-P1-2：若本进程处于管理员提权态，严禁执行用户可写目录里的原始链式命令（彻底阻断提权跳板）
+    if is_current_process_elevated() {
+        return None;
+    }
     let raw = fs::read_to_string(chain_path).ok()?;
     let cfg: StatusLineChainConfig = serde_json::from_str(&raw).ok()?;
     let orig_cmd = cfg.original_command?.trim().to_string();
     if orig_cmd.is_empty()
         || orig_cmd.contains("--statusline-bridge")
-        || orig_cmd.contains("fd-quota-bridge")
+        || orig_cmd.to_ascii_lowercase().contains("fd-quota-bridge")
     {
         return None;
     }
@@ -183,21 +316,36 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Strin
     };
 
     let mut child = cmd
+        .env("FD_QUOTA_BRIDGE_CHAIN", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // P2-1 + P1-B7：同时起独立线程异步排空 stdout 与写入 stdin，根治大载荷写满 4KB 管道死锁
+    let stdout_reader = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(raw_stdin.as_bytes());
+        let payload = raw_stdin.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload);
+        });
     }
+    let child_pid = child.id();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child.wait_with_output().ok()?;
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout).to_string();
+            Ok(Some(status)) => {
+                let bytes = stdout_reader
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                if status.success() {
+                    let text = String::from_utf8_lossy(&bytes).to_string();
                     if !text.trim().is_empty() {
                         return Some(text);
                     }
@@ -206,6 +354,16 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Strin
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    // 清杀整棵子进程树（含 cmd.exe 派生的 node/python 孙进程），防止僵尸残留
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        let _ = Command::new("taskkill")
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
+                            .output();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
@@ -256,5 +414,10 @@ mod tests {
         let s = "中文组织标识符测试1234";
         let prefix: String = s.trim().chars().take(8).collect();
         assert_eq!(prefix.chars().count(), 8);
+    }
+
+    #[test]
+    fn elevation_check_links_and_runs_cleanly() {
+        let _ = is_current_process_elevated();
     }
 }

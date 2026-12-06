@@ -1704,11 +1704,11 @@ body.hud-window-body,
   cursor: not-allowed;
 }
 
-/* Toast 进场微动效 */
+/* Toast 进场微动效（右上角安全区轻滑入，避免遮挡底部操作栏与弹窗确认键） */
 @keyframes toastSlideIn {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(-6px);
   }
   to {
     opacity: 1;

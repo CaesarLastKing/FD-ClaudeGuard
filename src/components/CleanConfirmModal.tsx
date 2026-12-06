@@ -33,12 +33,14 @@ export function CleanConfirmModal() {
   const [preview, setPreview] = useState<CleanupPlanPreview | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [skipBackup, setSkipBackup] = useState(false);
 
   useEffect(() => {
     if (!modal?.open) {
       setPreview(null);
       setScanError(null);
       setSelectedIds([]);
+      setSkipBackup(false);
       setLoading(false);
       setExecuting(false);
       return;
@@ -119,32 +121,43 @@ export function CleanConfirmModal() {
     if (selectedIds.length === 0 || executing) return;
     setExecuting(true);
     try {
-      const info = await ipc.backupAndCleanClaude(selectedIds);
+      const info = skipBackup
+        ? await ipc.backupAndCleanClaude(selectedIds, true)
+        : await ipc.backupAndCleanClaude(selectedIds);
       const onCompleted = modal.onCompleted;
       const fromMaintain = Boolean(
         modal.sourceLabel?.includes("清理恢复") || modal.sourceLabel?.includes("环境维护")
       );
       close();
-      pushToast(
-        "已完成原子备份并按勾选项清理",
-        `已归档至 ${info.fileName}（${info.sizeLabel}），未勾选项与受保护项（程序本体 / VM 镜像）保持 100% 完好。`,
-        "ok",
-        {
-          durationMs: 6500,
-          action: fromMaintain
-            ? {
-                label: "打开所在文件夹",
-                onClick: () =>
-                  void ipc
-                    .openFileFolder(info.fullPath)
-                    .catch((err) => pushToast("打开文件夹失败", String(err), "danger")),
-              }
-            : {
-                label: "前往清理恢复查看快照",
-                onClick: () => openSettingsModal("recovery"),
-              },
-        }
-      );
+      if (skipBackup) {
+        pushToast(
+          "已完成无痕彻底清理",
+          "已按勾选项彻底洗净旧号登录态与设备指纹，未在磁盘保留凭据明文 ZIP 备份。",
+          "ok",
+          { durationMs: 6500 }
+        );
+      } else {
+        pushToast(
+          "已完成原子备份并按勾选项清理",
+          `已归档至 ${info.fileName}（${info.sizeLabel}），未勾选项与受保护项（程序本体 / VM 镜像）保持 100% 完好。`,
+          "ok",
+          {
+            durationMs: 6500,
+            action: fromMaintain
+              ? {
+                  label: "打开所在文件夹",
+                  onClick: () =>
+                    void ipc
+                      .openFileFolder(info.fullPath)
+                      .catch((err) => pushToast("打开文件夹失败", String(err), "danger")),
+                }
+              : {
+                  label: "前往清理恢复查看快照",
+                  onClick: () => openSettingsModal("recovery"),
+                },
+          }
+        );
+      }
       if (onCompleted) {
         try {
           await onCompleted(info, selectedIds);
@@ -243,8 +256,16 @@ export function CleanConfirmModal() {
                   <span className="guard-chip guard-chip-neutral">{modal.sourceLabel}</span>
                 )}
               </div>
-              <div style={{ fontSize: 12, color: "var(--text-2)", marginTop: 3, lineHeight: 1.48 }}>
-                默认同时勾选<span style={{ color: "var(--text-strong)", fontWeight: 500 }}>桌面端与 CLI 登录态</span>以保障本机环境彻底干净；如需保留某端账号，直接取消勾选对应项即可。带「先备份 ZIP」标记的数据将原子打包后删除，随时可在「系统设置 → 清理恢复」一键还原。
+              <div style={{ fontSize: 12, color: skipBackup ? "var(--bad-fg)" : "var(--text-2)", marginTop: 3, lineHeight: 1.48 }}>
+                {skipBackup ? (
+                  <>
+                    已启用<span style={{ fontWeight: 600 }}>无痕换号清理</span>：将跳过凭据明文 ZIP 备份，所选旧号凭据与缓存将<span style={{ fontWeight: 600 }}>直接彻底删除且不可一键还原</span>；如需保留某端账号，请先取消勾选对应项。
+                  </>
+                ) : (
+                  <>
+                    默认同时勾选<span style={{ color: "var(--text-strong)", fontWeight: 500 }}>桌面端与 CLI 登录态</span>以保障本机环境彻底干净；如需保留某端账号，直接取消勾选对应项即可。带「先备份 ZIP」标记的数据将原子打包后删除，随时可在「系统设置 → 清理恢复」一键还原。
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -399,7 +420,11 @@ export function CleanConfirmModal() {
                             {isOptional ? (
                               <span className="guard-chip guard-chip-warn">默认保留防错删</span>
                             ) : cat.willBackup ? (
-                              <span className="guard-chip guard-chip-ok">先备份 ZIP</span>
+                              skipBackup ? (
+                                <span className="guard-chip guard-chip-fail">无痕跳过备份</span>
+                              ) : (
+                                <span className="guard-chip guard-chip-ok">先备份 ZIP</span>
+                              )
                             ) : (
                               <span className="guard-chip guard-chip-neutral">仅清理 · 不入 ZIP</span>
                             )}
@@ -576,6 +601,44 @@ export function CleanConfirmModal() {
                   </div>
                 </div>
 
+                <label
+                  data-testid="clean-modal-traceless-toggle"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: "9px 12px",
+                    borderRadius: 8,
+                    border: skipBackup
+                      ? "1px solid var(--bad-border)"
+                      : "1px solid var(--divider-strong)",
+                    background: skipBackup ? "var(--bad-bg)" : "var(--bg-card-band)",
+                    cursor: executing ? "not-allowed" : "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={skipBackup}
+                    disabled={executing}
+                    onChange={(e) => setSkipBackup(e.target.checked)}
+                    style={{ margin: 0, width: 14, height: 14, flexShrink: 0, accentColor: skipBackup ? "var(--bad-solid)" : undefined }}
+                  />
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 600,
+                        color: skipBackup ? "var(--bad-fg)" : "var(--text-1)",
+                      }}
+                    >
+                      无痕换号清理（跳过凭据明文 ZIP 备份，极致防残留）
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-2)", lineHeight: 1.45, marginTop: 2 }}>
+                      勾选后将直接彻底删除已选旧号 Cookie、Token 与设备指纹，不在磁盘留存备份压缩包（不可一键恢复，换号防连坐最安全）。
+                    </div>
+                  </div>
+                </label>
+
                 <div
                   style={{
                     fontSize: 11.5,
@@ -616,7 +679,7 @@ export function CleanConfirmModal() {
             已选 <span style={{ color: "var(--text-strong)", fontWeight: 500 }}>{stats.selectedCount} / {stats.totalCount}</span>{" "}
             项 · 预计备份{" "}
             <span style={{ color: "var(--text-strong)", fontWeight: 500 }}>
-              {formatBytesLabel(stats.backupBytes)}
+              {skipBackup ? "0 B (无痕跳过)" : formatBytesLabel(stats.backupBytes)}
             </span>{" "}
             · 预计清理{" "}
             <span style={{ color: "var(--text-strong)", fontWeight: 500 }}>
@@ -636,7 +699,11 @@ export function CleanConfirmModal() {
               type="button"
               data-testid="btn-clean-modal-confirm"
               disabled={loading || executing || stats.selectedCount === 0}
-              className="guard-btn guard-btn-primary guard-btn-sm"
+              className={
+                skipBackup
+                  ? "guard-btn-danger-hero"
+                  : "guard-btn guard-btn-primary guard-btn-sm"
+              }
               onClick={() => void handleConfirm()}
             >
               {executing ? (
@@ -646,8 +713,12 @@ export function CleanConfirmModal() {
               )}
               <span>
                 {executing
-                  ? "异步备份与清理中..."
-                  : `先备份并清理已选 ${stats.selectedCount} 项`}
+                  ? skipBackup
+                    ? "无痕彻底清理中..."
+                    : "异步备份与清理中..."
+                  : skipBackup
+                    ? `无痕彻底清理已选 ${stats.selectedCount} 项`
+                    : `先备份并清理已选 ${stats.selectedCount} 项`}
               </span>
             </button>
           </div>

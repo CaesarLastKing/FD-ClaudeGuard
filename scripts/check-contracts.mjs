@@ -388,7 +388,7 @@ const ALLOWED_RUST_OUTBOUND_HOSTS = new Set([
   "diag.rookiebird.org",
 ]);
 
-// 10b. NSIS 卸载钩子与 killswitch 防火墙阻断规则全量同步断言（防卸载后永久断网自锁）
+// 10b. NSIS 卸载钩子与 killswitch 防火墙阻断规则全量同步断言 + 单引号词法分裂守卫（防卸载后永久断网自锁）
 const killswitchRs = stripRustTests(
   fs.readFileSync(path.join(ROOT, "src-tauri/src/killswitch/mod.rs"), "utf8")
 );
@@ -397,6 +397,123 @@ for (const m of killswitchRs.matchAll(/pub const FIREWALL_(?:WAKE_)?RULE(?:_[A-Z
   const ruleName = m[1];
   if (!nsisHooks.includes(`name="${ruleName}"`)) {
     errors.push(`[NsisUninstallFirewall] src-tauri/nsis/hooks.nsh 卸载钩子缺失防火墙规则清理: ${ruleName}`);
+  }
+}
+for (const [idx, line] of nsisHooks.split(/\r?\n/).entries()) {
+  if (/nsExec::ExecToStack\s+'[^']*''/.test(line)) {
+    errors.push(
+      `[NsisLexicalSplit] src-tauri/nsis/hooks.nsh:${idx + 1} 在 NSIS 单引号参数内使用 '' 会触发参数分裂与栈失衡，请改用反引号包裹命令`
+    );
+  }
+}
+
+// 11. 全量 Tauri IPC 反白名单主窗口隔离守卫（Deny-by-default）：
+//     凡注册在 generate_handler! 中的命令，除显式登记的只读查询与 HUD 自身窗控命令外，100% 强制校验 ensure_main_window_caller，永久杜绝新增写/外连命令漏防！
+const NON_MAIN_ALLOWED_CMDS = new Set([
+  // HUD 自身只读/窗控所需命令
+  "get_config",
+  "get_snapshot",
+  "resize_hud_height",
+  "set_hud_edge_docked",
+  "set_hud_dock_hover",
+  "set_hud_pinned",
+  "set_hud_folded",
+  "show_main_window",
+  "hide_main_window",
+  "toggle_hud_window",
+  // 纯只读检测/列表/状态查询与前端日志落盘命令（无宿主系统改写与破坏性外连）
+  "run_preflight_checks",
+  "get_nodes_and_quality",
+  "get_deep_audit_status",
+  "get_live_connections",
+  "get_log_analysis",
+  "inspect_telemetry_data",
+  "preview_anonymous_feedback_payload",
+  "list_backups",
+  "inspect_claude_data_roots",
+  "inspect_claude_desktop_install_cmd",
+  "preview_claude_cleanup_plan_cmd",
+  "audit_startup_items",
+  "log_frontend_event",
+  "get_recent_guard_logs",
+  "inspect_rollback_status_cmd",
+  "audit_account_local",
+  "get_account_audit_history_report",
+  "get_cached_app_update",
+  "check_app_update",
+]);
+const libRsProd = stripRustTests(fs.readFileSync(path.join(ROOT, "src-tauri/src/lib.rs"), "utf8"));
+let guardedCmdCount = 0;
+for (const cmd of registeredCmds) {
+  if (NON_MAIN_ALLOWED_CMDS.has(cmd)) continue;
+  guardedCmdCount++;
+  const re = new RegExp(`#\\[tauri::command\\][\\s\\S]{0,600}?fn\\s+${cmd}\\s*\\([\\s\\S]{0,600}?\\{([\\s\\S]{0,500})`);
+  const m = libRsProd.match(re);
+  if (!m) {
+    errors.push(`[IpcWindowGuard] 未在 src-tauri/src/lib.rs 找到预期受控命令 ${cmd}`);
+  } else if (!/ensure_main_window_caller\s*\(|window\.label\(\)\s*!=\s*"main"/.test(m[1])) {
+    errors.push(`[IpcWindowGuard] 受控命令 ${cmd} 缺失主窗口权限隔离守卫 (ensure_main_window_caller)`);
+  }
+}
+
+// 12. PowerShell 5.1 提权无引号注入守卫 + 全仓生产代码禁裸 fs::write 守卫（除 config/mod.rs 唯一原语内部写临时文件外 0 豁免）
+if (/Set-ItemProperty[\s\S]{0,220}?\.replace\('\\''\s*,\s*"''"\)/.test(rollbackRs)) {
+  errors.push(`[Ps51QuoteInjection] src-tauri/src/rollback/mod.rs 禁止用单引号替换向 Set-ItemProperty 拼接用户可控值（PS 5.1 弯引号可闭合注入），请改用原生 winreg 或 Base64 解码表达式`);
+}
+for (const f of rsFiles) {
+  const rel = path.relative(ROOT, f).replace(/\\/g, "/");
+  const prod = stripRustTests(fs.readFileSync(f, "utf8"));
+  const lines = prod.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (/^\s*\/\//.test(ln)) continue;
+    if (!/\bfs::write\s*\(/.test(ln)) continue;
+    // 唯一合法豁免：config/mod.rs 中 atomic_write_text_safe 内部写唯一临时文件 &tmp_path
+    if (rel === "src-tauri/src/config/mod.rs" && ln.includes("&tmp_path")) continue;
+    errors.push(`[AtomicWrite] ${rel}:${i + 1} 生产代码禁止裸用 fs::write，请统一收口至 crate::config::atomic_write_text_safe`);
+  }
+}
+
+// 13. 全仓前端兜底版本号强制同步守卫（杜绝 Sidebar.tsx / SettingsModal.tsx / ipc.ts 漏同步）
+for (const rel of [
+  "src/components/Sidebar.tsx",
+  "src/components/SettingsModal.tsx",
+  "src/lib/ipc.ts",
+]) {
+  const content = fs.readFileSync(path.join(ROOT, rel), "utf8");
+  const expectedTag = `v${pkg.version}`;
+  if (rel.endsWith("ipc.ts")) {
+    const stageMatch = content.match(/stage:\s*"(v\d+\.\d+\.\d+)"/);
+    if (!stageMatch || stageMatch[1] !== expectedTag) {
+      errors.push(`[VersionFallbackSync] ${rel} 的 FALLBACK_PREFLIGHT.stage (${stageMatch?.[1] ?? "missing"}) 与 package.json (${expectedTag}) 不一致`);
+    }
+  } else {
+    const verMatch = content.match(/__APP_VERSION__[\s\S]{0,120}?:\s*"(v\d+\.\d+\.\d+)"/);
+    if (!verMatch || verMatch[1] !== expectedTag) {
+      errors.push(`[VersionFallbackSync] ${rel} 的兜底版本号 (${verMatch?.[1] ?? "missing"}) 与 package.json (${expectedTag}) 不一致`);
+    }
+  }
+}
+
+// 14. Tauri 生产 CSP 与同源嵌入式 AI 工具箱 iframe 合规守卫（防 frame-ancestors 'none' 拦截同源 iframe 导致整页白屏）
+const cspStr = String(tauriConf?.app?.security?.csp || "");
+if (!cspStr.includes("script-src 'self'") || !cspStr.includes("object-src 'none'") || !cspStr.includes("base-uri 'none'")) {
+  errors.push(`[ProdCsp] src-tauri/tauri.conf.json 缺少核心 CSP 强化指令（script-src 'self' / object-src 'none' / base-uri 'none'）`);
+}
+if (/frame-ancestors\s+'none'/i.test(cspStr)) {
+  errors.push(`[ProdCsp] src-tauri/tauri.conf.json 禁止设置 frame-ancestors 'none'（Tauri v2 HTTP 响应头会直接阻断同源 AI 工具箱 iframe），请使用 frame-ancestors 'self'`);
+}
+if (!/frame-ancestors\s+'self'/i.test(cspStr)) {
+  errors.push(`[ProdCsp] src-tauri/tauri.conf.json 缺少 frame-ancestors 'self' 点击劫持防护`);
+}
+const aiGameHtmlPath = path.join(ROOT, "public/aitools-game/index.html");
+if (fs.existsSync(aiGameHtmlPath)) {
+  const aiGameHtml = fs.readFileSync(aiGameHtmlPath, "utf8");
+  if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(aiGameHtml)) {
+    errors.push(`[ProdCsp] public/aitools-game/index.html 存在内联 <script>（生产 CSP script-src 'self' 下将被拦截）`);
+  }
+  if (/\son[a-z]+\s*=/i.test(aiGameHtml)) {
+    errors.push(`[ProdCsp] public/aitools-game/index.html 存在内联 on*= 事件处理器（生产 CSP 下将被拦截）`);
   }
 }
 
@@ -427,5 +544,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `✅ 静态契约检查通过 (10 维门禁全绿 | ${registeredCmds.length} commands, ${emitted.size} events, ${definedVars.size} CSS vars, v${pkg.version}, ${pkg.license})`
+  `✅ 静态契约检查通过 (14 维门禁全绿 | ${registeredCmds.length} commands (${guardedCmdCount} 主窗强隔离), ${emitted.size} events, ${definedVars.size} CSS vars, v${pkg.version}, ${pkg.license})`
 );

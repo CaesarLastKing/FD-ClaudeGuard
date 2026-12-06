@@ -128,13 +128,14 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
     let re_third_party_secret = RE_THIRD_PARTY_SECRET.get_or_init(|| {
         Regex::new(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{25,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b").unwrap()
     });
-    // 整行多值 HTTP Cookie 头（排除转义反斜杠 \ 防破坏 JSON 语法，且要求含 = 键值避免误伤普通日志）
+    // 整行多值 HTTP Cookie / Set-Cookie 头（排除转义反斜杠 \ 防破坏 JSON 语法，且要求含 = 键值避免误伤普通日志）
     let re_cookie_header = RE_COOKIE_HEADER.get_or_init(|| {
-        Regex::new(r#"(?i)\b(cookie\s*:\s*)([^\r\n"'}\\=;]+=[^\r\n"'}\\]+)"#).unwrap()
+        Regex::new(r#"(?i)\b((?:set-)?cookie\s*:\s*)([^\r\n"'}\\=;]+=[^\r\n"'}\\]+)"#).unwrap()
     });
+    // P1-C5：保留 key 与 value 周围的原始引号/转义引号（不破坏 JSON 语法），且对带引号值完整匹配到闭合引号（覆盖含空格与多值 Cookie）
     let re_kv = RE_KV_SECRET.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b(sessionKey|oauth_token|oauthToken|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|cookie|cf_clearance|x-api-key|anthropic-api-key|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)(?:\\)?["']?\s*([:=])\s*(?:\\)?["']?([^\s"',;}{\\]+)(?:\\)?["']?"#,
+            r#"(?i)\b(sessionKey|oauth_token|oauthToken|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|cookie|set-cookie|cf_clearance|__cf_bm|cf_chl_2|ant-did|lastActiveOrg|activitySessionId|_cfuvid|__Secure-next-auth\.session-token|ajs_user_id|x-api-key|anthropic-api-key|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|api_key|apiKey|authorization|client_secret|secret)(\\?["']?\s*[:=]\s*)(?:(\\")([^"\\\r\n]*)(\\")|(")([^"\\\r\n]*)(")|(')([^'\\\r\n]*)(')|([^\s"',;}{\\]+))"#,
         )
         .unwrap()
     });
@@ -149,8 +150,13 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
         )
         .unwrap()
     });
+    static RE_UNIX_USER_PATH: OnceLock<Regex> = OnceLock::new();
+    let re_unix_user_path = RE_UNIX_USER_PATH.get_or_init(|| {
+        Regex::new(r#"(?i)(/(?:mnt/[a-z]|[a-z])/Users/|/home/)([^/\s\x22'\x7d\r\n,;()\[\]]+)"#).unwrap()
+    });
+    // ACC-P0-6 + P1-C5：强制前导非字母数字边界 (^|[^0-9A-Za-z_])，防止 `node:2408:...` 吞入单词尾部 hex 导致完整公网 IPv6 逃逸
     let re_ipv6 = RE_IPV6.get_or_init(|| {
-        Regex::new(r"\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}\b").unwrap()
+        Regex::new(r"(?i)(^|[^0-9a-z_])(\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f.:]{0,15}\]?)").unwrap()
     });
     let re_ipv4 = RE_IPV4.get_or_init(|| {
         Regex::new(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b").unwrap()
@@ -195,7 +201,47 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
         .to_string();
     out = re_kv
         .replace_all(&out, |caps: &Captures| {
-            format!("{}{}{REDACT_PLACEHOLDER}", &caps[1], &caps[2])
+            let key = &caps[1];
+            let sep_part = &caps[2];
+            if let (Some(q1), Some(val), Some(q2)) = (caps.get(3), caps.get(4), caps.get(5)) {
+                if key.eq_ignore_ascii_case("authorization")
+                    && (val.as_str().to_ascii_lowercase().starts_with("bearer ")
+                        || val.as_str().to_ascii_lowercase().starts_with("basic "))
+                {
+                    caps[0].to_string()
+                } else {
+                    format!("{key}{sep_part}{}{REDACT_PLACEHOLDER}{}", q1.as_str(), q2.as_str())
+                }
+            } else if let (Some(q1), Some(val), Some(q2)) = (caps.get(6), caps.get(7), caps.get(8)) {
+                if key.eq_ignore_ascii_case("authorization")
+                    && (val.as_str().to_ascii_lowercase().starts_with("bearer ")
+                        || val.as_str().to_ascii_lowercase().starts_with("basic "))
+                {
+                    caps[0].to_string()
+                } else {
+                    format!("{key}{sep_part}{}{REDACT_PLACEHOLDER}{}", q1.as_str(), q2.as_str())
+                }
+            } else if let (Some(q1), Some(val), Some(q2)) = (caps.get(9), caps.get(10), caps.get(11)) {
+                if key.eq_ignore_ascii_case("authorization")
+                    && (val.as_str().to_ascii_lowercase().starts_with("bearer ")
+                        || val.as_str().to_ascii_lowercase().starts_with("basic "))
+                {
+                    caps[0].to_string()
+                } else {
+                    format!("{key}{sep_part}{}{REDACT_PLACEHOLDER}{}", q1.as_str(), q2.as_str())
+                }
+            } else if let Some(val) = caps.get(12) {
+                if key.eq_ignore_ascii_case("authorization")
+                    && (val.as_str().eq_ignore_ascii_case("bearer")
+                        || val.as_str().eq_ignore_ascii_case("basic"))
+                {
+                    caps[0].to_string()
+                } else {
+                    format!("{key}{sep_part}{REDACT_PLACEHOLDER}")
+                }
+            } else {
+                caps[0].to_string()
+            }
         })
         .to_string();
     out = re_user_path
@@ -212,17 +258,66 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
             }
         })
         .to_string();
+    out = re_unix_user_path
+        .replace_all(&out, |caps: &Captures| {
+            format!("{}{REDACT_PLACEHOLDER}", &caps[1])
+        })
+        .to_string();
     out = re_ipv6
         .replace_all(&out, |caps: &Captures| {
-            let s = &caps[0];
-            // 排除 HH:MM:SS 时间戳与本机回环地址
-            if (s.len() == 8 && s.as_bytes()[2] == b':' && s.as_bytes()[5] == b':')
-                || s == "::1"
-                || s == "::"
-            {
-                s.to_string()
+            let boundary_prefix = &caps[1];
+            let raw = &caps[2];
+            // R2-P1-9 + P1-C5：配合前导非字母数字边界，安全剥离句尾标点 `.` 与 `:port`，同时保留 `::` 合法压缩开头
+            let (leading_prefix, rest_after_lead) =
+                if raw.starts_with(':') && !raw.starts_with("::") {
+                    (":", &raw[1..])
+                } else {
+                    ("", raw)
+                };
+            let (body_no_trail_dot, trailing_dot) = if let Some(s) = rest_after_lead.strip_suffix('.') {
+                (s, ".")
             } else {
-                REDACT_PLACEHOLDER.to_string()
+                (rest_after_lead, "")
+            };
+            let has_brackets = body_no_trail_dot.starts_with('[') && body_no_trail_dot.ends_with(']');
+            let trimmed = body_no_trail_dot.trim_matches(|c| c == '[' || c == ']');
+            if trimmed.len() == 8
+                && trimmed.as_bytes().get(2) == Some(&b':')
+                && trimmed.as_bytes().get(5) == Some(&b':')
+            {
+                return format!("{boundary_prefix}{raw}");
+            }
+            let parsed_pair: Option<(std::net::Ipv6Addr, &str)> =
+                if let Ok(addr) = trimmed.parse::<std::net::Ipv6Addr>() {
+                    Some((addr, ""))
+                } else if !has_brackets {
+                    trimmed.rsplit_once(':').and_then(|(ip_part, port_part)| {
+                        if !port_part.is_empty()
+                            && port_part.len() <= 5
+                            && port_part.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            ip_part
+                                .parse::<std::net::Ipv6Addr>()
+                                .ok()
+                                .map(|addr| (addr, &trimmed[ip_part.len()..]))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+            if let Some((addr, port_suffix)) = parsed_pair {
+                let seg0 = addr.segments()[0];
+                if addr.is_loopback() || addr.is_unspecified() || (seg0 & 0xffc0) == 0xfe80 {
+                    format!("{boundary_prefix}{raw}")
+                } else if has_brackets {
+                    format!("{boundary_prefix}{leading_prefix}[{REDACT_PLACEHOLDER}]{trailing_dot}")
+                } else {
+                    format!("{boundary_prefix}{leading_prefix}{REDACT_PLACEHOLDER}{port_suffix}{trailing_dot}")
+                }
+            } else {
+                format!("{boundary_prefix}{raw}")
             }
         })
         .to_string();
@@ -261,14 +356,23 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
     out
 }
 
-/// T-302/T-303：面向云端遥测与匿名排障上报的强脱敏函数（在通用脱敏基础上额外剥离完整 UUID / orgId）
+/// T-302/T-303 + ACC-P0-6：面向云端遥测与匿名排障上报的强脱敏函数（额外剥离完整 UUID、半脱敏邮箱与 32 位 hex 指纹）
 pub fn sanitize_for_telemetry(input: &str) -> String {
     static RE_UUID: OnceLock<Regex> = OnceLock::new();
+    static RE_MASKED_EMAIL: OnceLock<Regex> = OnceLock::new();
+    static RE_HEX32: OnceLock<Regex> = OnceLock::new();
     let re_uuid = RE_UUID.get_or_init(|| {
         Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b").unwrap()
     });
+    // R2-P1-9：允许 `*` 开头（堵住 `***@corp.com` 等短用户名掩码邮箱逃逸云端遥测）
+    let re_masked_email = RE_MASKED_EMAIL.get_or_init(|| {
+        Regex::new(r"[A-Za-z0-9._%+*-]*\*{2,}[A-Za-z0-9._%+*-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()
+    });
+    let re_hex32 = RE_HEX32.get_or_init(|| Regex::new(r"(?i)\b[0-9a-f]{32}\b").unwrap());
     let base = sanitize_sensitive_text(input);
-    re_uuid.replace_all(&base, REDACT_PLACEHOLDER).to_string()
+    let step1 = re_uuid.replace_all(&base, REDACT_PLACEHOLDER);
+    let step2 = re_masked_email.replace_all(&step1, REDACT_PLACEHOLDER);
+    re_hex32.replace_all(&step2, REDACT_PLACEHOLDER).to_string()
 }
 
 /// 递归强脱敏任意 JSON 值中的所有字符串字段（所有出站遥测 Payload 统一经过此兜底）
@@ -345,17 +449,32 @@ pub fn list_backups_in(dir: &Path) -> Vec<BackupInfo> {
     list
 }
 
-/// 删除单份历史备份快照（严格校验文件名防路径穿越）
-pub fn delete_backup_file_in(dir: &Path, file_name: &str) -> Result<String, String> {
+/// 全仓唯一备份压缩包文件名校验原语（阻断空串、非 `.zip`、`..`、`/`、`\`、Windows 盘符 `:` 与多路径组件）
+pub(crate) fn validate_safe_backup_zip_name(file_name: &str) -> Result<(), String> {
     if file_name.is_empty()
+        || !file_name.ends_with(".zip")
         || file_name.contains("..")
         || file_name.contains('/')
         || file_name.contains('\\')
-        || !file_name.ends_with(".zip")
+        || file_name.contains(':')
+        || file_name.contains('\0')
     {
         return Err(format!("[{FD_ERR_BACKUP_TX}] 非法的备份文件名: {file_name}"));
     }
+    let comps: Vec<_> = Path::new(file_name).components().collect();
+    if comps.len() != 1
+        || !matches!(comps[0], std::path::Component::Normal(s) if s == std::ffi::OsStr::new(file_name))
+    {
+        return Err(format!("[{FD_ERR_BACKUP_TX}] 非法的备份文件名: {file_name}"));
+    }
+    Ok(())
+}
+
+/// 删除单份历史备份快照（严格校验文件名防路径穿越与重解析点）
+pub fn delete_backup_file_in(dir: &Path, file_name: &str) -> Result<String, String> {
+    validate_safe_backup_zip_name(file_name)?;
     let path = dir.join(file_name);
+    crate::config::ensure_no_reparse_point_in_path(&path, "删除备份文件安全校验")?;
     if !path.exists() {
         return Err(format!("[{FD_ERR_BACKUP_TX}] 备份文件不存在: {file_name}"));
     }
@@ -552,8 +671,38 @@ fn classify_claude_file(
         return FileDisposition::Category(CLEAN_CAT_CACHE, false);
     }
 
-    // 4. Local\Claude-Data 根下的顶层 config.json 为 MSIX OAuth 凭证缓存，归入登录态
-    if is_claude_data_root && file_name == "config.json" {
+    // 4. 核心鉴权/指纹/数据库路径豁免 50MB 保护阈值（ACC-P0-1：绝不因老号 IndexedDB/Cookies/LevelDB 超过 50MB 而漏洗连坐）
+    let is_known_auth_or_fingerprint_storage = is_claude_data_root
+        && matches!(
+            file_name,
+            "config.json" | "ant-did" | "ant-device-registry.json" | "plan-usage-history.json"
+        )
+        || matches!(
+            file_name,
+            "cookies"
+                | "cookies-journal"
+                | "plan-usage-history.json"
+                | "ant-did"
+                | "ant-device-registry.json"
+                | "dips"
+                | "dips-wal"
+                | "dips-shm"
+                | "local state"
+                | "preferences"
+        )
+        || segments.iter().any(|s| {
+            matches!(
+                *s,
+                "network"
+                    | "indexeddb"
+                    | "local storage"
+                    | "session storage"
+                    | "leveldb"
+                    | "webstorage"
+                    | "shared dictionary"
+            )
+        });
+    if is_known_auth_or_fingerprint_storage {
         return FileDisposition::Category(CLEAN_CAT_AUTH, true);
     }
 
@@ -575,6 +724,7 @@ fn scan_root_dir(
     is_telemetry_root: bool,
     is_classic_local: bool,
     is_claude_data_root: bool,
+    force_category: Option<(&'static str, bool)>,
     entries_out: &mut Vec<ScannedEntry>,
     protected_reasons: &mut std::collections::BTreeSet<String>,
 ) {
@@ -629,13 +779,17 @@ fn scan_root_dir(
                     .to_string_lossy()
                     .replace('\\', "/");
                 let size_bytes = meta.len();
-                let disposition = classify_claude_file(
-                    &rel,
-                    size_bytes,
-                    is_telemetry_root,
-                    is_classic_local,
-                    is_claude_data_root,
-                );
+                let disposition = if let Some((cat_id, will_backup)) = force_category {
+                    FileDisposition::Category(cat_id, will_backup)
+                } else {
+                    classify_claude_file(
+                        &rel,
+                        size_bytes,
+                        is_telemetry_root,
+                        is_classic_local,
+                        is_claude_data_root,
+                    )
+                };
                 if let FileDisposition::Protected(reason) = disposition {
                     protected_reasons.insert(reason.to_string());
                 }
@@ -822,10 +976,22 @@ pub fn discover_claude_data_roots_from(
 ) -> ClaudeDataRoots {
     let classic_roaming = config_dir.map(|d| d.join("Claude"));
     let classic_local = data_local_dir.map(|d| d.join("Claude"));
-    let telemetry = home_dir.map(|h| h.join(".claude").join("telemetry"));
-    let cli_claude_json = home_dir.map(|h| h.join(".claude.json"));
-    let cli_credentials = home_dir.map(|h| h.join(".claude").join(".credentials.json"));
-    let cli_backups_dir = home_dir.map(|h| h.join(".claude").join("backups"));
+    let custom_cli_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let cli_root = custom_cli_dir
+        .clone()
+        .or_else(|| home_dir.map(|h| h.join(".claude")));
+    let telemetry = cli_root.as_ref().map(|d| d.join("telemetry"));
+    let cli_claude_json = custom_cli_dir
+        .as_ref()
+        .map(|d| d.join(".claude.json"))
+        .filter(|p| p.exists())
+        .or_else(|| home_dir.map(|h| h.join(".claude.json")));
+    let cli_credentials = cli_root.as_ref().map(|d| d.join(".credentials.json"));
+    let cli_backups_dir = cli_root.as_ref().map(|d| d.join("backups"));
     let mut msix_roots = Vec::new();
     let mut msix_claude_data = Vec::new();
     let mut classic_install_detected = false;
@@ -841,7 +1007,15 @@ pub fn discover_claude_data_roots_from(
             for e in entries.flatten() {
                 let pkg_name = e.file_name().to_string_lossy().to_string();
                 let lower = pkg_name.to_lowercase();
-                if lower.contains("claude") || lower.contains("anthropic") {
+                // 严格匹配 Anthropic / Claude Desktop MSIX 官方包名并排除本工具或第三方同名工具，防误删无关 UWP 数据
+                let is_official_claude_pkg = !lower.contains("fdtools")
+                    && !lower.contains("claude-guard")
+                    && !lower.contains("claudeguard")
+                    && (lower.starts_with("claude_")
+                        || lower.starts_with("anthropic")
+                        || lower.contains("pzs8sxrjxfjjc")
+                        || lower.contains("anthropicclaude"));
+                if is_official_claude_pkg {
                     let roaming = e
                         .path()
                         .join("LocalCache")
@@ -854,28 +1028,48 @@ pub fn discover_claude_data_roots_from(
                         .join("Claude");
                     if roaming.exists() || local.exists() {
                         msix_roots.push(MsixClaudeRoot {
-                            package_dir_name: pkg_name,
+                            package_dir_name: pkg_name.clone(),
                             roaming,
                             local,
                         });
+                    }
+                    // ACC-P0-1：同步纳入 MSIX LocalState / RoamingState / TempState 持久化容器，杜绝跨号指纹残留
+                    for sub_state in ["LocalState", "RoamingState", "TempState"] {
+                        let st_dir = e.path().join(sub_state);
+                        if st_dir.is_dir() {
+                            msix_claude_data.push(ClaudeDataExtraRoot {
+                                package_dir_name: format!("{pkg_name}__{sub_state}"),
+                                dir: st_dir,
+                            });
+                        }
                     }
                 }
             }
         }
         let claude_data_dir = local_base.join("Claude-Data");
         if let Ok(entries) = fs::read_dir(&claude_data_dir) {
+            let mut has_root_level_files = false;
             for e in entries.flatten() {
                 let pkg_name = e.file_name().to_string_lossy().to_string();
                 let lower = pkg_name.to_lowercase();
-                if lower.contains("claude") || lower.contains("anthropic") {
-                    let p = e.path();
-                    if p.is_dir() {
+                let p = e.path();
+                if p.is_dir() {
+                    if lower.contains("claude") || lower.contains("anthropic") {
                         msix_claude_data.push(ClaudeDataExtraRoot {
                             package_dir_name: pkg_name,
                             dir: p,
                         });
                     }
+                } else if p.is_file() {
+                    has_root_level_files = true;
                 }
+            }
+            // ACC-P0-1：若 %LOCALAPPDATA%\Claude-Data 根目录直接落盘了 ant-did / ant-device-registry.json 等文件，纳入扫描
+            if has_root_level_files {
+                msix_claude_data.push(ClaudeDataExtraRoot {
+                    package_dir_name: "__root_files__".into(),
+                    dir: claude_data_dir,
+                });
             }
         }
     }
@@ -910,6 +1104,7 @@ fn scan_all_claude_roots(
             false,
             false,
             false,
+            None,
             &mut entries,
             &mut protected_reasons,
         );
@@ -922,6 +1117,7 @@ fn scan_all_claude_roots(
             false,
             true,
             false,
+            None,
             &mut entries,
             &mut protected_reasons,
         );
@@ -934,6 +1130,7 @@ fn scan_all_claude_roots(
             true,
             false,
             false,
+            None,
             &mut entries,
             &mut protected_reasons,
         );
@@ -945,10 +1142,33 @@ fn scan_all_claude_roots(
                 entries.push(ScannedEntry {
                     abs_path: p.to_path_buf(),
                     zip_name: "cli/.claude.json".to_string(),
-                    display_hint: "~\\.claude.json (仅清除 oauthAccount)".to_string(),
+                    display_hint: "~\\.claude.json (清除账号与设备指纹)".to_string(),
                     size_bytes: meta.len(),
                     disposition: FileDisposition::Category(CLEAN_CAT_CLI_AUTH, true),
                 });
+            }
+        }
+        // ACC-P0-1：同步扫描 $HOME/.claude.json.backup* 残留旧号备份文件
+        if let Some(home) = p.parent() {
+            if let Ok(rd) = fs::read_dir(home) {
+                for ent in rd.flatten() {
+                    let fname = ent.file_name().to_string_lossy().to_string();
+                    if !fname.starts_with(".claude.json.backup") {
+                        continue;
+                    }
+                    let bp = ent.path();
+                    if let Ok(meta) = fs::symlink_metadata(&bp) {
+                        if !meta.file_type().is_symlink() && meta.is_file() {
+                            entries.push(ScannedEntry {
+                                abs_path: bp,
+                                zip_name: format!("cli/{fname}"),
+                                display_hint: format!("~\\{fname}"),
+                                size_bytes: meta.len(),
+                                disposition: FileDisposition::Category(CLEAN_CAT_CLI_AUTH, true),
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -962,6 +1182,25 @@ fn scan_all_claude_roots(
                     size_bytes: meta.len(),
                     disposition: FileDisposition::Category(CLEAN_CAT_CLI_AUTH, true),
                 });
+            }
+        }
+        // ACC-P0-1 + R2-P1-8：同步扫描 ~/.claude/{debug,cache,statsig,session-env} 残留缓存/指纹目录，并强制归入 CLEAN_CAT_CLI_AUTH 确保 CLI 单项清理也能一并清净
+        if let Some(dot_claude) = p.parent() {
+            for sub in ["debug", "cache", "statsig", "session-env"] {
+                let sub_dir = dot_claude.join(sub);
+                if sub_dir.is_dir() {
+                    scan_root_dir(
+                        &sub_dir,
+                        &format!("cli/.claude/{sub}"),
+                        &format!("~\\.claude\\{sub}"),
+                        false,
+                        false,
+                        false,
+                        Some((CLEAN_CAT_CLI_AUTH, true)),
+                        &mut entries,
+                        &mut protected_reasons,
+                    );
+                }
             }
         }
     }
@@ -995,6 +1234,7 @@ fn scan_all_claude_roots(
                 false,
                 false,
                 false,
+                None,
                 &mut entries,
                 &mut protected_reasons,
             );
@@ -1007,13 +1247,43 @@ fn scan_all_claude_roots(
                 false,
                 false,
                 false,
+                None,
                 &mut entries,
                 &mut protected_reasons,
             );
         }
     }
     for extra in &roots.msix_claude_data {
-        if extra.dir.exists() {
+        if !extra.dir.exists() {
+            continue;
+        }
+        if extra.package_dir_name == "__root_files__" {
+            // 仅扫描 Claude-Data 根级直落文件（如 ant-did / ant-device-registry.json），避免重复遍历子目录
+            if let Ok(rd) = fs::read_dir(&extra.dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let Ok(meta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        continue;
+                    }
+                    let fname = ent.file_name().to_string_lossy().to_string();
+                    let disp = classify_claude_file(&fname, meta.len(), false, false, true);
+                    if let FileDisposition::Protected(reason) = disp {
+                        protected_reasons.insert(reason.to_string());
+                        continue;
+                    }
+                    entries.push(ScannedEntry {
+                        abs_path: p,
+                        zip_name: format!("claude-data-root/{fname}"),
+                        display_hint: format!("%LOCALAPPDATA%\\Claude-Data\\{fname}"),
+                        size_bytes: meta.len(),
+                        disposition: disp,
+                    });
+                }
+            }
+        } else {
             scan_root_dir(
                 &extra.dir,
                 &format!("claude-data/{}", extra.package_dir_name),
@@ -1021,6 +1291,7 @@ fn scan_all_claude_roots(
                 false,
                 false,
                 true,
+                None,
                 &mut entries,
                 &mut protected_reasons,
             );
@@ -1485,6 +1756,14 @@ pub fn create_snapshot_zip(
 pub fn backup_and_clean_claude_dirs_selected(
     selected_categories: Option<&[String]>,
 ) -> Result<BackupInfo, String> {
+    backup_and_clean_claude_dirs_selected_with_options(selected_categories, false)
+}
+
+/// 拍板 4：支持无痕模式（`skip_backup=true` 时跳过凭据明文 ZIP 备份，直接按勾选项彻底清洗）
+pub fn backup_and_clean_claude_dirs_selected_with_options(
+    selected_categories: Option<&[String]>,
+    skip_backup: bool,
+) -> Result<BackupInfo, String> {
     let started = std::time::Instant::now();
     // 循环强杀并等待直至 Claude 进程树归 0（最长 3 秒），防止 Electron/MSIX 句柄未释放导致 Cookies/logs 删除失败
     for attempt in 0..10 {
@@ -1506,14 +1785,23 @@ pub fn backup_and_clean_claude_dirs_selected(
     // 额外等待 200ms 确保 Windows 文件系统句柄彻底释放
     std::thread::sleep(std::time::Duration::from_millis(200));
     let roots = discover_claude_data_roots();
-    let info = backup_and_clean_with_roots_selected(&backups_dir(), &roots, selected_categories)?;
+    let info = backup_and_clean_with_roots_selected_with_options(
+        &backups_dir(),
+        &roots,
+        selected_categories,
+        skip_backup,
+    )?;
+    // ACC-P0-1：清理登录态或 CLI 凭据后同步删除本地 statusline-quota.json，防止旧号额度串账
+    if let Some(local_dir) = dirs::data_local_dir() {
+        let _ = fs::remove_file(local_dir.join("FDClaudeGuard").join("statusline-quota.json"));
+    }
     crate::logger::log_event(
         "INFO",
         "maintenance",
         "backup_and_clean_done",
         Some(started.elapsed().as_millis() as u64),
         format!(
-            "原子备份与分项清理全部完成: {} ({})，耗时 {}ms",
+            "清理全部完成 (skip_backup={skip_backup}): {} ({})，耗时 {}ms",
             info.file_name,
             info.size_label,
             started.elapsed().as_millis()
@@ -1537,6 +1825,15 @@ pub fn backup_and_clean_with_roots_selected(
     roots: &ClaudeDataRoots,
     selected_categories: Option<&[String]>,
 ) -> Result<BackupInfo, String> {
+    backup_and_clean_with_roots_selected_with_options(bdir, roots, selected_categories, false)
+}
+
+pub fn backup_and_clean_with_roots_selected_with_options(
+    bdir: &Path,
+    roots: &ClaudeDataRoots,
+    selected_categories: Option<&[String]>,
+    skip_backup: bool,
+) -> Result<BackupInfo, String> {
     let selected_set: std::collections::HashSet<String> = match selected_categories {
         Some(list) if !list.is_empty() => list.iter().cloned().collect(),
         Some(_) => {
@@ -1548,27 +1845,56 @@ pub fn backup_and_clean_with_roots_selected(
             .collect(),
     };
 
-    let (info, archived_paths) =
-        create_snapshot_zip_for_categories_inner(bdir, "clean", roots, Some(&selected_set))?;
+    let (info, archived_paths) = if skip_backup {
+        (
+            BackupInfo {
+                file_name: "无痕清理（未保留凭据明文 ZIP 备份）".into(),
+                full_path: String::new(),
+                created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                created_ts: chrono::Utc::now().timestamp(),
+                size_bytes: 0,
+                size_label: "0 B".into(),
+                kind: "clean_traceless".into(),
+            },
+            std::collections::HashSet::new(),
+        )
+    } else {
+        create_snapshot_zip_for_categories_inner(bdir, "clean", roots, Some(&selected_set))?
+    };
 
     let (entries, _) = scan_all_claude_roots(roots);
     let mut removed_files = 0usize;
     let mut freed_bytes = 0u64;
+    let mut locked_auth_failures: Vec<String> = Vec::new();
     for e in entries {
         if let FileDisposition::Category(cid, will_backup) = e.disposition {
             if selected_set.contains(cid) {
-                // BUG-P1-18：对于要求备份的文件（will_backup=true），仅当确实已安全归档进 ZIP 才允许删除，绝不盲删漏备文件
-                if will_backup && !archived_paths.contains(&e.abs_path) {
+                let is_critical_auth = cid == CLEAN_CAT_AUTH || cid == CLEAN_CAT_CLI_AUTH;
+                // BUG-P1-18 + ACC-P0-1：非无痕模式下要求备份的文件仅当确实已归档进 ZIP 才允许删除；
+                // 若是核心鉴权/指纹文件被占用导致未能归档或未能删除，必须登记报错，绝不静默跳过报成功！
+                if !skip_backup && will_backup && !archived_paths.contains(&e.abs_path) {
+                    if is_critical_auth {
+                        locked_auth_failures.push(format!("{} (被进程占用无法归档)", e.display_hint));
+                    }
                     continue;
                 }
                 if cid == CLEAN_CAT_CLI_AUTH && e.zip_name == "cli/.claude.json" {
-                    // 无损清除 ~/.claude.json 中的 oauthAccount 登录态，保留其余个人偏好设置
-                    if strip_oauth_account_from_claude_json(&e.abs_path).is_ok() {
-                        removed_files += 1;
+                    match strip_oauth_account_from_claude_json(&e.abs_path) {
+                        Ok(_) => removed_files += 1,
+                        Err(err) => locked_auth_failures.push(format!("{} ({err})", e.display_hint)),
                     }
-                } else if fs::remove_file(&e.abs_path).is_ok() {
-                    removed_files += 1;
-                    freed_bytes = freed_bytes.saturating_add(e.size_bytes);
+                } else {
+                    match fs::remove_file(&e.abs_path) {
+                        Ok(()) => {
+                            removed_files += 1;
+                            freed_bytes = freed_bytes.saturating_add(e.size_bytes);
+                        }
+                        Err(err) => {
+                            if is_critical_auth && e.abs_path.exists() {
+                                locked_auth_failures.push(format!("{} ({err})", e.display_hint));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1590,13 +1916,28 @@ pub fn backup_and_clean_with_roots_selected(
         prune_empty_subdirs(&m.local);
     }
     for extra in &roots.msix_claude_data {
-        prune_empty_subdirs(&extra.dir);
+        if extra.package_dir_name != "__root_files__" {
+            prune_empty_subdirs(&extra.dir);
+        }
+    }
+
+    if !locked_auth_failures.is_empty() {
+        let preview: Vec<&str> = locked_auth_failures.iter().take(4).map(String::as_str).collect();
+        let more = if locked_auth_failures.len() > 4 {
+            format!(" 等共 {} 项", locked_auth_failures.len())
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "[{FD_ERR_BACKUP_TX}] 检测到关键鉴权/指纹文件被系统或残留进程占用，未能彻底洗净：{}{more}。请彻底关闭 Claude/终端后重试，严禁带残留换号连坐！",
+            preview.join("；")
+        ));
     }
 
     crate::logger::log_info(
         "maintenance",
         format!(
-            "分项清理完成: selected={:?} removed_files={removed_files} freed={}",
+            "分项清理完成: selected={:?} skip_backup={skip_backup} removed_files={removed_files} freed={}",
             selected_set.iter().collect::<Vec<_>>(),
             format_size(freed_bytes)
         ),
@@ -1604,7 +1945,7 @@ pub fn backup_and_clean_with_roots_selected(
     Ok(info)
 }
 
-/// 无损剥离 `~/.claude.json` 中的 `oauthAccount` 与 `cachedUsageUtilization` 旧号残留（保留用户其余偏好与项目记录）
+/// ACC-P0-1：白名单清洗 `~/.claude.json`——仅保留纯本地 UI/工作区偏好键，彻底抹除 `oauthAccount`、`machineID`、`userID`、`anonymousId`、`firstStartTime` 及全部 `cached*`/`*Cache` 旧号设备与风控指纹，杜绝同机换号连坐！
 pub fn strip_oauth_account_from_claude_json(path: &Path) -> Result<bool, String> {
     if !path.exists() {
         return Ok(false);
@@ -1615,25 +1956,38 @@ pub fn strip_oauth_account_from_claude_json(path: &Path) -> Result<bool, String>
     let Some(obj) = val.as_object_mut() else {
         return Ok(false);
     };
-    let removed_oauth = obj.remove("oauthAccount").is_some();
-    let removed_usage = obj.remove("cachedUsageUtilization").is_some();
-    if !removed_oauth && !removed_usage {
+    const SAFE_LOCAL_PREF_WHITELIST: &[&str] = &[
+        "theme",
+        "projects",
+        "mcpServers",
+        "autoUpdaterStatus",
+        "preferredNotifChannel",
+        "shiftEnterKeyBindingInstalled",
+        "editorMode",
+        "verbose",
+        "hasCompletedOnboarding",
+        "installMethod",
+        "tipsHistory",
+    ];
+    let before_len = obj.len();
+    obj.retain(|k, _| SAFE_LOCAL_PREF_WHITELIST.contains(&k.as_str()));
+    // P2-3：同步剥离 projects.* 子对象中的 lastSessionId 等旧号会话标识，保留项目路径与信任偏好
+    let mut stripped_project_session = false;
+    if let Some(projects_map) = obj.get_mut("projects").and_then(|v| v.as_object_mut()) {
+        for proj in projects_map.values_mut() {
+            if let Some(pobj) = proj.as_object_mut() {
+                if pobj.remove("lastSessionId").is_some() {
+                    stripped_project_session = true;
+                }
+            }
+        }
+    }
+    if obj.len() == before_len && !stripped_project_session {
         return Ok(false);
     }
     let out =
         serde_json::to_string_pretty(&val).map_err(|e| format!("序列化 .claude.json 失败: {e}"))?;
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| ".claude.json".to_string());
-    let tmp = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, &out).map_err(|e| format!("写入 .claude.json 临时文件失败: {e}"))?;
-    if fs::rename(&tmp, path).is_err() {
-        fs::write(path, &out).map_err(|e| format!("写回 .claude.json 失败: {e}"))?;
-        let _ = fs::remove_file(&tmp);
-    }
+    crate::config::atomic_write_text_safe(path, &out, "写回 .claude.json 失败")?;
     Ok(true)
 }
 
@@ -1652,9 +2006,30 @@ pub fn clean_claude_cli_credentials_with_backup_in(
     backup_and_clean_with_roots_selected(bdir, &roots, Some(&cats))
 }
 
-/// 供账户审计页直接调用的默认路径 CLI 备份清理
+/// 供账户审计页直接调用的默认路径 CLI 备份清理（强制循环强杀至 0 进程否则中止 + 清理旧 statusline-quota.json）
 pub fn clean_claude_cli_credentials_with_backup() -> Result<BackupInfo, String> {
-    clean_claude_cli_credentials_with_backup_in(&backups_dir(), dirs::home_dir().as_deref())
+    if !list_claude_processes().is_empty() {
+        for _ in 0..10 {
+            let _ = crate::process::kill_claude_process_tree(true);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if list_claude_processes().is_empty() {
+                break;
+            }
+        }
+        let leftover = list_claude_processes();
+        if !leftover.is_empty() {
+            return Err(format!(
+                "[{FD_ERR_BACKUP_TX}] 检测到 {} 个 Claude 进程仍未退出，已中止 CLI 清理以防文件占用损坏，请先彻底关闭 Claude 后重试。",
+                leftover.len()
+            ));
+        }
+    }
+    let info =
+        clean_claude_cli_credentials_with_backup_in(&backups_dir(), dirs::home_dir().as_deref())?;
+    let _ = fs::remove_file(
+        crate::account_audit::statusline_bridge::default_statusline_quota_path(),
+    );
+    Ok(info)
 }
 
 /// 手动创建一份当前环境快照（含 MSIX 与 Local\Claude-Data，自动跳过大缓存与 VM 镜像，不清理目录）
@@ -1766,9 +2141,7 @@ fn check_free_disk_space(_target_dir: &Path, _required_bytes: u64) -> Result<(),
 
 /// 原子事务还原：校验 0 进程 + ZIP 完整性 + 2 倍磁盘余量 → 自动建 pre-restore 安全点 → 临时目录解压 → 原子重命名切换
 pub fn restore_backup_file(file_name: &str) -> Result<String, String> {
-    if file_name.contains("..") || file_name.contains('/') || file_name.contains('\\') {
-        return Err(format!("[{FD_ERR_BACKUP_TX}] 非法备份文件名"));
-    }
+    validate_safe_backup_zip_name(file_name)?;
 
     let procs = list_claude_processes();
     if !procs.is_empty() {
@@ -1780,6 +2153,7 @@ pub fn restore_backup_file(file_name: &str) -> Result<String, String> {
 
     let bdir = backups_dir();
     let zip_path = bdir.join(file_name);
+    crate::config::ensure_no_reparse_point_in_path(&zip_path, "原子还原备份安全校验")?;
     if !zip_path.exists() {
         return Err(format!("[{FD_ERR_BACKUP_TX}] 找不到备份文件: {file_name}"));
     }
@@ -1845,6 +2219,7 @@ pub fn atomic_extract_and_swap_with_roots(
     let mut has_local = false;
     let mut has_telemetry = false;
     let mut has_cli = false;
+    let mut has_claude_data_root = false;
     let mut msix_buckets: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
     let mut claude_data_buckets: std::collections::BTreeSet<String> =
@@ -1885,6 +2260,13 @@ pub fn atomic_extract_and_swap_with_roots(
                     Some(staging_root.join("msix").join(pkg).join(kind).join(rel))
                 }
                 _ => None,
+            }
+        } else if let Some(rel) = name.strip_prefix("claude-data-root/") {
+            if !rel.is_empty() {
+                has_claude_data_root = true;
+                Some(staging_root.join("claude-data-root").join(rel))
+            } else {
+                None
             }
         } else if let Some(rest) = name.strip_prefix("claude-data/") {
             // claude-data/<package_dir_name>/<rel>
@@ -1972,6 +2354,45 @@ pub fn atomic_extract_and_swap_with_roots(
                 res = res.and_then(|_| merge_into_dest(src, dest, false));
             }
         }
+        // R2-P1-8：同步还原 $HOME/.claude.json.backup* 与 ~/.claude/{debug,cache,statsig,session-env}
+        if let Some(home_dir) = roots.cli_claude_json.as_deref().and_then(|p| p.parent()) {
+            if let Ok(rd) = fs::read_dir(&cli_stage) {
+                for ent in rd.flatten() {
+                    let fname = ent.file_name().to_string_lossy().to_string();
+                    if fname.starts_with(".claude.json.backup") && ent.path().is_file() {
+                        let dst = home_dir.join(&fname);
+                        let src = ent.path();
+                        res = res.and_then(|_| {
+                            ensure_not_symlink_target(&dst)?;
+                            fs::copy(&src, &dst)
+                                .map(|_| ())
+                                .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 还原 {fname} 失败: {e}"))
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(dot_claude) = roots.cli_credentials.as_deref().and_then(|p| p.parent()) {
+            for sub in ["debug", "cache", "statsig", "session-env"] {
+                let src = cli_stage.join(".claude").join(sub);
+                if src.exists() {
+                    let dst = dot_claude.join(sub);
+                    res = res.and_then(|_| merge_into_dest(src, &dst, false));
+                }
+            }
+        }
+    }
+    if has_claude_data_root {
+        let target_root = roots
+            .msix_claude_data
+            .iter()
+            .find(|m| m.package_dir_name == "__root_files__")
+            .map(|m| m.dir.clone())
+            .or_else(|| data_local_dir_for_msix.map(|base| base.join("Claude-Data")));
+        if let Some(dest) = target_root {
+            let src = staging_root.join("claude-data-root");
+            res = res.and_then(|_| copy_dir_recursive(&src, &dest));
+        }
     }
     for (pkg, kind) in msix_buckets {
         let target_dest = roots
@@ -1999,7 +2420,19 @@ pub fn atomic_extract_and_swap_with_roots(
             .iter()
             .find(|m| m.package_dir_name == pkg)
             .map(|m| m.dir.clone())
-            .or_else(|| data_local_dir_for_msix.map(|base| base.join("Claude-Data").join(&pkg)));
+            .or_else(|| {
+                data_local_dir_for_msix.map(|base| {
+                    // R2-P1-8：兼容 MSIX LocalState / RoamingState / TempState（命名规则 `<pkg>__<State>`）
+                    if let Some((pkg_dir, sub_state)) = pkg.rsplit_once("__") {
+                        if matches!(sub_state, "LocalState" | "RoamingState" | "TempState")
+                            && !pkg_dir.is_empty()
+                        {
+                            return base.join("Packages").join(pkg_dir).join(sub_state);
+                        }
+                    }
+                    base.join("Claude-Data").join(&pkg)
+                })
+            });
         if let Some(dest) = target_dest {
             let src = staging_root.join("claude-data").join(&pkg);
             res = res.and_then(|_| merge_into_dest(src, &dest, false));
@@ -3087,10 +3520,147 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&sanitized_json)
             .unwrap_or_else(|e| panic!("脱敏破坏了合法 JSON({e}): {sanitized_json}"));
         assert_eq!(parsed["url"], "https://claude.ai");
-        assert_eq!(parsed["email"], "demo***88@example.com");
+        // ACC-P0-6：云端遥测强脱敏必须连同半脱敏邮箱域名一并剥离（防企业/个人邮箱域泄露），同时保持本地 sanitize_sensitive_text 可读
+        assert_eq!(parsed["email"], REDACT_PLACEHOLDER);
+        assert!(sanitize_sensitive_text("demo***88@example.com").contains("demo***88@example.com"));
         assert!(!sanitized_json.contains("SECRET_COOKIE_2"));
         assert!(!sanitized_json.contains("John Doe"));
         assert!(parsed["paths"].as_str().unwrap().contains("D:\\logs\\a.log"));
         assert!(parsed["note"].as_str().unwrap().contains("hits, status: ok"));
+
+        // ACC-P0-6 回归：压缩 IPv6、WSL/Git Bash 路径、Set-Cookie 与 32 位 hex 指纹全部脱敏
+        let leak_line = "ip=2408::1234:5678 ipv6_2=::ffff:1.2.3.4 path=/mnt/c/Users/bob/proj git=/c/Users/bob Set-Cookie: __cf_bm=abc123; ant-did=deadbeef00112233445566778899aabb";
+        let tel_clean = sanitize_for_telemetry(leak_line);
+        assert!(!tel_clean.contains("2408::1234:5678"), "压缩 IPv6 必须打码: {tel_clean}");
+        assert!(!tel_clean.contains("1.2.3.4"), "IPv4 映射 IPv6 必须打码: {tel_clean}");
+        assert!(!tel_clean.contains("bob"), "WSL/Git Bash 用户名必须打码: {tel_clean}");
+        assert!(!tel_clean.contains("abc123"), "Set-Cookie 值必须打码: {tel_clean}");
+        assert!(!tel_clean.contains("deadbeef00112233445566778899aabb"), "32 位 hex 指纹必须打码: {tel_clean}");
+        // 本机回环与时间戳不得误杀
+        let safe_line = "2026-12-06 12:34:56 local=::1";
+        assert_eq!(sanitize_sensitive_text(safe_line), safe_line);
+    }
+
+    #[test]
+    fn v0418_redteam_claude_json_whitelist_50mb_auth_exemption_and_traceless_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cj = tmp.path().join(".claude.json");
+        fs::write(
+            &cj,
+            r#"{
+              "theme": "dark",
+              "projects": {"p1": {}},
+              "oauthAccount": {"organizationUuid": "11112222-3333-4444-5555-666677778888"},
+              "machineID": "dev-fingerprint-001",
+              "userID": "user-fingerprint-002",
+              "anonymousId": "anon-003",
+              "firstStartTime": "2025-01-01T00:00:00Z",
+              "cachedStatsigGates": {"flag": true},
+              "modelAccessCache": {"opus": true}
+            }"#,
+        )
+        .unwrap();
+        assert!(strip_oauth_account_from_claude_json(&cj).unwrap());
+        let cleaned: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cj).unwrap()).unwrap();
+        assert_eq!(cleaned["theme"], "dark");
+        assert!(cleaned.get("projects").is_some());
+        for forbidden in [
+            "oauthAccount",
+            "machineID",
+            "userID",
+            "anonymousId",
+            "firstStartTime",
+            "cachedStatsigGates",
+            "modelAccessCache",
+        ] {
+            assert!(
+                cleaned.get(forbidden).is_none(),
+                "换号清洗必须抹除设备/账号指纹键 {forbidden}"
+            );
+        }
+
+        // >50MB 的 IndexedDB / Cookies 必须豁免保护阈值并归入 AUTH 清理，不得漏洗连坐
+        let disp = classify_claude_file("Network/Cookies", 80 * 1024 * 1024, false, false, false);
+        assert!(matches!(disp, FileDisposition::Category(CLEAN_CAT_AUTH, true)));
+
+        // 无痕清理（skip_backup=true）直接删除目标文件且不在备份目录生成明文凭据 ZIP
+        let bdir = tmp.path().join("backups");
+        let roaming = tmp.path().join("roaming");
+        fs::create_dir_all(roaming.join("Network")).unwrap();
+        fs::write(roaming.join("Network").join("Cookies"), b"secret-cookie").unwrap();
+        let roots = ClaudeDataRoots {
+            classic_roaming: Some(roaming.clone()),
+            ..Default::default()
+        };
+        let info = backup_and_clean_with_roots_selected_with_options(
+            &bdir,
+            &roots,
+            Some(&[CLEAN_CAT_AUTH.to_string()]),
+            true,
+        )
+        .unwrap();
+        assert_eq!(info.kind, "clean_traceless");
+        assert!(!roaming.join("Network").join("Cookies").exists());
+        assert!(!bdir.exists(), "无痕清理不得生成凭据明文 ZIP 备份目录");
+    }
+
+    #[test]
+    fn r2_p1_9_and_p2_3_ipv6_colon_prefix_masked_email_and_claude_json_session_strip() {
+        // R2-P1-9：前导冒号 IPv6、句尾点、带端口 IPv6、***@corp.com、lastActiveOrg、_cfuvid 必须全部脱敏
+        let sample = "peer ip:2408:8207::1234:5678. port 2408:8207::9:443 user=***@corp.com lastActiveOrg=org-uuid-12345 _cfuvid=secret-cf-cookie";
+        let sanitized = sanitize_for_telemetry(sample);
+        assert!(!sanitized.contains("2408:8207"), "公网 IPv6 不得逃逸: {sanitized}");
+        assert!(!sanitized.contains("corp.com"), "掩码邮箱 ***@corp.com 不得逃逸: {sanitized}");
+        assert!(!sanitized.contains("org-uuid-12345"), "lastActiveOrg 不得逃逸: {sanitized}");
+        assert!(!sanitized.contains("secret-cf-cookie"), "_cfuvid 不得逃逸: {sanitized}");
+
+        // P2-3：.claude.json 白名单清洗必须移出 customApiKeyResponses 并剥离 projects.*.lastSessionId
+        let tmp = tempfile::tempdir().unwrap();
+        let cj = tmp.path().join(".claude.json");
+        fs::write(
+            &cj,
+            r#"{
+                "theme": "dark",
+                "customApiKeyResponses": {"approved": ["sk-ant-api03-secret"]},
+                "projects": {
+                    "C:\\work": {"allowedTools": ["Read"], "lastSessionId": "sess-old-999"}
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(strip_oauth_account_from_claude_json(&cj).unwrap());
+        let cleaned: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cj).unwrap()).unwrap();
+        assert!(cleaned.get("customApiKeyResponses").is_none());
+        assert!(cleaned["projects"]["C:\\work"].get("lastSessionId").is_none());
+        assert_eq!(cleaned["theme"].as_str(), Some("dark"));
+    }
+
+    #[test]
+    fn v0422_redteam_sanitize_jsonl_fidelity_ipv6_boundary_and_drive_traversal() {
+        // P1-C5 (1)：带引号与空格的敏感 JSON 键值脱敏后必须保持合法 JSON 且不漏空格后半段
+        let raw_json = r#"{"meta":{"lastActiveOrg":"abc12345","secret":"my secret123","cookie":"a=1; custom_session=SECRET999"}}"#;
+        let clean_json = sanitize_sensitive_text(raw_json);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&clean_json).expect("脱敏后必须保持 100% 合法 JSON 语法");
+        assert!(!clean_json.contains("abc12345"));
+        assert!(!clean_json.contains("secret123"));
+        assert!(!clean_json.contains("SECRET999"));
+        assert!(parsed["meta"]["secret"].as_str().unwrap().contains("REDACTED"));
+
+        // P1-C5 (2)：单词尾部 hex + 冒号紧跟完整 8 段公网 IPv6（如 node:2408:...）绝不逃逸
+        let raw_v6 = "node:2408:8207:1111:2222:3333:4444:5555:abcd interface:2408::1";
+        let clean_v6 = sanitize_sensitive_text(raw_v6);
+        assert!(!clean_v6.contains("2408:8207"), "公网 IPv6 不得明文逃逸: {clean_v6}");
+        assert!(!clean_v6.contains("5555:abcd"), "公网 IPv6 尾段不得明文逃逸: {clean_v6}");
+        assert!(clean_v6.contains("node:"), "前导字段名不应被吞掉: {clean_v6}");
+        assert!(clean_v6.contains("interface:"), "interface 字段名不应被吞掉: {clean_v6}");
+
+        // P1-B4：Windows 盘符穿越 `D:evil.zip` 必须被备份文件名守卫拦截
+        assert!(validate_safe_backup_zip_name("D:evil.zip").is_err());
+        assert!(validate_safe_backup_zip_name("C:..\\evil.zip").is_err());
+        assert!(validate_safe_backup_zip_name("").is_err());
+        assert!(validate_safe_backup_zip_name("ok.txt").is_err());
+        assert!(validate_safe_backup_zip_name("manual-20261206-120000.zip").is_ok());
     }
 }

@@ -21,8 +21,10 @@ pub struct MainWindowBounds {
     pub maximized: bool,
 }
 
-/// 当前配置模式版本（每次需要将默认护航策略一次性迁移同步时递增）
-pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 1;
+/// 当前配置模式版本（每次需要将默认护航/隐私策略一次性迁移同步时递增）
+/// - v1：v0.4.1 护航默认开启迁移
+/// - v2：v0.4.25 隐私合规迁移（确保旧版磁盘遗留 true 的遥测/心跳开关一次性迁移为默认关闭，后续用户手动开启永久尊重）
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
 
 /// 全局守护配置（持久化至 ~/.fd-claude-guard/config.json）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -78,11 +80,9 @@ pub struct AppConfig {
     /// T-202：已读日志事件 ID 集合（持久化游标，防止标为已读后悬浮窗不消或重启复发，滚动保留最近 300 条）
     #[serde(default)]
     pub acked_log_ids: Vec<String>,
-    /// T-302：上报本工具运行异常与一键修复诊断开关（严格脱敏，可随时关闭）
-    #[serde(default = "default_true")]
+    /// T-302：上报本工具运行异常与一键修复诊断开关（默认关闭，严格脱敏，可随时开启/关闭）
     pub telemetry_tool_diag_enabled: bool,
-    /// T-302：上报 Claude 报错类型与 72h 封号前置归因摘要开关（零隐私脱敏，可随时关闭）
-    #[serde(default = "default_true")]
+    /// T-302：上报 Claude 报错类型与 72h 封号前置归因摘要开关（默认关闭，零隐私脱敏，可随时开启/关闭）
     pub telemetry_claude_summary_enabled: bool,
     /// 将 Cloudflare 人机盾 (challenges.cloudflare.com) 与 Stripe 支付 (stripe.com / stripe.network) 同步锁至 Claude-Fixed（默认开启，可按需关闭）
     #[serde(default = "default_true")]
@@ -132,8 +132,8 @@ impl Default for AppConfig {
             bound_primary_org_id: None,
             kill_hold_seconds: 45,
             acked_log_ids: Vec::new(),
-            telemetry_tool_diag_enabled: true,
-            telemetry_claude_summary_enabled: true,
+            telemetry_tool_diag_enabled: false,
+            telemetry_claude_summary_enabled: false,
             lock_cf_and_stripe_to_claude: true,
             custom_claude_domains: Vec::new(),
             custom_reject_domains: Vec::new(),
@@ -272,14 +272,65 @@ pub fn load_config(path: &Path) -> AppConfig {
     }
 }
 
-/// 全仓统一安全原子落盘工具：唯一 `.tmp.{pid}.{seq}` + Windows 原生 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 真原子替换
+/// 全仓统一重解析点（符号链接 / Windows NTFS Junction）安全守卫：
+/// 写入任何关键用户配置或备份前，逐级校验目标路径及其已存在父目录链（跳过盘符/根）不含 symlink 或 REPARSE_POINT，
+/// 防止普通用户通过 `mklink /J` 或符号链接诱使提权进程覆盖任意系统文件。
+pub(crate) fn ensure_no_reparse_point_in_path(path: &Path, err_prefix: &str) -> Result<(), String> {
+    fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    // 1. 检查目标文件自身（若已存在）
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if is_reparse_or_symlink(&meta) {
+            return Err(format!(
+                "{err_prefix}（安全拦截：目标路径为符号链接或重解析点，已拒绝覆盖）: {}",
+                path.display()
+            ));
+        }
+    }
+
+    // 2. 检查各级已存在父目录（排除根目录与 Windows 盘符根如 C:\）
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        let is_root = dir.parent().is_none() || dir.as_os_str().is_empty();
+        if is_root {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if is_reparse_or_symlink(&meta) {
+                return Err(format!(
+                    "{err_prefix}（安全拦截：父目录存在符号链接或 NTFS Junction，已拒绝写入）: {}",
+                    dir.display()
+                ));
+            }
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// 全仓统一安全原子落盘工具：重解析点/Junction 防护 + 唯一 `.tmp.{pid}.{seq}` + Windows 原生 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 真原子替换
 pub(crate) fn atomic_write_text_safe(
     path: &Path,
     content: &str,
     err_prefix: &str,
 ) -> Result<(), String> {
+    ensure_no_reparse_point_in_path(path, err_prefix)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{err_prefix}（创建目录失败）: {e}"))?;
+        ensure_no_reparse_point_in_path(path, err_prefix)?;
     }
     let seq = CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
@@ -318,10 +369,9 @@ pub(crate) fn atomic_write_text_safe(
         }
     }
 
-    if fs::rename(&tmp_path, path).is_err() {
-        let write_res = fs::write(path, content).map_err(|e| format!("{err_prefix}: {e}"));
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        write_res?;
+        return Err(format!("{err_prefix}（原子替换失败，已取消不安全覆盖）: {rename_err}"));
     }
     Ok(())
 }
@@ -338,15 +388,23 @@ pub fn should_start_hud_only(args: &[String], cfg: &AppConfig) -> bool {
     is_autostart && cfg.boot_hud_only
 }
 
-/// 一次性配置基线迁移（v0.4.1：确保未迁移旧配置恢复默认开启悬浮窗、桌面预警提醒与开机自启）
+/// 一次性配置基线迁移：
+/// - v0 → v1（v0.4.1）：恢复默认开启悬浮窗、桌面预警提醒与开机自启；
+/// - v1 → v2（v0.4.25）：将旧版默认写入磁盘的遥测与心跳开关一次性迁移为默认关闭（迁移后用户主动开启则永久保留）。
 pub fn migrate_config_if_needed(cfg: &mut AppConfig) -> bool {
     if cfg.config_schema_version >= CURRENT_CONFIG_SCHEMA_VERSION {
         return false;
     }
-    cfg.show_hud = true;
-    cfg.notify_enabled = true;
-    cfg.boot_start = true;
-    cfg.boot_hud_only = true;
+    if cfg.config_schema_version < 1 {
+        cfg.show_hud = true;
+        cfg.notify_enabled = true;
+        cfg.boot_start = true;
+        cfg.boot_hud_only = true;
+    }
+    if cfg.config_schema_version < 2 {
+        cfg.telemetry_tool_diag_enabled = false;
+        cfg.telemetry_claude_summary_enabled = false;
+    }
     cfg.config_schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
     true
 }
@@ -467,13 +525,43 @@ mod tests {
         assert!(legacy.boot_hud_only);
         assert_eq!(legacy.theme, "light");
 
-        // 2. 已迁移至 v1 后用户手动关闭悬浮窗与提醒 -> 再次启动绝不覆盖用户新选择
+        // 2. 已迁移至最新 schema 后用户手动关闭悬浮窗/提醒或主动开启遥测 -> 再次启动绝不覆盖用户新选择
         legacy.show_hud = false;
         legacy.notify_enabled = false;
+        legacy.telemetry_tool_diag_enabled = true;
         save_config(&path, &legacy).unwrap();
         let mut reloaded = load_config(&path);
         assert!(!migrate_config_if_needed(&mut reloaded));
         assert!(!reloaded.show_hud);
         assert!(!reloaded.notify_enabled);
+        assert!(reloaded.telemetry_tool_diag_enabled);
+
+        // 3. v1 老配置（曾默认落盘 telemetry=true 且用户关闭了悬浮窗）升至 v2：仅关闭遥测，绝不覆写用户已关闭的悬浮窗
+        let p_v1 = dir.path().join("config-v1.json");
+        fs::write(
+            &p_v1,
+            r#"{"configSchemaVersion":1,"showHud":false,"telemetryToolDiagEnabled":true,"telemetryClaudeSummaryEnabled":true}"#,
+        )
+        .unwrap();
+        let mut cfg_v1 = load_config(&p_v1);
+        assert!(migrate_config_if_needed(&mut cfg_v1));
+        assert_eq!(cfg_v1.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert!(!cfg_v1.show_hud, "v1->v2 迁移不得覆盖用户原有悬浮窗偏好");
+        assert!(!cfg_v1.telemetry_tool_diag_enabled);
+        assert!(!cfg_v1.telemetry_claude_summary_enabled);
+    }
+
+    #[test]
+    fn serde_empty_object_matches_default_config_and_keeps_telemetry_off() {
+        let from_empty: AppConfig = serde_json::from_str("{}").expect("empty json");
+        // 旧版配置缺失 configSchemaVersion 时按 0 反序列化以触发一次性迁移，其余全部字段必须严格对齐 Default
+        let expected = AppConfig {
+            config_schema_version: 0,
+            ..Default::default()
+        };
+        assert_eq!(from_empty, expected);
+        assert!(!from_empty.telemetry_tool_diag_enabled);
+        assert!(!from_empty.telemetry_claude_summary_enabled);
+        assert!(from_empty.lock_cf_and_stripe_to_claude);
     }
 }
