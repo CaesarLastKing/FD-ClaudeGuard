@@ -547,10 +547,12 @@ test("负例证伪 13：R4 单斜杠/单反斜杠/TAB 嵌入 URL 与 HTML5 孤�
       let b = "https:\\\\evil6.example/b";
       let c = "https://github.com\\t.evil7.example/c";
       let d = "https://github.com\\n.evil8.example/d";
+      let e = "https://github.com/ok\\nhttps://evil9.example/e";
+      let f = "https://github.com/ok\\thttps://evil10.example/f";
     }
   `;
   const v4 = findDisallowedOutboundUrls(stripRustTestsAndComments(r4UrlSrc), new Set(["github.com"]));
-  assert.equal(v4.length, 4, `单斜杠/单反斜杠/TAB/LF 嵌入主机必须全部检出，实际=${JSON.stringify(v4)}`);
+  assert.equal(v4.length, 6, `单斜杠/单反斜杠/TAB/LF 嵌入主机与多行前置白名单夹带必须全部检出，实际=${JSON.stringify(v4)}`);
 
   // 2. HTML5 孤立 '=' 开头属性与短/bang 注释闭合全部拦截
   for (const sample of [

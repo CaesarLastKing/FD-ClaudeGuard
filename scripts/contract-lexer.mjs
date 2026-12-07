@@ -457,9 +457,14 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
     }
   };
 
-  // 1. 词法提取并解码全部 Rust 字符串字面量（按 WHATWG 规则剥除 ASCII TAB/LF/CR，拦截全部转义/反斜杠/单斜杠变体）
+  // 1. 词法提取并解码全部 Rust 字符串字面量：
+  //    先按原始边界扫描（防多行/TAB 分隔清单中前置白名单 URL 吞并后续未授权 URL），
+  //    若含 ASCII TAB/CR/LF 再补扫 WHATWG §4.3 剥离态（封堵单 URL 内嵌控制符拆段绕过）
   for (const item of extractDecodedRustStrings(prodNoComments)) {
-    scanText(item.text, item.line, true);
+    scanText(item.text, item.line, false);
+    if (/[\t\r\n]/.test(item.text)) {
+      scanText(item.text, item.line, true);
+    }
   }
   // 2. 额外扫描掩码外的非字符串源码区（防止极端宏参数字面 URL 漏检）
   scanText(maskRustStrings(prodNoComments), 1, false);
