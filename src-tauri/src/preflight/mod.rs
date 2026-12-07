@@ -5704,7 +5704,7 @@ pub async fn execute_one_click_fix_all(
     //    - P1-4：若 Clash 原本离线 (proxy_failed)，严禁因为 probe_tun_adapter(None) 必然报 Fail 就预先改写 verge.yaml 强开 TUN 并关系统代理；
     //      先干净拉起 Clash 上线并复测，仅当 Clash 已在线且 TUN 确实未开时才执行 TUN 开启与平滑重启。
     let mut attempted_ids: Vec<String> = Vec::new();
-    if (proxy_failed && !proxy_port_conflict) || tun_failed {
+    if !proxy_port_conflict && (proxy_failed || tun_failed) {
         let mut can_enable_tun = !proxy_failed && tun_failed;
         if can_enable_tun {
             let svc_ok = tokio::task::spawn_blocking(ensure_clash_verge_service_ready)

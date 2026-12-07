@@ -501,7 +501,11 @@ export function AccountAuditPage() {
       autoAckedSigRef.current = null;
       return;
     }
-    if (unreadLogsCount <= 0 || unreadCriticalCount > 0) {
+    if (unreadLogsCount <= 0) {
+      autoAckedSigRef.current = null;
+      return;
+    }
+    if (unreadCriticalCount > 0) {
       return;
     }
     const allIds = report?.logFlowItems.map((i) => i.id) ?? [];
@@ -2273,17 +2277,30 @@ export function AccountAuditPage() {
                             )}
                           </span>
                           <span style={{ fontWeight: 500, color: "var(--text-1)" }}>
-                            {report.quota.fiveHourPct != null
-                              ? `${report.quota.fiveHourPct}%`
-                              : report.quota.fiveHourOfflineNote
-                              ? "待同步"
-                              : "—"}
+                            {(() => {
+                              const resetTs = report.quota.fiveHourResetsAt
+                                ? Date.parse(report.quota.fiveHourResetsAt)
+                                : NaN;
+                              const expiredNow = Number.isFinite(resetTs) && resetTs <= Date.now();
+                              if (!expiredNow && report.quota.fiveHourPct != null) {
+                                return `${report.quota.fiveHourPct}%`;
+                              }
+                              return expiredNow || report.quota.fiveHourOfflineNote ? "待同步" : "—";
+                            })()}
                           </span>
                         </div>
                         <div className="audit-q-track">
                           <div
                             className="audit-q-fill"
-                            style={{ width: `${report.quota.fiveHourPct ?? 0}%` }}
+                            style={{
+                              width: `${
+                                report.quota.fiveHourResetsAt &&
+                                Number.isFinite(Date.parse(report.quota.fiveHourResetsAt)) &&
+                                Date.parse(report.quota.fiveHourResetsAt) <= Date.now()
+                                  ? 0
+                                  : report.quota.fiveHourPct ?? 0
+                              }%`,
+                            }}
                           />
                         </div>
                       </div>
@@ -2301,17 +2318,30 @@ export function AccountAuditPage() {
                             )}
                           </span>
                           <span style={{ fontWeight: 500, color: "var(--text-1)" }}>
-                            {report.quota.sevenDayPct != null
-                              ? `${report.quota.sevenDayPct}%`
-                              : report.quota.sevenDayOfflineNote
-                              ? "待同步"
-                              : "—"}
+                            {(() => {
+                              const resetTs = report.quota.sevenDayResetsAt
+                                ? Date.parse(report.quota.sevenDayResetsAt)
+                                : NaN;
+                              const expiredNow = Number.isFinite(resetTs) && resetTs <= Date.now();
+                              if (!expiredNow && report.quota.sevenDayPct != null) {
+                                return `${report.quota.sevenDayPct}%`;
+                              }
+                              return expiredNow || report.quota.sevenDayOfflineNote ? "待同步" : "—";
+                            })()}
                           </span>
                         </div>
                         <div className="audit-q-track">
                           <div
                             className="audit-q-fill soft"
-                            style={{ width: `${report.quota.sevenDayPct ?? 0}%` }}
+                            style={{
+                              width: `${
+                                report.quota.sevenDayResetsAt &&
+                                Number.isFinite(Date.parse(report.quota.sevenDayResetsAt)) &&
+                                Date.parse(report.quota.sevenDayResetsAt) <= Date.now()
+                                  ? 0
+                                  : report.quota.sevenDayPct ?? 0
+                              }%`,
+                            }}
                           />
                         </div>
                       </div>

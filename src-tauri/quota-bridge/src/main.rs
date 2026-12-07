@@ -340,8 +340,8 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Vec<u
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = Command::new("cmd.exe");
-        // P1-10：使用 raw_arg 原样传给 cmd.exe /C，防止含空格双引号路径被 CRT 转义为 \" 导致透传失败
-        c.raw_arg(format!("/C {orig_cmd}"));
+        // P1-10：使用 /S /C "{orig_cmd}" 严格剥离最外层双引号，完整保留内部含空格的双引号路径与参数
+        c.raw_arg(format!("/S /C \"{orig_cmd}\""));
         c.creation_flags(CREATE_NO_WINDOW);
         c
     };

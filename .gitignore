@@ -44,3 +44,4 @@ website/.wrangler/
 # Temporary test artifacts & local backups
 .tmp/
 .runtime/
+.release-notes.md

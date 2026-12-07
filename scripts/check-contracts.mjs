@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * FD Claude Guard 1 秒跨界静态契约防错检查脚本（替代低效高频全量单测，专杀跨端漂移与低级隐患）
- * 校验 9 大维度：
+ * 校验 14 大维度：
  * 1. Rust #[tauri::command] & 参数 <-> src/lib/ipc.ts invoke 1:1 对齐
  * 2. Rust app.emit(...) <-> 前端 listen(...) 双向对齐
  * 3. diag-worker/src/index.js SQL 列名 <-> diag-worker/schema.sql 表定义一致
@@ -501,36 +501,172 @@ const NON_MAIN_ALLOWED_CMDS = new Set([
   "check_app_update",
 ]);
 const libRsProd = stripRustTests(fs.readFileSync(path.join(ROOT, "src-tauri/src/lib.rs"), "utf8"));
-// P2-7 + P1-13：先剥离单行与块注释，并按真实 `{}` 大括号平衡截取每个命令自身的函数体，彻底杜绝跨函数体吞噬漏判与注释绕过
-const stripRustComments = (src) =>
-  src
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/\/\/[^\n]*/g, "");
-const extractRustFnBody = (src, openBraceIdx) => {
-  let depth = 0;
-  let inStr = false;
-  let escaped = false;
-  for (let i = openBraceIdx; i < src.length; i++) {
+// P1-B1：词法感知剥离 Rust 注释与提取函数体——准确跳过普通字符串、原始字符串 r#"..."# / br#"..."#、字符字面量、行注释与嵌套块注释，
+// 彻底杜绝 "guard://..." 等含 `//` 字符串被误截导致引号极性翻转与跨函数体吞噬。
+const stripRustCommentsLexical = (src) => {
+  let out = "";
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
     const ch = src[i];
-    if (inStr) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inStr = false;
+    const next = i + 1 < n ? src[i + 1] : "";
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < n && src[i] !== "\n") i++;
       continue;
     }
-    if (ch === '"') {
-      inStr = true;
+    if (ch === "/" && next === "*") {
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (src[i] === "/" && src[i + 1] === "*") {
+          depth++;
+          i += 2;
+        } else if (src[i] === "*" && src[i + 1] === "/") {
+          depth--;
+          i += 2;
+        } else {
+          if (src[i] === "\n") out += "\n";
+          i++;
+        }
+      }
+      out += " ";
       continue;
+    }
+    if (
+      (ch === "r" || (ch === "b" && next === "r")) &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]))
+    ) {
+      let j = ch === "b" ? i + 2 : i + 1;
+      let hashes = 0;
+      while (j < n && src[j] === "#") {
+        hashes++;
+        j++;
+      }
+      if (j < n && src[j] === '"') {
+        const start = i;
+        j++;
+        while (j < n) {
+          if (src[j] === '"') {
+            let h = 0;
+            while (h < hashes && j + 1 + h < n && src[j + 1 + h] === "#") h++;
+            if (h === hashes) {
+              j = j + 1 + hashes;
+              break;
+            }
+          }
+          j++;
+        }
+        out += src.slice(start, j);
+        i = j;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      const start = i++;
+      while (i < n) {
+        if (src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += src.slice(start, i);
+      continue;
+    }
+    if (ch === "'" && i + 1 < n) {
+      if (src[i + 1] === "\\") {
+        const start = i;
+        i += 2;
+        while (i < n && src[i] !== "'" && src[i] !== "\n") i++;
+        if (i < n && src[i] === "'") i++;
+        out += src.slice(start, i);
+        continue;
+      } else if (i + 2 < n && src[i + 2] === "'") {
+        out += src.slice(i, i + 3);
+        i += 3;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+};
+const extractRustFnBody = (src, openBraceIdx) => {
+  const n = src.length;
+  let depth = 0;
+  let i = openBraceIdx;
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : "";
+    if (
+      (ch === "r" || (ch === "b" && next === "r")) &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(src[i - 1]))
+    ) {
+      let j = ch === "b" ? i + 2 : i + 1;
+      let hashes = 0;
+      while (j < n && src[j] === "#") {
+        hashes++;
+        j++;
+      }
+      if (j < n && src[j] === '"') {
+        j++;
+        while (j < n) {
+          if (src[j] === '"') {
+            let h = 0;
+            while (h < hashes && j + 1 + h < n && src[j + 1 + h] === "#") h++;
+            if (h === hashes) {
+              j = j + 1 + hashes;
+              break;
+            }
+          }
+          j++;
+        }
+        i = j;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      i++;
+      while (i < n) {
+        if (src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (src[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "'" && i + 1 < n) {
+      if (src[i + 1] === "\\") {
+        i += 2;
+        while (i < n && src[i] !== "'" && src[i] !== "\n") i++;
+        if (i < n && src[i] === "'") i++;
+        continue;
+      } else if (i + 2 < n && src[i + 2] === "'") {
+        i += 3;
+        continue;
+      }
     }
     if (ch === "{") depth++;
     else if (ch === "}") {
       depth--;
       if (depth === 0) return src.slice(openBraceIdx + 1, i);
     }
+    i++;
   }
   return src.slice(openBraceIdx + 1);
 };
-const libRsNoComments = stripRustComments(libRsProd);
+const libRsNoComments = stripRustCommentsLexical(libRsProd);
 let guardedCmdCount = 0;
 for (const cmd of registeredCmds) {
   if (NON_MAIN_ALLOWED_CMDS.has(cmd)) continue;

@@ -903,7 +903,12 @@ fn is_loopback_host(host_only: &str) -> bool {
         return true;
     }
     if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        return ip.is_loopback();
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
     }
     false
 }
@@ -2120,11 +2125,7 @@ pub fn install_firewall_helper_task() -> Result<String, String> {
         match crate::rollback::run_ps_elevated_checked(&inner_cmd, "验证 Windows 防火墙规则读写能力") {
             Ok(_) => {
                 crate::rollback::mark_firewall_touched(true, false);
-                // P1-9：先通过纯 netsh 枚举并删除全部跨重启残留动态哈希规则（摆脱对 PowerShell NetSecurity 模块的单点依赖）
-        for discovered in list_existing_guard_firewall_rule_names_by_netsh() {
-            let _ = remove_defender_rule_by_name(&discovered);
-        }
-        if crate::rollback::is_current_process_elevated() {
+                if crate::rollback::is_current_process_elevated() {
                     Ok("已实测通过 Windows Defender 防火墙规则读写探针验证（当前管理员直写就绪）。".into())
                 } else {
                     Ok("已通过 UAC 提权验证防火墙规则可写；当前进程仍为普通权限，建议以管理员身份运行本程序以实现无感热熔断直写。".into())
@@ -2816,6 +2817,12 @@ mod tests {
                     "metadata": { "process": "claude.exe", "host": "::1", "destinationPort": "54321" }
                 },
                 {
+                    "id": "c-mcp-v4mapped",
+                    "rule": "IP-CIDR6",
+                    "chains": ["DIRECT"],
+                    "metadata": { "process": "Claude.exe", "host": "::ffff:127.0.0.1", "destinationPort": "8788" }
+                },
+                {
                     "id": "c-local-host",
                     "rule": "IP-CIDR",
                     "chains": ["DIRECT"],
@@ -2832,8 +2839,8 @@ mod tests {
         let empty = std::collections::HashMap::new();
         let conns = parse_claude_connections_with_options(sample, &empty, &empty, &[], &[], true);
         assert!(
-            conns.iter().all(|c| !matches!(c.id.as_str(), "c-mcp-v4" | "c-oauth-v6" | "c-local-host")),
-            "本地回环 127.0.0.1 / ::1 / localhost 连接绝不能被 1s 防泄漏雷达纳管为泄露秒杀: {:?}",
+            conns.iter().all(|c| !matches!(c.id.as_str(), "c-mcp-v4" | "c-oauth-v6" | "c-mcp-v4mapped" | "c-local-host")),
+            "本地回环 127.0.0.1 / ::1 / ::ffff:127.0.0.1 / localhost 连接绝不能被 1s 防泄漏雷达纳管为泄露秒杀: {:?}",
             conns
         );
         assert!(conns.iter().any(|c| c.id == "c-real-leak" && c.severe_leak));

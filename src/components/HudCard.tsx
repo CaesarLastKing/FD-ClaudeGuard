@@ -632,7 +632,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     snapshot.unreadLogCritical !== undefined || snapshot.unreadLogWarnings !== undefined;
   const logCritCount = hasExplicitSplit ? snapshot.unreadLogCritical ?? 0 : logTotalCount;
   const logWarnCount = hasExplicitSplit ? snapshot.unreadLogWarnings ?? 0 : 0;
-  // P1-5：238px 卡片三等分胶囊单格净宽受限，同时存在 critical 与 warn 时必须优先显出最致命的 critical 异常数（完整明细放 title tooltip），绝不让高危数字被 ellipsis 裁切
+  // P1-5：238px 卡片三等分胶囊单格净宽受限，同时存在 critical 与 warn 时必须优先显出最致命的 critical 异常数（完整明细放 aria-label，严守零原生 title 红线）
   const logTileLabel =
     logCritCount > 0
       ? `异常 ${logCritCount}`
@@ -708,7 +708,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   const q7Pct = q7ClientExpired ? null : (snapshot.quotaSevenDayPct ?? null);
   const isSevenDayOnly = q5Pct == null && !q5Expired && q7Pct != null;
   const hasDualRings = !isSevenDayOnly && q7Pct != null;
-  const q5Reset = formatResetCountdown(snapshot.quotaFiveHourResetsAt, true);
+  const q5Reset = formatResetCountdown(snapshot.quotaFiveHourResetsAt, true) ?? (q5Expired ? "待刷新" : null);
   const q7Reset = formatResetCountdown(snapshot.quotaSevenDayResetsAt, true);
 
   // 统一同心套环配色与几何参数：
@@ -826,6 +826,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
         aria-pressed={config.hudPinned}
         onClick={(e) => {
           e.stopPropagation();
+          e.currentTarget.blur();
           void handleTogglePin();
         }}
         className={`h-btn ${config.hudPinned ? "is-active" : ""}`}

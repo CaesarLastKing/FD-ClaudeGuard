@@ -260,12 +260,7 @@ pub fn load_profile_cloud_cache_for_local(
                 .and_then(|s| s.org_id_prefix8.as_deref())
                 .or(prof.bound_org_prefix8.as_deref())
                 .map(|s| s.trim().to_ascii_lowercase());
-            let is_unattributed_ban = prof
-                .last_snapshot
-                .as_ref()
-                .map(|s| s.is_banned && cached_org.is_none())
-                .unwrap_or(false);
-            if cached_org.as_deref() == Some(cur_org.as_str()) || is_unattributed_ban {
+            if cached_org.as_deref() == Some(cur_org.as_str()) {
                 return Some(prof.clone());
             }
         }
@@ -1764,10 +1759,30 @@ pub fn build_account_audit_report_with_known(
         _ => false,
     };
     // 只有当云端快照与本机当前活跃桌面账号一致（或桌面未登录且与 CLI 一致/无 CLI 冲突）时，才采用云端缓存作为主档案；
-    // P0-6：特例——若刚刚核验出实锤封号快照 (is_banned == true) 且因封号 401/403 拿不到 org UUID (cloud_org == None)，绝不静默丢弃，必须照实标红展示！
+    // 特例：若封号快照因 401/403 未拿到云端 org (cloud_org == None)，仅当它通过 bound_org_prefix8 绑定了当前活跃 org，
+    // 或本机无任何已识别 org 时生效，绝不跨账号张冠李戴污染新登录的健康账号！
+    let bound_org_matches_primary = cache
+        .and_then(|p| p.bound_org_prefix8.as_deref())
+        .map(|bo| {
+            desktop_first_org
+                .as_deref()
+                .map(|de| bo.eq_ignore_ascii_case(de))
+                .unwrap_or_else(|| {
+                    cli_org
+                        .as_deref()
+                        .map(|ce| bo.eq_ignore_ascii_case(ce))
+                        .unwrap_or(false)
+                })
+        })
+        .unwrap_or(false);
     let unattributed_ban_snap = cloud_snap
         .as_ref()
-        .map(|s| s.is_banned && cloud_org.is_none())
+        .map(|s| {
+            s.is_banned
+                && cloud_org.is_none()
+                && (bound_org_matches_primary
+                    || (desktop_first_org.is_none() && cli_org.is_none()))
+        })
         .unwrap_or(false);
     let cloud_applies_to_primary = cloud_verified
         && (unattributed_ban_snap
@@ -2354,6 +2369,7 @@ pub fn build_account_audit_report_with_known(
                 s.portal_state == "clear"
                     && !s.portal_hold
                     && s.chat_available
+                    && s.chat_probe_state != "unknown"
                     && !s.is_banned
                     && local_portal_ts_ms
                         .map(|p_ts| p_ts > 0 && s.verified_at_ms > p_ts)
@@ -2851,7 +2867,9 @@ fn build_quota_summary(
             .map(|dt| dt.timestamp_millis() < now_ms)
             .unwrap_or(false);
         let raw_5h = best.five_hour_pct.map(|v| v.round().clamp(0.0, 100.0) as u32);
-        let (five_pct, five_resets_out, offline_note) = if cache_expired_5h || resets_5h_passed {
+        // 仅当账号确实存在 5h 窗口（常规 Pro/Team 等）时才判 5h 过窗；无 5h 仅 7D 的 Max 账号绝不误标过窗导致 HUD 丢失 7D 环
+        let has_5h_window = raw_5h.is_some() || best.five_hour_resets_at.is_some();
+        let (five_pct, five_resets_out, offline_note) = if has_5h_window && (cache_expired_5h || resets_5h_passed) {
             let note = if any_activity_5h {
                 format!(
                     "{}（{short}）原 5h 窗口已重置，且检测到近 5h 有活跃对话，暂停展示旧值，待客户端更新或手动核验",
@@ -3338,11 +3356,27 @@ pub fn persist_cloud_snapshot_and_history_for_org(
                 .as_ref()
                 .and_then(|p| p.bound_workspace_geo.clone())
         }),
-        bound_org_prefix8: snap.org_id_prefix8.clone().or_else(|| {
-            prev_for_org
-                .as_ref()
-                .and_then(|p| p.bound_org_prefix8.clone())
-        }),
+        // 若封号 401/403 导致云端未返回 org UUID，绑定当前本机活跃 org（如有），防止切登全新健康号时张冠李戴
+        bound_org_prefix8: snap
+            .org_id_prefix8
+            .clone()
+            .or_else(|| {
+                prev_for_org
+                    .as_ref()
+                    .and_then(|p| p.bound_org_prefix8.clone())
+            })
+            .or_else(|| {
+                if snap.is_banned {
+                    local
+                        .desktop
+                        .latest_active_org_prefix
+                        .clone()
+                        .or_else(|| local.desktop.org_id_prefixes.first().cloned())
+                        .or_else(|| local.claude_json.org_uuid_prefix8.clone())
+                } else {
+                    None
+                }
+            }),
         verify_count: prev_for_org.as_ref().map(|p| p.verify_count + 1).unwrap_or(1),
         last_verified_at_ms: Some(snap.verified_at_ms),
         last_snapshot: Some(snap.clone()),

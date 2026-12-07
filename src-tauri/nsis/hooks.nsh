@@ -12,8 +12,26 @@
   StrCpy $R0 "$5" $9
   ${If} $8 != "$PROGRAMFILES64\"
   ${AndIf} $R0 != "$PROGRAMFILES32\"
-    MessageBox MB_OK|MB_ICONSTOP "安全限制：FD Claude Guard 仅允许安装于受系统保护的 Program Files 目录（$PROGRAMFILES64\FD Claude Guard），不支持自定义目录。安装器已自动切换回默认受保护目录。" /SD IDOK
+    ; Tauri Updater 被动更新模式 ($PassiveMode == 1) 下静默切换不弹阻塞窗
+    ${If} $PassiveMode <> 1
+      MessageBox MB_OK|MB_ICONSTOP "安全限制：FD Claude Guard 仅允许安装于受系统保护的 Program Files 目录（$PROGRAMFILES64\FD Claude Guard），不支持自定义目录。安装器已自动切换回默认受保护目录。" /SD IDOK
+    ${EndIf}
+    ; 先静默结束可能仍在运行的旧实例后再安全清理旧非法目录下的主程序三件套（绝不整目录 RMDir /r 防误删用户文件）
+    nsExec::ExecToStack 'taskkill /F /T /IM fd-claude-guard.exe'
+    Pop $0
+    Pop $1
+    Sleep 400
+    ${If} $5 != ""
+    ${AndIf} ${FileExists} "$5\fd-claude-guard.exe"
+      Delete "$5\fd-claude-guard.exe"
+      Delete "$5\fd-quota-bridge.exe"
+      Delete "$5\uninstall.exe"
+      RMDir "$5"
+    ${EndIf}
     StrCpy $INSTDIR "$PROGRAMFILES64\FD Claude Guard"
+    ; P0 关键：Tauri v2 模板在调用 NSIS_HOOK_PREINSTALL 之前已先执行过 SetOutPath $INSTDIR，
+    ; 改写 $INSTDIR 后必须立刻重设 SetOutPath，确保后续 File 指令将二进制与 sidecar 写入受保护目标目录！
+    SetOutPath "$INSTDIR"
   ${EndIf}
 
   ; 先静默结束可能仍在运行的旧实例（含旧版 currentUser 与 perMachine 实例），防止文件占用或单实例锁冲突
@@ -76,6 +94,16 @@
         Pop $0
         Pop $1
       ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ; 若覆盖升级时已存在旧桌面/开始菜单快捷方式（含旧版自定义目录迁回 Program Files 场景），刷新指向当前受保护主程序
+  ${If} $UpdateMode == 1
+  ${AndIf} $6 != ""
+    ${If} ${FileExists} "$DESKTOP\FD Claude Guard.lnk"
+      CreateShortCut "$DESKTOP\FD Claude Guard.lnk" "$6\fd-claude-guard.exe"
+    ${EndIf}
+    ${If} ${FileExists} "$SMPROGRAMS\FD Claude Guard.lnk"
+      CreateShortCut "$SMPROGRAMS\FD Claude Guard.lnk" "$6\fd-claude-guard.exe"
     ${EndIf}
   ${EndIf}
   ; 安装进度条完成后自动跳到「安装完成」页，不再停留在 Completed 界面多点一次 Next

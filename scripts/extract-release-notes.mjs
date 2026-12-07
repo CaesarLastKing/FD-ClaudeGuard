@@ -16,7 +16,8 @@ if (!/^\d+\.\d+\.\d+/.test(ver)) {
 }
 
 const refName = String(process.env.GITHUB_REF_NAME || "").trim();
-if (refName && refName.startsWith("v") && refName !== `v${ver}`) {
+const refType = String(process.env.GITHUB_REF_TYPE || "").trim();
+if (refName && refName.startsWith("v") && (!refType || refType === "tag") && refName !== `v${ver}`) {
   console.error(
     `[ReleaseGate] Git Tag (${refName}) 与 package.json 版本号 (v${ver}) 不一致，已阻断发布防止覆写旧 Release！`
   );

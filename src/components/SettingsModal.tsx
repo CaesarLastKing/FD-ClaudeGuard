@@ -1514,6 +1514,8 @@ export function SettingsModal() {
                           <span className="guard-chip guard-chip-neutral">检测中</span>
                         ) : overviewError && !overview ? (
                           <span className="guard-chip guard-chip-fail">检测失败</span>
+                        ) : overviewError ? (
+                          <span className="guard-chip guard-chip-warn">状态刷新失败</span>
                         ) : hasLoopbackDns ? (
                           <span className="guard-chip guard-chip-fail">
                             检测到死 DNS：{overview?.loopbackDnsAdapters.join("、")}
@@ -2223,6 +2225,27 @@ export function SettingsModal() {
                                 >
                                   <Loader2 size={12.5} className="guard-spin" />
                                   <span>检测中...</span>
+                                </button>
+                              ) : claudeDesktopError && !claudeRunning ? (
+                                <button
+                                  type="button"
+                                  data-testid="btn-settings-claude-retry"
+                                  className="guard-btn guard-btn-flat s-update-btn"
+                                  onClick={() => {
+                                    setClaudeDesktopLoading(true);
+                                    setClaudeDesktopError(null);
+                                    void ipc
+                                      .getClaudeDesktopInstallInfo()
+                                      .then((info) => {
+                                        setClaudeDesktopInfo(info);
+                                        setClaudeDesktopError(null);
+                                      })
+                                      .catch((e) => setClaudeDesktopError(String(e)))
+                                      .finally(() => setClaudeDesktopLoading(false));
+                                  }}
+                                >
+                                  <RefreshCw size={12.5} strokeWidth={1.7} />
+                                  <span>重试探测</span>
                                 </button>
                               ) : claudeInstalled ? (
                                 <button

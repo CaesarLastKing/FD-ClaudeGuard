@@ -22,10 +22,10 @@
 | `1.1.1.1` / `8.8.8.8` | 写入 Clash Fake-IP DoH 上游配置（`https://1.1.1.1/dns-query` 等）与 DNS 防泄漏对照 | 仅写入本地 Clash 覆写配置 | `src-tauri/src/preflight/mod.rs:6775-6776`、`src-tauri/src/rollback/mod.rs:910-911` |
 | `www.google.com` / `generativelanguage.googleapis.com` / `daily-cloudcode-pa.sandbox.googleapis.com` | 节点页无状态只读探测 Gemini / Google 服务地区可用性（不带任何用户凭据） | 用户手动执行节点双平台测速 | `src-tauri/src/mihomo/mod.rs:959,978,981` |
 | `www.baidu.com` / `connect.rom.miui.com` | 「一键网络急救（提权）」后验证宿主本机网络恢复连通性 | 仅用户手动点击网络急救时 | `src-tauri/src/rollback/mod.rs:2592-2593` |
-| `github.com` | ① `tauri-plugin-updater` 检查并下载经 Ed25519 公钥验签（Key ID `524DD4CBF003E3FD`）的正式发行版；② 外部链接白名单 | 更新检查 / 用户手动打开仓库 | `src-tauri/tauri.conf.json`、`src-tauri/src/updater/mod.rs`、`src-tauri/src/lib.rs:3902` |
-| `x.com` | 外部链接安全打开白名单（作者公开主页） | 仅用户主动点击外链 | `src-tauri/src/lib.rs:3904` |
-| `apps.microsoft.com` | 外部链接安全打开白名单（Microsoft Store 官方 Claude Desktop 下载页，未装商店的精简系统回退 `claude.ai/download`） | 仅用户主动点击「商店下载」 | `src-tauri/src/lib.rs:3907` |
-| `diag.rookiebird.org` | 脱敏诊断日志与排障单号接收服务（详见下方 1.2 节完整边界说明） | **仅在用户开启对应开关或手动点击「提交排障」时** | `src-tauri/src/telemetry/mod.rs:68-86` |
+| `github.com` / `api.github.com` | ① `tauri-plugin-updater` 检查并下载经 Ed25519 公钥验签（Key ID `524DD4CBF003E3FD`）的正式发行版（含 GitHub Releases API 校验）；② 外部链接白名单 | 更新检查 / 用户手动打开仓库 | `src-tauri/tauri.conf.json`、`src-tauri/src/updater/mod.rs`、`src-tauri/src/lib.rs` |
+| `x.com` | 外部链接安全打开白名单（作者公开主页） | 仅用户主动点击外链 | `src-tauri/src/lib.rs` |
+| `apps.microsoft.com` | 外部链接安全打开白名单（Microsoft Store 官方 Claude Desktop 下载页，未装商店的精简系统回退 `claude.ai/download`） | 仅用户主动点击「商店下载」 | `src-tauri/src/lib.rs` |
+| `diag.rookiebird.org` | 脱敏诊断日志、极简匿名活跃心跳与排障单号接收服务（详见下方 1.3 节完整边界说明） | **默认开启（设置页随时一键关闭），或用户手动点击「提交排障」/祈愿投票时** | `src-tauri/src/telemetry/mod.rs` |
 
 > **NTP 对时说明**：时间偏差检测使用纯 UDP 123 只读查询 `time.cloudflare.com:123`、`pool.ntp.org:123`、`time.windows.com:123`（`src-tauri/src/preflight/mod.rs:4044`），不含任何本机身份字段。
 
