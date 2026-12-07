@@ -469,3 +469,72 @@ test("负例证伪 11：diag-worker 超深嵌套 JSON (>32层) 截断脱敏，�
   assert.equal(savedPayloads[0].includes("Alice Smith"), false, "超深嵌套绝不得透传用户名路径");
   assert.ok(savedPayloads[0].includes("[TRUNCATED_DEPTH]"));
 });
+
+test("负例证伪 12：R3 反斜杠 URL 变体、HTML5 无引号含引号状态机与 diag-worker 畸形对象字段零 500", async () => {
+  // 1. 4 种 WHATWG 反斜杠主机变体全部检出
+  const r3UrlSrc = `
+    fn exfil3() {
+      let a = "https:\\\\\\\\evil1.example/a";
+      let b = "https:/\\\\evil2.example/b";
+      let c = "https:\\\\/evil3.example/c";
+      let d = "https:///\\\\evil4.example/d";
+    }
+  `;
+  const v3 = findDisallowedOutboundUrls(stripRustTestsAndComments(r3UrlSrc), new Set(["github.com"]));
+  assert.equal(v3.length, 4, `4 种 WHATWG 反斜杠主机必须全部检出，实际=${JSON.stringify(v3)}`);
+
+  // 2. 4 种 HTML5 无引号含引号绕过全部检出
+  for (const sample of [
+    `<img alt=don't><script>alert(1)</script>`,
+    `<img title=a"b><script>alert(1)</script>`,
+    `<script title=a"b"src="x">alert(1)</script>`,
+    `<img alt=a"b onerror=alert(1) c="d">`,
+  ]) {
+    assert.ok(
+      findUnsafeInlineScriptsInHtml(sample).length > 0,
+      `HTML5 状态机必须检出绕过样本: ${sample}`
+    );
+  }
+  // 合法外部脚本 + 普通属性绝不误报
+  assert.equal(
+    findUnsafeInlineScriptsInHtml('<img alt=don\'t src="/a.png"><script type="module" src="/src/main.tsx"></script>').length,
+    0
+  );
+
+  // 3. diag-worker 4 个公开 POST 接口遇到对象字段（Object.create(null)）绝不抛 TypeError 返回 500
+  const workerMod = await import("../diag-worker/src/index.js");
+  const worker = workerMod.default;
+  const fakeDb = {
+    prepare(sql) {
+      return {
+        bind() { return this; },
+        async first() {
+          if (sql.includes("INSERT INTO rate_limits")) return { hits: 1 };
+          return null;
+        },
+        async run() { return { success: true }; },
+        async all() { return { results: [] }; },
+      };
+    },
+    async batch() { return []; },
+  };
+  const env = { DB: fakeDb, RATE_LIMIT_SALT: "salt-r3" };
+  const cases = [
+    ["/api/v1/feedback/report", { install_id_hash: {}, app_version: {} }, 200],
+    ["/api/v1/telemetry/batch", { install_id_hash: {}, events: [{ category: {}, event_type: {} }] }, 200],
+    ["/api/v1/wishlist", { install_id_hash: {}, selected_items: [{}, "ok"], device_info: {} }, 200],
+    ["/api/v1/heartbeat", { install_id_hash: "dev-ok", guard_minutes: {}, claude_minutes: {}, event: {} }, 200],
+    ["/api/v1/heartbeat", { install_id_hash: {}, guard_minutes: {} }, 400],
+  ];
+  for (const [ep, payload, expectedStatus] of cases) {
+    const res = await worker.fetch(
+      new Request(`https://diag.rookiebird.org${ep}`, {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "198.51.100.33" },
+        body: JSON.stringify(payload),
+      }),
+      env
+    );
+    assert.equal(res.status, expectedStatus, `${ep} 遇畸形对象字段绝不得返回 500，实际=${res.status}`);
+  }
+});

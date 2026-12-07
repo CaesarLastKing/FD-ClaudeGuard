@@ -69,9 +69,17 @@ function generateTicketId(now) {
   return `FD-${yyyy}${mm}${dd}-${hex}`;
 }
 
+/** 安全将外部 JSON 标量值转为字符串（仅接受 string/number/boolean，彻底避免无原型对象 Object.create(null) 触发 String() TypeError 500） */
+function safeScalarStr(val, fallback = "") {
+  if (typeof val === "string") return val;
+  if (typeof val === "number" && Number.isFinite(val)) return String(val);
+  if (typeof val === "boolean") return String(val);
+  return fallback;
+}
+
 /** 服务端兜底二次脱敏（防止旧版或异常客户端漏脱敏敏感串；支持含空格 Windows 用户名与正/反斜杠路径） */
 function scrubSensitiveText(raw) {
-  return String(raw || "")
+  return safeScalarStr(raw, "")
     .replace(/sk-ant-[a-zA-Z0-9_-]{8,}/g, "<REDACTED:SK>")
     .replace(/eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}/g, "<REDACTED:JWT>")
     .replace(/[A-Za-z]:\\\\Users\\\\[^\\/\r\n"']+/gi, "<USER_HOME>")
@@ -277,12 +285,14 @@ async function handleFetch(request, env) {
       const createdAtIso = now.toISOString();
       const ticketId = generateTicketId(now);
       const parsed = body.parsed || {};
-      const installHash = String(
-        parsed.install_id_hash || parsed.installIdHash || "anonymous"
-      ).slice(0, 32);
-      const appVersion = String(
-        parsed.app_version || parsed.appVersion || "unknown"
-      ).slice(0, 32);
+      const installHash = safeScalarStr(
+        parsed.install_id_hash ?? parsed.installIdHash,
+        "anonymous"
+      ).slice(0, 32) || "anonymous";
+      const appVersion = safeScalarStr(
+        parsed.app_version ?? parsed.appVersion,
+        "unknown"
+      ).slice(0, 32) || "unknown";
 
       await env.DB.prepare(
         `INSERT INTO feedback_reports
@@ -333,12 +343,14 @@ async function handleFetch(request, env) {
       }
 
       const parsed = body.parsed || {};
-      const installHash = String(
-        parsed.install_id_hash || parsed.installIdHash || "anonymous"
-      ).slice(0, 32);
-      const appVersion = String(
-        parsed.app_version || parsed.appVersion || "unknown"
-      ).slice(0, 32);
+      const installHash = safeScalarStr(
+        parsed.install_id_hash ?? parsed.installIdHash,
+        "anonymous"
+      ).slice(0, 32) || "anonymous";
+      const appVersion = safeScalarStr(
+        parsed.app_version ?? parsed.appVersion,
+        "unknown"
+      ).slice(0, 32) || "unknown";
       const nowUnix = Math.floor(Date.now() / 1000);
 
       const stmts = events.map((ev) =>
@@ -347,14 +359,14 @@ async function handleFetch(request, env) {
            (client_event_id, install_id_hash, app_version, category, event_type, level, tag, signature, event_json, created_at_unix)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
-          String(ev?.client_event_id || "").slice(0, 96),
+          safeScalarStr(ev?.client_event_id, "").slice(0, 96),
           installHash,
           appVersion,
-          String(ev?.category || "unknown").slice(0, 32),
-          String(ev?.event_type || "unknown").slice(0, 64),
-          String(ev?.level || "info").slice(0, 16),
-          String(ev?.tag || "").slice(0, 64),
-          String(ev?.signature || "").slice(0, 240),
+          safeScalarStr(ev?.category, "unknown").slice(0, 32) || "unknown",
+          safeScalarStr(ev?.event_type, "unknown").slice(0, 64) || "unknown",
+          safeScalarStr(ev?.level, "info").slice(0, 16) || "info",
+          safeScalarStr(ev?.tag, "").slice(0, 64),
+          safeScalarStr(ev?.signature, "").slice(0, 240),
           JSON.stringify(ev),
           nowUnix
         )
@@ -379,13 +391,13 @@ async function handleFetch(request, env) {
       const parsed = body.parsed || {};
       const selectedItems = Array.isArray(parsed.selected_items || parsed.selectedItems)
         ? (parsed.selected_items || parsed.selectedItems)
-            .map((s) => String(s || "").trim().slice(0, 32))
+            .map((s) => safeScalarStr(s, "").trim().slice(0, 32))
             .filter(Boolean)
             .slice(0, 20)
         : [];
       const customWishes = Array.isArray(parsed.custom_wishes || parsed.customWishes)
         ? (parsed.custom_wishes || parsed.customWishes)
-            .map((s) => String(s || "").trim().slice(0, 20))
+            .map((s) => safeScalarStr(s, "").trim().slice(0, 20))
             .filter(Boolean)
             .slice(0, 10)
         : [];
@@ -394,15 +406,18 @@ async function handleFetch(request, env) {
         return jsonResp({ ok: false, message: "祈愿内容为空" }, 400);
       }
 
-      const installHash = String(
-        parsed.install_id_hash || parsed.installIdHash || "anonymous"
-      ).slice(0, 64);
-      const deviceInfo = String(
-        parsed.device_info || parsed.deviceInfo || request.headers.get("User-Agent") || ""
+      const installHash = safeScalarStr(
+        parsed.install_id_hash ?? parsed.installIdHash,
+        "anonymous"
+      ).slice(0, 64) || "anonymous";
+      const deviceInfo = safeScalarStr(
+        parsed.device_info ?? parsed.deviceInfo ?? request.headers.get("User-Agent"),
+        ""
       ).slice(0, 240);
-      const appVersion = String(
-        parsed.app_version || parsed.appVersion || "unknown"
-      ).slice(0, 32);
+      const appVersion = safeScalarStr(
+        parsed.app_version ?? parsed.appVersion,
+        "unknown"
+      ).slice(0, 32) || "unknown";
       const now = new Date();
       const nowUnix = Math.floor(now.getTime() / 1000);
       const createdAtIso = now.toISOString();
@@ -443,8 +458,9 @@ async function handleFetch(request, env) {
       }
 
       const parsed = body.parsed || {};
-      const installHash = String(
-        parsed.install_id_hash || parsed.installIdHash || ""
+      const installHash = safeScalarStr(
+        parsed.install_id_hash ?? parsed.installIdHash,
+        ""
       )
         .trim()
         .slice(0, 32);
@@ -457,19 +473,23 @@ async function handleFetch(request, env) {
         return jsonResp({ ok: false, message: "心跳频率超限，已静默限流" }, 429);
       }
 
-      const appVersion = String(
-        parsed.app_version || parsed.appVersion || "unknown"
+      const appVersion = safeScalarStr(
+        parsed.app_version ?? parsed.appVersion,
+        "unknown"
       )
         .trim()
-        .slice(0, 32);
-      const osArch = String(parsed.os_arch || parsed.osArch || "windows/x86_64")
+        .slice(0, 32) || "unknown";
+      const osArch = safeScalarStr(parsed.os_arch ?? parsed.osArch, "windows/x86_64")
         .trim()
-        .slice(0, 48);
-      const rawEvent = String(parsed.event || "tick").trim().toLowerCase();
+        .slice(0, 48) || "windows/x86_64";
+      const rawEvent = safeScalarStr(parsed.event, "tick").trim().toLowerCase();
       const event = ["start", "tick", "stop"].includes(rawEvent) ? rawEvent : "tick";
 
       const clampMins = (v) => {
-        const n = Math.floor(Number(v) || 0);
+        if (typeof v !== "number" && typeof v !== "string") return 0;
+        const num = Number(v);
+        if (!Number.isFinite(num)) return 0;
+        const n = Math.floor(num);
         return Math.max(0, Math.min(1440, n));
       };
       const guardMinutes = clampMins(parsed.guard_minutes ?? parsed.guardMinutes);
@@ -610,7 +630,7 @@ async function handleFetch(request, env) {
           uniqueIps.add(r.client_ip);
           const devKey = r.install_id_hash && r.install_id_hash !== "anonymous" ? r.install_id_hash : `row:${r.id}`;
           for (const rawItem of safeParseJsonArray(r.selected_items_json)) {
-            const s = String(rawItem ?? "").trim();
+            const s = safeScalarStr(rawItem, "").trim();
             if (!s) continue;
             const voteKey = `${devKey}\0${s}`;
             if (seenItemVote.has(voteKey)) continue;
@@ -618,7 +638,7 @@ async function handleFetch(request, env) {
             itemCounts.set(s, (itemCounts.get(s) || 0) + 1);
           }
           for (const rawCustom of safeParseJsonArray(r.custom_wishes_json)) {
-            const c = String(rawCustom ?? "").trim();
+            const c = safeScalarStr(rawCustom, "").trim();
             if (!c) continue;
             const voteKey = `${devKey}\0${c}`;
             if (seenCustomVote.has(voteKey)) continue;

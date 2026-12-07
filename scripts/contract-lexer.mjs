@@ -400,16 +400,16 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
       ""
     );
     const urlMatches = sanitized.matchAll(
-      /https?:\/\/(?:\\*(?:\[[0-9a-fA-F:.%]+\]|[^\s"'`<>()[\]{}\\])+)/gi
+      /https?:[\\/]{2,}(?:\[[0-9a-fA-F:.%]+\]|[^\s"'`<>()[\]{}])+/gi
     );
     for (const m of urlMatches) {
       const rawUrl = m[0].replace(/[.,;:]+$/, "");
-      if (/^https?:\/\/\\*$/i.test(rawUrl)) continue;
+      if (/^https?:[\\/]+$/i.test(rawUrl)) continue;
       const lineOffset = sanitized.slice(0, m.index).split("\n").length - 1;
       const lineNo = baseLine + lineOffset;
 
-      // WHATWG URL 与 Rust reqwest 会把 scheme 后的反斜杠等价视作 '/'（如 https://\evil.example -> evil.example）
-      const normalizedUrl = rawUrl.replace(/^(https?:\/\/)[\\/]+/i, "$1");
+      // WHATWG URL 与 Rust reqwest 会把 scheme 后的任意混合 '/' / '\' 序列归一化为 '//'（如 https:\\evil.com、https:/\evil.com、https:///\evil.com）
+      const normalizedUrl = rawUrl.replace(/^(https?:)[\\/]+/i, "$1//");
       const afterScheme = normalizedUrl.replace(/^https?:\/\//i, "");
       const authority = afterScheme.split(/[/?#\\]/)[0];
       if (authority.includes("@")) {
@@ -458,11 +458,17 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
   return violations;
 }
 
-/** 词法提取所有 HTML 开始标签（正确跳过单/双引号属性值内部的 `>`，杜绝 `title="a>b" onerror=...` 提前截断绕过） */
+/**
+ * 标准 HTML5 开始标签与属性词法状态机：
+ * - 严格按 HTML5 Tokenizer 区分「`=` 后带引号属性值」与「无引号属性值」（无引号值内部的 `'`/`"` 为普通字符，遇空白或 `>` 立即终止）；
+ * - 彻底免疫 `<img alt=don't><script>alert(1)</script>`、`<script title=a"b"src="x">`、`<img title="a>b" onerror=...>`、`<img src="x"onerror=...>` 全部变体。
+ */
 function extractHtmlStartTags(html) {
   const tags = [];
   const n = html.length;
   let i = 0;
+  const isSpace = (c) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f";
+
   while (i < n) {
     if (html[i] !== "<") {
       i++;
@@ -480,41 +486,60 @@ function extractHtmlStartTags(html) {
       continue;
     }
     const tagName = nameMatch[1].toLowerCase();
+    const attrNames = [];
     let j = i + nameMatch[0].length;
-    let quote = "";
+
     while (j < n) {
-      const ch = html[j];
-      if (quote) {
-        if (ch === quote) quote = "";
-      } else if (ch === '"' || ch === "'") {
-        quote = ch;
-      } else if (ch === ">") {
+      // 跳过空白与自闭合斜杠
+      while (j < n && (isSpace(html[j]) || html[j] === "/")) j++;
+      if (j >= n || html[j] === ">") {
+        j++;
         break;
       }
-      j++;
+      // 读取属性名（直到空白、=、/、>）
+      const nameStart = j;
+      while (j < n && !isSpace(html[j]) && html[j] !== "=" && html[j] !== "/" && html[j] !== ">") {
+        j++;
+      }
+      const attrName = html.slice(nameStart, j).toLowerCase();
+      if (attrName) attrNames.push(attrName);
+
+      // 跳过属性名后空白
+      while (j < n && isSpace(html[j])) j++;
+      if (j < n && html[j] === "=") {
+        j++; // 跳过 '='
+        while (j < n && isSpace(html[j])) j++;
+        if (j < n && (html[j] === '"' || html[j] === "'")) {
+          // 带引号属性值：仅遇到匹配闭合引号才退出（内部 '>' 和空白均为普通字符）
+          const q = html[j++];
+          while (j < n && html[j] !== q) j++;
+          if (j < n && html[j] === q) j++;
+        } else {
+          // 无引号属性值：内部引号只是普通字符，遇空白或 '>' 即结束
+          while (j < n && !isSpace(html[j]) && html[j] !== ">") j++;
+        }
+      }
     }
-    const attrs = html.slice(i + nameMatch[0].length, j);
-    tags.push({ tagName, attrs });
-    i = j + 1;
+
+    tags.push({ tagName, attrNames });
+    i = j;
   }
   return tags;
 }
 
-/** 校验 HTML 是否存在无独立 `src=` 属性的内联 `<script>`（严防 `data-src=` 或属性值内伪造 `src=` 绕过）或内联 `on*=` 事件（含 `<img/onerror=...>`, `<img src="x"onerror=...>`, `<img title="a>b" onerror=...>`） */
+/** 校验 HTML 是否存在无独立 `src` 属性的内联 `<script>` 或任意 `on*` 内联事件属性（基于 HTML5 属性状态机） */
 export function findUnsafeInlineScriptsInHtml(html) {
   const issues = [];
   let hasInlineScript = false;
   let hasInlineEvent = false;
-  for (const { tagName, attrs } of extractHtmlStartTags(html)) {
-    // 剥离引号属性值内容并在末尾补空格，确保紧邻闭合引号的下一属性（如 src="x"onerror=...）可被准确边界识别
-    const attrsClean = attrs.replace(/"[^"]*"|'[^']*'/g, '"" ');
+  for (const { tagName, attrNames } of extractHtmlStartTags(html)) {
     if (tagName === "script" && !hasInlineScript) {
-      if (!/(?:^|[\s/])src\s*=/i.test(attrsClean)) {
+      if (!attrNames.includes("src")) {
         hasInlineScript = true;
         issues.push("存在内联 <script>（生产 CSP script-src 'self' 下将被拦截）");
       }
     }
-    if (!hasInlineEvent && /(?:^|[\s/"'])on[a-z]+\s*=/i.test(attrsClean)) {
+    if (!hasInlineEvent && attrNames.some((a) => /^on[a-z]+$/.test(a))) {
       hasInlineEvent = true;
       issues.push("存在内联 on*= 事件处理器（生产 CSP 下将被拦截）");
     }
