@@ -268,4 +268,30 @@ describe("Claude 额度物理窗口上界防呆与显式来源标注回归单测
       expect(card.textContent).not.toContain("状态安全");
     });
   });
+
+  it("RiskModal 覆写旧弹窗触发 onCancel、绝不递归重入且 closeRiskModalIf 绝不误关新弹窗", () => {
+    const store = useGuardStore.getState();
+    let cancelledA = 0;
+    const idA = store.openRiskModal({
+      title: "弹窗 A",
+      rows: [],
+      primaryLabel: "确认 A",
+      onPrimary: () => {},
+      onCancel: () => {
+        cancelledA += 1;
+      },
+    });
+    const idB = store.openRiskModal({
+      title: "安全退出防呆 B",
+      rows: [],
+      primaryLabel: "退出",
+      onPrimary: () => {},
+    });
+    expect(cancelledA).toBe(1);
+    expect(idB).not.toBe(idA);
+    store.closeRiskModalIf(idA);
+    expect(useGuardStore.getState().riskModal?.id).toBe(idB);
+    store.closeRiskModalIf(idB);
+    expect(useGuardStore.getState().riskModal).toBeNull();
+  });
 });

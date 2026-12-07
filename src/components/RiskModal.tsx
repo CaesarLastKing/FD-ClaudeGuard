@@ -8,28 +8,42 @@ import { useGuardStore } from "@/stores/guardStore";
 export function RiskModal() {
   const modal = useGuardStore((s) => s.riskModal);
   const close = useGuardStore((s) => s.closeRiskModal);
+  const closeIf = useGuardStore((s) => s.closeRiskModalIf);
   const pushToast = useGuardStore((s) => s.pushToast);
   const [busyAction, setBusyAction] = useState<"primary" | "secondary" | "danger" | null>(null);
 
   const dismiss = () => {
+    const curId = modal?.id;
     modal?.onCancel?.();
-    close();
+    if (curId != null) {
+      closeIf(curId);
+    } else {
+      close();
+    }
   };
 
   useEffect(() => {
+    setBusyAction(null);
+  }, [modal?.id, modal?.open]);
+
+  useEffect(() => {
     if (!modal?.open) {
-      setBusyAction(null);
       return;
     }
+    const curId = modal.id;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !busyAction) {
         modal.onCancel?.();
-        close();
+        if (curId != null) {
+          closeIf(curId);
+        } else {
+          close();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modal, busyAction, close]);
+  }, [modal, busyAction, close, closeIf]);
 
   if (!modal || !modal.open) return null;
 
@@ -38,14 +52,21 @@ export function RiskModal() {
     fn?: () => void | Promise<void>
   ) => {
     if (!fn || busyAction) return;
+    const actionModalId = modal.id;
     setBusyAction(kind);
     try {
       await fn();
-      close();
+      if (actionModalId != null) {
+        closeIf(actionModalId);
+      } else {
+        close();
+      }
     } catch (err) {
       pushToast("操作执行失败", String(err), "danger");
     } finally {
-      setBusyAction(null);
+      if (useGuardStore.getState().riskModal?.id === actionModalId) {
+        setBusyAction(null);
+      }
     }
   };
 

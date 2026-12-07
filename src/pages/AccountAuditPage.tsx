@@ -678,13 +678,19 @@ export function AccountAuditPage() {
       isViewingHistory,
     );
     const kycAgeText = formatDurationAge(kycHours, null);
-    // R2-FE-P1-2：历史态冻结采用后端布尔真源；实时态下若挂机小时数已跨过 24h/72h/7d 阈值，同步联动窗口判定，彻底杜绝自相矛盾文案
-    const inferredUpgradeTs = local.desktop.inferredPaidUpgradeAtMs;
-    const liveRecentLocalUpgrade24h = Boolean(cur.recentLocalUpgrade24h) && (
-      isViewingHistory ||
-      inferredUpgradeTs == null ||
-      (inferredUpgradeTs > 0 && nowRefMs - inferredUpgradeTs < 86_400_000)
-    );
+    // R2-FE-P1-2 + R3-P1-3：历史态冻结采用后端布尔真源；实时态下综合 inferredPaidUpgradeAtMs 与 detectedPlanAtMs（及推进后 subHours）联动窗口判定，彻底杜绝跨 24h/72h/7d 边界自相矛盾文案
+    const inferredUpgradeTs =
+      local.desktop.inferredPaidUpgradeAtMs ?? local.desktop.detectedPlanAtMs;
+    const liveRecentLocalUpgrade24h =
+      Boolean(cur.recentLocalUpgrade24h) &&
+      (isViewingHistory ||
+        (inferredUpgradeTs != null
+          ? inferredUpgradeTs > 0 &&
+            nowRefMs >= inferredUpgradeTs &&
+            nowRefMs - inferredUpgradeTs < 86_400_000
+          : subHours != null
+          ? subHours < 24
+          : true));
     const recentLocalUpgrade24h = liveRecentLocalUpgrade24h;
     const inNewWindow = isViewingHistory && typeof cur.inNewAcctWindow === "boolean"
       ? cur.inNewAcctWindow

@@ -757,18 +757,8 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     }));
     try {
       const snap = await ipc.ackLogEvents(uniq);
-      if (seq === ackLogReqSeq) {
-        set((state) => ({
-          snapshot:
-            snapshotEventGen === startSnapEventGen
-              ? snap
-              : {
-                  ...state.snapshot,
-                  unreadLogAnomalies: snap.unreadLogAnomalies,
-                  unreadLogCritical: snap.unreadLogCritical,
-                  unreadLogWarnings: snap.unreadLogWarnings,
-                },
-        }));
+      if (seq === ackLogReqSeq && snapshotEventGen === startSnapEventGen) {
+        set({ snapshot: snap });
       }
       return true;
     } catch (err) {
@@ -798,31 +788,24 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     // 统一走后端 ack_all_log_events，将 watchdog 真实未读事件及折叠子 ID 一次性持久化标为已读并广播归零快照
     try {
       const snap = await ipc.ackAllLogEvents();
-      if (seq === ackLogReqSeq) {
-        set((state) => ({
-          snapshot:
-            snapshotEventGen === startSnapEventGen
-              ? snap
-              : {
-                  ...state.snapshot,
-                  unreadLogAnomalies: snap.unreadLogAnomalies,
-                  unreadLogCritical: snap.unreadLogCritical,
-                  unreadLogWarnings: snap.unreadLogWarnings,
-                },
-        }));
+      if (seq === ackLogReqSeq && snapshotEventGen === startSnapEventGen) {
+        set({ snapshot: snap });
       }
       return true;
     } catch (err) {
       if (seq === ackLogReqSeq) {
-        // 仅回滚未读日志相关字段，绝不拿旧 prevSnap 覆盖异步期间推送的最新熔断/进程快照
+        // 仅在异步期间未到达更新的 snapshot 事件时才回滚未读计数，防旧快照覆盖新到达的高危告警
         set((state) => ({
           ackedLogIds: prevAcked,
-          snapshot: {
-            ...state.snapshot,
-            unreadLogAnomalies: prevSnap.unreadLogAnomalies,
-            unreadLogCritical: prevSnap.unreadLogCritical,
-            unreadLogWarnings: prevSnap.unreadLogWarnings,
-          },
+          snapshot:
+            snapshotEventGen === startSnapEventGen
+              ? {
+                  ...state.snapshot,
+                  unreadLogAnomalies: prevSnap.unreadLogAnomalies,
+                  unreadLogCritical: prevSnap.unreadLogCritical,
+                  unreadLogWarnings: prevSnap.unreadLogWarnings,
+                }
+              : state.snapshot,
         }));
       }
       get().pushToast("同步全部已读失败", String(err), "danger");
@@ -891,7 +874,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
 
   openRiskModal(modal) {
     const prev = get().riskModal;
+    // 先清空旧引用再触发 prev.onCancel，彻底杜绝 onCancel 内同步重入导致递归栈溢出或误关新弹窗
     if (prev?.open) {
+      set({ riskModal: null });
       try {
         prev.onCancel?.();
       } catch {
