@@ -292,10 +292,16 @@ pub struct ClaudeJsonSummary {
     pub merchant_channel: Option<String>,
     pub account_created_at: Option<String>,
     pub account_age_days: Option<u64>,
+    #[serde(default)]
+    pub account_age_hours: Option<u64>,
     pub subscription_created_at: Option<String>,
     pub subscription_age_days: Option<u64>,
+    #[serde(default)]
+    pub subscription_age_hours: Option<u64>,
     pub first_start_time: Option<String>,
     pub local_device_age_days: Option<u64>,
+    #[serde(default)]
+    pub local_device_age_hours: Option<u64>,
     pub machine_id_prefix8: Option<String>,
     pub user_id_prefix8: Option<String>,
     pub cached_usage: Option<CachedUsageSummary>,
@@ -559,11 +565,11 @@ pub fn format_merchant_channel(
     None
 }
 
-fn days_since_iso(iso: &str, now_ms: i64) -> Option<u64> {
+fn hours_since_iso(iso: &str, now_ms: i64) -> Option<u64> {
     let dt = DateTime::parse_from_rfc3339(iso).ok()?;
     let diff = now_ms - dt.timestamp_millis();
     Some(if diff > 0 {
-        (diff / 86_400_000) as u64
+        (diff / 3_600_000) as u64
     } else {
         0
     })
@@ -657,25 +663,28 @@ pub fn scan_claude_json(path: Option<&Path>, now_ms: i64) -> ClaudeJsonSummary {
         .and_then(|o| o.get("accountCreatedAt"))
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
-    let account_age_days = account_created_at
+    let account_age_hours = account_created_at
         .as_deref()
-        .and_then(|iso| days_since_iso(iso, now_ms));
+        .and_then(|iso| hours_since_iso(iso, now_ms));
+    let account_age_days = account_age_hours.map(|h| h / 24);
 
     let subscription_created_at = oa
         .and_then(|o| o.get("subscriptionCreatedAt"))
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
-    let subscription_age_days = subscription_created_at
+    let subscription_age_hours = subscription_created_at
         .as_deref()
-        .and_then(|iso| days_since_iso(iso, now_ms));
+        .and_then(|iso| hours_since_iso(iso, now_ms));
+    let subscription_age_days = subscription_age_hours.map(|h| h / 24);
 
     let first_start_time = val
         .get("firstStartTime")
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
-    let local_device_age_days = first_start_time
+    let local_device_age_hours = first_start_time
         .as_deref()
-        .and_then(|iso| days_since_iso(iso, now_ms));
+        .and_then(|iso| hours_since_iso(iso, now_ms));
+    let local_device_age_days = local_device_age_hours.map(|h| h / 24);
 
     let machine_id_prefix8 = prefix8(val.get("machineID").and_then(|v| v.as_str()));
     let user_id_prefix8 = prefix8(val.get("userID").and_then(|v| v.as_str()));
@@ -741,10 +750,13 @@ pub fn scan_claude_json(path: Option<&Path>, now_ms: i64) -> ClaudeJsonSummary {
         merchant_channel,
         account_created_at,
         account_age_days,
+        account_age_hours,
         subscription_created_at,
         subscription_age_days,
+        subscription_age_hours,
         first_start_time,
         local_device_age_days,
+        local_device_age_hours,
         machine_id_prefix8,
         user_id_prefix8,
         cached_usage,

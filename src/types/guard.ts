@@ -628,10 +628,13 @@ export interface ClaudeJsonSummary {
   merchantChannel?: string | null;
   accountCreatedAt?: string | null;
   accountAgeDays?: number | null;
+  accountAgeHours?: number | null;
   subscriptionCreatedAt?: string | null;
   subscriptionAgeDays?: number | null;
+  subscriptionAgeHours?: number | null;
   firstStartTime?: string | null;
   localDeviceAgeDays?: number | null;
+  localDeviceAgeHours?: number | null;
   machineIdPrefix8?: string | null;
   userIdPrefix8?: string | null;
   cachedUsage?: CachedUsageSummary | null;
@@ -748,8 +751,10 @@ export interface CloudProbeSnapshot {
   edgeCountry?: string | null;
   edgeColo?: string | null;
   accountAgeDays?: number | null;
+  accountAgeHours?: number | null;
   accountCreatedAt?: string | null;
   subscriptionAgeDays?: number | null;
+  subscriptionAgeHours?: number | null;
   subscriptionCreatedAt?: string | null;
   subscriptionEndsAt?: string | null;
   chatAvailable: boolean;
@@ -849,8 +854,11 @@ export interface AccountAuditReport {
   plan: string;
   merchantChannel: string;
   accountAgeDays?: number | null;
+  accountAgeHours?: number | null;
   subscriptionAgeDays?: number | null;
+  subscriptionAgeHours?: number | null;
   localDeviceAgeDays?: number | null;
+  localDeviceAgeHours?: number | null;
   subscriptionRenewLabel: string;
   subscriptionRenewIsEstimated: boolean;
 

@@ -21,8 +21,10 @@ import { ipc } from "@/lib/ipc";
 import {
   FIVE_HOUR_RESET_MAX_MS,
   SEVEN_DAY_RESET_MAX_MS,
+  formatDurationAge,
   formatResetCountdown,
   isQuotaResetOutOfBounds,
+  resolveAgeHours,
 } from "@/lib/protocol";
 import { LogAnalysisPage } from "@/pages/LogAnalysisPage";
 import { useGuardStore } from "@/stores/guardStore";
@@ -538,6 +540,37 @@ export function AccountAuditPage() {
     const regDays = cur.accountAgeDays;
     const subDays = cur.subscriptionAgeDays;
     const isFreePlan = cur.plan.toLowerCase().includes("free");
+    const nowRefMs = isViewingHistory && cur.auditedAtMs > 0 ? cur.auditedAtMs : Date.now();
+    // 严格遵守后端单号隔离真源：仅在后端确认有同源数据时才按 ISO 补推小时精度，严禁跨号/Free 账号误回退读取异号 CLI 时间戳
+    const allowCliIsoFallback =
+      !cloudVerified && cur.primarySource !== "desktop_web" && cur.primarySource !== "cli_stale";
+    const regHours =
+      cur.accountAgeHours != null
+        ? resolveAgeHours(cur.accountAgeHours, null, nowRefMs)
+        : regDays != null
+        ? resolveAgeHours(
+            cloudSnapshot?.accountAgeHours ??
+              (allowCliIsoFallback ? local.claudeJson.accountAgeHours : null),
+            cloudSnapshot?.accountCreatedAt ??
+              (allowCliIsoFallback ? local.claudeJson.accountCreatedAt : null),
+            nowRefMs,
+          )
+        : null;
+    const subHours = isFreePlan
+      ? null
+      : cur.subscriptionAgeHours != null
+      ? resolveAgeHours(cur.subscriptionAgeHours, null, nowRefMs)
+      : subDays != null
+      ? resolveAgeHours(
+          cloudSnapshot?.subscriptionAgeHours ??
+            (allowCliIsoFallback ? local.claudeJson.subscriptionAgeHours : null),
+          cloudSnapshot?.subscriptionCreatedAt ??
+            (allowCliIsoFallback ? local.claudeJson.subscriptionCreatedAt : null),
+          nowRefMs,
+        )
+      : null;
+    const regAgeText = formatDurationAge(regHours, regDays);
+    const subAgeText = isFreePlan ? null : formatDurationAge(subHours, subDays);
     const kycStatusRaw = cloudSnapshot?.personaKycStatus ?? null;
     const kycStatusLower = kycStatusRaw?.trim().toLowerCase() ?? "";
     const kycVerified = kycStatusLower === "verified" || kycStatusLower === "approved";
@@ -545,9 +578,15 @@ export function AccountAuditPage() {
     const kycBlocked = isKycPendingOrBlocked(kycStatusRaw);
     const kycProbeUnknown =
       !isRealLocal && cloudSnapshot?.kycProbeOk === false && !kycVerified && !kycNotReq && !kycBlocked;
-    const kycHours = cloudSnapshot?.personaKycAgeHours ?? null;
-    const inNewWindow = regDays != null && regDays < 7;
-    const inPayWindow = !isFreePlan && subDays != null && subDays <= 1;
+    const kycHours = resolveAgeHours(
+      cloudSnapshot?.personaKycAgeHours,
+      cloudSnapshot?.personaKycCompletedAt,
+      nowRefMs,
+    );
+    const kycAgeText = formatDurationAge(kycHours, null);
+    const inNewWindow = regHours != null ? regHours < 7 * 24 : regDays != null && regDays < 7;
+    const inPayWindow =
+      !isFreePlan && (subHours != null ? subHours <= 24 : subDays != null && subDays <= 1);
     const inKycWindow = kycVerified && kycHours != null && kycHours <= 72;
     const planChanged = local.desktop.planChangedHits > 0;
     const windowAnyWarn = inNewWindow || inPayWindow || inKycWindow || planChanged || kycBlocked;
@@ -577,7 +616,7 @@ export function AccountAuditPage() {
         : `Persona KYC 待完成 (${kycStatusRaw})`
       : kycVerified
       ? inKycWindow
-        ? `过 KYC 仅 ${kycHours} 小时（观察期内）`
+        ? `过 KYC 仅 ${kycAgeText ?? "不足 1h"}（观察期内）`
         : "Persona KYC 已过 3 天经验复核期"
       : kycProbeUnknown
       ? "KYC 状态探测未完成（接口或网络波动）"
@@ -593,11 +632,11 @@ export function AccountAuditPage() {
 
     const payWindowSummary = isFreePlan
       ? "Free 无订阅"
-      : subDays == null
+      : subAgeText == null
       ? "支付时间待核"
       : inPayWindow
-      ? `支付 ${subDays} 天（24h 敏感期）`
-      : `支付 ${subDays} 天（已过 24h）`;
+      ? `支付 ${subAgeText}（24h 敏感期）`
+      : `支付 ${subAgeText}（已过 24h）`;
 
     const gWindow: AuditGroupView = {
       part: "user",
@@ -608,7 +647,7 @@ export function AccountAuditPage() {
       title: "高敏观察窗（新号 / 支付 / KYC）",
       status: gWindowStatus,
       statusText: gWindowStatusText,
-      summary: `注册 ${regDays != null ? `${regDays} 天` : "待核"} · ${payWindowSummary} · ${kycSummaryPart}${
+      summary: `注册 ${regAgeText ?? "待核"} · ${payWindowSummary} · ${kycSummaryPart}${
         planChanged ? ` · ${local.desktop.planChangedHits} 次套餐跳变` : ""
       }。`,
       cols: 3,
@@ -616,11 +655,11 @@ export function AccountAuditPage() {
         {
           k: "新号观察 (<7 天)",
           v:
-            regDays == null
+            regAgeText == null
               ? "未读到注册时间（需云端核验）"
               : inNewWindow
-              ? `仅注册 ${regDays} 天 · 高敏观察期内`
-              : `已注册 ${regDays} 天 · 已过观察`,
+              ? `仅注册 ${regAgeText} · 高敏观察期内`
+              : `已注册 ${regAgeText} · 已过观察`,
           cls: inNewWindow ? "warn" : "ok",
           boxState: inNewWindow ? "is-warn" : "",
         },
@@ -628,11 +667,11 @@ export function AccountAuditPage() {
           k: "支付复审 (≤24h)",
           v: isFreePlan
             ? "Free 无订阅（不适用支付复审）"
-            : subDays == null
+            : subAgeText == null
             ? "未读到订阅开通时间（待核验）"
             : inPayWindow
-            ? `刚订阅 ${subDays} 天 · 24h 敏感期内`
-            : `已订阅 ${subDays} 天 · 已过敏感期`,
+            ? `刚订阅 ${subAgeText} · 24h 敏感期内`
+            : `已订阅 ${subAgeText} · 已过敏感期`,
           cls: inPayWindow ? "warn" : "ok",
           boxState: inPayWindow ? "is-warn" : "",
         },
@@ -644,7 +683,7 @@ export function AccountAuditPage() {
             ? formatKycPendingDetail(kycStatusRaw)
             : kycVerified
             ? inKycWindow
-              ? `距今 ${kycHours} 小时（实名护城河 +10 · 建议满 72h）`
+              ? `距今 ${kycAgeText ?? "不足 1h"}（实名护城河 +10 · 建议满 72h）`
               : "已过 3 天 · 实名护城河 +10"
             : kycNotReq
             ? "未触发实名抽检（无需复核）"
@@ -2437,11 +2476,31 @@ export function AccountAuditPage() {
                           : "状态安全"}
                       </span>
                       <span style={{ color: "var(--text-3)" }}>
-                        {report.accountAgeDays != null
-                          ? `${report.accountAgeDays} 天`
-                          : !report.cloudVerified
-                          ? "未核验"
-                          : "年龄未知"}
+                        {(() => {
+                          const allowCardCliFallback =
+                            !report.cloudVerified &&
+                            report.primarySource !== "desktop_web" &&
+                            report.primarySource !== "cli_stale";
+                          const cardRegHours =
+                            report.accountAgeHours != null
+                              ? resolveAgeHours(report.accountAgeHours, null)
+                              : report.accountAgeDays != null
+                              ? resolveAgeHours(
+                                  report.cloudSnapshot?.accountAgeHours ??
+                                    (allowCardCliFallback
+                                      ? report.local.claudeJson.accountAgeHours
+                                      : null),
+                                  report.cloudSnapshot?.accountCreatedAt ??
+                                    (allowCardCliFallback
+                                      ? report.local.claudeJson.accountCreatedAt
+                                      : null),
+                                )
+                              : null;
+                          return (
+                            formatDurationAge(cardRegHours, report.accountAgeDays) ??
+                            (!report.cloudVerified ? "未核验" : "年龄未知")
+                          );
+                        })()}
                       </span>
                     </div>
                   </div>
@@ -2729,6 +2788,66 @@ export function AccountAuditPage() {
                       Date.parse(endsAtRaw) < Date.now() - 86_400_000
                   );
                   const rawDays = viewReport.subscriptionAgeDays;
+                  const profileNowMs =
+                    isViewingHistory && viewReport.auditedAtMs > 0
+                      ? viewReport.auditedAtMs
+                      : Date.now();
+                  const allowProfileCliFallback =
+                    !viewReport.cloudVerified &&
+                    viewReport.primarySource !== "desktop_web" &&
+                    viewReport.primarySource !== "cli_stale";
+                  const profileRegHours =
+                    viewReport.accountAgeHours != null
+                      ? resolveAgeHours(viewReport.accountAgeHours, null, profileNowMs)
+                      : viewReport.accountAgeDays != null
+                      ? resolveAgeHours(
+                          viewReport.cloudSnapshot?.accountAgeHours ??
+                            (allowProfileCliFallback
+                              ? viewReport.local.claudeJson.accountAgeHours
+                              : null),
+                          viewReport.cloudSnapshot?.accountCreatedAt ??
+                            (allowProfileCliFallback
+                              ? viewReport.local.claudeJson.accountCreatedAt
+                              : null),
+                          profileNowMs,
+                        )
+                      : null;
+                  const profileRegText = formatDurationAge(
+                    profileRegHours,
+                    viewReport.accountAgeDays,
+                  );
+                  const profileSubHours = isFreeAccount
+                    ? null
+                    : viewReport.subscriptionAgeHours != null
+                    ? resolveAgeHours(viewReport.subscriptionAgeHours, null, profileNowMs)
+                    : rawDays != null
+                    ? resolveAgeHours(
+                        viewReport.cloudSnapshot?.subscriptionAgeHours ??
+                          (allowProfileCliFallback
+                            ? viewReport.local.claudeJson.subscriptionAgeHours
+                            : null),
+                        viewReport.cloudSnapshot?.subscriptionCreatedAt ??
+                          (allowProfileCliFallback
+                            ? viewReport.local.claudeJson.subscriptionCreatedAt
+                            : null),
+                        profileNowMs,
+                      )
+                    : null;
+                  const profileSubText = isFreeAccount
+                    ? null
+                    : formatDurationAge(profileSubHours, rawDays);
+                  const profileDeviceText = formatDurationAge(
+                    viewReport.localDeviceAgeHours != null
+                      ? resolveAgeHours(viewReport.localDeviceAgeHours, null, profileNowMs)
+                      : viewReport.localDeviceAgeDays != null
+                      ? resolveAgeHours(
+                          viewReport.local.claudeJson.localDeviceAgeHours,
+                          viewReport.local.claudeJson.firstStartTime,
+                          profileNowMs,
+                        )
+                      : null,
+                    viewReport.localDeviceAgeDays,
+                  );
                   const cycleDay =
                     rawDays != null ? (rawDays === 0 ? 1 : ((rawDays - 1) % 30) + 1) : null;
                   const planTag =
@@ -2818,12 +2937,7 @@ export function AccountAuditPage() {
                           </span>
                         </span>
                         <span style={{ opacity: 0.55 }}>·</span>
-                        <span>
-                          注册{" "}
-                          {viewReport.accountAgeDays != null
-                            ? `${viewReport.accountAgeDays} 天`
-                            : "未知"}
-                        </span>
+                        <span>注册 {profileRegText ?? "未知"}</span>
                         <span style={{ opacity: 0.55 }}>·</span>
                         {isFreeAccount ? (
                           <span>Free 免费版</span>
@@ -2846,28 +2960,23 @@ export function AccountAuditPage() {
                             }}
                             title={
                               viewReport.cloudVerified
-                                ? "云端实时核验 · 点击切换「订阅天数」与「到期/续费日」"
-                                : "本机缓存套餐（点击「云端核验」可刷新）· 点击切换「订阅天数」与「预计续费日」"
+                                ? "云端实时核验 · 点击切换「订阅时长」与「到期/续费日」"
+                                : "本机缓存套餐（点击「云端核验」可刷新）· 点击切换「订阅时长」与「预计续费日」"
                             }
                             onClick={() => setSubShowExpire((v) => !v)}
                           >
                             <span>
                               {subShowExpire
                                 ? viewReport.subscriptionRenewLabel
-                                : rawDays != null
-                                ? `订阅 ${rawDays} 天`
+                                : profileSubText != null
+                                ? `订阅 ${profileSubText}`
                                 : subPrimaryLabel}
                             </span>
                             <span style={{ opacity: 0.55, fontSize: 10 }}>⇄</span>
                           </button>
                         )}
                         <span style={{ opacity: 0.55 }}>·</span>
-                        <span>
-                          本机{" "}
-                          {viewReport.localDeviceAgeDays != null
-                            ? `${viewReport.localDeviceAgeDays} 天`
-                            : "未知"}
-                        </span>
+                        <span>本机 {profileDeviceText ?? "未知"}</span>
                       </div>
                     </div>
                   );
@@ -2902,8 +3011,12 @@ export function AccountAuditPage() {
                           const diffMins = Math.max(0, Math.floor((Date.now() - verifiedMs) / 60_000));
                           if (diffMins < 5) label = "刚刚同步";
                           else if (diffMins < 60) label = `${diffMins} 分钟前核验`;
-                          else if (diffMins < 1440) label = `${Math.floor(diffMins / 60)} 小时前核验`;
-                          else label = `${Math.floor(diffMins / 1440)} 天前核验`;
+                          else if (diffMins < 1440) label = `${Math.floor(diffMins / 60)}h 前核验`;
+                          else {
+                            const d = Math.floor(diffMins / 1440);
+                            const remH = Math.floor((diffMins % 1440) / 60);
+                            label = d < 7 && remH > 0 ? `${d} 天 ${remH}h 前核验` : `${d} 天前核验`;
+                          }
                         } else if (typeof viewReport.cloudAgeDays === "number" && viewReport.cloudAgeDays > 0) {
                           label = `${viewReport.cloudAgeDays} 天前核验`;
                         } else {

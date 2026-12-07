@@ -169,10 +169,69 @@ export function formatResetCountdown(
   const hours = Math.floor((totalMins % (60 * 24)) / 60);
   const mins = totalMins % 60;
   if (days >= 1) {
-    return compact ? `${days}d后` : `${days} 天 ${hours}h 后重置`;
+    if (compact) {
+      return hours > 0 ? `${days}d${hours}h` : `${days}d后`;
+    }
+    return hours > 0 ? `${days} 天 ${hours}h 后重置` : `${days} 天后重置`;
   }
   if (hours >= 1) {
-    return compact ? `${hours}h${mins > 0 ? `${mins}m` : ""}` : `${hours}h ${mins}m 后重置`;
+    if (compact) {
+      return `${hours}h${mins > 0 ? `${mins}m` : ""}`;
+    }
+    return mins > 0 ? `${hours}h ${mins}m 后重置` : `${hours}h 后重置`;
   }
   return compact ? `${mins}m` : `${mins} 分钟后重置`;
+}
+
+/**
+ * 统一解析精确已过小时数：优先采用后端聚合小时字段，缺失时回退按 ISO 时间戳推算（兼容旧历史快照）。
+ */
+export function resolveAgeHours(
+  explicitHours?: number | null,
+  iso?: string | null,
+  nowMs: number = Date.now(),
+): number | null {
+  if (typeof explicitHours === "number" && Number.isFinite(explicitHours) && explicitHours >= 0) {
+    return Math.floor(explicitHours);
+  }
+  if (iso && typeof iso === "string") {
+    const ts = Date.parse(iso);
+    if (Number.isFinite(ts)) {
+      const diff = Math.max(0, nowMs - ts);
+      return Math.floor(diff / 3_600_000);
+    }
+  }
+  return null;
+}
+
+/**
+ * 统一时长格式化原语（注册时长 / 订阅时长 / 本机使用时长 / KYC 复核时长）：
+ * - 不足 1 天：精确显示 `不足 1h` 或 `${hours}h`，绝不出现 `0 天` / `0 小时`；
+ * - 满 1 天且小于 `showHoursBelowDays`（默认 7 天）：显示 `${days} 天 ${remHours}h`（整天省略 `0h`）；
+ * - 满 `showHoursBelowDays` 天：简洁显示 `${days} 天`；
+ * - 无小时精度仅剩旧缓存天数时：0 天回退为 `不足 1 天`，正数显示 `${days} 天`。
+ */
+export function formatDurationAge(
+  totalHours?: number | null,
+  fallbackDays?: number | null,
+  options?: { showHoursBelowDays?: number },
+): string | null {
+  const showHoursBelowDays = options?.showHoursBelowDays ?? 7;
+  if (typeof totalHours === "number" && Number.isFinite(totalHours) && totalHours >= 0) {
+    const h = Math.floor(totalHours);
+    if (h < 1) return "不足 1h";
+    if (h < 24) return `${h}h`;
+    const days = Math.floor(h / 24);
+    const remHours = h % 24;
+    if (days < showHoursBelowDays && remHours > 0) {
+      return `${days} 天 ${remHours}h`;
+    }
+    return `${days} 天`;
+  }
+  if (typeof fallbackDays === "number" && Number.isFinite(fallbackDays) && fallbackDays >= 0) {
+    const d = Math.floor(fallbackDays);
+    if (d <= 0) return "不足 1 天";
+    return `${d} 天`;
+  }
+  return null;
 }

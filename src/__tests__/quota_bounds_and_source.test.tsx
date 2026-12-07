@@ -5,8 +5,10 @@ import { DEFAULT_CONFIG, FALLBACK_PREFLIGHT, FALLBACK_SNAPSHOT, ipc } from "@/li
 import {
   FIVE_HOUR_RESET_MAX_MS,
   SEVEN_DAY_RESET_MAX_MS,
+  formatDurationAge,
   formatResetCountdown,
   isQuotaResetOutOfBounds,
+  resolveAgeHours,
 } from "@/lib/protocol";
 import { AccountAuditPage } from "@/pages/AccountAuditPage";
 import { useGuardStore } from "@/stores/guardStore";
@@ -153,5 +155,74 @@ describe("Claude 额度物理窗口上界防呆与显式来源标注回归单测
       expect(screen.getByText("探测未完成")).toBeInTheDocument();
     });
     expect(screen.getByText("本次网络或接口波动未测通，可稍后重验")).toBeInTheDocument();
+  });
+
+  it("formatDurationAge 精细展示小时级时长，且跨号/Free 账号绝不串用异号 CLI 订阅与注册时间", async () => {
+    expect(formatDurationAge(0, 0)).toBe("不足 1h");
+    expect(formatDurationAge(5, 0)).toBe("5h");
+    expect(formatDurationAge(27, 1)).toBe("1 天 3h");
+    expect(formatDurationAge(7 * 24 + 5, 7)).toBe("7 天");
+    expect(formatDurationAge(null, 0)).toBe("不足 1 天");
+    expect(resolveAgeHours(null, "2026-12-06T00:00:00Z", Date.parse("2026-12-06T05:30:00Z"))).toBe(5);
+
+    const base = await ipc.auditAccountLocal("default");
+    // 模拟桌面端已核验的 Free 新号，而本机 CLI ~/.claude.json 残留另一个老 Pro 号的 90 天注册/30 天订阅时间戳
+    const crossAccountFreeReport: AccountAuditReport = {
+      ...base,
+      plan: "Free",
+      primarySource: "desktop_web",
+      cloudVerified: true,
+      cloudStale: false,
+      accountAgeDays: null,
+      accountAgeHours: null,
+      subscriptionAgeDays: null,
+      subscriptionAgeHours: null,
+      local: {
+        ...base.local,
+        claudeJson: {
+          ...base.local.claudeJson,
+          accountCreatedAt: "2026-09-01T00:00:00Z",
+          accountAgeDays: 96,
+          accountAgeHours: 96 * 24,
+          subscriptionCreatedAt: "2026-11-01T00:00:00Z",
+          subscriptionAgeDays: 35,
+          subscriptionAgeHours: 35 * 24,
+        },
+      },
+      cloudSnapshot: {
+        verifiedAtMs: Date.now(),
+        checkedAtIso: new Date().toISOString(),
+        plan: "Free",
+        accountAgeDays: null,
+        accountAgeHours: null,
+        accountCreatedAt: null,
+        subscriptionAgeDays: null,
+        subscriptionAgeHours: null,
+        subscriptionCreatedAt: null,
+        chatAvailable: true,
+        chatProbeState: "ok",
+        isBanned: false,
+        appealsRedirectEnabled: false,
+        hasMonitoringNotice: false,
+        activeFlagTypes: [],
+        personaKycStatus: "not_required",
+        kycProbeOk: true,
+        portalHold: false,
+        portalState: "clear",
+        warnings: [],
+      },
+    };
+    vi.spyOn(ipc, "auditAccountLocal").mockResolvedValue(crossAccountFreeReport);
+
+    const { container } = render(<AccountAuditPage />);
+    await waitFor(() => {
+      const card = screen.getByTestId("audit-current-account-card");
+      expect(card.textContent).toContain("年龄未知");
+      expect(card.textContent).not.toContain("96 天");
+      expect(container.textContent).toContain("注册 未知");
+      expect(container.textContent).toContain("Free 免费版");
+      expect(container.textContent).not.toContain("96 天");
+      expect(container.textContent).not.toContain("35 天");
+    });
   });
 });

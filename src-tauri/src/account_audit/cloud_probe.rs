@@ -69,10 +69,14 @@ pub struct CloudProbeSnapshot {
     pub edge_country: Option<String>,
     pub edge_colo: Option<String>,
     pub account_age_days: Option<u64>,
+    #[serde(default)]
+    pub account_age_hours: Option<u64>,
     /// 官方账户创建 ISO 时间戳（用于本地跨天实时推算 account_age_days，避免缓存冻结）
     #[serde(default)]
     pub account_created_at: Option<String>,
     pub subscription_age_days: Option<u64>,
+    #[serde(default)]
+    pub subscription_age_hours: Option<u64>,
     /// 官方付费订阅创建 ISO 时间戳（Free 账号恒为 None，避免把组织创建时间误标为订阅天数）
     #[serde(default)]
     pub subscription_created_at: Option<String>,
@@ -741,8 +745,10 @@ pub fn assemble_cloud_snapshot(
                 edge_country,
                 edge_colo,
                 account_age_days: None,
+                account_age_hours: None,
                 account_created_at: None,
                 subscription_age_days: None,
+                subscription_age_hours: None,
                 subscription_created_at: None,
                 subscription_ends_at: None,
                 chat_available: false,
@@ -890,11 +896,11 @@ pub fn assemble_cloud_snapshot(
             }),
     );
 
-    let parse_days = |iso: Option<&str>| -> Option<u64> {
+    let parse_hours = |iso: Option<&str>| -> Option<u64> {
         let dt = DateTime::parse_from_rfc3339(iso?).ok()?;
         let diff = now_ms - dt.timestamp_millis();
         Some(if diff > 0 {
-            (diff / 86_400_000) as u64
+            (diff / 3_600_000) as u64
         } else {
             0
         })
@@ -908,7 +914,8 @@ pub fn assemble_cloud_snapshot(
                 .and_then(|v| v.as_str())
         })
         .map(ToString::to_string);
-    let account_age_days = parse_days(account_created_at.as_deref());
+    let account_age_hours = parse_hours(account_created_at.as_deref());
+    let account_age_days = account_age_hours.map(|h| h / 24);
     let is_free_plan = plan.eq_ignore_ascii_case("Free");
     let subscription_created_at = if is_free_plan {
         None
@@ -927,11 +934,12 @@ pub fn assemble_cloud_snapshot(
             })
             .map(ToString::to_string)
     };
-    let subscription_age_days = if is_free_plan {
+    let subscription_age_hours = if is_free_plan {
         None
     } else {
-        parse_days(subscription_created_at.as_deref())
+        parse_hours(subscription_created_at.as_deref())
     };
+    let subscription_age_days = subscription_age_hours.map(|h| h / 24);
     let subscription_ends_at = sub_data
         .and_then(|s| {
             s.get("current_period_end")
@@ -1192,8 +1200,10 @@ pub fn assemble_cloud_snapshot(
         edge_country,
         edge_colo,
         account_age_days,
+        account_age_hours,
         account_created_at,
         subscription_age_days,
+        subscription_age_hours,
         subscription_created_at,
         subscription_ends_at,
         chat_available,

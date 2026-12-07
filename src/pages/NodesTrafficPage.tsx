@@ -220,6 +220,11 @@ function formatConnDuration(conn: ClaudeConn, nowMs: number, isRejected: boolean
     if (mins < 60) return `${mins}m ${String(remS).padStart(2, "0")}s`;
     const hours = Math.floor(mins / 60);
     const remM = mins % 60;
+    if (hours >= 24) {
+      const days = Math.floor(hours / 24);
+      const remH = hours % 24;
+      return remH > 0 ? `${days} 天 ${remH}h` : `${days} 天`;
+    }
     return `${hours}h ${String(remM).padStart(2, "0")}m`;
   }
   return conn.time || "--:--:--";

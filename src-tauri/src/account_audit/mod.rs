@@ -1625,8 +1625,14 @@ pub struct AccountAuditReport {
     pub plan: String,
     pub merchant_channel: String,
     pub account_age_days: Option<u64>,
+    #[serde(default)]
+    pub account_age_hours: Option<u64>,
     pub subscription_age_days: Option<u64>,
+    #[serde(default)]
+    pub subscription_age_hours: Option<u64>,
     pub local_device_age_days: Option<u64>,
+    #[serde(default)]
+    pub local_device_age_hours: Option<u64>,
     /// 未输 sk 时本地推算（带 `~`），输 sk 后为官方准确到期日
     pub subscription_renew_label: String,
     pub subscription_renew_is_estimated: bool,
@@ -1830,23 +1836,39 @@ pub fn build_account_audit_report_with_known(
     if let Some(ref mut snap) = cloud_snap {
         let elapsed_ms = now_ms.saturating_sub(snap.verified_at_ms).max(0);
         let elapsed_days = (elapsed_ms / 86_400_000) as u64;
-        let calc_days_from_iso = |iso: Option<&str>| -> Option<u64> {
+        let elapsed_hours = (elapsed_ms / 3_600_000) as u64;
+        let calc_hours_from_iso = |iso: Option<&str>| -> Option<u64> {
             let dt = DateTime::parse_from_rfc3339(iso?).ok()?;
             let diff = now_ms.saturating_sub(dt.timestamp_millis()).max(0);
-            Some((diff / 86_400_000) as u64)
+            Some((diff / 3_600_000) as u64)
         };
-        if let Some(d) = calc_days_from_iso(snap.account_created_at.as_deref()) {
-            snap.account_age_days = Some(d);
-        } else if let Some(prev_d) = snap.account_age_days {
-            snap.account_age_days = Some(prev_d.saturating_add(elapsed_days));
+        if let Some(h) = calc_hours_from_iso(snap.account_created_at.as_deref()) {
+            snap.account_age_hours = Some(h);
+            snap.account_age_days = Some(h / 24);
+        } else {
+            if let Some(prev_h) = snap.account_age_hours {
+                let next_h = prev_h.saturating_add(elapsed_hours);
+                snap.account_age_hours = Some(next_h);
+                snap.account_age_days = Some(next_h / 24);
+            } else if let Some(prev_d) = snap.account_age_days {
+                snap.account_age_days = Some(prev_d.saturating_add(elapsed_days));
+            }
         }
         if snap.plan.eq_ignore_ascii_case("Free") {
             snap.subscription_created_at = None;
             snap.subscription_age_days = None;
-        } else if let Some(d) = calc_days_from_iso(snap.subscription_created_at.as_deref()) {
-            snap.subscription_age_days = Some(d);
-        } else if let Some(prev_d) = snap.subscription_age_days {
-            snap.subscription_age_days = Some(prev_d.saturating_add(elapsed_days));
+            snap.subscription_age_hours = None;
+        } else if let Some(h) = calc_hours_from_iso(snap.subscription_created_at.as_deref()) {
+            snap.subscription_age_hours = Some(h);
+            snap.subscription_age_days = Some(h / 24);
+        } else {
+            if let Some(prev_h) = snap.subscription_age_hours {
+                let next_h = prev_h.saturating_add(elapsed_hours);
+                snap.subscription_age_hours = Some(next_h);
+                snap.subscription_age_days = Some(next_h / 24);
+            } else if let Some(prev_d) = snap.subscription_age_days {
+                snap.subscription_age_days = Some(prev_d.saturating_add(elapsed_days));
+            }
         }
         if let Some(iso) = snap.persona_kyc_completed_at.as_deref() {
             if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
@@ -1854,7 +1876,6 @@ pub fn build_account_audit_report_with_known(
                 snap.persona_kyc_age_hours = Some((diff / 3_600_000) as u64);
             }
         } else if let Some(prev_h) = snap.persona_kyc_age_hours {
-            let elapsed_hours = (elapsed_ms / 3_600_000) as u64;
             snap.persona_kyc_age_hours = Some(prev_h.saturating_add(elapsed_hours));
         }
     }
@@ -2160,13 +2181,22 @@ pub fn build_account_audit_report_with_known(
             .account_age_days
             .or_else(|| cloud_snap.as_ref().and_then(|s| s.account_age_days))
     };
-    let inferred_sub_age_days = if !plan.eq_ignore_ascii_case("Free") {
+    let account_age_hours = if cloud_verified && !cloud_matches_cli {
+        cloud_snap.as_ref().and_then(|s| s.account_age_hours)
+    } else {
+        local
+            .claude_json
+            .account_age_hours
+            .or_else(|| cloud_snap.as_ref().and_then(|s| s.account_age_hours))
+    };
+    let inferred_sub_age_hours = if !plan.eq_ignore_ascii_case("Free") {
         inferred_local_upgrade_at_ms
             .filter(|&ts| ts > 0 && ts <= now_ms)
-            .map(|ts| ((now_ms - ts) / 86_400_000) as u64)
+            .map(|ts| ((now_ms - ts) / 3_600_000) as u64)
     } else {
         None
     };
+    let inferred_sub_age_days = inferred_sub_age_hours.map(|h| h / 24);
     let subscription_age_days = if local_paid_overrides_cloud_free {
         inferred_sub_age_days
     } else if cloud_verified && !cloud_matches_cli {
@@ -2181,7 +2211,22 @@ pub fn build_account_audit_report_with_known(
             .or_else(|| cloud_snap.as_ref().and_then(|s| s.subscription_age_days))
             .or(inferred_sub_age_days)
     };
+    let subscription_age_hours = if local_paid_overrides_cloud_free {
+        inferred_sub_age_hours
+    } else if cloud_verified && !cloud_matches_cli {
+        cloud_snap
+            .as_ref()
+            .and_then(|s| s.subscription_age_hours)
+            .or(inferred_sub_age_hours)
+    } else {
+        local
+            .claude_json
+            .subscription_age_hours
+            .or_else(|| cloud_snap.as_ref().and_then(|s| s.subscription_age_hours))
+            .or(inferred_sub_age_hours)
+    };
     let local_device_age_days = local.claude_json.local_device_age_days;
+    let local_device_age_hours = local.claude_json.local_device_age_hours;
 
     // 汇总本机全部已识别脱敏账号清单（供 UI 多端展示）
     let mut detected_accounts: Vec<DetectedAccountBadge> = Vec::new();
@@ -2520,14 +2565,20 @@ pub fn build_account_audit_report_with_known(
         })
         .unwrap_or(false);
 
-    let in_new_acct_window = account_age_days.map(|d| d < 7).unwrap_or(false);
+    let in_new_acct_window = account_age_hours
+        .map(|h| h < 7 * 24)
+        .or_else(|| account_age_days.map(|d| d < 7))
+        .unwrap_or(false);
     let recent_local_upgrade_24h = !primary_is_free
         && inferred_local_upgrade_at_ms
             .map(|ts| ts > 0 && now_ms.saturating_sub(ts) <= 86_400_000)
             .unwrap_or(false);
-    let in_pay_window =
-        (!primary_is_free && subscription_age_days.map(|d| d <= 1).unwrap_or(false))
-            || recent_local_upgrade_24h;
+    let in_pay_window = (!primary_is_free
+        && subscription_age_hours
+            .map(|h| h <= 24)
+            .or_else(|| subscription_age_days.map(|d| d <= 1))
+            .unwrap_or(false))
+        || recent_local_upgrade_24h;
     let in_kyc_72h_window = cloud_snap
         .as_ref()
         .and_then(|s| s.persona_kyc_age_hours)
@@ -2775,8 +2826,11 @@ pub fn build_account_audit_report_with_known(
         plan,
         merchant_channel,
         account_age_days,
+        account_age_hours,
         subscription_age_days,
+        subscription_age_hours,
         local_device_age_days,
+        local_device_age_hours,
         subscription_renew_label,
         subscription_renew_is_estimated,
         workspace_geo,
@@ -3811,8 +3865,16 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
         snap.workspace_geo.as_deref(),
         snap.edge_country.as_deref(),
     );
-    let in_high_risk_window = snap.account_age_days.map(|d| d < 7).unwrap_or(false)
-        || snap.subscription_age_days.map(|d| d <= 1).unwrap_or(false)
+    let in_high_risk_window = snap
+        .account_age_hours
+        .map(|h| h < 7 * 24)
+        .or_else(|| snap.account_age_days.map(|d| d < 7))
+        .unwrap_or(false)
+        || snap
+            .subscription_age_hours
+            .map(|h| h <= 24)
+            .or_else(|| snap.subscription_age_days.map(|d| d <= 1))
+            .unwrap_or(false)
         || snap.persona_kyc_age_hours.map(|h| h <= 72).unwrap_or(false);
     let persona_kyc_verified_over_72h = snap.persona_kyc_status.as_deref() == Some("verified");
 
@@ -3995,8 +4057,10 @@ mod tests {
             edge_country: Some("AU".into()),
             edge_colo: Some("SYD".into()),
             account_age_days: Some(33),
+            account_age_hours: None,
             account_created_at: None,
             subscription_age_days: Some(33),
+            subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: Some("2026-12-22".into()),
             chat_available: true,
@@ -4223,8 +4287,10 @@ mod tests {
             edge_country: Some("US".into()),
             edge_colo: Some("SJC".into()),
             account_age_days: Some(20),
+            account_age_hours: None,
             account_created_at: None,
             subscription_age_days: None,
+            subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
@@ -4736,8 +4802,10 @@ mod tests {
             edge_country: Some("US".into()),
             edge_colo: Some("SJC".into()),
             account_age_days: Some(30),
+            account_age_hours: None,
             account_created_at: None,
             subscription_age_days: Some(20),
+            subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
@@ -4829,8 +4897,10 @@ mod tests {
             edge_country: Some("TW".into()),
             edge_colo: Some("TPE".into()),
             account_age_days: Some(85),
+            account_age_hours: None,
             account_created_at: None,
             subscription_age_days: Some(40), // 模拟旧缓存里遗留的错误 40 天
+            subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
@@ -4985,8 +5055,10 @@ mod tests {
             edge_country: Some("US".into()),
             edge_colo: Some("SJC".into()),
             account_age_days: Some(85),
+            account_age_hours: None,
             account_created_at: None,
             subscription_age_days: None,
+            subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
@@ -5062,8 +5134,10 @@ mod tests {
             edge_country: Some("US".into()),
             edge_colo: Some("SJC".into()),
             account_age_days: Some(86),
+            account_age_hours: None,
             account_created_at: None,
             subscription_age_days: None,
+            subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
@@ -5305,8 +5379,10 @@ mod tests {
             edge_country: Some("US".into()),
             edge_colo: Some("SJC".into()),
             account_age_days: Some(45),
+            account_age_hours: None,
             account_created_at: Some("2026-10-13T00:00:00Z".into()),
             subscription_age_days: Some(12),
+            subscription_age_hours: None,
             subscription_created_at: Some("2026-11-15T00:00:00Z".into()),
             subscription_ends_at: Some("2026-12-15".into()),
             chat_available: true,
@@ -5387,8 +5463,10 @@ mod tests {
             edge_country: Some("US".into()),
             edge_colo: Some("TPE".into()),
             account_age_days: Some(30),
+            account_age_hours: None,
             account_created_at: None,
             subscription_age_days: Some(10),
+            subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
@@ -5480,8 +5558,10 @@ mod tests {
                 edge_country: Some("US".into()),
                 edge_colo: None,
                 account_age_days: Some(60),
+                account_age_hours: None,
                 account_created_at: None,
                 subscription_age_days: Some(30),
+                subscription_age_hours: None,
                 subscription_created_at: None,
                 subscription_ends_at: None,
                 chat_available: true,
@@ -5574,8 +5654,10 @@ mod tests {
             edge_country: Some("US".into()),
             edge_colo: Some("SJC".into()),
             account_age_days: Some(88),
+            account_age_hours: None,
             account_created_at: None,
             subscription_age_days: None,
+            subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: !banned,
@@ -5718,8 +5800,10 @@ mod tests {
                 edge_country: Some("US".into()),
                 edge_colo: Some("SJC".into()),
                 account_age_days: Some(88),
+                account_age_hours: None,
                 account_created_at: None,
                 subscription_age_days: None,
+                subscription_age_hours: None,
                 subscription_created_at: None,
                 subscription_ends_at: None,
                 chat_available: true,
@@ -5863,8 +5947,10 @@ mod tests {
                 edge_country: Some("US".into()),
                 edge_colo: Some("SJC".into()),
                 account_age_days: Some(90),
+                account_age_hours: None,
                 account_created_at: None,
                 subscription_age_days: Some(30),
+                subscription_age_hours: None,
                 subscription_created_at: None,
                 subscription_ends_at: None,
                 chat_available: true,
@@ -5994,8 +6080,10 @@ mod tests {
             edge_country: Some("US".into()),
             edge_colo: Some("SJC".into()),
             account_age_days: Some(30),
+            account_age_hours: None,
             account_created_at: None,
             subscription_age_days: None,
+            subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
