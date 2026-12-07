@@ -3374,10 +3374,30 @@ async fn probe_dns_fake_ip(mihomo_cfg: Option<&MihomoConfigs>) -> PreflightItem 
         .map(|c| c.dns_enhanced_mode.clone())
         .unwrap_or_else(|| "unknown".into());
 
+    // P1-10：3 路 DNS 解析均套上 3s 硬超时，避免无响应 DNS 服务器拖死整轮预检
+    let dns_timeout = Duration::from_secs(3);
     let (res_web, res_api, res_console, doh_browsers) = tokio::join!(
-        tokio::net::lookup_host("claude.ai:443"),
-        tokio::net::lookup_host("api.anthropic.com:443"),
-        tokio::net::lookup_host("console.anthropic.com:443"),
+        async {
+            tokio::time::timeout(dns_timeout, tokio::net::lookup_host("claude.ai:443"))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+        },
+        async {
+            tokio::time::timeout(dns_timeout, tokio::net::lookup_host("api.anthropic.com:443"))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+        },
+        async {
+            tokio::time::timeout(
+                dns_timeout,
+                tokio::net::lookup_host("console.anthropic.com:443"),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+        },
         async {
             tokio::task::spawn_blocking(detect_browsers_with_doh_enabled)
                 .await
@@ -5131,18 +5151,23 @@ pub async fn execute_fix_item(
 
     match item_id {
         "claude_tel" => {
-            fix_claude_privacy_and_telemetry()?;
+            tokio::task::spawn_blocking(fix_claude_privacy_and_telemetry)
+                .await
+                .map_err(|e| format!("隐私变量修复调度异常: {e}"))??;
             message = "已无损补齐 4/4 官方隐私降噪变量（已保存首次基线可撤回）并清空 ~/.claude/telemetry/ 缓存。".into();
         }
         "claude_endpoint" => {
-            let cli_dir = crate::config::resolve_claude_cli_dir();
-            message = crate::account_audit::restore_claude_official_endpoint(
-                cli_dir.as_deref(),
-                true,
-            )?;
+            message = tokio::task::spawn_blocking(|| {
+                let cli_dir = crate::config::resolve_claude_cli_dir();
+                crate::account_audit::restore_claude_official_endpoint(cli_dir.as_deref(), true)
+            })
+            .await
+            .map_err(|e| format!("端点恢复调度异常: {e}"))??;
         }
         "claude_ban" => {
-            let info = backup_and_clean_claude_dirs()?;
+            let info = tokio::task::spawn_blocking(backup_and_clean_claude_dirs)
+                .await
+                .map_err(|e| format!("目录备份清理调度异常: {e}"))??;
             reset_console_session_on_cleanup();
             message = format!(
                 "已先原子备份至 {}（{}）并清理本地污染目录，请同时前往节点流量更换节点。",
@@ -5151,7 +5176,9 @@ pub async fn execute_fix_item(
         }
         "sys_env" => {
             let port = resolve_active_mixed_port().await;
-            message = fix_system_proxy_and_env(port)?;
+            message = tokio::task::spawn_blocking(move || fix_system_proxy_and_env(port))
+                .await
+                .map_err(|e| format!("系统代理修复调度异常: {e}"))??;
         }
         "claude_acct" => {
             // 绝不擅自乱删：交由前端引导确认当前号或清理登录状态
@@ -5361,22 +5388,27 @@ pub async fn execute_fix_item(
             }
         }
         "sys_ipv6" => {
-            // 先锁定 First-Write-Wins 物理网卡 IPv6 与 DisabledComponents 原值基线，供随时撤回（防取消 UAC 产生幽灵基线）
-            let had_ipv6_baseline = crate::rollback::has_ipv6_baseline();
-            crate::rollback::capture_ipv6_baseline_if_needed();
-            // 仅操作 Windows 物理网卡 IPv6 绑定 + DisabledComponents=0x21 (33：IPv4 优先 + 禁 Teredo/6to4/ISATAP 隧道)，不误伤虚拟网卡
-            let ipv6_res = crate::rollback::run_ps_elevated_checked(
-                "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object {$_.Enabled} | Disable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:$false; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -Value 33 -Type DWord -ErrorAction SilentlyContinue; netsh interface teredo set state disabled 2>$null | Out-Null",
-                "禁用物理网卡 IPv6 绑定与 Teredo 隧道",
-            );
+            // P1-10：UAC 提权与 PowerShell 脚本移入 spawn_blocking，不阻塞 Tokio 异步调度线程
+            let ipv6_res = tokio::task::spawn_blocking(|| {
+                let had_ipv6_baseline = crate::rollback::has_ipv6_baseline();
+                crate::rollback::capture_ipv6_baseline_if_needed();
+                // 仅操作 Windows 物理网卡 IPv6 绑定 + DisabledComponents=0x21 (33：IPv4 优先 + 禁 Teredo/6to4/ISATAP 隧道)，不误伤虚拟网卡
+                let res = crate::rollback::run_ps_elevated_checked(
+                    "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object {$_.Enabled} | Disable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:$false; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -Value 33 -Type DWord -ErrorAction SilentlyContinue; netsh interface teredo set state disabled 2>$null | Out-Null",
+                    "禁用物理网卡 IPv6 绑定与 Teredo 隧道",
+                );
+                if res.is_err() && !had_ipv6_baseline {
+                    crate::rollback::clear_ipv6_baseline();
+                }
+                res
+            })
+            .await
+            .map_err(|e| format!("IPv6 禁用调度异常: {e}"))?;
             match ipv6_res {
                 Ok(_) => {
                     message = "已禁用 Windows 物理网卡 ms_tcpip6 绑定与 Teredo/6to4/ISATAP 隧道，并写入 DisabledComponents=0x21（可随时在「系统设置 → 清理恢复」一键撤回）。".into();
                 }
                 Err(err) => {
-                    if !had_ipv6_baseline {
-                        crate::rollback::clear_ipv6_baseline();
-                    }
                     requires_manual_step = true;
                     message = err;
                 }
@@ -5384,7 +5416,9 @@ pub async fn execute_fix_item(
         }
         "sys_location" => {
             // 仅关闭 Windows 定位权限与 lfsvc 服务，绝不碰 Clash 与 Claude 目录
-            message = fix_windows_location_privacy()?;
+            message = tokio::task::spawn_blocking(fix_windows_location_privacy)
+                .await
+                .map_err(|e| format!("定位隐私修复调度异常: {e}"))??;
         }
         "opt_boot" => {
             #[cfg(windows)]
@@ -5443,7 +5477,9 @@ pub async fn execute_fix_item(
             }
         }
         "opt_webrtc" => {
-            message = fix_browser_webrtc_policy()?;
+            message = tokio::task::spawn_blocking(fix_browser_webrtc_policy)
+                .await
+                .map_err(|e| format!("WebRTC 策略修复调度异常: {e}"))??;
         }
         "opt_tz" => {
             #[cfg(windows)]
@@ -5654,10 +5690,11 @@ pub async fn execute_one_click_fix_all(
                 || i.summary.contains("争夺路由"))
     });
 
-    // 1. 合并单次重启前置门禁：只要 Clash 离线或 TUN 未开（且非端口冲突），先统一落盘配置（关系统代理 + 开 TUN），再一次性启动/重启 Clash Verge
+    // 1. 合并单次重启前置门禁：只要 Clash 离线或 TUN 未开（且非端口冲突），按需拉起 Clash Verge 或开启 TUN
+    let mut attempted_ids: Vec<String> = Vec::new();
     if (proxy_failed && !proxy_port_conflict) || tun_failed {
-        // 先检查/协助安装 TUN 系统服务（仅当需要开启 TUN 时）
-        let mut can_enable_tun = true;
+        // P1-11：仅当 TUN 项本身未通过且服务就绪时才允许开启 TUN，绝不在仅 Clash 离线 (proxy_failed) 时擅自强开 TUN 并关系统代理
+        let mut can_enable_tun = tun_failed;
         if tun_failed {
             let svc_ok = tokio::task::spawn_blocking(ensure_clash_verge_service_ready)
                 .await
@@ -5699,32 +5736,14 @@ pub async fn execute_one_click_fix_all(
             // 重启上线后自动把 GLOBAL 与策略组锁回 Claude-Fixed 及重启前的合规节点
             let _ = ensure_claude_group_locked_after_restart(prev_node.as_deref()).await;
             current_bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
-            if proxy_failed
-                && current_bundle
-                    .report
-                    .items
-                    .iter()
-                    .any(|i| i.id == "node_proxy" && i.status == CheckStatus::Ok)
-            {
-                fixed_ids.push("node_proxy".to_string());
+            if proxy_failed {
+                attempted_ids.push("node_proxy".to_string());
             }
-            if tun_failed
-                && current_bundle
-                    .report
-                    .items
-                    .iter()
-                    .any(|i| i.id == "node_tun" && i.status == CheckStatus::Ok)
-            {
-                fixed_ids.push("node_tun".to_string());
+            if tun_failed {
+                attempted_ids.push("node_tun".to_string());
             }
-            if group_failed_init
-                && current_bundle
-                    .report
-                    .items
-                    .iter()
-                    .any(|i| i.id == "node_group" && i.status == CheckStatus::Ok)
-            {
-                fixed_ids.push("node_group".to_string());
+            if group_failed_init {
+                attempted_ids.push("node_group".to_string());
             }
         }
     }
@@ -5738,8 +5757,8 @@ pub async fn execute_one_click_fix_all(
     if group_failed {
         if let Ok(res) = execute_fix_item("node_group", cfg, bg_claude_procs).await {
             if res.success {
-                if !fixed_ids.iter().any(|x| x == "node_group") {
-                    fixed_ids.push("node_group".to_string());
+                if !attempted_ids.iter().any(|x| x == "node_group") {
+                    attempted_ids.push("node_group".to_string());
                 }
                 current_bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
             }
@@ -5755,39 +5774,54 @@ pub async fn execute_one_click_fix_all(
         .filter(|i| i.part == CheckPart::Must && i.status != CheckStatus::Ok)
     {
         match item.id.as_str() {
-        "node_dns" => {
-            if apply_fake_ip_dns_and_reload_with_options(cfg.lock_cf_and_stripe_to_claude)
-                .await
-                .is_ok()
-            {
-                fixed_ids.push("node_dns".to_string());
+            "node_dns" => {
+                if apply_fake_ip_dns_and_reload_with_options(cfg.lock_cf_and_stripe_to_claude)
+                    .await
+                    .is_ok()
+                {
+                    attempted_ids.push("node_dns".to_string());
+                }
             }
-        }
             "node_geo" => {
                 // 仅漂移风险提示 (Warn) 时按默认选项重置当前节点漂移基准并复测；
                 // 真不可用 (Fail：禁区/CF 403/离线/高危黑名单) 绝不擅自跨洲乱切，保留给用户点备用项去「节点流量」更换
                 if item.status == CheckStatus::Warn && !current_node_name.is_empty() {
                     crate::mihomo::reset_node_drift_history(&current_node_name);
-                    fixed_ids.push("node_geo".to_string());
+                    attempted_ids.push("node_geo".to_string());
                 }
             }
             "claude_tel" => {
-                if fix_claude_privacy_and_telemetry().is_ok() {
-                    fixed_ids.push("claude_tel".to_string());
+                if tokio::task::spawn_blocking(fix_claude_privacy_and_telemetry)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some()
+                {
+                    attempted_ids.push("claude_tel".to_string());
                 }
             }
             "claude_endpoint" => {
-                let cli_dir = crate::config::resolve_claude_cli_dir();
-                if crate::account_audit::restore_claude_official_endpoint(cli_dir.as_deref(), true)
-                    .is_ok()
+                if tokio::task::spawn_blocking(|| {
+                    let cli_dir = crate::config::resolve_claude_cli_dir();
+                    crate::account_audit::restore_claude_official_endpoint(cli_dir.as_deref(), true)
+                })
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .is_some()
                 {
-                    fixed_ids.push("claude_endpoint".to_string());
+                    attempted_ids.push("claude_endpoint".to_string());
                 }
             }
             "sys_env" => {
                 let active_port = resolve_active_mixed_port().await;
-                if fix_system_proxy_and_env(active_port).is_ok() {
-                    fixed_ids.push("sys_env".to_string());
+                if tokio::task::spawn_blocking(move || fix_system_proxy_and_env(active_port))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some()
+                {
+                    attempted_ids.push("sys_env".to_string());
                 }
             }
             // claude_ban / claude_acct（涉及本地目录清理，必须弹出透明分项清单由用户勾选确认，绝不静默删文件）、sys_ipv6/sys_location（需 UAC）保留引导用户单独确认
@@ -5795,7 +5829,18 @@ pub async fn execute_one_click_fix_all(
         }
     }
 
+    // P1-11：fixed_ids 严格以最终 after 复测结果中真实变为 CheckStatus::Ok 的项为准，杜绝“执行无报错但实际仍失败”的假成功
     let after = run_all_preflight_checks(cfg, bg_claude_procs).await;
+    for id in attempted_ids {
+        let now_ok = after
+            .report
+            .items
+            .iter()
+            .any(|i| i.id == id && i.status == CheckStatus::Ok);
+        if now_ok && !fixed_ids.iter().any(|x| x == &id) {
+            fixed_ids.push(id);
+        }
+    }
     let first_remaining = after
         .report
         .items
@@ -5918,13 +5963,11 @@ const FD_CLAUDE_FIXED_RULES: &[&str] = &[
     // 本机回环保护（置于所有进程级兜底之前，防止 Claude/MCP/OAuth 本地回调与 AGY 本地 LSP IPC 被进程规则误代理）
     "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
     "IP-CIDR6,::1/128,DIRECT,no-resolve",
-    // Claude 进程级兜底（补齐官方 Chrome 桥接宿主与 Cowork 后台服务，刻意不锁 node.exe）
+    // Claude 进程级兜底（补齐官方 Chrome 桥接宿主与 Cowork 后台服务，刻意不锁 node.exe，亦不锁本工具自身以免 TUN 劫持本机直连/IPv6/UDP 123 对时探针）
     "PROCESS-NAME,Claude.exe,Claude-Fixed",
     "PROCESS-NAME,claude.exe,Claude-Fixed",
     "PROCESS-NAME,chrome-native-host.exe,Claude-Fixed",
     "PROCESS-NAME,cowork-svc.exe,Claude-Fixed",
-    "PROCESS-NAME,FD Claude Guard.exe,Claude-Fixed",
-    "PROCESS-NAME,fd-claude-guard.exe,Claude-Fixed",
     // 【第 2 优先级 · AGY 精准遥测拦截】严格仅限 AGY 进程，不误伤 Claude 与浏览器正常 Google 服务
     "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,Antigravity.exe)),REJECT",
     "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,antigravity.exe)),REJECT",
@@ -6105,8 +6148,6 @@ pub fn build_claude_fixed_rules_full(
         "claude.exe",
         "chrome-native-host.exe",
         "cowork-svc.exe",
-        "FD Claude Guard.exe",
-        "fd-claude-guard.exe",
     ] {
         push_unique(format!("PROCESS-NAME,{proc_name},Claude-Fixed"));
     }
@@ -9609,8 +9650,8 @@ function main(config) {
                 "",
             )
             .replace(
-                "  \"PROCESS-NAME,fd-claude-guard.exe,Claude-Fixed\",\n",
-                "  \"PROCESS-NAME,fd-claude-guard.exe,Claude-Fixed\",\n  \"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\",\n  \"IP-CIDR6,::1/128,DIRECT,no-resolve\",\n",
+                "  \"PROCESS-NAME,cowork-svc.exe,Claude-Fixed\",\n",
+                "  \"PROCESS-NAME,cowork-svc.exe,Claude-Fixed\",\n  \"IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\",\n  \"IP-CIDR6,::1/128,DIRECT,no-resolve\",\n",
             )
             .lines()
             .filter(|l| !l.contains("rewriteRuleTargetGroup"))

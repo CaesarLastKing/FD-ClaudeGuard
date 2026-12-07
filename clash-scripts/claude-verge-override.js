@@ -110,13 +110,11 @@ const CLAUDE_RULES = [
   // 本机回环保护（置于所有进程级兜底之前，防止 Claude/MCP/OAuth 本地回调与 AGY 本地 LSP IPC 被进程规则误代理）
   "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
   "IP-CIDR6,::1/128,DIRECT,no-resolve",
-  // Claude 进程级兜底锁死（覆盖 Claude、Cowork 后台服务、官方 Chrome 桥接宿主与本启动器探针，不锁 node.exe）
+  // Claude 进程级兜底锁死（覆盖 Claude、Cowork 后台服务与官方 Chrome 桥接宿主，不锁 node.exe 亦不锁本工具自身以免劫持直连/对时探针）
   "PROCESS-NAME,Claude.exe,Claude-Fixed",
   "PROCESS-NAME,claude.exe,Claude-Fixed",
   "PROCESS-NAME,chrome-native-host.exe,Claude-Fixed",
   "PROCESS-NAME,cowork-svc.exe,Claude-Fixed",
-  "PROCESS-NAME,FD Claude Guard.exe,Claude-Fixed",
-  "PROCESS-NAME,fd-claude-guard.exe,Claude-Fixed",
   // 【第 2 优先级 · AGY 精准遥测拦截】严格仅限 AGY 进程，不误伤 Claude 与浏览器正常 Google 服务
   "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,Antigravity.exe)),REJECT",
   "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,antigravity.exe)),REJECT",

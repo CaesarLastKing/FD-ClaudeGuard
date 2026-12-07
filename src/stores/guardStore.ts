@@ -283,6 +283,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
 
   async refreshPreflight(silent = false) {
     const seq = ++preflightReqSeq;
+    const nodeSeq = ++nodesReqSeq;
     set({ checking: true });
     try {
       const [preflight, startupAudit, nodeReport] = await Promise.all([
@@ -292,7 +293,14 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       ]);
       const snapshot = await ipc.getSnapshot();
       if (seq !== preflightReqSeq) return;
-      set({ preflight, snapshot, startupAudit, nodeReport, checking: false });
+      set((state) => ({
+        preflight,
+        snapshot,
+        startupAudit,
+        // 仅当期间未发生更新的切节点/节点刷新请求时才写入 nodeReport，防旧节点快照倒灌
+        nodeReport: nodeSeq === nodesReqSeq ? nodeReport : state.nodeReport,
+        checking: false,
+      }));
       if (!silent) {
         get().pushToast(
           "已重跑全部真实探针",
@@ -838,6 +846,8 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   setPreflightFromEvent(report) {
+    // 推进代际号，阻断在途旧 runPreflightChecks 响应回写覆盖后端刚推送的最新预检事件
+    preflightReqSeq += 1;
     const prevGeo = get().preflight.items.find((x) => x.id === "node_geo");
     const nextGeo = report.items.find((x) => x.id === "node_geo");
     const geoChanged =

@@ -1132,19 +1132,8 @@ pub fn assemble_cloud_snapshot(
         }
     };
 
-    // ACC-P1-2：对话域可读性——除 400/403 外，收到非 CF 弹盾的 3xx 重定向（验证/登录页）、401 吊销、451 地区法律封锁同样判为受限（绝不默认 true 假绿）
-    let chat_available = match chat_resp {
-        Some(r) if r.ok => true,
-        Some(r)
-            if !r.network_error
-                && !r.cf_blocked
-                && (matches!(r.status_code, 400 | 401 | 403 | 451)
-                    || (300..400).contains(&r.status_code)) =>
-        {
-            false
-        }
-        _ => true,
-    };
+    // ACC-P1-2 + P1-12：对话域可读性仅在探针明确返回成功 (r.ok) 时为 true，网络超时 / CF 拦截 / 3xx / 4xx / 5xx 均不再伪造 true 绿灯
+    let chat_available = matches!(chat_resp, Some(r) if r.ok);
 
     // 实时用量窗口
     let usage_data = usage_resp.and_then(|r| if r.ok { r.data.as_ref() } else { None });
@@ -1371,59 +1360,62 @@ pub async fn probe_session_key_readonly(
             }
         }
 
-        let account_resp = curl_readonly_get(
-            &format!("{base_url}/api/account"),
-            sk,
-            proxy_ref,
-            timeout_secs,
-        );
+        // 并发拉取全部独立只读端点（将最坏串行 105s 压缩至单次超时 ~15s）
+        let is_free = primary_org
+            .and_then(|o| o.get("billing_type"))
+            .and_then(|v| v.as_str())
+            .map(|b| b.eq_ignore_ascii_case("none"))
+            .unwrap_or(false);
+        let enc_org = org_uuid.as_deref().map(|oid| urlencoding::encode(oid).into_owned());
 
-        let mut kyc_resp = None;
-        let mut usage_resp = None;
-        let mut chat_resp = None;
-        let mut sub_resp = None;
-        let mut portal_resp = None;
+        let (account_resp, kyc_resp, usage_resp, chat_resp, sub_resp, portal_resp) =
+            std::thread::scope(|s| {
+                let acc_url = format!("{base_url}/api/account");
+                let h_acc = s.spawn(move || curl_readonly_get(&acc_url, sk, proxy_ref, timeout_secs));
 
-        if let Some(ref oid) = org_uuid {
-            let enc = urlencoding::encode(oid);
-            kyc_resp = Some(curl_readonly_get(
-                &format!("{base_url}/api/organizations/{enc}/kyc_status"),
-                sk,
-                proxy_ref,
-                timeout_secs,
-            ));
-            usage_resp = Some(curl_readonly_get(
-                &format!("{base_url}/api/organizations/{enc}/usage"),
-                sk,
-                proxy_ref,
-                timeout_secs,
-            ));
-            chat_resp = Some(curl_readonly_get(
-                &format!("{base_url}/api/organizations/{enc}/chat_conversations?limit=1"),
-                sk,
-                proxy_ref,
-                timeout_secs,
-            ));
-            let is_free = primary_org
-                .and_then(|o| o.get("billing_type"))
-                .and_then(|v| v.as_str())
-                .map(|b| b.eq_ignore_ascii_case("none"))
-                .unwrap_or(false);
-            if !is_free {
-                sub_resp = Some(curl_readonly_get(
-                    &format!("{base_url}/api/organizations/{enc}/subscription_details"),
-                    sk,
-                    proxy_ref,
-                    timeout_secs,
-                ));
-            }
-            portal_resp = Some(curl_readonly_get(
-                &format!("{base_url}/edge-api/organizations/{enc}/billing_portal"),
-                sk,
-                proxy_ref,
-                timeout_secs,
-            ));
-        }
+                let h_kyc = enc_org.as_ref().map(|enc| {
+                    let u = format!("{base_url}/api/organizations/{enc}/kyc_status");
+                    s.spawn(move || curl_readonly_get(&u, sk, proxy_ref, timeout_secs))
+                });
+                let h_usage = enc_org.as_ref().map(|enc| {
+                    let u = format!("{base_url}/api/organizations/{enc}/usage");
+                    s.spawn(move || curl_readonly_get(&u, sk, proxy_ref, timeout_secs))
+                });
+                let h_chat = enc_org.as_ref().map(|enc| {
+                    let u = format!("{base_url}/api/organizations/{enc}/chat_conversations?limit=1");
+                    s.spawn(move || curl_readonly_get(&u, sk, proxy_ref, timeout_secs))
+                });
+                let h_sub = if !is_free {
+                    enc_org.as_ref().map(|enc| {
+                        let u = format!("{base_url}/api/organizations/{enc}/subscription_details");
+                        s.spawn(move || curl_readonly_get(&u, sk, proxy_ref, timeout_secs))
+                    })
+                } else {
+                    None
+                };
+                let h_portal = enc_org.as_ref().map(|enc| {
+                    let u = format!("{base_url}/edge-api/organizations/{enc}/billing_portal");
+                    s.spawn(move || curl_readonly_get(&u, sk, proxy_ref, timeout_secs))
+                });
+
+                let acc = h_acc.join().unwrap_or_else(|_| RawHttpResponse {
+                    ok: false,
+                    status_code: 0,
+                    cf_blocked: false,
+                    network_error: true,
+                    cf_ray: None,
+                    data: None,
+                    error_message: Some("account 探针线程异常".into()),
+                });
+                (
+                    acc,
+                    h_kyc.and_then(|h| h.join().ok()),
+                    h_usage.and_then(|h| h.join().ok()),
+                    h_chat.and_then(|h| h.join().ok()),
+                    h_sub.and_then(|h| h.join().ok()),
+                    h_portal.and_then(|h| h.join().ok()),
+                )
+            });
 
         // 用完即焚：退出闭包时 SecretDropGuard::drop 自动覆写清零 sk 与代理账密堆内存
         drop(guard);

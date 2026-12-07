@@ -2463,20 +2463,38 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
         && !display_current_node.is_empty()
         && display_current_node != "未创建"
     {
-        if let Some(rec) = get_fresh_verified_record(&display_current_node) {
-            Some(DualAiProbeResult {
-                claude_status: rec.claude_status,
-                claude_label: rec.claude_label,
-                claude_probe_detail: rec.claude_probe_detail,
-                gemini_status: rec.gemini_status,
-                gemini_label: rec.gemini_label,
-                cf_blocked: rec.cf_blocked,
-                web_cf_challenge: rec.web_cf_challenge,
-                claude_delay_ms: rec.claude_delay_ms,
-                probed_at: Instant::now(),
-            })
+        // force_reprobe=true 时强制跳过 24h 磁盘旧缓存执行实时探针，避免强制重测仍吐出旧绿灯
+        if !force_reprobe {
+            if let Some(rec) = get_fresh_verified_record(&display_current_node) {
+                Some(DualAiProbeResult {
+                    claude_status: rec.claude_status,
+                    claude_label: rec.claude_label,
+                    claude_probe_detail: rec.claude_probe_detail,
+                    gemini_status: rec.gemini_status,
+                    gemini_label: rec.gemini_label,
+                    cf_blocked: rec.cf_blocked,
+                    web_cf_challenge: rec.web_cf_challenge,
+                    claude_delay_ms: rec.claude_delay_ms,
+                    probed_at: Instant::now(),
+                })
+            } else {
+                Some(probe_dual_ai_via_proxy(&display_current_node, mixed_port).await)
+            }
         } else {
-            Some(probe_dual_ai_via_proxy(&display_current_node, mixed_port).await)
+            let live = probe_dual_ai_via_proxy(&display_current_node, mixed_port).await;
+            if let Some(mut old_rec) = get_fresh_verified_record(&display_current_node) {
+                old_rec.claude_status = live.claude_status.clone();
+                old_rec.claude_label = live.claude_label.clone();
+                old_rec.claude_probe_detail = live.claude_probe_detail.clone();
+                old_rec.gemini_status = live.gemini_status.clone();
+                old_rec.gemini_label = live.gemini_label.clone();
+                old_rec.cf_blocked = live.cf_blocked;
+                old_rec.web_cf_challenge = live.web_cf_challenge;
+                old_rec.claude_delay_ms = live.claude_delay_ms;
+                old_rec.verified_at_unix = chrono::Utc::now().timestamp();
+                save_verified_node_record(&display_current_node, old_rec);
+            }
+            Some(live)
         }
     } else {
         None
@@ -2618,8 +2636,10 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             .unwrap_or_else(|| extract_region_code(name));
         let region_label = format!("{} · {}", region_code_to_label(&region_code), node_type);
 
-        // 读取 100% 真实 HTTP 核验结果（持久化磁盘缓存优先，其次当前节点实时探针），绝不造假绿灯
-        let cached_probe = if let Some(ref rec) = disk_verified {
+        // 读取 100% 真实 HTTP 核验结果（force_reprobe 时当前节点优先采用本轮实时探针，其余走持久化磁盘缓存），绝不造假绿灯
+        let cached_probe = if is_current && force_reprobe && current_probe.is_some() {
+            current_probe.clone()
+        } else if let Some(ref rec) = disk_verified {
             Some(DualAiProbeResult {
                 claude_status: rec.claude_status.clone(),
                 claude_label: rec.claude_label.clone(),

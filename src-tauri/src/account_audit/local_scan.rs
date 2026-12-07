@@ -1554,7 +1554,7 @@ pub fn scan_desktop_plan_usage_detail_for_org(
         }
     }
 
-    let latest_usage = if pref_low.is_some() {
+    let mut latest_usage = if pref_low.is_some() {
         // 指定活跃组织时：严格优先精确匹配；仅当样本文件完全无 org 标签（纯旧版单号格式）才允许回退无标签样本，绝不把老号或无标签混杂样本串账给新号
         if let Some((_, c)) = best_match {
             Some(c)
@@ -1566,6 +1566,22 @@ pub fn scan_desktop_plan_usage_detail_for_org(
     } else {
         best_any.map(|(_, c)| c)
     };
+
+    // P1-12：若对应组织的时间线最终态已回落为 Free 空样本 `u: {}`（比最后一条付费样本更新），清掉过期的旧付费额度防止退订回 Free 后残留旧百分比
+    if let Some(ref cur_usage) = latest_usage {
+        let cur_t = cur_usage.fetched_at_ms.unwrap_or(0);
+        let key = cur_usage.org_prefix8.clone();
+        if let Some(series) = org_timeline.get(&key) {
+            let latest_free_empty_t = series
+                .iter()
+                .filter(|(_, is_paid)| !*is_paid)
+                .map(|(t, _)| *t)
+                .max();
+            if latest_free_empty_t.map(|ft| ft > cur_t).unwrap_or(false) {
+                latest_usage = None;
+            }
+        }
+    }
 
     // 计算目标组织的 Free(u:{}) → 付费(fh/sd 非空) 最新一次跃迁时间戳
     let calc_transition = |series: &mut [(i64, bool)]| -> Option<i64> {

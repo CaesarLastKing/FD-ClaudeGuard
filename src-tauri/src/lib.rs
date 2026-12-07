@@ -675,6 +675,9 @@ async fn apply_post_preflight_runtime_risk(
                 None,
             );
             let ks = trigger_four_layer_killswitch(&reason, anti_flush_on).await;
+            let live_procs_after_ks = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+                .await
+                .unwrap_or(0);
             acquire_killswitch_tx_once(app, state, "预检命中 A 级致命泄露故障热熔断防复活盯防");
             if let Ok(mut guard) = state.killswitch.write() {
                 *guard = ks.clone();
@@ -682,7 +685,7 @@ async fn apply_post_preflight_runtime_risk(
             snapshot.kill_switch_active = true;
             snapshot.health_level = "danger".into();
             snapshot.status_label = "已自动熔断".into();
-            snapshot.bg_claude_procs = 0;
+            snapshot.bg_claude_procs = live_procs_after_ks;
             snapshot.kill_hold_active = true;
             snapshot.kill_hold_tx_locked = true;
             snapshot.hud_events.insert(
@@ -984,25 +987,16 @@ fn format_config_patch_compact(patch: &AppConfigPatch) -> String {
     }
 }
 
-fn update_config_inner(
-    app: AppHandle,
-    state: State<'_, AppState>,
+fn apply_config_patch_in_memory_and_windows(
+    app: &AppHandle,
+    state: &AppState,
     patch: AppConfigPatch,
-) -> Result<AppConfig, String> {
-    let boot_changed = patch.boot_start;
+    patch_summary: &str,
+) -> Result<(AppConfig, bool), String> {
     let show_hud_changed = patch.show_hud;
     let hud_pinned_changed = patch.hud_pinned;
     let hud_folded_changed = patch.hud_folded;
     let hud_docked_changed = patch.hud_edge_docked;
-    let patch_summary = format_config_patch_compact(&patch);
-
-    // 若涉及开机自启变更，先通过 Windows 高权限计划任务真实注册/卸载，失败立即报错绝不静默假成功
-    if let Some(enable) = boot_changed {
-        if let Err(err) = sync_windows_autostart_task(enable) {
-            logger::log_warn("autostart", format!("同步 Windows 高权限开机自启计划任务失败: {err}"));
-            return Err(err);
-        }
-    }
 
     let (prev_telemetry_enabled, updated) = {
         let mut guard = state
@@ -1013,34 +1007,14 @@ fn update_config_inner(
         guard.apply_patch(patch);
         (prev, guard.clone())
     };
-    save_config(&state.config_path, &updated)?;
-
-    logger::log_info("config", format!("配置已更新并持久化: {patch_summary}"));
-
-    // 若用户在运行中将脱敏诊断与心跳开关从关闭切为开启，且当前自检必须项已全绿，则按同一事件入口补发一次 start 心跳
-    if !prev_telemetry_enabled && updated.telemetry_tool_diag_enabled {
-        if let Ok(snap) = state.snapshot.read() {
-            let clash_port = if snap.clash_online && snap.clash_port > 0 {
-                Some(snap.clash_port)
-            } else {
-                None
-            };
-            crate::telemetry::trigger_start_heartbeat_if_preflight_passed(
-                true,
-                clash_port,
-                snap.must_passed,
-                snap.must_total,
-            );
-        }
-    }
 
     if let Some(show) = show_hud_changed {
         if let Some(hud) = app.get_webview_window("hud") {
             if show {
                 if updated.hud_edge_docked {
-                    apply_hud_edge_dock(&app, &updated, true, false, false, false);
+                    apply_hud_edge_dock(app, &updated, true, false, false, false);
                 } else {
-                    apply_hud_fold_size(&app, updated.hud_folded);
+                    apply_hud_fold_size(app, updated.hud_folded);
                 }
                 let _ = hud.show();
             } else {
@@ -1057,13 +1031,13 @@ fn update_config_inner(
     if let Some(folded) = hud_folded_changed {
         if updated.hud_edge_docked {
             let expanded = state.hud_dock_expanded.load(Ordering::SeqCst);
-            apply_hud_edge_dock(&app, &updated, true, expanded, false, false);
+            apply_hud_edge_dock(app, &updated, true, expanded, false, false);
         } else {
-            apply_hud_fold_size(&app, folded);
+            apply_hud_fold_size(app, folded);
         }
     }
     if let Some(docked) = hud_docked_changed {
-        apply_hud_edge_dock(&app, &updated, docked, false, true, false);
+        apply_hud_edge_dock(app, &updated, docked, false, true, false);
     }
 
     if let Ok(mut snap) = state.snapshot.write() {
@@ -1077,6 +1051,53 @@ fn update_config_inner(
     }
 
     let _ = app.emit("guard://config-changed", updated.clone());
+    logger::log_info("config", format!("配置已更新并持久化: {patch_summary}"));
+    Ok((updated, prev_telemetry_enabled))
+}
+
+fn maybe_trigger_start_heartbeat_after_enable(
+    state: &AppState,
+    prev_telemetry_enabled: bool,
+    updated: &AppConfig,
+) {
+    // 若用户在运行中将脱敏诊断与心跳开关从关闭切为开启，且当前自检必须项已全绿，则按同一事件入口补发一次 start 心跳
+    if !prev_telemetry_enabled && updated.telemetry_tool_diag_enabled {
+        if let Ok(snap) = state.snapshot.read() {
+            let clash_port = if snap.clash_online && snap.clash_port > 0 {
+                Some(snap.clash_port)
+            } else {
+                None
+            };
+            crate::telemetry::trigger_start_heartbeat_if_preflight_passed(
+                true,
+                clash_port,
+                snap.must_passed,
+                snap.must_total,
+            );
+        }
+    }
+}
+
+fn update_config_inner(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    patch: AppConfigPatch,
+) -> Result<AppConfig, String> {
+    let boot_changed = patch.boot_start;
+    let patch_summary = format_config_patch_compact(&patch);
+
+    // 若涉及开机自启变更，先通过 Windows 高权限计划任务真实注册/卸载，失败立即报错绝不静默假成功
+    if let Some(enable) = boot_changed {
+        if let Err(err) = sync_windows_autostart_task(enable) {
+            logger::log_warn("autostart", format!("同步 Windows 高权限开机自启计划任务失败: {err}"));
+            return Err(err);
+        }
+    }
+
+    let (updated, prev_telemetry_enabled) =
+        apply_config_patch_in_memory_and_windows(&app, &state, patch, &patch_summary)?;
+    save_config(&state.config_path, &updated)?;
+    maybe_trigger_start_heartbeat_after_enable(&state, prev_telemetry_enabled, &updated);
     Ok(updated)
 }
 
@@ -1090,14 +1111,36 @@ fn ensure_main_window_caller(window: &tauri::WebviewWindow, cmd: &str) -> Result
 }
 
 #[tauri::command]
-fn update_config(
+async fn update_config(
     window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     patch: AppConfigPatch,
 ) -> Result<AppConfig, String> {
     ensure_main_window_caller(&window, "update_config")?;
-    update_config_inner(app, state, patch)
+    let boot_changed = patch.boot_start;
+    let patch_summary = format_config_patch_compact(&patch);
+
+    // P1-10：开机自启 schtasks/PowerShell 与配置文件落盘全部移入 spawn_blocking，绝不阻塞 WebView2 UI 主线程
+    if let Some(enable) = boot_changed {
+        let sync_res = tokio::task::spawn_blocking(move || sync_windows_autostart_task(enable))
+            .await
+            .map_err(|e| format!("开机自启同步线程异常: {e}"))?;
+        if let Err(err) = sync_res {
+            logger::log_warn("autostart", format!("同步 Windows 高权限开机自启计划任务失败: {err}"));
+            return Err(err);
+        }
+    }
+
+    let (updated, prev_telemetry_enabled) =
+        apply_config_patch_in_memory_and_windows(&app, &state, patch, &patch_summary)?;
+    let cfg_path = state.config_path.clone();
+    let cfg_to_save = updated.clone();
+    tokio::task::spawn_blocking(move || save_config(&cfg_path, &cfg_to_save))
+        .await
+        .map_err(|e| format!("配置落盘线程异常: {e}"))??;
+    maybe_trigger_start_heartbeat_after_enable(&state, prev_telemetry_enabled, &updated);
+    Ok(updated)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2816,9 +2859,32 @@ fn spawn_deep_node_audit_task(
                     break;
                 }
                 let run_integrity = target_node.is_some();
-                let rec =
-                    probe_single_node_deep_via_proxy_with_integrity(node_name, mixed_port, run_integrity)
-                        .await;
+                // P1-8：单节点探测接入实时取消监听，用户手动切节点或点击停止时百毫秒内中止当前探测，避免 5~15s 探测完成后反覆写用户选定的节点
+                let probe_fut = probe_single_node_deep_via_proxy_with_integrity(
+                    node_name,
+                    mixed_port,
+                    run_integrity,
+                );
+                let cancel_fut = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        if is_deep_audit_cancelled()
+                            || MANUAL_NODE_SWITCH_GEN.load(std::sync::atomic::Ordering::SeqCst)
+                                != audit_gen
+                        {
+                            break;
+                        }
+                    }
+                };
+                let rec_opt = tokio::select! {
+                    rec = probe_fut => Some(rec),
+                    _ = cancel_fut => None,
+                };
+                let Some(rec) = rec_opt else {
+                    invalidate_verified_node_record(node_name);
+                    cancelled = true;
+                    break;
+                };
                 // 若探测途中被用户手动切走节点或取消，立即撤销本次落盘结果避免串线污染
                 if MANUAL_NODE_SWITCH_GEN.load(std::sync::atomic::Ordering::SeqCst) != audit_gen {
                     invalidate_verified_node_record(node_name);
@@ -2905,6 +2971,8 @@ fn spawn_deep_node_audit_task(
                 format!("已完成 {total} 个节点真实深度核验并持久落盘，已恢复锁定节点「{original_node}」")
             },
         };
+        // P1-8：在广播完成与紧接的复检/基线落盘前显式释放深度核验锁，避免 persist_baseline_if_needed 被 is_deep_audit_running() 短路成死代码
+        drop(_lock_guard);
         set_deep_audit_progress(final_prog.clone());
         let _ = app_bg.emit("guard://node-audit-progress", final_prog);
 
@@ -2912,7 +2980,10 @@ fn spawn_deep_node_audit_task(
         if let Some(st) = app_bg.try_state::<AppState>() {
             if let Ok(_gate) = st.preflight_gate.try_lock() {
                 let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
-                let cur_procs = list_claude_processes().len() as u32;
+                let cur_procs =
+                    tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+                        .await
+                        .unwrap_or(0);
                 let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
                 persist_baseline_if_needed(
                     &st,
@@ -3321,11 +3392,6 @@ async fn force_release_killswitch(
         "killswitch",
         format!("解除防火墙熔断: confirmed={confirmed} bg_procs={bg_procs}"),
     );
-    if let Ok(mut guard) = state.killswitch.write() {
-        *guard = ks.clone();
-    }
-    // 解除熔断时立即重置告警去重冷却，确保后续真实故障能第一时间再次通知
-    reset_killswitch_alert_dedup(&state);
     // 解除熔断时同步彻底释放熔断事务盯防锁；仅当仍有残留进程存活时才衔接短时倒计时盯防，0 进程时直接干净放行
     let post_hold = if bg_procs > 0 {
         Some(
@@ -3338,19 +3404,8 @@ async fn force_release_killswitch(
     } else {
         None
     };
-    release_killswitch_tx_once(&app, &state, post_hold);
-    let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
-        snap.kill_switch_active = false;
-        recompute_snapshot_health_after_ks_clear(&mut snap);
-        Some(snap.clone())
-    } else {
-        None
-    };
-    if let Some(ref s) = snap_emit {
-        emit_killswitch_and_snapshot(&app, &ks, s);
-    } else {
-        let _ = app.emit("guard://killswitch", ks.clone());
-    }
+    // release_killswitch 内部已处理 CoworkVMService 恢复，这里统一收口状态广播、去重重置与回滚缓存失效
+    finalize_killswitch_cleared(&app, &state, ks.clone(), post_hold, false).await;
     // 清空预检缓存并在后台触发一次真实探针复测，确认解除后网络与规则恢复有效
     if let Ok(mut ts) = state.last_preflight_at.write() {
         *ts = None;
@@ -3925,19 +3980,21 @@ async fn cleanup_all_guard_firewall_rules_cmd(
     let msg = tokio::task::spawn_blocking(
         crate::killswitch::cleanup_all_guard_firewall_rules_elevated,
     )
-        .await
-        .map_err(|e| format!("防火墙清理调度失败: {e}"))??;
-    if let Ok(mut ks) = state.killswitch.write() {
+    .await
+    .map_err(|e| format!("防火墙清理调度失败: {e}"))??;
+    let next_ks = {
+        let mut ks = state
+            .killswitch
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         ks.active = false;
         ks.firewall_applied = false;
         ks.reason = msg.clone();
-    }
-    release_killswitch_tx_once(&app, &state, None);
-    if let Ok(mut snap) = state.snapshot.write() {
-        snap.kill_switch_active = false;
-        recompute_snapshot_health_after_ks_clear(&mut snap);
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+        ks.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        ks
+    };
+    finalize_killswitch_cleared(&app, &state, next_ks, None, true).await;
     Ok(msg)
 }
 
@@ -4603,6 +4660,39 @@ fn recompute_snapshot_health_after_ks_clear(snap: &mut GuardSnapshot) {
     }
 }
 
+/// P1-9 + P1-3：所有“解除熔断/清墙/急救同步清态”的唯一统一收口，
+/// 同步完成：写入内存态 → 重置告警去重 → 失效回滚体检缓存 → 按需恢复 CoworkVMService → 释放事务盯防锁 → 双发 guard://killswitch + guard://snapshot
+async fn finalize_killswitch_cleared(
+    app: &AppHandle,
+    state: &AppState,
+    ks: KillSwitchState,
+    post_hold: Option<u32>,
+    restore_cowork_vm: bool,
+) {
+    if let Ok(mut guard) = state.killswitch.write() {
+        *guard = ks.clone();
+    }
+    reset_killswitch_alert_dedup(state);
+    crate::rollback::invalidate_rollback_overview_cache();
+    if restore_cowork_vm {
+        let _ = tokio::task::spawn_blocking(crate::process::start_cowork_vm_service_if_elevated)
+            .await;
+    }
+    release_killswitch_tx_once(app, state, post_hold);
+    let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+        snap.kill_switch_active = false;
+        recompute_snapshot_health_after_ks_clear(&mut snap);
+        Some(snap.clone())
+    } else {
+        None
+    };
+    if let Some(ref s) = snap_emit {
+        emit_killswitch_and_snapshot(app, &ks, s);
+    } else {
+        let _ = app.emit("guard://killswitch", ks);
+    }
+}
+
 /// 当网络急救或系统撤回已清空本工具防火墙规则时，同步复位内存中的熔断态与事务盯防锁，杜绝“规则已删但界面仍假红熔断”
 async fn sync_killswitch_cleared_if_firewall_gone(app: &AppHandle, state: &AppState, reason: &str) {
     let was_active = state
@@ -4619,17 +4709,19 @@ async fn sync_killswitch_cleared_if_firewall_gone(app: &AppHandle, state: &AppSt
     if still_has_fw {
         return;
     }
-    if let Ok(mut ks) = state.killswitch.write() {
+    let next_ks = {
+        let mut ks = state
+            .killswitch
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         ks.active = false;
         ks.firewall_applied = false;
         ks.reason = reason.to_string();
-    }
-    release_killswitch_tx_once(app, state, None);
-    if let Ok(mut snap) = state.snapshot.write() {
-        snap.kill_switch_active = false;
-        recompute_snapshot_health_after_ks_clear(&mut snap);
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+        ks.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        ks
+    };
+    finalize_killswitch_cleared(app, state, next_ks, None, true).await;
     logger::log_info("killswitch", format!("同步复位熔断与事务盯防态: {reason}"));
 }
 
@@ -5114,10 +5206,19 @@ fn spawn_background_engines(app: AppHandle) {
             }
 
             if cur_snap != last_emitted {
+                let real_procs_opt = if cur_snap.active {
+                    Some(
+                        tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+                            .await
+                            .unwrap_or(0),
+                    )
+                } else {
+                    None
+                };
                 let snap_to_emit = if let Ok(mut snap) = state.snapshot.write() {
                     apply_kill_hold_to_snapshot(&mut snap, &cur_snap);
-                    if cur_snap.active {
-                        snap.bg_claude_procs = 0;
+                    if let Some(real_procs) = real_procs_opt {
+                        snap.bg_claude_procs = real_procs;
                     }
                     Some(snap.clone())
                 } else {
@@ -5399,6 +5500,11 @@ fn spawn_background_engines(app: AppHandle) {
                                             "休眠唤醒超时转 4 层熔断事务锁定",
                                         );
                                         let rel = release_or_alert(my_gen, app_wake.clone()).await;
+                                        let live_procs_after_ks = tokio::task::spawn_blocking(|| {
+                                            list_claude_processes().len() as u32
+                                        })
+                                        .await
+                                        .unwrap_or(0);
                                         if let Ok(mut guard) = st_wake.killswitch.write() {
                                             *guard = ks.clone();
                                         }
@@ -5407,7 +5513,7 @@ fn spawn_background_engines(app: AppHandle) {
                                                 snap.kill_switch_active = true;
                                                 snap.health_level = "danger".into();
                                                 snap.status_label = "已自动熔断".into();
-                                                snap.bg_claude_procs = 0;
+                                                snap.bg_claude_procs = live_procs_after_ks;
                                                 snap.kill_hold_active = true;
                                                 snap.kill_hold_tx_locked = true;
                                                 Some(snap.clone())
@@ -5519,18 +5625,45 @@ fn spawn_background_engines(app: AppHandle) {
                         None,
                     );
                     if has_critical {
-                        // 拆离至独立单飞异步任务，绝不在 1s 主雷达 loop 中同步 .await 5~20s 全量外网体检阻塞毫秒级熔断
-                        let app_crit = app_radar.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let Some(st) = app_crit.try_state::<AppState>() else {
-                                return;
-                            };
-                            if let Ok(_gate) = st.preflight_gate.try_lock() {
+                        // P1-9：先立即原地刷新未读计数并推送快照（确保未读红标秒显），再用单飞排队锁触发异步全量体检，彻底杜绝 try_lock 冲突静默吞掉高危事件
+                        let snap_immediate = if let Ok(snap_cur) = state.snapshot.read() {
+                            let mut next = snap_cur.clone();
+                            drop(snap_cur);
+                            merge_killswitch_and_log_triggers(&state, &mut next);
+                            if let Ok(mut snap_w) = state.snapshot.write() {
+                                *snap_w = next.clone();
+                            }
+                            Some(next)
+                        } else {
+                            None
+                        };
+                        if let Some(s) = snap_immediate {
+                            let _ = app_radar.emit("guard://snapshot", s);
+                        }
+
+                        static LOG_CRIT_RECHECK_QUEUED: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOG_CRIT_RECHECK_QUEUED.swap(true, Ordering::SeqCst) {
+                            let app_crit = app_radar.clone();
+                            tauri::async_runtime::spawn(async move {
+                                struct ResetFlag;
+                                impl Drop for ResetFlag {
+                                    fn drop(&mut self) {
+                                        LOG_CRIT_RECHECK_QUEUED.store(false, Ordering::SeqCst);
+                                    }
+                                }
+                                let _reset = ResetFlag;
+                                let Some(st) = app_crit.try_state::<AppState>() else {
+                                    return;
+                                };
+                                // 排队等待当前进行中的体检结束，确保高危日志事件必定完成一次完整体检与风控评估，且单飞标志防协程堆积
+                                let _gate = st.preflight_gate.lock().await;
                                 let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
-                                let cur_procs =
-                                    tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
-                                        .await
-                                        .unwrap_or(0);
+                                let cur_procs = tokio::task::spawn_blocking(|| {
+                                    list_claude_processes().len() as u32
+                                })
+                                .await
+                                .unwrap_or(0);
                                 let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
                                 persist_baseline_if_needed(
                                     &st,
@@ -5558,8 +5691,8 @@ fn spawn_background_engines(app: AppHandle) {
                                 }
                                 let _ = app_crit.emit("guard://preflight-updated", bundle.report);
                                 let _ = app_crit.emit("guard://snapshot", bundle.snapshot.clone());
-                            };
-                        });
+                            });
+                        }
                     } else {
                         // 普通 warn（如 Free/KYC 403、OAuth v2、529 过载、普通断连）：仅原地刷新日志未读计数并推送快照，不重跑 17 项外网探针
                         let snap_updated = if let Ok(snap_cur) = state.snapshot.read() {
@@ -5910,6 +6043,11 @@ fn spawn_background_engines(app: AppHandle) {
                                             })),
                                         );
                                         let ks = trigger_four_layer_killswitch(hot_reason, anti_flush_on).await;
+                                        let live_procs_after_ks = tokio::task::spawn_blocking(|| {
+                                            list_claude_processes().len() as u32
+                                        })
+                                        .await
+                                        .unwrap_or(0);
                                         // 热熔断统一持有幂等事务级防复活盯防锁，确保未手动解除熔断前绝不提前放行且不泄漏计数
                                         acquire_killswitch_tx_once(
                                             &app_radar,
@@ -5923,7 +6061,7 @@ fn spawn_background_engines(app: AppHandle) {
                                             snap.kill_switch_active = true;
                                             snap.health_level = "danger".into();
                                             snap.status_label = "已自动熔断".into();
-                                            snap.bg_claude_procs = 0;
+                                            snap.bg_claude_procs = live_procs_after_ks;
                                             snap.kill_hold_active = true;
                                             snap.kill_hold_tx_locked = true;
                                             snap.hud_events.insert(
@@ -6035,6 +6173,11 @@ fn spawn_background_engines(app: AppHandle) {
                                                 })),
                                             );
                                             let ks = trigger_four_layer_killswitch(&ks_msg, anti_flush_on).await;
+                                            let live_procs_after_ks = tokio::task::spawn_blocking(|| {
+                                                list_claude_processes().len() as u32
+                                            })
+                                            .await
+                                            .unwrap_or(0);
                                             acquire_killswitch_tx_once(
                                                 &app_radar,
                                                 &state,
@@ -6047,7 +6190,7 @@ fn spawn_background_engines(app: AppHandle) {
                                                 snap.kill_switch_active = true;
                                                 snap.health_level = "danger".into();
                                                 snap.status_label = "已自动熔断".into();
-                                                snap.bg_claude_procs = 0;
+                                                snap.bg_claude_procs = live_procs_after_ks;
                                                 snap.kill_hold_active = true;
                                                 snap.kill_hold_tx_locked = true;
                                                 snap.hud_events.insert(
@@ -6340,6 +6483,11 @@ fn spawn_background_engines(app: AppHandle) {
                                     "防裸奔自动接管：检测到致命未就绪项（{fatal_reason}）下直接启动 Claude"
                                 );
                                 let ks = trigger_four_layer_killswitch(&ks_reason, anti_flush).await;
+                                let live_procs_after_ks = tokio::task::spawn_blocking(|| {
+                                    list_claude_processes().len() as u32
+                                })
+                                .await
+                                .unwrap_or(0);
                                 acquire_killswitch_tx_once(&app_proc_radar, &state, "防裸奔熔断事务锁定");
                                 if let Ok(mut guard) = state.killswitch.write() {
                                     *guard = ks.clone();
@@ -6348,7 +6496,7 @@ fn spawn_background_engines(app: AppHandle) {
                                     snap.kill_switch_active = true;
                                     snap.health_level = "danger".into();
                                     snap.status_label = "已自动熔断".into();
-                                    snap.bg_claude_procs = 0;
+                                    snap.bg_claude_procs = live_procs_after_ks;
                                     snap.kill_hold_active = true;
                                     snap.kill_hold_tx_locked = true;
                                     snap.hud_events.insert(
@@ -7823,7 +7971,6 @@ mod window_size_tests {
         let lines: Vec<&str> = src.lines().collect();
         let allowed_sync_commands: std::collections::HashSet<&str> = [
             "get_config",
-            "update_config",
             "resize_hud_height",
             "set_hud_edge_docked",
             "set_hud_dock_hover",

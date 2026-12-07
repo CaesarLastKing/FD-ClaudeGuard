@@ -65,33 +65,36 @@ function scrubSensitiveText(raw) {
     .replace(/[A-Za-z]:\/Users\/[^/\s"']+/gi, "<USER_HOME>");
 }
 
-/** 单 IP 分钟级简易限流（D1 计数，防止恶意刷爆免费库） */
-async function checkRateLimit(db, key, maxHits, windowSecs) {
+/** 生成日轮换不可逆限流桶键（绝不在 D1 rate_limits 表落盘明文公网 IP） */
+async function hashRateBucketKey(scope, rawKey) {
+  const dayUtc = new Date().toISOString().slice(0, 10);
+  const input = new TextEncoder().encode(`fd-rl:${dayUtc}:${scope}:${rawKey}`);
+  const digest = await crypto.subtle.digest("SHA-256", input);
+  const hex = Array.from(new Uint8Array(digest))
+    .slice(0, 12)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return `${scope}:${hex}`;
+}
+
+/** 原子 SQL 限流（单条 UPSERT RETURNING hits，消除 SELECT+UPDATE 并发竞态，且不落盘明文 IP） */
+async function checkRateLimit(db, scope, rawKey, maxHits, windowSecs) {
   const now = Math.floor(Date.now() / 1000);
+  const nextExp = now + windowSecs;
+  const bucketKey = await hashRateBucketKey(scope, rawKey);
   const row = await db
-    .prepare("SELECT hits, expires_at_unix FROM rate_limits WHERE bucket_key = ?")
-    .bind(key)
+    .prepare(
+      `INSERT INTO rate_limits (bucket_key, hits, expires_at_unix)
+       VALUES (?, 1, ?)
+       ON CONFLICT(bucket_key) DO UPDATE SET
+         hits = CASE WHEN expires_at_unix <= ? THEN 1 ELSE hits + 1 END,
+         expires_at_unix = CASE WHEN expires_at_unix <= ? THEN ? ELSE expires_at_unix END
+       RETURNING hits`
+    )
+    .bind(bucketKey, nextExp, now, now, nextExp)
     .first();
 
-  if (!row || row.expires_at_unix <= now) {
-    await db
-      .prepare(
-        "INSERT OR REPLACE INTO rate_limits (bucket_key, hits, expires_at_unix) VALUES (?, 1, ?)"
-      )
-      .bind(key, now + windowSecs)
-      .run();
-    return true;
-  }
-
-  if (row.hits >= maxHits) {
-    return false;
-  }
-
-  await db
-    .prepare("UPDATE rate_limits SET hits = hits + 1 WHERE bucket_key = ?")
-    .bind(key)
-    .run();
-  return true;
+  return Number(row?.hits || 1) <= maxHits;
 }
 
 async function readJsonWithLimit(request, maxBytes) {
@@ -121,7 +124,7 @@ export default {
 
     // 1. 主动一键上报脱敏排障单号
     if (request.method === "POST" && path === "/api/v1/feedback/report") {
-      const allowed = await checkRateLimit(env.DB, `fb:${ip}`, 10, 3600);
+      const allowed = await checkRateLimit(env.DB, "fb", ip, 10, 3600);
       if (!allowed) {
         return jsonResp({ ok: false, message: "上报过于频繁，请稍后再试" }, 429);
       }
@@ -170,7 +173,7 @@ export default {
 
     // 2. 后台 L2 低频高价值脱敏故障事件批量上报
     if (request.method === "POST" && path === "/api/v1/telemetry/batch") {
-      const allowed = await checkRateLimit(env.DB, `tel:${ip}`, 20, 3600);
+      const allowed = await checkRateLimit(env.DB, "tel", ip, 20, 3600);
       if (!allowed) {
         return jsonResp({ ok: false, message: "rate limited" }, 429);
       }
@@ -219,7 +222,7 @@ export default {
 
     // 2.5 AI 工具箱「功能祈愿池」投票与自定义心愿提交（记录设备识别、IP 与提交内容）
     if (request.method === "POST" && path === "/api/v1/wishlist") {
-      const allowed = await checkRateLimit(env.DB, `wish:${ip}`, 20, 3600);
+      const allowed = await checkRateLimit(env.DB, "wish", ip, 20, 3600);
       if (!allowed) {
         return jsonResp({ ok: false, message: "提交过于频繁，请稍后再试" }, 429);
       }
@@ -283,11 +286,7 @@ export default {
 
     // 2.6 匿名设备活跃心跳（启动 / 每 30 分钟 / 退出；不落盘明文 IP，仅保留脱敏网段与国家码）
     if (request.method === "POST" && path === "/api/v1/heartbeat") {
-      const allowed = await checkRateLimit(env.DB, `hb:${ip}`, 60, 3600);
-      if (!allowed) {
-        return jsonResp({ ok: false, message: "心跳频率超限，已静默限流" }, 429);
-      }
-
+      // P1-14：先校验载荷体积与解析 installHash，再按 (ip + installHash) 哈希分桶限流，避免共享机场/NAT 出口下多台设备互相挤爆 60 次/小时
       const body = await readJsonWithLimit(request, 4 * 1024);
       if (body.error) {
         return jsonResp({ ok: false, message: body.error }, body.status);
@@ -301,6 +300,11 @@ export default {
         .slice(0, 32);
       if (!installHash || installHash === "anonymous") {
         return jsonResp({ ok: false, message: "缺少有效的匿名设备标识" }, 400);
+      }
+
+      const allowed = await checkRateLimit(env.DB, "hb", `${ip}:${installHash}`, 60, 3600);
+      if (!allowed) {
+        return jsonResp({ ok: false, message: "心跳频率超限，已静默限流" }, 429);
       }
 
       const appVersion = String(

@@ -1036,21 +1036,50 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接（避免哨兵循环重复 discover_endpoint，并在 TUN 下反查真实来源进程）
+type LiveConnCfgCache = (std::time::Instant, Vec<String>, Vec<String>, bool);
+static LIVE_CONN_CFG_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<LiveConnCfgCache>>> =
+    std::sync::OnceLock::new();
+
+fn load_live_conn_domain_rules_cached() -> (Vec<String>, Vec<String>, bool) {
+    let lock = LIVE_CONN_CFG_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref claude, ref reject, lock_cf)) = *guard {
+            if ts.elapsed() < std::time::Duration::from_secs(5) {
+                return (claude.clone(), reject.clone(), lock_cf);
+            }
+        }
+    }
+    let cfg = crate::config::load_config(&crate::config::default_config_path());
+    let val = (
+        cfg.custom_claude_domains,
+        cfg.custom_reject_domains,
+        cfg.lock_cf_and_stripe_to_claude,
+    );
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((std::time::Instant::now(), val.0.clone(), val.1.clone(), val.2));
+    }
+    val
+}
+
+/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接（避免哨兵循环重复 discover_endpoint，Win32 端口表与配置缓存均在 blocking 池运行不阻塞 Tokio）
 pub async fn get_live_claude_connections_on(ep: &MihomoEndpoint) -> Vec<ClaudeConn> {
     let Ok((200, body)) = mihomo_request(ep, "GET", "/connections", None).await else {
         return Vec::new();
     };
-    let (tcp_map, udp_map) = build_local_port_process_map();
-    let cfg = crate::config::load_config(&crate::config::default_config_path());
-    parse_claude_connections_with_options(
-        &body,
-        &tcp_map,
-        &udp_map,
-        &cfg.custom_claude_domains,
-        &cfg.custom_reject_domains,
-        cfg.lock_cf_and_stripe_to_claude,
-    )
+    tokio::task::spawn_blocking(move || {
+        let (tcp_map, udp_map) = build_local_port_process_map();
+        let (custom_claude, custom_reject, lock_cf) = load_live_conn_domain_rules_cached();
+        parse_claude_connections_with_options(
+            &body,
+            &tcp_map,
+            &udp_map,
+            &custom_claude,
+            &custom_reject,
+            lock_cf,
+        )
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// 毫秒级自动掐断明确直连（DIRECT）或命中禁区节点（HK/MO/CN/RU 等）的高危泄漏连接，先止血再预警。
@@ -1984,47 +2013,31 @@ pub fn is_protected_program_files_exe(exe_path: &str) -> bool {
     normalized.starts_with(&pf_prefix) || normalized.starts_with(&pf86_prefix)
 }
 
-/// 增量 16（opt_fw）：以管理员提权注册免 UAC 守护计划任务并实测读写一条探针规则
+/// 增量 16（opt_fw）：实测提权写入并清理一条探针规则，验证当前环境防火墙规则可写（兼容任意自定义安装目录，不再硬锁 Program Files 或依赖空壳 EventID=0 计划任务）
 pub fn install_firewall_helper_task() -> Result<String, String> {
     #[cfg(windows)]
     {
-        let exe_path = std::env::current_exe()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if !is_protected_program_files_exe(&exe_path) {
-            return Err(format!(
-                "[{FD_ERR_KILL_SWITCH}] 安全拦截：当前程序路径不在 Program Files 受保护系统目录内，为防止普通用户替换二进制引发高权限提权劫持，已拒绝注册 RL HIGHEST 计划任务。请使用官方安装包（perMachine）安装后再试。"
-            ));
-        }
         invalidate_firewall_helper_cache();
-
-        // 管理员态直跑、非管理员态经 UTF-16LE EncodedCommand + Base64 解码表达式传参（彻底消灭引号注入）并逐条校验 $LASTEXITCODE
-        let tr_raw = format!("\"{exe_path}\" --autostart");
-        let tr_expr = crate::rollback::encode_ps_utf8_base64_expr(&tr_raw);
         let inner_cmd = format!(
-            "$tr = ({tr_expr}); schtasks /Create /F /RL HIGHEST /SC ONEVENT /EC Application /MO '*[System[EventID=0]]' /TN '{FIREWALL_HELPER_TASK_NAME}' /TR $tr; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; netsh advfirewall firewall add rule name={FIREWALL_PROBE_RULE_NAME} dir=out action=allow enable=no; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; netsh advfirewall firewall delete rule name={FIREWALL_PROBE_RULE_NAME}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
+            "netsh advfirewall firewall add rule name={FIREWALL_PROBE_RULE_NAME} dir=out action=allow enable=no; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; netsh advfirewall firewall delete rule name={FIREWALL_PROBE_RULE_NAME}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}"
         );
-        match crate::rollback::run_ps_elevated_checked(&inner_cmd, "安装免 UAC 防火墙守护计划任务") {
+        match crate::rollback::run_ps_elevated_checked(&inner_cmd, "验证 Windows 防火墙规则读写能力") {
             Ok(_) => {
                 crate::rollback::mark_firewall_touched(true, false);
                 if crate::rollback::is_current_process_elevated() {
-                    Ok(format!(
-                        "已完成免 UAC 守护计划任务 ({FIREWALL_HELPER_TASK_NAME}) 安装与规则读写探针验证。"
-                    ))
+                    Ok("已实测通过 Windows Defender 防火墙规则读写探针验证（当前管理员直写就绪）。".into())
                 } else {
-                    Ok(format!(
-                        "已注册高权限守护计划任务 ({FIREWALL_HELPER_TASK_NAME}) 并验证防火墙规则可写；但当前进程仍处于普通权限，请以管理员身份重启本程序使无感防火墙读写立即生效。"
-                    ))
+                    Ok("已通过 UAC 提权验证防火墙规则可写；当前进程仍为普通权限，建议以管理员身份运行本程序以实现无感热熔断直写。".into())
                 }
             }
             Err(err) => Err(format!(
-                "[{FD_ERR_KILL_SWITCH}] 安装免 UAC 守护计划任务未完成: {err}"
+                "[{FD_ERR_KILL_SWITCH}] 防火墙读写探针验证未完成: {err}"
             )),
         }
     }
     #[cfg(not(windows))]
     {
-        Err("仅 Windows 支持防火墙计划任务安装".into())
+        Err("仅 Windows 支持防火墙读写验证".into())
     }
 }
 

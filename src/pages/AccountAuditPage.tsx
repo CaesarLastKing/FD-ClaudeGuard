@@ -476,6 +476,12 @@ export function AccountAuditPage() {
   const unreadLogsCount = snapshot.unreadLogAnomalies ?? 0;
   const unreadCriticalCount = snapshot.unreadLogCritical ?? 0;
   const autoAckLogsRef = useRef(false);
+  // 30 秒轻量时钟刷新，避免 5h / 7d 额度倒计时与云端核验相对时间长期冻结
+  const [, setQuotaClockTick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setQuotaClockTick((n) => n + 1), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // 进入「实时日志」子页查看时，自动消除已查阅的普通 warn 级未读角标（侧边栏 / 顶栏 / 悬浮窗同步归零）；
   // 高危 critical 异常（账号封禁、带 Cookie 403、地区封锁等）绝不自动清零，仍须人工核查后点击「全部标为已读」。
@@ -1921,7 +1927,7 @@ export function AccountAuditPage() {
           </div>
           <div className="audit-pstat-sub">
             {kycVerified
-              ? "已过实名 · 抗误杀能力提升 (+5)"
+              ? "已过实名 · 抗误杀能力提升 (+10)"
               : kycBlocked
               ? (snap.personaKycStatus ?? "").trim().toLowerCase() === "expired"
                 ? "实名链接已过期，请固定干净节点重新核验"
@@ -2773,7 +2779,22 @@ export function AccountAuditPage() {
                     </button>
                   ) : (
                     <span className="audit-verify-age tabular">
-                      刚刚同步{viewReport.verifyCount > 1 ? ` (第 ${viewReport.verifyCount} 次)` : ""}
+                      {(() => {
+                        const verifiedMs = viewReport.cloudSnapshot?.verifiedAtMs;
+                        let label = "已核验";
+                        if (typeof verifiedMs === "number" && Number.isFinite(verifiedMs) && verifiedMs > 0) {
+                          const diffMins = Math.max(0, Math.floor((Date.now() - verifiedMs) / 60_000));
+                          if (diffMins < 5) label = "刚刚同步";
+                          else if (diffMins < 60) label = `${diffMins} 分钟前核验`;
+                          else if (diffMins < 1440) label = `${Math.floor(diffMins / 60)} 小时前核验`;
+                          else label = `${Math.floor(diffMins / 1440)} 天前核验`;
+                        } else if (typeof viewReport.cloudAgeDays === "number" && viewReport.cloudAgeDays > 0) {
+                          label = `${viewReport.cloudAgeDays} 天前核验`;
+                        } else {
+                          label = "刚刚同步";
+                        }
+                        return `${label}${viewReport.verifyCount > 1 ? ` (第 ${viewReport.verifyCount} 次)` : ""}`;
+                      })()}
                     </span>
                   )}
 

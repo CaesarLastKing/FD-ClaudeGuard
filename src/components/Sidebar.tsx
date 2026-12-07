@@ -129,11 +129,12 @@ export function Sidebar() {
   const sideDotClass = snapshot.clashOnline ? "guard-dot" : "guard-dot danger";
 
   // 真实 Tauri 客户端静默探测死 DNS / 防火墙残留 / Clash DNS 死锁 / GLOBAL 跌落直连，点亮左下角「需急救」红点
+  // 强制 force=true 绕过 15s 内存缓存，避免刚解除熔断瞬间读到旧缓存 activeFirewallRules=true 误亮「需急救」红点
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
     void ipc
-      .inspectRollbackStatus()
+      .inspectRollbackStatus(true)
       .then((overview) => {
         if (cancelled) return;
         setRollbackOverview(overview);

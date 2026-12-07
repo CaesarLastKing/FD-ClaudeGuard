@@ -682,6 +682,14 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     ? `${snapshot.bgClaudeProcs} 存活`
     : "0 残留";
 
+  // 30 秒轻量时钟刷新，防止挂机静止时 5h / 7d 额度重置倒计时永久冻结
+  const [, setCountdownTick] = useState(0);
+  useEffect(() => {
+    if (!snapshot.quotaFiveHourResetsAt && !snapshot.quotaSevenDayResetsAt) return;
+    const timer = window.setInterval(() => setCountdownTick((n) => n + 1), 30_000);
+    return () => window.clearInterval(timer);
+  }, [snapshot.quotaFiveHourResetsAt, snapshot.quotaSevenDayResetsAt]);
+
   // 5h / 7D 实时额度（F-12 零风控本地透传，支持常规 5h+7D 与无 5h 仅 7D 的 Max 账号）
   const q5Pct = snapshot.quotaFiveHourPct ?? null;
   const q7Pct = snapshot.quotaSevenDayPct ?? null;

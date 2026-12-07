@@ -2827,7 +2827,7 @@ fn build_quota_summary(
         let any_activity_5h = local.behavior.last_5h.assistant_turns > 0 || desktop_active_5h;
         let any_activity_7d = local.behavior.last_7d.assistant_turns > 0 || desktop_active_7d;
 
-        // 5h 窗口过窗检测与防误归零校正
+        // P1-12：5h 窗口过窗检测——窗口过期或已过重置点时绝不捏造 0%（跨设备或网页端可能已消耗额度），一律返回 None + 诚实待刷新说明
         let cache_expired_5h = fetched_ms > 0 && now_ms.saturating_sub(fetched_ms) > FIVE_HOUR_MS;
         let resets_5h_passed = best
             .five_hour_resets_at
@@ -2837,30 +2837,23 @@ fn build_quota_summary(
             .unwrap_or(false);
         let raw_5h = best.five_hour_pct.map(|v| v.round().clamp(0.0, 100.0) as u32);
         let (five_pct, five_resets_out, offline_note) = if cache_expired_5h || resets_5h_passed {
-            if !any_activity_5h {
-                (
-                    Some(0),
-                    None,
-                    Some(format!(
-                        "{}已过重置点（{short}），近 5h 本地双端无活跃对话，已校正为 0%",
-                        best.source_label
-                    )),
+            let note = if any_activity_5h {
+                format!(
+                    "{}（{short}）原 5h 窗口已重置，且检测到近 5h 有活跃对话，暂停展示旧值，待客户端更新或手动核验",
+                    best.source_label
                 )
             } else {
-                (
-                    None,
-                    None,
-                    Some(format!(
-                        "{}（{short}）原 5h 窗口已重置，但检测到近 5h 有活跃对话，暂停展示旧值，待客户端更新或手动核验",
-                        best.source_label
-                    )),
+                format!(
+                    "{}（{short}）原 5h 窗口已重置，待客户端同步或手动核验最新用量",
+                    best.source_label
                 )
-            }
+            };
+            (None, None, Some(note))
         } else {
             (raw_5h, best.five_hour_resets_at.clone(), None)
         };
 
-        // 7d 窗口过窗检测与防误归零校正
+        // P1-12：7d 窗口过窗检测——同样不捏造 0%，一律返回 None + 诚实待刷新说明
         let cache_expired_7d =
             fetched_ms > 0 && now_ms.saturating_sub(fetched_ms) > CLOUD_CACHE_TTL_MS;
         let resets_7d_passed = best
@@ -2872,25 +2865,18 @@ fn build_quota_summary(
         let raw_7d = best.seven_day_pct.map(|v| v.round().clamp(0.0, 100.0) as u32);
         let (seven_pct, seven_resets_out, seven_offline_note) =
             if resets_7d_passed || cache_expired_7d {
-                if !any_activity_7d {
-                    (
-                        Some(0),
-                        None,
-                        Some(format!(
-                            "{}为 {short}旧采样（原 7d 窗口已重置），近 7 天本地双端无活跃，已校正为 0%",
-                            best.source_label
-                        )),
+                let note = if any_activity_7d {
+                    format!(
+                        "{}（{short}采样）所属 7d 周期已重置，暂停显示过期旧值，待客户端更新或手动核验",
+                        best.source_label
                     )
                 } else {
-                    (
-                        None,
-                        None,
-                        Some(format!(
-                            "{}（{short}采样）所属 7d 周期已重置，暂停显示过期旧值，待客户端更新或手动核验",
-                            best.source_label
-                        )),
+                    format!(
+                        "{}（{short}采样）所属 7d 周期已重置，待客户端同步或手动核验最新用量",
+                        best.source_label
                     )
-                }
+                };
+                (None, None, Some(note))
             } else {
                 (raw_7d, best.seven_day_resets_at.clone(), None)
             };
@@ -2955,15 +2941,37 @@ pub fn collect_quick_hud_quota(ctx: &ProfileContext, cache_path: &Path) -> Quota
         (Some(c), Some(a)) => c.eq_ignore_ascii_case(a),
         _ => true,
     };
+    // P1-12：HUD 快读与主报告共享同一套「本地付费信号覆盖旧 Free 云端缓存」判定，Free 升级 Pro 后悬浮窗立即解禁
+    let cloud_is_free = cloud_snap
+        .map(|s| s.plan.eq_ignore_ascii_case("Free"))
+        .unwrap_or(false);
+    let cloud_verified_at_ms = last_verified_ms.unwrap_or(0);
+    let desktop_detected_paid = local
+        .desktop
+        .detected_plan
+        .as_deref()
+        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("Free") && *p != "未知");
+    let desktop_plan_newer_than_cloud = desktop_detected_paid.is_some()
+        && local
+            .desktop
+            .detected_plan_at_ms
+            .map(|ts| ts > cloud_verified_at_ms)
+            .unwrap_or(false);
+    let upgrade_usage_newer_than_cloud = local
+        .desktop
+        .inferred_paid_upgrade_at_ms
+        .map(|ts| ts > cloud_verified_at_ms)
+        .unwrap_or(false);
+    let local_paid_overrides_cloud_free =
+        cloud_is_free && (desktop_plan_newer_than_cloud || upgrade_usage_newer_than_cloud);
+
     let cli_plan_is_free = local
         .claude_json
         .plan_label
         .as_deref()
         .map(|s| s.eq_ignore_ascii_case("Free"))
         .unwrap_or(false)
-        || cloud_snap
-            .map(|s| s.plan.eq_ignore_ascii_case("Free"))
-            .unwrap_or(false);
+        || (cloud_is_free && !local_paid_overrides_cloud_free);
     let allow_cli = !cli_plan_is_free && primary_matches_cli;
 
     build_quota_summary(

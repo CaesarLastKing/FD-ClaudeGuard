@@ -1791,9 +1791,21 @@ pub fn backup_and_clean_claude_dirs_selected_with_options(
         selected_categories,
         skip_backup,
     )?;
-    // ACC-P0-1：清理登录态或 CLI 凭据后同步删除本地 statusline-quota.json，防止旧号额度串账
+    // ACC-P0-1 + P1-12：清理登录态或 CLI 凭据/日志后同步删除本地 statusline-quota.json 并统一失效云端账号审计缓存（覆盖控制台 claude_ban 与设置页清理双入口）
     if let Some(local_dir) = dirs::data_local_dir() {
         let _ = fs::remove_file(local_dir.join("FDClaudeGuard").join("statusline-quota.json"));
+    }
+    let touches_auth_or_logs = selected_categories
+        .map(|cats| {
+            cats.iter()
+                .any(|c| c == "auth" || c == "logs" || c == "cli_auth_and_backups")
+        })
+        .unwrap_or(true);
+    if touches_auth_or_logs {
+        crate::account_audit::invalidate_profile_cloud_cache(
+            &crate::account_audit::default_audit_cache_path(),
+            "default",
+        );
     }
     crate::logger::log_event(
         "INFO",

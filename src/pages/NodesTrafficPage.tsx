@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Loader2, Radar, RefreshCw } from "lucide-react";
 import { HoverTooltip, useHoverTooltip } from "@/components/HoverTooltip";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
@@ -225,18 +225,35 @@ function formatConnDuration(conn: ClaudeConn, nowMs: number, isRejected: boolean
   return conn.time || "--:--:--";
 }
 
+/** 统一同区热备判定真源（严格排除 "GL" 未知地区，确保列表筛选、行内标签与切换弹窗三处 100% 一致） */
+function isSameRegionNode(
+  curItem: NodeItem | undefined,
+  curName: string,
+  targetItem: NodeItem | undefined,
+  targetName: string
+): boolean {
+  const fromCode = (curItem?.regionCode || extractRegionCode(curName) || "GL").toUpperCase();
+  const toCode = (targetItem?.regionCode || extractRegionCode(targetName) || "GL").toUpperCase();
+  if (fromCode !== "GL" && toCode !== "GL") {
+    return fromCode === toCode;
+  }
+  return isSameRegionSwitch(curName, targetName);
+}
+
 export function NodesTrafficPage() {
   const subTab = useGuardStore((s) => s.nodesSubTab);
   const setSubTab = useGuardStore((s) => s.setNodesSubTab);
   const [nodeFilter, setNodeFilter] = useState<NodeFilterTab>("usable");
   const [flowFilter, setFlowFilter] = useState<FlowFilterTab>("all");
   const [conns, setConns] = useState<ClaudeConn[]>([]);
+  const [connsError, setConnsError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [refreshingNodes, setRefreshingNodes] = useState(false);
   const [loadingConns, setLoadingConns] = useState(false);
   const [closingConnId, setClosingConnId] = useState<string | null>(null);
   const [customDrawerOpen, setCustomDrawerOpen] = useState(false);
   const [mutatingDomain, setMutatingDomain] = useState<string | null>(null);
+  const connsReqSeqRef = useRef(0);
   const { tip, showTip, hideTip } = useHoverTooltip();
 
   const snapshot = useGuardStore((s) => s.snapshot);
@@ -256,15 +273,22 @@ export function NodesTrafficPage() {
 
   const loadConns = async () => {
     if (loadingConns) return;
+    const seq = ++connsReqSeqRef.current;
     setLoadingConns(true);
     try {
       const list = await ipc.getLiveConnections();
+      if (seq !== connsReqSeqRef.current) return;
       setConns(list);
+      setConnsError(null);
       setNowMs(Date.now());
     } catch (err) {
+      if (seq !== connsReqSeqRef.current) return;
+      setConnsError(String(err));
       pushToast("拉取实时连接失败", String(err), "danger");
     } finally {
-      setLoadingConns(false);
+      if (seq === connsReqSeqRef.current) {
+        setLoadingConns(false);
+      }
     }
   };
 
@@ -272,23 +296,32 @@ export function NodesTrafficPage() {
     hideTip();
     if (subTab !== "traffic") return;
     let cancelled = false;
-    void ipc
-      .getLiveConnections()
-      .then((list) => {
-        if (!cancelled) {
+    const pullLive = () => {
+      const seq = ++connsReqSeqRef.current;
+      void ipc
+        .getLiveConnections()
+        .then((list) => {
+          if (cancelled || seq !== connsReqSeqRef.current) return;
           setConns(list);
+          setConnsError(null);
           setNowMs(Date.now());
-        }
-      })
-      .catch((err) => {
-        void ipc.logFrontendEvent("WARN", "NodesTrafficPage", `拉取实时连接失败: ${String(err)}`);
-      });
-    const timer = window.setInterval(() => {
+        })
+        .catch((err) => {
+          if (cancelled || seq !== connsReqSeqRef.current) return;
+          setConnsError(String(err));
+          void ipc.logFrontendEvent("WARN", "NodesTrafficPage", `拉取实时连接失败: ${String(err)}`);
+        });
+    };
+    pullLive();
+    // 仅在停留在「实时连接」子页时以 3s 同步真实活跃连接、1s 刷新耗时，避免断开僵尸连接时长无限假增长
+    const pollTimer = window.setInterval(pullLive, 3000);
+    const tickTimer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearInterval(pollTimer);
+      window.clearInterval(tickTimer);
     };
   }, [subTab, hideTip]);
 
@@ -351,12 +384,14 @@ export function NodesTrafficPage() {
     }
   };
 
-  /** 严格比对当前节点与目标节点地区前缀（绝不将 JP -> US 误判为同区热备） */
+  /** 严格比对当前节点与目标节点地区前缀（与列表「同区热备」100% 同源，绝不将未知 GL 或 JP -> US 误判为同区热备） */
   const requestSwitch = (nodeName: string) => {
     const curNode = nodeReport.currentNode;
-    const sameRegion = isSameRegionSwitch(curNode, nodeName);
-    const fromCode = extractRegionCode(curNode);
-    const toCode = extractRegionCode(nodeName);
+    const curItem = nodeReport.nodes.find((n) => n.isCurrent);
+    const targetItem = nodeReport.nodes.find((n) => n.name === nodeName);
+    const sameRegion = isSameRegionNode(curItem, curNode, targetItem, nodeName);
+    const fromCode = curItem?.regionCode || extractRegionCode(curNode);
+    const toCode = targetItem?.regionCode || extractRegionCode(nodeName);
     const hasProcs = snapshot.bgClaudeProcs > 0;
     const calmLocked = config.calm24h && !snapshot.nodeDown;
 
@@ -449,10 +484,7 @@ export function NodesTrafficPage() {
   const curRegionCode =
     curNodeItem?.regionCode || extractRegionCode(nodeReport.currentNode) || "GL";
   const sameRegionUsableNodes = usableNodes.filter(
-    (n) =>
-      n.isCurrent ||
-      isSameRegionSwitch(nodeReport.currentNode, n.name) ||
-      (curNodeItem && n.regionCode === curNodeItem.regionCode)
+    (n) => n.isCurrent || isSameRegionNode(curNodeItem, nodeReport.currentNode, n, n.name)
   );
   const landingBlockedNodes = unusableNodes.filter(
     (n) =>
@@ -543,8 +575,7 @@ export function NodesTrafficPage() {
     const isSame =
       !isQ &&
       !n.isCurrent &&
-      (isSameRegionSwitch(nodeReport.currentNode, n.name) ||
-        (curNodeItem != null && n.regionCode === curNodeItem.regionCode));
+      isSameRegionNode(curNodeItem, nodeReport.currentNode, n, n.name);
 
     const claudeStatus = n.claudeStatus ?? (n.cfBlocked ? "cf_403" : isQ ? "blocked" : "ok");
     const claudeLabel =
@@ -1554,7 +1585,9 @@ export function NodesTrafficPage() {
                         color: "var(--text-3)",
                       }}
                     >
-                      {!nodeReport.connected
+                      {connsError
+                        ? `拉取实时连接失败：${connsError}（请点击右上角刷新重试）`
+                        : !nodeReport.connected
                         ? "尚未连接 Clash Verge Mihomo 命名管道，暂无法采集实时连接流量。"
                         : flowFilter === "unlisted"
                         ? "当前连接均已命中已知 Claude 业务或遥测清单，未发现未收录新域名。"

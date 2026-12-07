@@ -303,8 +303,9 @@ pub fn load_config(path: &Path) -> AppConfig {
 }
 
 /// 全仓统一重解析点（符号链接 / Windows NTFS Junction）安全守卫：
-/// 写入任何关键用户配置或备份前，逐级校验目标路径及其已存在父目录链（跳过盘符/根）不含 symlink 或 REPARSE_POINT，
-/// 防止普通用户通过 `mklink /J` 或符号链接诱使提权进程覆盖任意系统文件。
+/// - 始终拒绝目标文件自身为 symlink / REPARSE_POINT；
+/// - 父目录仅校验项目/业务私有子目录及其下级（`.fd-claude-guard` / `FDClaudeGuard` / `.claude` / `profiles` / `backups` / `clash-verge`），
+///   不再对 `%USERPROFILE%`、`AppData`、`Temp` 等系统/公共祖先目录一刀切拦截 `0x0400`，避免误杀 OneDrive 云文件与合法迁盘 Junction 用户。
 pub(crate) fn ensure_no_reparse_point_in_path(path: &Path, err_prefix: &str) -> Result<(), String> {
     fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
         if meta.file_type().is_symlink() {
@@ -321,6 +322,35 @@ pub(crate) fn ensure_no_reparse_point_in_path(path: &Path, err_prefix: &str) -> 
         false
     }
 
+    fn is_public_system_ancestor(dir: &Path) -> bool {
+        let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+            return true;
+        };
+        let low = name.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "users" | "appdata" | "local" | "roaming" | "temp" | "tmp" | "programdata" | "windows"
+        ) {
+            return true;
+        }
+        if let Some(home) = dirs::home_dir() {
+            if dir == home {
+                return true;
+            }
+        }
+        if let Some(local) = dirs::data_local_dir() {
+            if dir == local {
+                return true;
+            }
+        }
+        if let Some(roam) = dirs::config_dir() {
+            if dir == roam {
+                return true;
+            }
+        }
+        dir == std::env::temp_dir()
+    }
+
     // 1. 检查目标文件自身（若已存在）
     if let Ok(meta) = fs::symlink_metadata(path) {
         if is_reparse_or_symlink(&meta) {
@@ -331,11 +361,11 @@ pub(crate) fn ensure_no_reparse_point_in_path(path: &Path, err_prefix: &str) -> 
         }
     }
 
-    // 2. 检查各级已存在父目录（排除根目录与 Windows 盘符根如 C:\）
+    // 2. 检查各级私有父目录（到达盘符根或系统公共根目录时停止，绝不误伤迁盘用户与 OneDrive）
     let mut cur = path.parent();
     while let Some(dir) = cur {
         let is_root = dir.parent().is_none() || dir.as_os_str().is_empty();
-        if is_root {
+        if is_root || is_public_system_ancestor(dir) {
             break;
         }
         if let Ok(meta) = fs::symlink_metadata(dir) {

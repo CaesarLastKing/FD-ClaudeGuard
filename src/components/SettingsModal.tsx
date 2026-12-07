@@ -186,7 +186,7 @@ export function SettingsModal() {
     [setCachedOverview, setNetworkRescueAlert]
   );
 
-  const loadRecoveryData = useCallback(async () => {
+  const loadRecoveryData = useCallback(async (force = false) => {
     const seq = ++recoveryReqSeqRef.current;
     const hasCache = Boolean(useGuardStore.getState().rollbackOverview);
     if (!hasCache) {
@@ -195,7 +195,7 @@ export function SettingsModal() {
     setOverviewError(null);
     try {
       const [ov, baks, roots] = await Promise.all([
-        ipc.inspectRollbackStatus(),
+        ipc.inspectRollbackStatus(force),
         ipc.listBackups().catch(() => [] as BackupInfo[]),
         ipc.inspectClaudeDataRoots().catch(() => ({
           classicDetected: true,
@@ -569,7 +569,7 @@ export function SettingsModal() {
     try {
       const rep = await ipc.runNetworkEmergencyRescue();
       setRescueReport(rep);
-      await loadRecoveryData();
+      await loadRecoveryData(true);
       pushToast(
         rep.ok ? "网络急救完成" : "网络急救已执行（请查看明细）",
         rep.summary,
@@ -587,7 +587,7 @@ export function SettingsModal() {
     setBusyKey("fw_rescue");
     try {
       const msg = await ipc.cleanupAllGuardFirewallRules();
-      await loadRecoveryData();
+      await loadRecoveryData(true);
       pushToast("防火墙防自锁清理完成", msg, "ok");
       void refreshPreflight(true);
     } catch (err) {
@@ -1614,7 +1614,7 @@ export function SettingsModal() {
                           type="button"
                           disabled={busy || overviewLoading}
                           className="guard-btn guard-btn-flat guard-btn-xs"
-                          onClick={() => void loadRecoveryData()}
+                          onClick={() => void loadRecoveryData(true)}
                         >
                           刷新
                         </button>
