@@ -1,5 +1,5 @@
 -- FD Claude Guard 脱敏诊断日志与排障单号 D1 表结构
--- 隐私红线：仅接收客户端二次强脱敏后的结构体，服务端额外限制单条体积并按 14 天自动清理
+-- 隐私红线：仅接收客户端二次强脱敏后的结构体，服务端额外限制单条体积；全部业务表长期留存（定时任务仅清理过期限流桶）
 
 CREATE TABLE IF NOT EXISTS feedback_reports (
   ticket_id TEXT PRIMARY KEY,
@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS device_installs (
 CREATE INDEX IF NOT EXISTS idx_installs_last_seen ON device_installs(last_seen_unix DESC);
 CREATE INDEX IF NOT EXISTS idx_installs_version ON device_installs(last_version);
 
--- 匿名设备日活与双维度活跃时长（保留 180 天，按设备+UTC日期单行 UPSERT，极省写入）
+-- 匿名设备日活与双维度活跃时长（长期留存，按设备+UTC日期单行 UPSERT，极省写入）
 CREATE TABLE IF NOT EXISTS device_daily_activity (
   install_id_hash TEXT NOT NULL,
   day_utc TEXT NOT NULL,

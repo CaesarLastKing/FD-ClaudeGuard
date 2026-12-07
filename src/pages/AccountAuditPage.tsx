@@ -479,6 +479,7 @@ export function AccountAuditPage() {
 
   // 进入「实时日志」子页查看时，自动消除已查阅的普通 warn 级未读角标（侧边栏 / 顶栏 / 悬浮窗同步归零）；
   // 高危 critical 异常（账号封禁、带 Cookie 403、地区封锁等）绝不自动清零，仍须人工核查后点击「全部标为已读」。
+  // 若 IPC 失败则不复位标记（避免回滚重渲染引发无限死循环与 Toast 风暴），用户可手动点「全部标为已读」或切页后重试。
   useEffect(() => {
     if (subTab !== "logs") {
       autoAckLogsRef.current = false;
@@ -493,8 +494,10 @@ export function AccountAuditPage() {
     void useGuardStore
       .getState()
       .ackAllLogIds(allIds)
-      .finally(() => {
-        autoAckLogsRef.current = false;
+      .then((ok) => {
+        if (ok) {
+          autoAckLogsRef.current = false;
+        }
       });
   }, [subTab, unreadLogsCount, unreadCriticalCount, report]);
 

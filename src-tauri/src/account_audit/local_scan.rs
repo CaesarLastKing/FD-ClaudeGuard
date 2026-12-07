@@ -27,12 +27,8 @@ pub const PRIVACY_ENV_KEYS: [&str; 4] = [
     "DISABLE_BUG_COMMAND",
 ];
 
-/// 官方 API 端点防反代检测环境变量键集合（账户审计与控制台 `claude_endpoint` 100% 同源共用）
-pub const API_ENDPOINT_ENV_KEYS: [&str; 3] = [
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_API_URL",
-    "CLAUDE_API_BASE_URL",
-];
+/// 官方 API 端点防反代检测环境变量键集合（全仓与 preflight / rollback 100% 同源共用）
+pub const API_ENDPOINT_ENV_KEYS: [&str; 5] = crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS;
 
 /// 单日志最大尾读上限（2 MiB）
 const MAX_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
@@ -75,7 +71,7 @@ impl ProfileContext {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "default".to_string());
         let home = dirs::home_dir();
-        let cli_config_dir = home.as_ref().map(|h| h.join(".claude"));
+        let cli_config_dir = crate::config::resolve_claude_cli_dir();
         let claude_json_path = home.as_ref().map(|h| h.join(".claude.json"));
         let desktop_data_dirs = discover_desktop_data_dirs(
             dirs::data_local_dir().as_deref(),

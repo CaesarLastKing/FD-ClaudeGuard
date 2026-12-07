@@ -98,6 +98,10 @@ pub struct SysEnvBaseline {
     pub hklm_env: BTreeMap<String, Option<String>>,
     pub wininet_proxy_enable: Option<u32>,
     pub wininet_proxy_server: Option<String>,
+    #[serde(default)]
+    pub wininet_auto_config_url: Option<String>,
+    #[serde(default)]
+    pub wininet_proxy_override: Option<String>,
     pub claude_settings_base_url: Option<String>,
 }
 
@@ -119,9 +123,15 @@ pub struct ClashRulesBaseline {
     #[serde(default)]
     pub original_dns_fallback: Option<Vec<String>>,
     #[serde(default)]
+    pub original_dns_ipv6_captured: bool,
+    #[serde(default)]
     pub original_dns_ipv6: Option<bool>,
     #[serde(default)]
+    pub original_dns_enhanced_mode_captured: bool,
+    #[serde(default)]
     pub original_dns_enhanced_mode: Option<String>,
+    #[serde(default)]
+    pub original_find_process_mode_captured: bool,
     #[serde(default)]
     pub original_find_process_mode: Option<String>,
     /// First-Write-Wins：当开启 TUN 自动关闭 WinINET 系统代理时记录的原始 `ProxyEnable` 值
@@ -138,11 +148,15 @@ pub struct ClashRulesBaseline {
     #[serde(default)]
     pub original_had_loopback_direct_rules: bool,
     #[serde(default)]
+    pub original_dns_fake_ip_filter_mode_captured: bool,
+    #[serde(default)]
     pub original_dns_fake_ip_filter_mode: Option<String>,
     #[serde(default)]
     pub original_dns_fallback_filter_domain_captured: bool,
     #[serde(default)]
     pub original_dns_fallback_filter_domain: Option<Vec<String>>,
+    #[serde(default)]
+    pub original_sniffer_enable_captured: bool,
     #[serde(default)]
     pub original_sniffer_enable: Option<bool>,
 }
@@ -718,10 +732,33 @@ pub fn capture_sys_env_baseline_if_needed(
     wininet_server: Option<String>,
     settings_base_url: Option<String>,
 ) {
+    capture_sys_env_baseline_with_wininet_extras(
+        hkcu_pairs,
+        hklm_pairs,
+        wininet_enable,
+        wininet_server,
+        None,
+        None,
+        settings_base_url,
+    );
+}
+
+/// 首次修改系统代理与环境变量前捕获完整原始值（含 WinINET `AutoConfigURL` PAC 与 `ProxyOverride` 绕过列表）
+pub fn capture_sys_env_baseline_with_wininet_extras(
+    hkcu_pairs: &[(String, String)],
+    hklm_pairs: &[(String, String)],
+    wininet_enable: Option<u32>,
+    wininet_server: Option<String>,
+    wininet_auto_config_url: Option<String>,
+    wininet_proxy_override: Option<String>,
+    settings_base_url: Option<String>,
+) {
     if hkcu_pairs.is_empty()
         && hklm_pairs.is_empty()
         && wininet_enable.is_none()
         && wininet_server.is_none()
+        && wininet_auto_config_url.is_none()
+        && wininet_proxy_override.is_none()
         && settings_base_url.is_none()
     {
         return;
@@ -733,6 +770,8 @@ pub fn capture_sys_env_baseline_if_needed(
             hklm_env: BTreeMap::new(),
             wininet_proxy_enable: None,
             wininet_proxy_server: None,
+            wininet_auto_config_url: None,
+            wininet_proxy_override: None,
             claude_settings_base_url: None,
         });
         let mut changed = false;
@@ -754,6 +793,14 @@ pub fn capture_sys_env_baseline_if_needed(
         }
         if entry.wininet_proxy_server.is_none() && wininet_server.is_some() {
             entry.wininet_proxy_server = wininet_server;
+            changed = true;
+        }
+        if entry.wininet_auto_config_url.is_none() && wininet_auto_config_url.is_some() {
+            entry.wininet_auto_config_url = wininet_auto_config_url;
+            changed = true;
+        }
+        if entry.wininet_proxy_override.is_none() && wininet_proxy_override.is_some() {
+            entry.wininet_proxy_override = wininet_proxy_override;
             changed = true;
         }
         if entry.claude_settings_base_url.is_none() && settings_base_url.is_some() {
@@ -987,18 +1034,19 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
                 existing.original_dns_fallback_captured = true;
                 changed = true;
             }
-            if existing.original_dns_ipv6.is_none() && current_dns_ipv6.is_some() {
+            if !existing.original_dns_ipv6_captured && runtime_doc.is_some() {
                 existing.original_dns_ipv6 = current_dns_ipv6;
+                existing.original_dns_ipv6_captured = true;
                 changed = true;
             }
-            if existing.original_dns_enhanced_mode.is_none() && current_dns_enhanced_mode.is_some()
-            {
+            if !existing.original_dns_enhanced_mode_captured && runtime_doc.is_some() {
                 existing.original_dns_enhanced_mode = current_dns_enhanced_mode;
+                existing.original_dns_enhanced_mode_captured = true;
                 changed = true;
             }
-            if existing.original_find_process_mode.is_none() && current_find_process_mode.is_some()
-            {
+            if !existing.original_find_process_mode_captured && runtime_doc.is_some() {
                 existing.original_find_process_mode = current_find_process_mode;
+                existing.original_find_process_mode_captured = true;
                 changed = true;
             }
             if !existing.original_had_google_fixed_group && current_google_fixed_group_yaml.is_some()
@@ -1008,10 +1056,9 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
                 existing.original_google_fixed_rules = current_google_fixed_rules;
                 changed = true;
             }
-            if existing.original_dns_fake_ip_filter_mode.is_none()
-                && current_dns_fake_ip_filter_mode.is_some()
-            {
+            if !existing.original_dns_fake_ip_filter_mode_captured && runtime_doc.is_some() {
                 existing.original_dns_fake_ip_filter_mode = current_dns_fake_ip_filter_mode;
+                existing.original_dns_fake_ip_filter_mode_captured = true;
                 changed = true;
             }
             if !existing.original_dns_fallback_filter_domain_captured && runtime_doc.is_some() {
@@ -1019,8 +1066,9 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
                 existing.original_dns_fallback_filter_domain_captured = true;
                 changed = true;
             }
-            if existing.original_sniffer_enable.is_none() && current_sniffer_enable.is_some() {
+            if !existing.original_sniffer_enable_captured && runtime_doc.is_some() {
                 existing.original_sniffer_enable = current_sniffer_enable;
+                existing.original_sniffer_enable_captured = true;
                 changed = true;
             }
             return changed;
@@ -1045,14 +1093,13 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
             })
             .unwrap_or(false);
 
-        let original_mode = fs::read_to_string(dir.join("clash-verge.yaml"))
-            .ok()
-            .and_then(|raw| {
-                raw.lines()
-                    .find(|l| l.trim_start().starts_with("mode:"))
-                    .map(|l| l.split_once(':').map(|(_, v)| v.trim().trim_matches('"').to_string()).unwrap_or_default())
-            })
-            .filter(|s| !s.is_empty());
+        // 严格从已解析顶层 YAML 读取 mode，杜绝缩进子键（如节点 mode: gun）或行尾 # 注释污染基线
+        let original_mode = runtime_doc
+            .as_ref()
+            .and_then(|d| d.get("mode"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| matches!(s.to_ascii_lowercase().as_str(), "rule" | "global" | "direct" | "script"));
 
         let (original_verge_tun, original_verge_sysproxy) = fs::read_to_string(dir.join("verge.yaml"))
             .ok()
@@ -1082,17 +1129,22 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
             original_config_ipv6: current_config_ipv6,
             original_dns_fallback_captured: runtime_doc.is_some(),
             original_dns_fallback: current_dns_fallback,
+            original_dns_ipv6_captured: runtime_doc.is_some(),
             original_dns_ipv6: current_dns_ipv6,
+            original_dns_enhanced_mode_captured: runtime_doc.is_some(),
             original_dns_enhanced_mode: current_dns_enhanced_mode,
+            original_find_process_mode_captured: runtime_doc.is_some(),
             original_find_process_mode: current_find_process_mode,
             original_wininet_proxy_enable: None,
             original_had_google_fixed_group: current_google_fixed_group_yaml.is_some(),
             original_google_fixed_group_yaml: current_google_fixed_group_yaml,
             original_google_fixed_rules: current_google_fixed_rules,
             original_had_loopback_direct_rules: current_has_loopback_direct,
+            original_dns_fake_ip_filter_mode_captured: runtime_doc.is_some(),
             original_dns_fake_ip_filter_mode: current_dns_fake_ip_filter_mode,
             original_dns_fallback_filter_domain_captured: runtime_doc.is_some(),
             original_dns_fallback_filter_domain: current_dns_fallback_filter_domain,
+            original_sniffer_enable_captured: runtime_doc.is_some(),
             original_sniffer_enable: current_sniffer_enable,
         });
         true
@@ -1416,6 +1468,11 @@ pub fn strip_claude_from_clash_yaml_with_baseline(
                     dns_map.insert(k, serde_yaml::Value::Bool(orig_dns_v6));
                     changed = true;
                 }
+            } else if bl.original_dns_ipv6_captured {
+                let k = serde_yaml::Value::String("ipv6".into());
+                if dns_map.remove(&k).is_some() {
+                    changed = true;
+                }
             }
             if let Some(ref orig_enh) = bl.original_dns_enhanced_mode {
                 let k = serde_yaml::Value::String("enhanced-mode".into());
@@ -1423,11 +1480,21 @@ pub fn strip_claude_from_clash_yaml_with_baseline(
                     dns_map.insert(k, serde_yaml::Value::String(orig_enh.clone()));
                     changed = true;
                 }
+            } else if bl.original_dns_enhanced_mode_captured {
+                let k = serde_yaml::Value::String("enhanced-mode".into());
+                if dns_map.remove(&k).is_some() {
+                    changed = true;
+                }
             }
             if let Some(ref orig_fip_mode) = bl.original_dns_fake_ip_filter_mode {
                 let k = serde_yaml::Value::String("fake-ip-filter-mode".into());
                 if dns_map.get(&k).and_then(|v| v.as_str()) != Some(orig_fip_mode.as_str()) {
                     dns_map.insert(k, serde_yaml::Value::String(orig_fip_mode.clone()));
+                    changed = true;
+                }
+            } else if bl.original_dns_fake_ip_filter_mode_captured {
+                let k = serde_yaml::Value::String("fake-ip-filter-mode".into());
+                if dns_map.remove(&k).is_some() {
                     changed = true;
                 }
             }
@@ -1465,12 +1532,26 @@ pub fn strip_claude_from_clash_yaml_with_baseline(
                     changed = true;
                 }
             }
+        } else if bl.original_sniffer_enable_captured {
+            if let Some(sniffer_map) = doc.get_mut("sniffer").and_then(|v| v.as_mapping_mut()) {
+                let k = serde_yaml::Value::String("enable".into());
+                if sniffer_map.remove(&k).is_some() {
+                    changed = true;
+                }
+            }
         }
         if let Some(ref orig_fpm) = bl.original_find_process_mode {
             if let Some(root) = doc.as_mapping_mut() {
                 let k = serde_yaml::Value::String("find-process-mode".into());
                 if root.get(&k).and_then(|v| v.as_str()) != Some(orig_fpm.as_str()) {
                     root.insert(k, serde_yaml::Value::String(orig_fpm.clone()));
+                    changed = true;
+                }
+            }
+        } else if bl.original_find_process_mode_captured {
+            if let Some(root) = doc.as_mapping_mut() {
+                let k = serde_yaml::Value::String("find-process-mode".into());
+                if root.remove(&k).is_some() {
                     changed = true;
                 }
             }
@@ -2120,19 +2201,13 @@ pub fn validate_webrtc_rollback_entry(
     Ok(canonical)
 }
 
-/// R2-P0-5：严格白名单校验环境变量回滚键名（仅允许本工具可能清理的代理/API 端点变量，严禁写 Path/COMSPEC/NODE_OPTIONS 等系统关键变量）
+/// R2-P0-5：严格白名单校验环境变量回滚键名（与全仓 `ALL_ANTHROPIC_ENDPOINT_ENV_KEYS` 100% 同源，严禁写 Path/COMSPEC 等系统关键变量）
 pub fn is_allowed_rollback_env_var_name(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_uppercase().as_str(),
-        "HTTP_PROXY"
-            | "HTTPS_PROXY"
-            | "ALL_PROXY"
-            | "NO_PROXY"
-            | "ANTHROPIC_BASE_URL"
-            | "ANTHROPIC_API_BASE_URL"
-            | "CLAUDE_CODE_API_BASE_URL"
-            | "CLAUDE_API_BASE_URL"
-    )
+    let upper = name.trim().to_ascii_uppercase();
+    matches!(upper.as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY")
+        || crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS
+            .iter()
+            .any(|k| *k == upper)
 }
 
 fn is_safe_env_var_value(val: &str) -> bool {
@@ -2314,17 +2389,18 @@ fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
             if let Some(ref srv) = env_bl.wininet_proxy_server {
                 let _ = inet.set_value("ProxyServer", srv);
             }
+            if let Some(ref auto_cfg) = env_bl.wininet_auto_config_url {
+                let _ = inet.set_value("AutoConfigURL", auto_cfg);
+            }
+            if let Some(ref proxy_ovr) = env_bl.wininet_proxy_override {
+                let _ = inet.set_value("ProxyOverride", proxy_ovr);
+            }
         }
         notify_windows_env_and_inet_refresh();
     }
 
     if let Some(ref base_url) = env_bl.claude_settings_base_url {
-        let settings_path_opt = std::env::var("CLAUDE_CONFIG_DIR")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(|d| PathBuf::from(d).join("settings.json"))
-            .or_else(|| dirs::home_dir().map(|h| h.join(".claude").join("settings.json")));
+        let settings_path_opt = crate::config::resolve_claude_cli_dir().map(|d| d.join("settings.json"));
         if let Some(settings_path) = settings_path_opt {
             if settings_path.exists() {
                 crate::config::ensure_no_reparse_point_in_path(
@@ -2380,13 +2456,9 @@ fn rollback_claude_settings_inner(bl: &SystemBaseline) -> Result<String, String>
             .as_ref()
             .map(|s| s.existed_before)
             .unwrap_or(true);
-    // R2-P0-5：绝不盲信 baseline JSON 中的任意路径；强制固定为当前用户 ~/.claude/settings.json（兼容 CLAUDE_CONFIG_DIR）并拒绝符号链接与父目录 NTFS Junction
-    let settings_path = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|d| PathBuf::from(d).join("settings.json"))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".claude").join("settings.json")))
+    // R2-P0-5：绝不盲信 baseline JSON 中的任意路径；强制使用全仓统一解析原语 resolve_claude_cli_dir()（兼容 CLAUDE_CONFIG_DIR）
+    let settings_path = crate::config::resolve_claude_cli_dir()
+        .map(|d| d.join("settings.json"))
         .ok_or_else(|| "无法定位当前用户 .claude/settings.json 路径".to_string())?;
     crate::config::ensure_no_reparse_point_in_path(&settings_path, "回滚 ~/.claude/settings.json")?;
 
@@ -3757,6 +3829,7 @@ rules:
             original_dns_fallback_filter_domain_captured: true,
             original_dns_fallback_filter_domain: Some(vec!["+.example.org".into()]),
             original_sniffer_enable: Some(false),
+            ..Default::default()
         };
 
         // 正向 v5 注入

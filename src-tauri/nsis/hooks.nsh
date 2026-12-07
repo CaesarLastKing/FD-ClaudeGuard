@@ -34,10 +34,10 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; 全新安装时注册 Windows 管理员高权限登录开机自启任务（使用 GetFullPathName 规范化路径消除 .. / . 相对段，支持任意自定义安装目录）
-  ${If} $UpdateMode <> 1
-    GetFullPathName $6 "$INSTDIR"
-    ${If} $6 != ""
+  ; 全新安装时注册 Windows 管理员高权限登录开机自启任务；覆盖升级时若已有该任务则同步更新最新安装路径与电源策略（避免换目录升级后失效）
+  GetFullPathName $6 "$INSTDIR"
+  ${If} $6 != ""
+    ${If} $UpdateMode <> 1
       nsExec::ExecToStack 'schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$6\fd-claude-guard.exe\" --autostart"'
       Pop $0
       Pop $1
@@ -45,6 +45,18 @@
       nsExec::ExecToStack 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Set-ScheduledTask -TaskName FDClaudeGuard_AutoStart -Settings $$s | Out-Null"'
       Pop $0
       Pop $1
+    ${Else}
+      nsExec::ExecToStack 'schtasks /Query /TN "FDClaudeGuard_AutoStart"'
+      Pop $0
+      Pop $1
+      ${If} $0 == 0
+        nsExec::ExecToStack 'schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$6\fd-claude-guard.exe\" --autostart"'
+        Pop $0
+        Pop $1
+        nsExec::ExecToStack 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Set-ScheduledTask -TaskName FDClaudeGuard_AutoStart -Settings $$s | Out-Null"'
+        Pop $0
+        Pop $1
+      ${EndIf}
     ${EndIf}
   ${EndIf}
   ; 安装进度条完成后自动跳到「安装完成」页，不再停留在 Completed 界面多点一次 Next
@@ -59,7 +71,8 @@
   Pop $1
   Sleep 500
   ${If} $UpdateMode <> 1
-    MessageBox MB_OK|MB_ICONINFORMATION "卸载提示：卸载 FD Claude 安全启动器将同步清空防火墙守护规则与开机自启计划任务，确保卸载后网络恢复正常。"
+    ; 必须带 /SD IDOK，防止静默卸载（/S）或 PREINSTALL 卸载旧 currentUser 版时弹窗阻塞卡死整个安装流程
+    MessageBox MB_OK|MB_ICONINFORMATION "卸载提示：卸载 FD Claude 安全启动器将同步清空防火墙守护规则与开机自启计划任务，确保卸载后网络恢复正常。" /SD IDOK
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut"'
     Pop $0
     Pop $1

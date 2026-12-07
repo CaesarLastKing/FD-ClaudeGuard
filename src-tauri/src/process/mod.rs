@@ -674,9 +674,9 @@ pub fn kill_claude_process_tree(clean_telemetry: bool) -> KillReport {
     }
 }
 
-/// 清空 ~/.claude/telemetry/ 目录内所有离线缓存文件并返回释放字节数
+/// 清空 ~/.claude/telemetry/（兼容 CLAUDE_CONFIG_DIR）目录内所有离线缓存文件并返回释放字节数
 pub fn clear_claude_telemetry_cache() -> u64 {
-    let Some(dir) = dirs::home_dir().map(|h| h.join(".claude").join("telemetry")) else {
+    let Some(dir) = crate::config::resolve_claude_cli_dir().map(|d| d.join("telemetry")) else {
         return 0;
     };
     clear_directory_contents(&dir)
@@ -1116,6 +1116,9 @@ pub fn terminate_claude_processes_fast() -> (u32, u32) {
 
 static POWER_PREBLOCK_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
+/// 唤醒广播去抖时间戳（毫秒）：Windows 休眠唤醒会连续发 PBT_APMRESUMEAUTOMATIC + PBT_APMRESUMESUSPEND 双广播，2 秒内合并为单次唤醒
+static LAST_POWER_RESUME_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static POWER_RESUME_NOTIFIER: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> =
     std::sync::OnceLock::new();
 
@@ -1185,6 +1188,23 @@ pub fn start_windows_shutdown_claude_killer() {
                 return 1;
             }
             if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                // 2 秒去抖合并 Windows 连续发出的双唤醒广播，防止第二条广播翻新世代号打断刚启动的恢复协程
+                let now_ms = crate::state::now_epoch_ms();
+                let prev_ms = LAST_POWER_RESUME_MS.load(std::sync::atomic::Ordering::Acquire);
+                if now_ms.saturating_sub(prev_ms) < 2_000 {
+                    return 1;
+                }
+                if LAST_POWER_RESUME_MS
+                    .compare_exchange(
+                        prev_ms,
+                        now_ms,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_err()
+                {
+                    return 1;
+                }
                 // R2-P0-3 / P0-5：系统唤醒第一时间递增世代号并无条件唤醒恢复协程（即使开关随后被关闭，若仍有残留唤醒锁也必须清理）
                 crate::killswitch::bump_wake_rule_generation();
                 power_resume_notifier().notify_one();

@@ -1381,6 +1381,8 @@ pub async fn trigger_four_layer_killswitch(
 
 static WAKE_RULE_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static WAKE_SUSPEND_ALL_APPLIED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static WAKE_RULE_OP_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
 /// R2-P0-3 / P0-5：系统唤醒瞬间递增世代号，立即中止任何卡在睡前窗口里解冻的残留防火墙写入，并隔离旧唤醒恢复协程
@@ -1393,17 +1395,37 @@ pub fn current_wake_rule_generation() -> u64 {
     WAKE_RULE_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// 校验睡前预挂唤醒锁是否已 100% 写完全部目标且当前系统中真实存在唤醒规则（防止 2s 超时仅写完 1~2 条时漏锁其余进程）
+pub fn is_wake_suspend_lock_complete() -> bool {
+    WAKE_SUSPEND_ALL_APPLIED.load(std::sync::atomic::Ordering::Acquire) && has_active_wake_rules()
+}
+
 /// R2-P0-3：供 `PBT_APMSUSPEND` 2 秒窗口使用的极速挂锁（只读内存缓存不拉 PowerShell，且每条写入前校验世代号）
 pub fn set_wake_preblock_rule_fast_for_suspend() -> bool {
+    WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
     let my_gen = bump_wake_rule_generation();
     let targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
-    apply_wake_preblock_rules_for_targets(&targets, Some(my_gen))
+    let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(my_gen), false);
+    WAKE_SUSPEND_ALL_APPLIED.store(all_ok, std::sync::atomic::Ordering::Release);
+    any_ok
+}
+
+/// 唤醒后幂等补齐全部目标的唤醒预锁（仅对尚不存在的规则补写，绝不删除已有规则撕开裸连窗）
+pub fn ensure_wake_preblock_rules_all_targets() -> bool {
+    let my_gen = current_wake_rule_generation();
+    let targets = resolve_all_claude_firewall_targets();
+    let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(my_gen), true);
+    if all_ok {
+        WAKE_SUSPEND_ALL_APPLIED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    any_ok
 }
 
 fn apply_wake_preblock_rules_for_targets(
     targets: &[(String, std::path::PathBuf)],
     expected_gen: Option<u64>,
-) -> bool {
+    skip_existing: bool,
+) -> (bool, bool) {
     let lock = WAKE_RULE_OP_LOCK.get_or_init(|| std::sync::Mutex::new(()));
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let gen_aborted = || {
@@ -1412,29 +1434,74 @@ fn apply_wake_preblock_rules_for_targets(
             .unwrap_or(false)
     };
     if gen_aborted() {
-        return false;
+        return (false, false);
     }
     if targets.is_empty() {
-        // 睡前 2 秒硬超时窗口内（expected_gen.is_some()）严禁同步调用含 PowerShell 的 resolve_claude_exe_path
-        if expected_gen.is_some() {
-            return false;
+        // 睡前 2 秒硬超时窗口内（expected_gen.is_some() && !skip_existing）严禁同步调用含 PowerShell 的 resolve_claude_exe_path
+        if expected_gen.is_some() && !skip_existing {
+            return (false, false);
         }
         let target_exe = resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string());
         if gen_aborted() {
-            return false;
+            return (false, false);
         }
-        return apply_defender_block_rule(FIREWALL_WAKE_RULE_NAME, target_exe.as_deref());
+        let ok = apply_defender_block_rule(FIREWALL_WAKE_RULE_NAME, target_exe.as_deref());
+        return (ok, ok);
     }
+    let existing_snapshot = if skip_existing {
+        list_existing_wake_rule_names()
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut any_ok = false;
+    let mut all_ok = true;
     for (rule_name, p_str) in allocate_block_rule_names(targets, true) {
         if gen_aborted() {
-            return false;
+            return (any_ok, false);
+        }
+        if skip_existing && existing_snapshot.contains(&rule_name) {
+            any_ok = true;
+            continue;
         }
         if apply_defender_block_rule(&rule_name, Some(p_str.as_str())) {
             any_ok = true;
+        } else {
+            all_ok = false;
         }
     }
-    any_ok
+    (any_ok, any_ok && all_ok)
+}
+
+#[cfg(windows)]
+fn list_existing_wake_rule_names() -> std::collections::HashSet<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut set = std::collections::HashSet::new();
+    if let Ok(o) = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["advfirewall", "firewall", "show", "rule", "name=all"])
+        .output()
+    {
+        if o.status.success() {
+            let text = crate::startup_audit::decode_windows_cmd_output(&o.stdout);
+            for line in text.lines() {
+                if let Some((_, val)) = line.split_once(':') {
+                    let name = val.trim();
+                    if name.starts_with("FDClaudeGuard_KillSwitch_WakeWindow")
+                        || name.starts_with("FDClaudeGuard_KillSwitch_WakePreBlock")
+                    {
+                        set.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
+#[cfg(not(windows))]
+fn list_existing_wake_rule_names() -> std::collections::HashSet<String> {
+    std::collections::HashSet::new()
 }
 
 /// 仅当当前世代号仍等于 `expected_gen` 时才释放唤醒预阻断规则（彻底杜绝连续休眠旧恢复协程误解新锁），
@@ -1512,6 +1579,7 @@ fn set_wake_preblock_rule_inner_release(expected_gen: Option<u64>) -> bool {
             ])
             .output();
     }
+    WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
     !has_active_wake_rules()
 }
 
@@ -1520,7 +1588,9 @@ pub fn set_wake_preblock_rule(enable: bool) -> bool {
     if enable {
         let my_gen = current_wake_rule_generation();
         let targets = resolve_all_claude_firewall_targets();
-        apply_wake_preblock_rules_for_targets(&targets, Some(my_gen))
+        let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(my_gen), false);
+        WAKE_SUSPEND_ALL_APPLIED.store(all_ok, std::sync::atomic::Ordering::Release);
+        any_ok
     } else {
         set_wake_preblock_rule_inner_release(None)
     }

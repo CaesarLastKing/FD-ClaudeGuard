@@ -39,21 +39,33 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Run contracts, docs guard, typecheck and build frontend
-        run: npm run check:contracts && npm run check:docs && npm run build
+      - name: Run contracts check
+        run: npm run check:contracts
+
+      - name: Run docs guard
+        run: npm run check:docs
+
+      - name: Build frontend and typecheck
+        run: npm run build
 
       - name: Run frontend Vitest suite
         run: npm test
 
-      - name: Build and test non-UAC quota bridge sidecar
+      - name: Run quota-bridge Clippy zero-warning gate
+        run: cargo clippy --manifest-path src-tauri/quota-bridge/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run quota-bridge unit tests
+        run: cargo test --manifest-path src-tauri/quota-bridge/Cargo.toml
+
+      - name: Build and stage non-UAC quota bridge sidecar
         run: |
-          cargo test --manifest-path src-tauri/quota-bridge/Cargo.toml
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release --manifest-path src-tauri/quota-bridge/Cargo.toml
           New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
           Copy-Item -Force src-tauri/quota-bridge/target/release/fd-quota-bridge.exe src-tauri/binaries/fd-quota-bridge-x86_64-pc-windows-msvc.exe
 
-      - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+      - name: Run Rust backend tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Run Rust Clippy all-targets zero-warning gate
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

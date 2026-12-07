@@ -135,7 +135,7 @@ pub fn anonymous_install_short_id() -> String {
         .clone()
 }
 
-/// 官方默认脱敏诊断日志与排障单号接收服务（Cloudflare Worker + D1，14 天自动清理）
+/// 官方默认脱敏诊断日志与排障单号接收服务（Cloudflare Worker + D1，强脱敏长期留存，随时可一键关闭）
 pub const DEFAULT_DIAG_TELEMETRY_API_URL: &str = "https://diag.rookiebird.org";
 
 /// 脱敏遥测/排障服务端点：

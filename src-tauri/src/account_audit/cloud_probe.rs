@@ -723,11 +723,15 @@ pub fn assemble_cloud_snapshot(
             "account_banned" | "account_suspended" | "organization_disabled" | "ban_evasion"
         );
         if is_confirmed_ban_code {
+            // 封号时 /api/organizations 401/403 拿不到新 UUID，必须回填本机当前活跃 expected_org_prefix8，防止主报告因 org_id_prefix8=None 丢弃实锤封号快照
+            let fallback_org = expected_org_prefix8
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             return Ok(CloudProbeSnapshot {
                 verified_at_ms: now_ms,
                 checked_at_iso,
                 email_masked: None,
-                org_id_prefix8: None,
+                org_id_prefix8: fallback_org,
                 plan: "未知".into(),
                 merchant_channel: None,
                 workspace_geo: None,

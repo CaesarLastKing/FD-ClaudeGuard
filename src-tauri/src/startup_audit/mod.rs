@@ -109,6 +109,59 @@ pub fn build_autostart_task_xml(exe_path: &str) -> String {
     )
 }
 
+/// 从计划任务 XML 提取 `<Command>...</Command>` 原始可执行路径（反转义常见 XML 实体并去除首尾引号）
+pub fn extract_task_xml_command_path(xml: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let start_tag = "<command>";
+    let end_tag = "</command>";
+    let s = lower.find(start_tag)? + start_tag.len();
+    let rest_lower = &lower[s..];
+    let rel_end = rest_lower.find(end_tag)?;
+    let raw = xml[s..s + rel_end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let unescaped = raw
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&apos;", "'");
+    let cleaned = unescaped.trim().trim_matches('"').trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+/// 判定计划任务 XML 是否处于启用态（缺失 `<Enabled>` 节点按 Windows 默认启用处理；明确 `<Enabled>false</Enabled>` 为禁用）
+pub fn autostart_task_xml_is_enabled(xml: &str) -> bool {
+    let compact: String = xml
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !compact.contains("<enabled>false</enabled>")
+}
+
+/// 判断现有自启计划任务 XML 是否存在电池禁启/拔电强杀、72h 默认超时、被禁用，或与当前可执行路径不一致（换目录升级失效）
+pub fn autostart_task_xml_needs_repair(xml: &str, expected_exe: Option<&str>) -> bool {
+    if autostart_task_xml_needs_power_repair(xml) || !autostart_task_xml_is_enabled(xml) {
+        return true;
+    }
+    if let Some(want) = expected_exe.map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()) {
+        let Some(actual) = extract_task_xml_command_path(xml) else {
+            return true;
+        };
+        let norm = |p: &str| p.replace('/', "\\").trim().to_ascii_lowercase();
+        if norm(&actual) != norm(want) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 判断现有自启计划任务 XML 是否存在电池禁启/拔电强杀或 72h 默认超时缺陷，需要自动升级校准
 pub fn autostart_task_xml_needs_power_repair(xml: &str) -> bool {
     let compact: String = xml
@@ -121,7 +174,7 @@ pub fn autostart_task_xml_needs_power_repair(xml: &str) -> bool {
         || !compact.contains("<executiontimelimit>pt0s</executiontimelimit>")
 }
 
-/// 启动期幂等校准存量 `FDClaudeGuard_AutoStart` 计划任务电源与超时策略（防止笔记本拔电被系统强杀）
+/// 启动期幂等校准存量 `FDClaudeGuard_AutoStart` 计划任务电源、超时、启用态与目标可执行路径（防止笔记本拔电强杀或换目录升级失效）
 #[cfg(windows)]
 pub fn repair_autostart_task_power_settings_if_needed() -> Result<bool, String> {
     use std::os::windows::process::CommandExt;
@@ -137,7 +190,10 @@ pub fn repair_autostart_task_power_settings_if_needed() -> Result<bool, String> 
         return Ok(false);
     }
     let xml = decode_windows_cmd_output(&out.stdout);
-    if !autostart_task_xml_needs_power_repair(&xml) {
+    let current_exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    if !autostart_task_xml_needs_repair(&xml, current_exe.as_deref()) {
         return Ok(false);
     }
     sync_windows_autostart_task(true)?;
@@ -242,18 +298,30 @@ pub fn sync_windows_autostart_task(_enable: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// 真实查询 Windows 管理员开机自启计划任务是否已注册
+/// 真实查询 Windows 管理员开机自启计划任务是否已注册、处于启用态且指向有效可执行文件（防禁用态/失效旧路径假绿）
 #[cfg(windows)]
 pub fn is_windows_autostart_task_enabled() -> bool {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    Command::new("schtasks")
+    let Ok(out) = Command::new("schtasks")
         .creation_flags(CREATE_NO_WINDOW)
-        .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"])
         .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let xml = decode_windows_cmd_output(&out.stdout);
+    if !autostart_task_xml_is_enabled(&xml) {
+        return false;
+    }
+    match extract_task_xml_command_path(&xml) {
+        Some(cmd_path) => std::path::Path::new(&cmd_path).exists(),
+        None => false,
+    }
 }
 
 #[cfg(not(windows))]

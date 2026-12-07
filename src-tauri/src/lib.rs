@@ -22,7 +22,7 @@ use crate::killswitch::{
     auto_cut_severe_leaks_on, cleanup_all_guard_firewall_rules,
     close_all_live_claude_connections_on, close_mihomo_connection, get_live_claude_connections,
     get_live_claude_connections_on, has_active_guard_firewall_rules, has_active_wake_rules,
-    release_killswitch, set_wake_preblock_rule, trigger_four_layer_killswitch,
+    release_killswitch, trigger_four_layer_killswitch,
     try_acquire_killswitch_trigger_lock, ClaudeConn, KillSwitchState,
 };
 use crate::maintenance::{
@@ -475,7 +475,7 @@ fn classify_runtime_killswitch_trigger(
             reason: "Claude 运行中检测到 Clash Verge 离线 / 命名管道断开，已自动 4 层热熔断防退出回传 403",
         });
     }
-    if prev.1 && !cur.1 {
+    if (prev.1 || !prev.0) && cur.0 && !cur.1 {
         return Some(RuntimeKillSwitchTrigger::DebounceTransient {
             reason_code: "tun_disabled",
             reason: "Claude 运行中检测到 Clash TUN 虚拟网卡被关闭，已自动 4 层热熔断防裸连泄露",
@@ -5217,6 +5217,8 @@ fn spawn_background_engines(app: AppHandle) {
         let mut disconnect_burst = DisconnectBurstTracker::default();
         let mut web_flow_poll_tick: u8 = 0;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        // 严禁 MissedTickBehavior::Burst：防止偶发耗时后瞬间连爆多轮空转轰炸磁盘与管道
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let before_tick_wall = SystemTime::now();
             let mut power_resumed_event = false;
@@ -5301,16 +5303,21 @@ fn spawn_background_engines(app: AppHandle) {
                         return;
                     }
 
-                    // R2-P0-3：若睡前 PBT_APMSUSPEND 已成功预挂唤醒锁，直接沿用不再 delete+add 撕开裸连窗；仅在未挂锁时补挂
-                    let already_locked = tokio::task::spawn_blocking(has_active_wake_rules)
-                        .await
-                        .unwrap_or(false);
-                    let applied = if power_resumed_event && already_locked {
+                    // R2-P0-3：仅当睡前 PBT_APMSUSPEND 已确认 100% 写完全部目标规则时才直接沿用；
+                    // 若睡前撞 2s 超时仅写完部分目标，则以幂等增量模式补齐剩余目标（不删已有规则，绝不撕开裸连窗）
+                    let fully_locked = tokio::task::spawn_blocking(
+                        crate::killswitch::is_wake_suspend_lock_complete,
+                    )
+                    .await
+                    .unwrap_or(false);
+                    let applied = if power_resumed_event && fully_locked {
                         true
                     } else {
-                        tokio::task::spawn_blocking(|| set_wake_preblock_rule(true))
-                            .await
-                            .unwrap_or(false)
+                        tokio::task::spawn_blocking(
+                            crate::killswitch::ensure_wake_preblock_rules_all_targets,
+                        )
+                        .await
+                        .unwrap_or(false)
                     };
                     logger::log_event(
                         "WARN",
@@ -5512,39 +5519,47 @@ fn spawn_background_engines(app: AppHandle) {
                         None,
                     );
                     if has_critical {
-                        if let Ok(_gate) = state.preflight_gate.try_lock() {
-                            let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
-                            let cur_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
-                                .await
-                                .unwrap_or(0);
-                            let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
-                            persist_baseline_if_needed(
-                                &state,
-                                &bundle.snapshot.current_node,
-                                bundle.detected_landing_sig.as_deref(),
-                                bundle.detected_org_id.as_deref(),
-                            );
-                            merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-                            apply_post_preflight_runtime_risk(
-                                &app_radar,
-                                &state,
-                                &bundle.report,
-                                &mut bundle.snapshot,
-                                cur_procs,
-                            )
-                            .await;
-                            if let Ok(mut rep) = state.last_report.write() {
-                                *rep = bundle.report.clone();
-                            }
-                            if let Ok(mut ts) = state.last_preflight_at.write() {
-                                *ts = Some(Instant::now());
-                            }
-                            if let Ok(mut snap) = state.snapshot.write() {
-                                *snap = bundle.snapshot.clone();
-                            }
-                            let _ = app_radar.emit("guard://preflight-updated", bundle.report);
-                            let _ = app_radar.emit("guard://snapshot", bundle.snapshot.clone());
-                        }
+                        // 拆离至独立单飞异步任务，绝不在 1s 主雷达 loop 中同步 .await 5~20s 全量外网体检阻塞毫秒级熔断
+                        let app_crit = app_radar.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let Some(st) = app_crit.try_state::<AppState>() else {
+                                return;
+                            };
+                            if let Ok(_gate) = st.preflight_gate.try_lock() {
+                                let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
+                                let cur_procs =
+                                    tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+                                        .await
+                                        .unwrap_or(0);
+                                let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
+                                persist_baseline_if_needed(
+                                    &st,
+                                    &bundle.snapshot.current_node,
+                                    bundle.detected_landing_sig.as_deref(),
+                                    bundle.detected_org_id.as_deref(),
+                                );
+                                merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+                                apply_post_preflight_runtime_risk(
+                                    &app_crit,
+                                    &st,
+                                    &bundle.report,
+                                    &mut bundle.snapshot,
+                                    cur_procs,
+                                )
+                                .await;
+                                if let Ok(mut rep) = st.last_report.write() {
+                                    *rep = bundle.report.clone();
+                                }
+                                if let Ok(mut ts) = st.last_preflight_at.write() {
+                                    *ts = Some(Instant::now());
+                                }
+                                if let Ok(mut snap) = st.snapshot.write() {
+                                    *snap = bundle.snapshot.clone();
+                                }
+                                let _ = app_crit.emit("guard://preflight-updated", bundle.report);
+                                let _ = app_crit.emit("guard://snapshot", bundle.snapshot.clone());
+                            };
+                        });
                     } else {
                         // 普通 warn（如 Free/KYC 403、OAuth v2、529 过载、普通断连）：仅原地刷新日志未读计数并推送快照，不重跑 17 项外网探针
                         let snap_updated = if let Ok(snap_cur) = state.snapshot.read() {
@@ -5854,18 +5869,16 @@ fn spawn_background_engines(app: AppHandle) {
                                         (reason_code, reason, false)
                                     } else {
                                         tokio::time::sleep(Duration::from_millis(800)).await;
+                                        // 无论 pipe_offline 还是 tun_disabled，800ms 复核必须同时验证管道可达 + TUN 开启 + 非直连模式，防止 Clash 闪崩重启丢 TUN 漏防
                                         let still_broken = match discover_endpoint().await {
                                             None => true,
-                                            Some(recheck_ep) => {
-                                                if reason_code == "tun_disabled" {
-                                                    fetch_configs(&recheck_ep)
-                                                        .await
-                                                        .map(|c| !c.tun_enable)
-                                                        .unwrap_or(true)
-                                                } else {
-                                                    false
-                                                }
-                                            }
+                                            Some(recheck_ep) => fetch_configs(&recheck_ep)
+                                                .await
+                                                .map(|c| {
+                                                    !c.tun_enable
+                                                        || c.mode.eq_ignore_ascii_case("direct")
+                                                })
+                                                .unwrap_or(true),
                                         };
                                         if !still_broken {
                                             logger::log_info(
@@ -6071,67 +6084,80 @@ fn spawn_background_engines(app: AppHandle) {
                         }
 
                         if !hot_ks_triggered {
-                        if let Ok(_gate) = state.preflight_gate.try_lock() {
-                            // 仅在空闲态或本工具主动切换时更新锁定节点基线；运行中非预期跳变绝不静默覆盖基线
-                            if node_changed_in_group && !is_blocked_node_name(&cur_sig.4) && !skip_baseline_overwrite {
-                                crate::mihomo::reset_node_drift_history(&cur_sig.4);
-                                tokio::time::sleep(Duration::from_millis(350)).await;
-                                if let Ok(mut guard) = state.config.write() {
-                                    guard.locked_node_for_ip = Some(cur_sig.4.clone());
-                                    guard.locked_landing_ip = None;
-                                    let _ = save_config(&state.config_path, &guard);
-                                }
-                            }
-                            let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
-                            let cur_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
-                                .await
-                                .unwrap_or(0);
-                            let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
-                            if !skip_baseline_overwrite {
-                                persist_baseline_if_needed(
-                                    &state,
-                                    &bundle.snapshot.current_node,
-                                    bundle.detected_landing_sig.as_deref(),
-                                    bundle.detected_org_id.as_deref(),
-                                );
-                            } else if let Some(ref warn_msg) = nd02_warn_msg {
-                                bundle.snapshot.node_drift_warn = true;
-                                if bundle.snapshot.health_level == "ok" {
-                                    bundle.snapshot.health_level = "warn".into();
-                                    bundle.snapshot.status_label = "节点被外部变更".into();
-                                }
-                                bundle.snapshot.hud_events.insert(
-                                    0,
-                                    HudEventLine {
-                                        message: warn_msg.clone(),
-                                        time: chrono::Local::now().format("%H:%M").to_string(),
-                                        level: "warn".into(),
-                                        target_tab: "nodes".into(),
-                                    },
-                                );
-                                bundle.snapshot.hud_events.truncate(4);
-                            }
-                            merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-                            apply_post_preflight_runtime_risk(
-                                &app_radar,
-                                &state,
-                                &bundle.report,
-                                &mut bundle.snapshot,
-                                cur_procs,
-                            )
-                            .await;
-                            if let Ok(mut rep) = state.last_report.write() {
-                                *rep = bundle.report.clone();
-                            }
-                            if let Ok(mut ts) = state.last_preflight_at.write() {
-                                *ts = Some(Instant::now());
-                            }
-                            if let Ok(mut snap) = state.snapshot.write() {
-                                *snap = bundle.snapshot.clone();
-                            }
-                            let _ = app_radar.emit("guard://preflight-updated", bundle.report);
-                            let _ = app_radar.emit("guard://snapshot", bundle.snapshot.clone());
-                        }
+                            // 拆离至独立单飞异步任务，绝不在 1s 主雷达 loop 内同步 .await 全量外网体检阻塞热熔断
+                            let app_pf = app_radar.clone();
+                            let node_now = cur_sig.4.clone();
+                            let nd02_warn_owned = nd02_warn_msg.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let Some(st) = app_pf.try_state::<AppState>() else {
+                                    return;
+                                };
+                                if let Ok(_gate) = st.preflight_gate.try_lock() {
+                                    if node_changed_in_group
+                                        && !is_blocked_node_name(&node_now)
+                                        && !skip_baseline_overwrite
+                                    {
+                                        crate::mihomo::reset_node_drift_history(&node_now);
+                                        tokio::time::sleep(Duration::from_millis(350)).await;
+                                        if let Ok(mut guard) = st.config.write() {
+                                            guard.locked_node_for_ip = Some(node_now.clone());
+                                            guard.locked_landing_ip = None;
+                                            let _ = save_config(&st.config_path, &guard);
+                                        }
+                                    }
+                                    let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
+                                    let cur_procs = tokio::task::spawn_blocking(|| {
+                                        list_claude_processes().len() as u32
+                                    })
+                                    .await
+                                    .unwrap_or(0);
+                                    let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
+                                    if !skip_baseline_overwrite {
+                                        persist_baseline_if_needed(
+                                            &st,
+                                            &bundle.snapshot.current_node,
+                                            bundle.detected_landing_sig.as_deref(),
+                                            bundle.detected_org_id.as_deref(),
+                                        );
+                                    } else if let Some(ref warn_msg) = nd02_warn_owned {
+                                        bundle.snapshot.node_drift_warn = true;
+                                        if bundle.snapshot.health_level == "ok" {
+                                            bundle.snapshot.health_level = "warn".into();
+                                            bundle.snapshot.status_label = "节点被外部变更".into();
+                                        }
+                                        bundle.snapshot.hud_events.insert(
+                                            0,
+                                            HudEventLine {
+                                                message: warn_msg.clone(),
+                                                time: chrono::Local::now().format("%H:%M").to_string(),
+                                                level: "warn".into(),
+                                                target_tab: "nodes".into(),
+                                            },
+                                        );
+                                        bundle.snapshot.hud_events.truncate(4);
+                                    }
+                                    merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+                                    apply_post_preflight_runtime_risk(
+                                        &app_pf,
+                                        &st,
+                                        &bundle.report,
+                                        &mut bundle.snapshot,
+                                        cur_procs,
+                                    )
+                                    .await;
+                                    if let Ok(mut rep) = st.last_report.write() {
+                                        *rep = bundle.report.clone();
+                                    }
+                                    if let Ok(mut ts) = st.last_preflight_at.write() {
+                                        *ts = Some(Instant::now());
+                                    }
+                                    if let Ok(mut snap) = st.snapshot.write() {
+                                        *snap = bundle.snapshot.clone();
+                                    }
+                                    let _ = app_pf.emit("guard://preflight-updated", bundle.report);
+                                    let _ = app_pf.emit("guard://snapshot", bundle.snapshot.clone());
+                                };
+                            });
                         }
                     }
                     _ => {}

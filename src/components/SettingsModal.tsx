@@ -454,7 +454,7 @@ export function SettingsModal() {
       setUploadCooldownSec(Math.ceil(MANUAL_UPLOAD_COOLDOWN_MS / 1000));
       pushToast(
         `脱敏诊断日志已上传 · 单号 ${res.ticketId}`,
-        `已脱敏上传 ${Math.max(1, Math.round(res.uploadedBytes / 1024))} KB 诊断摘要（14 天自动清理），反馈问题时附上该单号即可精准定位。`,
+        `已脱敏上传 ${Math.max(1, Math.round(res.uploadedBytes / 1024))} KB 诊断摘要（强脱敏长期留存用于排障追踪），反馈问题时附上该单号即可精准定位。`,
         "ok",
         {
           durationMs: 8000,
@@ -1060,7 +1060,7 @@ export function SettingsModal() {
                       <span className="s-sec-note">上报与导出前自动全量脱敏，绝不碰对话与代码</span>
                     </div>
                     <div className="guard-card">
-                      {/* 真实脱敏诊断日志自动上传开关（Cloudflare Worker + D1，14 天自动清理，随时可关） */}
+                      {/* 真实脱敏诊断日志自动上传开关（Cloudflare Worker + D1，强脱敏长期留存，随时可关） */}
                       {(() => {
                         const autoUploadOn = Boolean(
                           config.telemetryToolDiagEnabled || config.telemetryClaudeSummaryEnabled
@@ -1086,11 +1086,11 @@ export function SettingsModal() {
                                 <span className="s-row-title">允许自动上传脱敏诊断日志</span>
                                 {renderInfoBtn(
                                   "允许自动上传脱敏诊断日志",
-                                  "包含两类匿名脱敏数据：① 真实故障（如 4 层热熔断、修复失败、封号实锤报错）低频强脱敏摘要（每日上限 10 条、14 天销毁）；② 启动/每 30 分钟/退出时的极简匿名活跃心跳（仅含 8 位匿名安装哈希、版本号、系统架构、常驻/护航时长分钟数，服务端仅保留网段脱敏 IP 与国家码）。绝不采集对话、代码、明文邮箱或 Token；可随时关闭。"
+                                  "包含两类匿名脱敏数据（云端强脱敏长期留存用于排障与统计，可随时一键关闭）：① 真实故障（如 4 层热熔断、修复失败、封号实锤报错）低频强脱敏摘要（每日上限 10 条）；② 自检全绿后/每 30 分钟/退出时的极简匿名活跃心跳（仅含 8 位匿名安装哈希、版本号、系统架构、常驻/护航时长分钟数，服务端仅保留网段脱敏 IP 与国家码）。绝不采集对话、代码、明文邮箱或 Token。"
                                 )}
                               </div>
                               <div className="s-row-desc">
-                                遇严重异常时低频上报脱敏诊断（14 天清理）及启动/30 分钟匿名活跃计数，随时可关
+                                遇严重异常时低频上报强脱敏诊断及匿名活跃计数（长期留存，随时可一键关闭）
                               </div>
                             </div>
                             <div className="s-row-ctrl">
@@ -1373,8 +1373,8 @@ export function SettingsModal() {
                       )}
                       {renderBuiltinRow(
                         "同步锁定人机盾与 Stripe 支付至 Claude-Fixed",
-                        "网页弹盾或升级付费时也走同一个 Claude 节点，切换自动热同步",
-                        "系统内置同源锁（不可关闭）：将 challenges.cloudflare.com、stripe.com、stripe.network 同步写入 Claude-Fixed 规则并即时热生效，防止弹盾或绑卡付费发生双 IP 串线。"
+                        "网页弹盾或升级付费时也走同一个 Claude 节点，防双 IP 串线",
+                        "系统内置同源锁（不可关闭）：将 challenges.cloudflare.com、stripe.com、stripe.network 常驻写入 Claude-Fixed 规则并即时生效，防止弹盾或绑卡付费发生双 IP 串线。"
                       )}
                       {renderBuiltinRow(
                         "实时连接脱组监测与落地 IP 漂移审计",
@@ -2358,7 +2358,7 @@ export function SettingsModal() {
                               <div className="s-trans-k">外连白名单（CI 静态扫描）</div>
                               <div className="s-trans-v">全部域名公开可复现</div>
                               <div className="s-trans-s">
-                                仅 Anthropic / GitHub / IP 探针及主动上报域 diag.rookiebird.org
+                                仅 Anthropic / GitHub / IP 探针及脱敏诊断与匿名计数域 diag.rookiebird.org（随时可关）
                               </div>
                             </div>
                             <div className="s-trans-cell">

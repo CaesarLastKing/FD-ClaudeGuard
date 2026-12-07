@@ -993,11 +993,10 @@ pub fn audit_claude_logs_for_accounts() -> AccountLogAudit {
     audit
 }
 
-/// 只读巡检本机 `~/.claude/telemetry/` 目录下的遥测缓存文件，供用户在日志页查看具体内容
+/// 只读巡检本机 `~/.claude/telemetry/`（兼容 `CLAUDE_CONFIG_DIR`）目录下的遥测缓存文件，供用户在日志页查看具体内容
 pub fn inspect_local_telemetry() -> TelemetryInspection {
-    let dir = dirs::home_dir()
+    let dir = crate::config::resolve_claude_cli_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".claude")
         .join("telemetry");
     let dir_str = dir.to_string_lossy().to_string();
 

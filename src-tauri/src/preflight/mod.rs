@@ -2301,13 +2301,10 @@ pub fn should_clear_proxy_env_var(key: &str, val: &str, expected_port: u16) -> b
         return false;
     }
     let upper_k = key.to_uppercase();
-    if matches!(
-        upper_k.as_str(),
-        "ANTHROPIC_BASE_URL"
-            | "CLAUDE_API_BASE_URL"
-            | "CLAUDE_CODE_API_BASE_URL"
-            | "ANTHROPIC_API_BASE_URL"
-    ) {
+    if crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS
+        .iter()
+        .any(|k| *k == upper_k)
+    {
         is_third_party_base_url(trimmed)
     } else if upper_k == "NO_PROXY" {
         has_dangerous_no_proxy_bypass(trimmed)
@@ -2421,13 +2418,10 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
             return;
         }
         let upper_k = key.to_uppercase();
-        if matches!(
-            upper_k.as_str(),
-            "ANTHROPIC_BASE_URL"
-                | "CLAUDE_API_BASE_URL"
-                | "CLAUDE_CODE_API_BASE_URL"
-                | "ANTHROPIC_API_BASE_URL"
-        ) {
+        if crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS
+            .iter()
+            .any(|k| *k == upper_k)
+        {
             if is_third_party_base_url(trimmed) {
                 oauth_relay = true;
                 conflicts.push(format!("{scope} {key}={trimmed} (第三方反代高危)"));
@@ -2549,9 +2543,10 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
     let mut backed_up = serde_json::Map::new();
     let keys = [
         "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_URL",
+        "ANTHROPIC_API_BASE_URL",
         "CLAUDE_API_BASE_URL",
         "CLAUDE_CODE_API_BASE_URL",
-        "ANTHROPIC_API_BASE_URL",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -2571,6 +2566,8 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
     let mut hklm_orig_pairs: Vec<(String, String)> = Vec::new();
     let mut wininet_orig_enable: Option<u32> = None;
     let mut wininet_orig_server: Option<String> = None;
+    let mut wininet_orig_auto_config: Option<String> = None;
+    let mut wininet_orig_proxy_override: Option<String> = None;
     let mut settings_orig_base_url: Option<String> = None;
     let mut dns_fix_err: Option<String> = None;
     let mut hklm_perm_err: Option<String> = None;
@@ -2671,6 +2668,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
             }
             let auto_cfg: String = inet.get_value("AutoConfigURL").unwrap_or_default();
             if !auto_cfg.trim().is_empty() {
+                wininet_orig_auto_config = Some(auto_cfg.clone());
                 backed_up.insert("wininet:AutoConfigURL".into(), Value::String(auto_cfg));
                 if inet.delete_value("AutoConfigURL").is_ok() {
                     reg_changed = true;
@@ -2678,6 +2676,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
             }
             let proxy_override: String = inet.get_value("ProxyOverride").unwrap_or_default();
             if enabled == 1 && has_dangerous_no_proxy_bypass(&proxy_override) {
+                wininet_orig_proxy_override = Some(proxy_override.clone());
                 backed_up.insert("wininet:ProxyOverride".into(), Value::String(proxy_override.clone()));
                 let cleaned: Vec<&str> = proxy_override
                     .split(';')
@@ -2741,12 +2740,14 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
         }
     }
 
-    // 写入 First-Write-Wins 系统基线快照，供「撤回中心」精准还原
-    crate::rollback::capture_sys_env_baseline_if_needed(
+    // 写入 First-Write-Wins 系统基线快照（含 WinINET AutoConfigURL / ProxyOverride），供「撤回中心」100% 对称还原
+    crate::rollback::capture_sys_env_baseline_with_wininet_extras(
         &hkcu_orig_pairs,
         &hklm_orig_pairs,
         wininet_orig_enable,
         wininet_orig_server,
+        wininet_orig_auto_config,
+        wininet_orig_proxy_override,
         settings_orig_base_url,
     );
 
@@ -3720,23 +3721,27 @@ fn scan_claude_logs_for_ban() -> (usize, Vec<String>, Vec<String>, bool) {
             &local_audit,
         ) {
             if let Some(ref snap) = cache.last_snapshot {
+                // 与账户审计 100% 同源：命中云端实锤封号同样必须阻断启动，绝不亮绿灯放行
+                if snap.is_banned
+                    && !ban_hits.iter().any(|x| x == "cloud_confirmed_ban")
+                {
+                    ban_hits.push("cloud_confirmed_ban".to_string());
+                }
                 if (snap.portal_hold
                     || matches!(
                         snap.portal_state.trim().to_ascii_lowercase().as_str(),
                         "hold" | "verify" | "required" | "blocked"
                     ))
-                    && !verify_hits.iter().any(|x| x == "portal_verification") {
-                        verify_hits.push("portal_verification".to_string());
-                    }
-                if let Some(ref kyc) = snap.persona_kyc_status {
-                    let kyc_l = kyc.trim().to_ascii_lowercase();
-                    if matches!(
-                        kyc_l.as_str(),
-                        "pending" | "required" | "expired" | "failed" | "blocked"
-                    ) && !verify_hits.iter().any(|x| x == "persona_kyc_verification")
-                    {
-                        verify_hits.push("persona_kyc_verification".to_string());
-                    }
+                    && !verify_hits.iter().any(|x| x == "portal_verification")
+                {
+                    verify_hits.push("portal_verification".to_string());
+                }
+                // 与 disambiguate::is_kyc_blocked_status 100% 同源（完整覆盖全部 11 种受限/拒签 KYC 状态）
+                if crate::account_audit::disambiguate::is_kyc_blocked_status(
+                    snap.persona_kyc_status.as_deref(),
+                ) && !verify_hits.iter().any(|x| x == "persona_kyc_verification")
+                {
+                    verify_hits.push("persona_kyc_verification".to_string());
                 }
             }
         }
@@ -4078,7 +4083,7 @@ async fn probe_single_account_lock() -> (PreflightItem, bool, Option<String>) {
 /// 控制台新增高权重红线：官方 API 端点防反代校验（与账户审计第 5 项 100% 同源）
 async fn probe_claude_official_endpoint() -> (PreflightItem, bool) {
     let hygiene = tokio::task::spawn_blocking(|| {
-        let cli_dir = dirs::home_dir().map(|h| h.join(".claude"));
+        let cli_dir = crate::config::resolve_claude_cli_dir();
         crate::account_audit::local_scan::scan_settings_and_hygiene(cli_dir.as_deref(), true)
     })
     .await
@@ -4145,14 +4150,14 @@ async fn probe_claude_official_endpoint() -> (PreflightItem, bool) {
 }
 
 fn claude_settings_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".claude").join("settings.json"))
+    crate::config::resolve_claude_cli_dir().map(|d| d.join("settings.json"))
 }
 
 async fn probe_claude_privacy_settings() -> PreflightItem {
     // 与账户审计第 7 项 100% 同源：校验 Claude Code CLI 的 4/4 隐私降噪环境变量 + telemetry/ 待传目录
     // 若本机未安装 Claude Code CLI 且无遥测残留，自动豁免通过（绝不要求纯桌面端用户强写无用配置文件）
     let hygiene = tokio::task::spawn_blocking(|| {
-        let cli_dir = dirs::home_dir().map(|h| h.join(".claude"));
+        let cli_dir = crate::config::resolve_claude_cli_dir();
         crate::account_audit::local_scan::scan_settings_and_hygiene(cli_dir.as_deref(), true)
     })
     .await
@@ -5130,7 +5135,7 @@ pub async fn execute_fix_item(
             message = "已无损补齐 4/4 官方隐私降噪变量（已保存首次基线可撤回）并清空 ~/.claude/telemetry/ 缓存。".into();
         }
         "claude_endpoint" => {
-            let cli_dir = dirs::home_dir().map(|h| h.join(".claude"));
+            let cli_dir = crate::config::resolve_claude_cli_dir();
             message = crate::account_audit::restore_claude_official_endpoint(
                 cli_dir.as_deref(),
                 true,
@@ -5772,7 +5777,7 @@ pub async fn execute_one_click_fix_all(
                 }
             }
             "claude_endpoint" => {
-                let cli_dir = dirs::home_dir().map(|h| h.join(".claude"));
+                let cli_dir = crate::config::resolve_claude_cli_dir();
                 if crate::account_audit::restore_claude_official_endpoint(cli_dir.as_deref(), true)
                     .is_ok()
                 {
@@ -5832,9 +5837,8 @@ pub async fn execute_one_click_fix_all(
 }
 
 fn fix_claude_privacy_and_telemetry() -> Result<(), String> {
-    let cli_dir = dirs::home_dir()
-        .map(|h| h.join(".claude"))
-        .ok_or_else(|| "无法定位用户主目录 ~/.claude".to_string())?;
+    let cli_dir = crate::config::resolve_claude_cli_dir()
+        .ok_or_else(|| "无法定位 Claude Code CLI 配置目录（CLAUDE_CONFIG_DIR / ~/.claude）".to_string())?;
     let _ = crate::account_audit::apply_claude_privacy_env_fix(&cli_dir)?;
     let _ = crate::account_audit::clean_claude_telemetry_dir(&cli_dir)?;
     Ok(())

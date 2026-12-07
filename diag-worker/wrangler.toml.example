@@ -14,5 +14,5 @@ database_name = "fd_diag_db"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 
 [triggers]
-# 每日 UTC 03:00 自动清理超过 14 天的历史诊断记录，防止 D1 膨胀
+# 每日 UTC 03:00 自动清理过期限流桶（业务表长期留存不删除）
 crons = ["0 3 * * *"]

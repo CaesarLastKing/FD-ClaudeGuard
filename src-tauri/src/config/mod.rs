@@ -177,6 +177,16 @@ pub struct AppConfigPatch {
 }
 
 impl AppConfig {
+    /// 将 6 项系统内置常驻核心防线强制锁死为开启，确保前后端真实运行态与设置页「常驻开启（不可关闭）」100% 一致
+    pub fn enforce_locked_core_guards(&mut self) {
+        self.wake_preblock_guard = true;
+        self.anti_naked_guard = true;
+        self.auto_kill_switch = true;
+        self.anti_upload_flush = true;
+        self.safe_exit_prompt = true;
+        self.lock_cf_and_stripe_to_claude = true;
+    }
+
     pub fn apply_patch(&mut self, patch: AppConfigPatch) {
         if let Some(theme) = patch.theme {
             if theme == "dark" || theme == "light" {
@@ -198,21 +208,16 @@ impl AppConfig {
         if let Some(boot_hud_only) = patch.boot_hud_only {
             self.boot_hud_only = boot_hud_only && self.boot_start;
         }
-        if let Some(v) = patch.wake_preblock_guard {
-            self.wake_preblock_guard = v;
-        }
-        if let Some(v) = patch.anti_naked_guard {
-            self.anti_naked_guard = v;
-        }
-        if let Some(v) = patch.auto_kill_switch {
-            self.auto_kill_switch = v;
-        }
-        if let Some(v) = patch.anti_upload_flush {
-            self.anti_upload_flush = v;
-        }
-        if let Some(v) = patch.safe_exit_prompt {
-            self.safe_exit_prompt = v;
-        }
+        // 6 项核心防线已产品拍板锁死为常驻保护，忽略外部关闭补丁
+        let _ = (
+            patch.wake_preblock_guard,
+            patch.anti_naked_guard,
+            patch.auto_kill_switch,
+            patch.anti_upload_flush,
+            patch.safe_exit_prompt,
+            patch.lock_cf_and_stripe_to_claude,
+        );
+        self.enforce_locked_core_guards();
         if let Some(v) = patch.calm_24h {
             self.calm_24h = v;
         }
@@ -249,9 +254,6 @@ impl AppConfig {
         if let Some(v) = patch.telemetry_claude_summary_enabled {
             self.telemetry_claude_summary_enabled = v;
         }
-        if let Some(v) = patch.lock_cf_and_stripe_to_claude {
-            self.lock_cf_and_stripe_to_claude = v;
-        }
     }
 }
 
@@ -260,11 +262,30 @@ pub fn default_config_path() -> PathBuf {
     base.join(".fd-claude-guard").join("config.json")
 }
 
+/// 全仓唯一 Claude Code CLI 配置目录解析原语：优先遵守 `CLAUDE_CONFIG_DIR`，未设时回退 `~/.claude`
+pub fn resolve_claude_cli_dir() -> Option<PathBuf> {
+    std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
+}
+
+/// 全仓唯一官方 API 端点防反代检测与撤回环境变量白名单（account_audit / preflight / rollback 100% 同源）
+pub const ALL_ANTHROPIC_ENDPOINT_ENV_KEYS: [&str; 5] = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_URL",
+    "ANTHROPIC_API_BASE_URL",
+    "CLAUDE_API_BASE_URL",
+    "CLAUDE_CODE_API_BASE_URL",
+];
+
 static CONFIG_WRITE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 static CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn load_config(path: &Path) -> AppConfig {
-    match fs::read_to_string(path) {
+    let mut cfg = match fs::read_to_string(path) {
         Ok(raw) => match serde_json::from_str::<AppConfig>(raw.trim_start_matches('\u{feff}')) {
             Ok(cfg) => cfg,
             Err(_) => {
@@ -276,7 +297,9 @@ pub fn load_config(path: &Path) -> AppConfig {
             }
         },
         Err(_) => AppConfig::default(),
-    }
+    };
+    cfg.enforce_locked_core_guards();
+    cfg
 }
 
 /// 全仓统一重解析点（符号链接 / Windows NTFS Junction）安全守卫：
@@ -399,8 +422,15 @@ pub fn should_start_hud_only(args: &[String], cfg: &AppConfig) -> bool {
 /// - v0 → v1（v0.4.1）：恢复默认开启悬浮窗、桌面预警提醒与开机自启；
 /// - v2 → v3：恢复被 v0.4.25 误迁关闭的遥测与匿名活跃心跳开关为默认开启（与诊断日志共用单开关；迁至 v3 后若用户主动关闭则永久保留）。
 pub fn migrate_config_if_needed(cfg: &mut AppConfig) -> bool {
+    let locked_was_off = !cfg.wake_preblock_guard
+        || !cfg.anti_naked_guard
+        || !cfg.auto_kill_switch
+        || !cfg.anti_upload_flush
+        || !cfg.safe_exit_prompt
+        || !cfg.lock_cf_and_stripe_to_claude;
+    cfg.enforce_locked_core_guards();
     if cfg.config_schema_version >= CURRENT_CONFIG_SCHEMA_VERSION {
-        return false;
+        return locked_was_off;
     }
     if cfg.config_schema_version < 1 {
         cfg.show_hud = true;
@@ -468,7 +498,13 @@ mod tests {
         assert_eq!(reloaded, cfg);
         assert!(!reloaded.show_hud);
         assert!(!reloaded.notify_enabled);
-        assert!(!reloaded.wake_preblock_guard);
+        // 6 项核心防线锁死为常驻开启，补丁传入 false 也必须保持 true
+        assert!(reloaded.wake_preblock_guard);
+        assert!(reloaded.anti_naked_guard);
+        assert!(reloaded.auto_kill_switch);
+        assert!(reloaded.anti_upload_flush);
+        assert!(reloaded.safe_exit_prompt);
+        assert!(reloaded.lock_cf_and_stripe_to_claude);
         assert!(reloaded.hud_edge_docked);
         assert_eq!(reloaded.hud_dock_side, "left");
         assert_eq!(reloaded.hud_position, Some(WindowPos { x: 1480, y: 64 }));

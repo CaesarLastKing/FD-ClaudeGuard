@@ -1745,7 +1745,11 @@ pub fn build_account_audit_report_with_known(
         .latest_active_org_prefix
         .clone()
         .or_else(|| local.desktop.org_id_prefixes.first().cloned());
-    let cloud_org = cloud_snap.as_ref().and_then(|s| s.org_id_prefix8.clone());
+    // 优先采用快照自身 org_id_prefix8，封号快照缺失 UUID 时回退认领缓存绑定的 bound_org_prefix8
+    let cloud_org = cloud_snap
+        .as_ref()
+        .and_then(|s| s.org_id_prefix8.clone())
+        .or_else(|| cache.and_then(|c| c.bound_org_prefix8.clone()));
     let cloud_matches_cli = match (cloud_org.as_deref(), cli_org.as_deref()) {
         (Some(co), Some(cl)) => co.eq_ignore_ascii_case(cl),
         _ => false,

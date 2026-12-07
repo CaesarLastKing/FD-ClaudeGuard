@@ -70,7 +70,7 @@
 | **开机自启计划任务**（`schtasks`） | 否（当前用户登录触发） | `src-tauri/src/startup_audit/mod.rs:30-82` | 设置页开关或清理恢复页可随时删除对应计划任务。 |
 
 > **统一提权执行器与写盘审计**：全仓关键配置落盘 100% 经 `atomic_write_text_safe`（`src-tauri/src/config/mod.rs`）执行符号链接 / Windows NTFS Junction 重解析点校验 + Win32 `MoveFileExW` 真原子替换（生产源码 0 处裸 `fs::write`）；所有提权 PowerShell 经 `run_ps_elevated_checked` 采用 `-EncodedCommand`、UTF-8 编码头与 Base64 传参；全量 77 个 Tauri IPC 采用反白名单默认受控，全部写操作/外连/控制命令均受 `ensure_main_window_caller` 主窗口权限隔离。
-> **交易所策略组跨组提示**：`Claude-Fixed` 严格隔离且不触碰 `Binance-Proxy` 等独立交易所策略组；若你同时开启「锁定 Cloudflare / hCaptcha 至 Claude-Fixed」且 `Claude-Fixed` 锁定美国节点，浏览器或 `Binance.exe` 触发的第三方验证码域（`challenges.cloudflare.com` / `hcaptcha.com` / `recaptcha.net`）会走 `Claude-Fixed`，如遇交易所人机验证地区限制可在「系统设置 → 安全策略」中按需关闭可选同步锁或为交易所使用独立浏览器环境。
+> **交易所策略组跨组提示**：`Claude-Fixed` 严格隔离且不触碰 `Binance-Proxy` 等独立交易所策略组；人机盾（`challenges.cloudflare.com`）与 Stripe 支付（`stripe.com` / `stripe.network`）已内置常驻锁定至 `Claude-Fixed`（不可关闭），若浏览器或 `Binance.exe` 触发的第三方验证码遇地区限制，建议为交易所使用独立浏览器环境或单独配置分流规则。
 
 ---
 

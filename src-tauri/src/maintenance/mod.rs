@@ -1996,17 +1996,29 @@ pub fn clean_claude_cli_credentials_with_backup_in(
     bdir: &Path,
     home_dir: Option<&Path>,
 ) -> Result<BackupInfo, String> {
+    clean_claude_cli_credentials_with_backup_with_dirs(
+        bdir,
+        home_dir,
+        home_dir.map(|h| h.join(".claude")).as_deref(),
+    )
+}
+
+fn clean_claude_cli_credentials_with_backup_with_dirs(
+    bdir: &Path,
+    home_dir: Option<&Path>,
+    cli_dir: Option<&Path>,
+) -> Result<BackupInfo, String> {
     let roots = ClaudeDataRoots {
         cli_claude_json: home_dir.map(|h| h.join(".claude.json")),
-        cli_credentials: home_dir.map(|h| h.join(".claude").join(".credentials.json")),
-        cli_backups_dir: home_dir.map(|h| h.join(".claude").join("backups")),
+        cli_credentials: cli_dir.map(|d| d.join(".credentials.json")),
+        cli_backups_dir: cli_dir.map(|d| d.join("backups")),
         ..Default::default()
     };
     let cats = vec![CLEAN_CAT_CLI_AUTH.to_string()];
     backup_and_clean_with_roots_selected(bdir, &roots, Some(&cats))
 }
 
-/// 供账户审计页直接调用的默认路径 CLI 备份清理（强制循环强杀至 0 进程否则中止 + 清理旧 statusline-quota.json）
+/// 供账户审计页直接调用的默认路径 CLI 备份清理（兼容 CLAUDE_CONFIG_DIR，强制循环强杀至 0 进程否则中止 + 清理旧 statusline-quota.json）
 pub fn clean_claude_cli_credentials_with_backup() -> Result<BackupInfo, String> {
     if !list_claude_processes().is_empty() {
         for _ in 0..10 {
@@ -2024,8 +2036,12 @@ pub fn clean_claude_cli_credentials_with_backup() -> Result<BackupInfo, String> 
             ));
         }
     }
-    let info =
-        clean_claude_cli_credentials_with_backup_in(&backups_dir(), dirs::home_dir().as_deref())?;
+    let cli_dir = crate::config::resolve_claude_cli_dir();
+    let info = clean_claude_cli_credentials_with_backup_with_dirs(
+        &backups_dir(),
+        dirs::home_dir().as_deref(),
+        cli_dir.as_deref(),
+    )?;
     let _ = fs::remove_file(
         crate::account_audit::statusline_bridge::default_statusline_quota_path(),
     );
