@@ -703,19 +703,28 @@ pub fn save_profile_cloud_cache(
         }
 
         if let Some(ref snap) = cache.last_snapshot {
-            if let Some(ref org) = snap.org_id_prefix8 {
-                let key = org.to_ascii_lowercase();
+            // R2-P1-1：无 UUID 封号二次确认落盘时（snap.org_id_prefix8 == None）同步按 bound_org_prefix8 覆写 org_snapshots，
+            // 杜绝重载/刷新时被旧健康 org_snapshots 覆写回弹为假绿灯
+            let effective_org = snap
+                .org_id_prefix8
+                .as_deref()
+                .or(cache.bound_org_prefix8.as_deref())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if let Some(key) = effective_org {
                 store.org_snapshots.insert(key.clone(), cache.clone());
-                store.known_accounts.insert(
-                    key.clone(),
-                    KnownAccountMeta {
-                        org_prefix8: key,
-                        email_masked: snap.email_masked.clone(),
-                        plan: Some(snap.plan.clone()).filter(|p| !p.is_empty() && p != "未知"),
-                        source: "云端已识".into(),
-                        updated_at_ms: snap.verified_at_ms,
-                    },
-                );
+                if snap.org_id_prefix8.is_some() {
+                    store.known_accounts.insert(
+                        key.clone(),
+                        KnownAccountMeta {
+                            org_prefix8: key,
+                            email_masked: snap.email_masked.clone(),
+                            plan: Some(snap.plan.clone()).filter(|p| !p.is_empty() && p != "未知"),
+                            source: "云端已识".into(),
+                            updated_at_ms: snap.verified_at_ms,
+                        },
+                    );
+                }
             }
         }
         store.profiles.insert(cache.profile_id.clone(), cache.clone());
@@ -3309,13 +3318,15 @@ pub fn collect_quick_hud_quota(ctx: &ProfileContext, cache_path: &Path) -> Quota
     let local_desktop_confirms_paid =
         local_paid_overrides_cloud_free || desktop_detected_paid.is_some() || local.desktop.inferred_paid_upgrade_at_ms.is_some();
 
-    // P1-6：桌面端已明确升级付费时，同步覆盖旧 CLI ~/.claude.json 尚未刷新的 "Free" 标签，避免 HUD 仍被旧 Free 锁死
-    let cli_plan_is_free = (local
-        .claude_json
-        .plan_label
-        .as_deref()
-        .map(|s| s.eq_ignore_ascii_case("Free"))
-        .unwrap_or(false)
+    // P1-6 + R2-P1-2：仅当 CLI 与当前主号同组织（primary_matches_cli）时才参考 ~/.claude.json 的 Free 标签；
+    // 绝不允许残留异号 CLI Free 副号清零桌面端老付费主号的 HUD 额度
+    let cli_plan_is_free = (primary_matches_cli
+        && local
+            .claude_json
+            .plan_label
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("Free"))
+            .unwrap_or(false)
         && !local_desktop_confirms_paid)
         || (cloud_is_free && !local_paid_overrides_cloud_free);
     let allow_cli = !cli_plan_is_free && primary_matches_cli;
@@ -6603,5 +6614,68 @@ mod tests {
             !sk_resp.score_result.deductions.iter().any(|d| d.id == "high_risk_window"),
             "Free 账号在 check_sk 中绝不得触发支付复审高敏窗"
         );
+
+        // 6. R2-P1-1：无 UUID 封号二次确认落盘（bound_org_prefix8）后重载不得被旧健康 org_snapshots 覆写回弹
+        let tmp_dir = tempdir().unwrap();
+        let cache_file = tmp_dir.path().join("audit-cache.json");
+        let healthy_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("abcd1234".into()),
+            verify_count: 1,
+            last_verified_at_ms: Some(now_ms - 60_000),
+            last_snapshot: Some(make_cloud_snap("Pro", Some(48), Some(2), Some("not_required"), None)),
+        };
+        save_profile_cloud_cache(&cache_file, &healthy_cache).unwrap();
+        let mut banned_no_uuid = make_cloud_snap("未知", None, None, None, None);
+        banned_no_uuid.is_banned = true;
+        banned_no_uuid.org_id_prefix8 = None;
+        let confirmed_banned_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("abcd1234".into()),
+            verify_count: 2,
+            last_verified_at_ms: Some(now_ms),
+            last_snapshot: Some(banned_no_uuid),
+        };
+        save_profile_cloud_cache(&cache_file, &confirmed_banned_cache).unwrap();
+        let reloaded = load_profile_cloud_cache_for_local(&cache_file, "default", &base_local)
+            .expect("重载应命中已绑定的封号缓存");
+        assert!(
+            reloaded.last_snapshot.as_ref().map(|s| s.is_banned).unwrap_or(false),
+            "二次确认落盘的无 UUID 封号态重载后必须保持 is_banned=true，绝不得回弹为旧健康快照"
+        );
+
+        // 7. R2-P1-2：桌面端老付费主号 + CLI 异号 Free 副号，HUD 额度绝不得被异号 CLI Free 清零
+        let mut cross_free_cli_local = base_local.clone();
+        cross_free_cli_local.claude_json.exists = true;
+        cross_free_cli_local.claude_json.org_uuid_prefix8 = Some("bbbb2222".into());
+        cross_free_cli_local.claude_json.plan_label = Some("Free".into());
+        cross_free_cli_local.desktop.cached_usage = Some(local_scan::CachedUsageSummary {
+            fetched_at_ms: Some(now_ms - 60_000),
+            org_prefix8: Some("abcd1234".into()),
+            five_hour_pct: Some(28.0),
+            five_hour_resets_at: Some("2026-12-07T06:20:00Z".into()),
+            ..Default::default()
+        });
+        let primary_matches_cli = false;
+        let cli_plan_is_free = primary_matches_cli
+            && cross_free_cli_local
+                .claude_json
+                .plan_label
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("Free"))
+                .unwrap_or(false);
+        let hud_q = build_quota_summary(
+            &cross_free_cli_local,
+            None,
+            None,
+            false,
+            now_ms,
+            false,
+            cli_plan_is_free,
+            Some("abcd1234"),
+        );
+        assert_eq!(hud_q.five_hour_pct, Some(28), "异号 CLI Free 绝不得清零桌面付费主号 HUD 额度");
     }
 }

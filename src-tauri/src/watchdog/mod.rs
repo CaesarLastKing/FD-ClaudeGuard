@@ -771,7 +771,8 @@ pub fn parse_log_line_with_fallback_ts(
     None
 }
 
-/// P0-2 修复：严格校验 UTF-8 字符边界与 ASCII 字节，杜绝含中文日志行 `&line[..19]` 切片 Panic
+/// P0-2 + R2-P1-3 修复：严格校验 UTF-8 字符边界与 ASCII 字节，并感知 RFC3339 `Z` / `±HH:MM` 时区偏移，
+/// 将带时区日志行统一换算为本机时区 `"%Y-%m-%d %H:%M:%S"`，彻底消除东/西半球 UTC 日志的 24h 窗口与重登消歧漂移。
 fn extract_timestamp(line: &str) -> Option<String> {
     if line.len() >= 19 && line.is_char_boundary(19) {
         let bytes = line.as_bytes();
@@ -782,6 +783,19 @@ fn extract_timestamp(line: &str) -> Option<String> {
             && bytes[13] == b':'
             && bytes[16] == b':'
         {
+            // 若行首为带 Z 或 ±HH:MM 偏移的 RFC3339（如 2026-12-07T10:00:00.123Z），先精确解析为绝对瞬时再转本地时间
+            let token = line.split_ascii_whitespace().next().unwrap_or("");
+            if token.len() >= 20
+                && (token.ends_with('Z')
+                    || token.ends_with('z')
+                    || token.contains('+')
+                    || token.len() > 19 && token[19..].contains('-'))
+            {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(token) {
+                    let local_dt: chrono::DateTime<chrono::Local> = dt.into();
+                    return Some(local_dt.format("%Y-%m-%d %H:%M:%S").to_string());
+                }
+            }
             return Some(line[..19].replace('T', " "));
         }
     }
@@ -1093,6 +1107,20 @@ fn parse_naive_secs(ts: &str) -> Option<i64> {
     chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S")
         .ok()
         .map(|dt| dt.and_utc().timestamp())
+}
+
+/// 将统一本地格式 `"%Y-%m-%d %H:%M:%S"`（或 RFC3339）解析为真实 UTC epoch 毫秒，与 `Utc::now()` 同坐标系零时区漂移
+fn parse_log_ts_epoch_ms(ts: &str) -> Option<i64> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts.trim()) {
+        return Some(dt.timestamp_millis());
+    }
+    let naive = chrono::NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
+    use chrono::TimeZone;
+    chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| chrono::Local.from_local_datetime(&naive).latest())
+        .map(|dt| dt.timestamp_millis())
 }
 
 /// 从日志文本中交叉比对行首本地时间与 process_start_epoch_ms / quit_epoch_ms，检测剧烈系统时区跳变（>= 4h）
@@ -1678,29 +1706,29 @@ pub fn collect_log_analysis_with_acked(
         }
     }
 
-    // 跨日志文件重登恢复消歧（严格用数值时间戳比较杜绝 "时间未知" 字典序吞警，且含 orgId 的事件严禁回退 global 防跨号误消解）
+    // 跨日志文件重登恢复消歧（统一用 UTC epoch ms 数值比较杜绝 "时间未知" 字典序吞警与 UTC/本地混写漂移，且含 orgId 严禁回退 global）
     let mut latest_relogin_recovery_by_org: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
     let mut latest_global_relogin_recovery: Option<i64> = None;
     for ev in &all {
         if !ev.anomaly && ev.title.contains("已重登恢复") {
-            if let Some(ev_secs) = parse_naive_secs(&ev.time) {
+            if let Some(ev_ms) = parse_log_ts_epoch_ms(&ev.time) {
                 if latest_global_relogin_recovery
-                    .map(|cur| ev_secs > cur)
+                    .map(|cur| ev_ms > cur)
                     .unwrap_or(true)
                 {
-                    latest_global_relogin_recovery = Some(ev_secs);
+                    latest_global_relogin_recovery = Some(ev_ms);
                 }
                 if let Some(org) = extract_org_prefix8_from_log_text(&ev.context) {
                     let key = org.to_ascii_lowercase();
                     latest_relogin_recovery_by_org
                         .entry(key)
                         .and_modify(|cur| {
-                            if ev_secs > *cur {
-                                *cur = ev_secs;
+                            if ev_ms > *cur {
+                                *cur = ev_ms;
                             }
                         })
-                        .or_insert(ev_secs);
+                        .or_insert(ev_ms);
                 }
             }
         }
@@ -1708,11 +1736,11 @@ pub fn collect_log_analysis_with_acked(
     // 同时扫最新文件尾部的重登成功信号行（哪怕未生成事件）
     for f in &files {
         if let Ok(raw) = crate::account_audit::local_scan::read_tail_shared(f, 512 * 1024) {
-            let mut last_ts_secs: Option<i64> = None;
+            let mut last_ts_ms: Option<i64> = None;
             for line in raw.lines() {
                 if let Some(ts) = extract_timestamp(line) {
-                    if let Some(secs) = parse_naive_secs(&ts) {
-                        last_ts_secs = Some(secs);
+                    if let Some(ms) = parse_log_ts_epoch_ms(&ts) {
+                        last_ts_ms = Some(ms);
                     }
                 }
                 let lower = line.to_ascii_lowercase();
@@ -1721,23 +1749,23 @@ pub fn collect_log_analysis_with_acked(
                     || (lower.contains("[oauth-v2]") && lower.contains("using cached token"))
                     || lower.contains("[remote-tools-device] authenticated");
                 if is_rec {
-                    if let Some(ts_secs) = last_ts_secs {
+                    if let Some(ts_ms) = last_ts_ms {
                         if latest_global_relogin_recovery
-                            .map(|cur| ts_secs > cur)
+                            .map(|cur| ts_ms > cur)
                             .unwrap_or(true)
                         {
-                            latest_global_relogin_recovery = Some(ts_secs);
+                            latest_global_relogin_recovery = Some(ts_ms);
                         }
                         if let Some(org) = extract_org_prefix8_from_log_text(line) {
                             let key = org.to_ascii_lowercase();
                             latest_relogin_recovery_by_org
                                 .entry(key)
                                 .and_modify(|cur| {
-                                    if ts_secs > *cur {
-                                        *cur = ts_secs;
+                                    if ts_ms > *cur {
+                                        *cur = ts_ms;
                                     }
                                 })
-                                .or_insert(ts_secs);
+                                .or_insert(ts_ms);
                         }
                     }
                 }
@@ -1752,18 +1780,18 @@ pub fn collect_log_analysis_with_acked(
             if !ev.context.to_ascii_lowercase().contains("session_stale_relogin") {
                 continue;
             }
-            let Some(ev_secs) = parse_naive_secs(&ev.time) else {
+            let Some(ev_ms) = parse_log_ts_epoch_ms(&ev.time) else {
                 continue;
             };
             // 若事件明确含 orgId，严格只接受同 org 的重登恢复，绝不回退 global 防止号 B 吞掉号 A 告警
-            let rec_secs = match extract_org_prefix8_from_log_text(&ev.context) {
+            let rec_ms = match extract_org_prefix8_from_log_text(&ev.context) {
                 Some(org) => latest_relogin_recovery_by_org
                     .get(&org.to_ascii_lowercase())
                     .copied(),
                 None => latest_global_relogin_recovery,
             };
-            if let Some(rts) = rec_secs {
-                if rts >= ev_secs {
+            if let Some(rts) = rec_ms {
+                if rts >= ev_ms {
                     ev.anomaly = false;
                     ev.acked = true;
                     ev.level = "ok".into();
@@ -1780,18 +1808,14 @@ pub fn collect_log_analysis_with_acked(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let now_local_secs = chrono::Local::now().naive_local().and_utc().timestamp();
     let is_recent_plan_change = |e: &LogEvent| -> bool {
         if e.tag != "套餐变更" {
             return false;
         }
-        match parse_naive_secs(&e.time) {
-            Some(secs) => {
-                let diff = now_local_secs - secs;
-                (0..86_400).contains(&diff) || (-300..0).contains(&diff)
-            }
-            None => false,
-        }
+        parse_log_ts_epoch_ms(&e.time)
+            .and_then(|ts_ms| crate::config::elapsed_ms_checked(ts_ms, now_ms))
+            .map(|elapsed| elapsed < 86_400_000)
+            .unwrap_or(false)
     };
 
     // 零 sk 补充：仅围绕当前活跃桌面组织检测 24h 内 Free→付费 跃迁（与 account_audit 100% 同源，防止副号升级误触发主号）
@@ -2547,6 +2571,19 @@ mod tests {
         assert!(
             detect_recent_local_plan_upgrade_event_in(&[root], now_ms).is_none(),
             "明显未来时间戳不得误触发本地升级提醒"
+        );
+
+        // 4. R2-P1-3：带 Z 时区后缀的 UTC 日志行必须换算为真实绝对瞬时（任意时区零偏移）
+        let five_min_ago = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let utc_line = format!("{} [info] plan_changed pro", five_min_ago.to_rfc3339());
+        let extracted = extract_timestamp(&utc_line).expect("应解析带 Z 的 RFC3339 行首时间戳");
+        let parsed_ms = parse_log_ts_epoch_ms(&extracted).expect("应解析为真实 UTC epoch ms");
+        let now_real_ms = chrono::Utc::now().timestamp_millis();
+        let elapsed = crate::config::elapsed_ms_checked(parsed_ms, now_real_ms)
+            .expect("5 分钟前的 UTC 日志在任意时区都不应落入未来或超窗");
+        assert!(
+            (240_000..=420_000).contains(&elapsed),
+            "5 分钟前 UTC 日志换算后误差应仅在秒级，实际 elapsed={elapsed}ms"
         );
     }
 }

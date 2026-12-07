@@ -1514,16 +1514,13 @@ pub fn is_windows_explorer_running() -> bool {
                         if ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session_id) != 0
                             && proc_session_id == cur_session_id
                         {
-                            // 叠加真实镜像路径校验，防同会话同名伪造进程误判外壳存活
+                            // Fail-Closed 精确镜像路径校验：仅接受真实 %SystemRoot%\explorer.exe，防同名伪造进程或收紧 DACL 绕过
                             let expected = crate::config::resolve_system_exe("explorer.exe")
                                 .to_string_lossy()
                                 .to_ascii_lowercase();
                             let path_ok = query_process_image_path_win32(entry.th32ProcessID)
-                                .map(|p| {
-                                    let norm = p.trim().to_ascii_lowercase();
-                                    norm == expected || norm.ends_with(r"\windows\explorer.exe")
-                                })
-                                .unwrap_or(true);
+                                .map(|p| p.trim().to_ascii_lowercase() == expected)
+                                .unwrap_or(false);
                             if path_ok {
                                 alive = true;
                                 break;

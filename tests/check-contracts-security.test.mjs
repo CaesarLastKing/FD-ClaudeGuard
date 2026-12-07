@@ -623,7 +623,22 @@ test("负例证伪 14：CSP 重复指令覆写、NSIS ExecShellWait/RMDir 参数
     "标准无空白微软 xmlns 声明必须零误报"
   );
 
-  // 4. 真实 hooks.nsh 必须检查 AppConfig camelCase 键名 bootStart
+  // 4. 真实 hooks.nsh 必须检查 AppConfig camelCase 键名 bootStart，且严禁裸名调用系统命令
   const hooksContent = fs.readFileSync(path.join(ROOT, "src-tauri/nsis/hooks.nsh"), "utf8");
   assert.ok(hooksContent.includes("bootStart"), "hooks.nsh 必须检查 camelCase 键名 bootStart");
+  assert.deepEqual(checkNsisHooksSafety(hooksContent), [], "真实 hooks.nsh 必须 100% 通过 NSIS 安全守卫");
+
+  const bareNsisIssues = checkNsisHooksSafety(
+    [
+      "nsExec::ExecToStack 'taskkill /F /IM app.exe'",
+      'nsExec::ExecToStack `powershell -NoProfile -Command "1"`',
+      'nsExec::ExecToStack \'schtasks /Delete /F /TN "X"\'',
+      'nsExec::ExecToStack \'netsh advfirewall show all\'',
+    ].join("\n")
+  );
+  assert.equal(
+    bareNsisIssues.length,
+    4,
+    `NSIS 裸名调用系统命令必须全部拦截，实际=${JSON.stringify(bareNsisIssues)}`
+  );
 });

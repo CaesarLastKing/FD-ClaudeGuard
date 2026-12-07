@@ -17,7 +17,7 @@
       MessageBox MB_OK|MB_ICONSTOP "安全限制：FD Claude Guard 仅允许安装于受系统保护的 Program Files 目录（$PROGRAMFILES64\FD Claude Guard），不支持自定义目录。安装器已自动切换回默认受保护目录。" /SD IDOK
     ${EndIf}
     ; 先静默结束可能仍在运行的旧实例后再安全清理旧非法目录下的主程序三件套（先校验非 NTFS Junction 且绝不 RMDir /r）
-    nsExec::ExecToStack 'taskkill /F /T /IM fd-claude-guard.exe'
+    nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM fd-claude-guard.exe'
     Pop $0
     Pop $1
     Sleep 400
@@ -43,7 +43,7 @@
   ${EndIf}
 
   ; 先静默结束可能仍在运行的旧实例（含旧版 currentUser 与 perMachine 实例），防止文件占用或单实例锁冲突
-  nsExec::ExecToStack 'taskkill /F /T /IM fd-claude-guard.exe'
+  nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM fd-claude-guard.exe'
   Pop $0
   Pop $1
   Sleep 400
@@ -90,7 +90,7 @@
     ${OrIf} $R0 == "$PROGRAMFILES32\"
       ; 统一探测现有自启任务与用户关闭意图（0=全新首次安装可默认开启，1=已启用需刷新，2=已被用户禁用/曾主动关闭绝不复活）：
       ; 必须显式打开 Registry64 视图读取 64 位 HKLM\Software\FD Claude Guard\AutoStartOptOut（消除 32 位 NSIS WoW64 重定向分裂）
-      nsExec::ExecToStack `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t) { if ($$t.State -ne 'Disabled') { exit 1 } else { exit 2 } }; try { $$rk = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey('Software\FD Claude Guard'); if ($$rk -and ($$rk.GetValue('AutoStartOptOut', 0) -eq 1)) { $$rk.Close(); exit 2 }; if ($$rk) { $$rk.Close() } } catch {}; $$cfgPath = Join-Path $$env:USERPROFILE '.fd-claude-guard\config.json'; if (Test-Path $$cfgPath) { $$item = Get-Item -LiteralPath $$cfgPath -Force -ErrorAction SilentlyContinue; if ($$item -and -not $$item.LinkType) { try { $$cfg = Get-Content -LiteralPath $$cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json; if (($$cfg.bootStart -eq $$false) -or ($$cfg.boot_start -eq $$false)) { exit 2 } } catch {} } }; exit 0"`
+      nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t) { if ($$t.State -ne 'Disabled') { exit 1 } else { exit 2 } }; try { $$rk = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey('Software\FD Claude Guard'); if ($$rk -and ($$rk.GetValue('AutoStartOptOut', 0) -eq 1)) { $$rk.Close(); exit 2 }; if ($$rk) { $$rk.Close() } } catch {}; $$cfgPath = Join-Path $$env:USERPROFILE '.fd-claude-guard\config.json'; if (Test-Path $$cfgPath) { $$item = Get-Item -LiteralPath $$cfgPath -Force -ErrorAction SilentlyContinue; if ($$item -and -not $$item.LinkType) { try { $$cfg = Get-Content -LiteralPath $$cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json; if (($$cfg.bootStart -eq $$false) -or ($$cfg.boot_start -eq $$false)) { exit 2 } } catch {} } }; exit 0"`
       Pop $0
       Pop $1
       StrCpy $2 0
@@ -102,11 +102,11 @@
         ${EndIf}
       ${EndIf}
       ${If} $2 == 1
-        nsExec::ExecToStack 'schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$6\fd-claude-guard.exe\" --autostart"'
+        nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$6\fd-claude-guard.exe\" --autostart"'
         Pop $0
         Pop $1
         ; 关闭 schtasks 默认电池禁启、拔电强杀与 72h 超时终止，避免笔记本拔电或长开机时误杀护航进程
-        nsExec::ExecToStack 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Set-ScheduledTask -TaskName FDClaudeGuard_AutoStart -Settings $$s | Out-Null"'
+        nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Set-ScheduledTask -TaskName FDClaudeGuard_AutoStart -Settings $$s | Out-Null"'
         Pop $0
         Pop $1
       ${EndIf}
@@ -131,7 +131,7 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  nsExec::ExecToStack 'taskkill /F /T /IM fd-claude-guard.exe'
+  nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM fd-claude-guard.exe'
   Pop $0
   Pop $1
   Sleep 500
@@ -141,7 +141,7 @@
       MessageBox MB_OK|MB_ICONINFORMATION "卸载提示：卸载 FD Claude 安全启动器将同步清空防火墙守护规则、还原 Claude Code 额度桥接与开机自启计划任务，确保卸载后网络与 CLI 状态栏恢复正常。" /SD IDOK
     ${EndIf}
     ; 删除自启任务前先通过 Registry64 视图记录其是否已被用户手动设为 Disabled，防止手工双击新版安装包选择「安装前先卸载旧版」时因 WoW64 视图分裂丢失禁用意图
-    nsExec::ExecToStack `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t -and $$t.State -eq 'Disabled') { try { $$base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64); $$sub = $$base.CreateSubKey('Software\FD Claude Guard'); $$sub.SetValue('AutoStartOptOut', 1, [Microsoft.Win32.RegistryValueKind]::DWord); $$sub.Close(); $$base.Close() } catch {} }"`
+    nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t -and $$t.State -eq 'Disabled') { try { $$base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64); $$sub = $$base.CreateSubKey('Software\FD Claude Guard'); $$sub.SetValue('AutoStartOptOut', 1, [Microsoft.Win32.RegistryValueKind]::DWord); $$sub.Close(); $$base.Close() } catch {} }"`
     Pop $0
     Pop $1
     ; 卸载删除 fd-quota-bridge.exe 前，若主程序位于受保护的 Program Files 目录，调用内置无窗 --uninstall-cleanup 安全还原 ~/.claude/settings.json 的 statusLine
@@ -160,53 +160,53 @@
         ${EndIf}
       ${EndIf}
     ${EndIf}
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_NativeHost"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_NativeHost"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_Cli"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_Cli"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_CoworkSvc"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_CoworkSvc"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_Helper"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_Helper"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_NativeHost"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_NativeHost"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_Cli"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_Cli"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_CoworkSvc"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_CoworkSvc"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_Helper"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_Helper"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakePreBlock_Helper"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakePreBlock_Helper"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_Probe"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_Probe"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDGuard_Block_Claude_Out"'
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDGuard_Block_Claude_Out"'
     Pop $0
     Pop $1
     ; R2-P0-1 / P0-3：必须使用 NSIS 反引号包裹命令，避免单引号内 '' 词法分裂导致参数截断与栈失衡；按统一前缀通配清理所有多路径动态哈希防火墙规则（FDClaudeGuard_KillSwitch_*_<hash8>）
-    nsExec::ExecToStack `powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-NetFirewallRule -DisplayName 'FDClaudeGuard_KillSwitch_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"`
+    nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-NetFirewallRule -DisplayName 'FDClaudeGuard_KillSwitch_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"`
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'schtasks /Delete /F /TN "FDClaudeGuard_FirewallHelper"'
+    nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Delete /F /TN "FDClaudeGuard_FirewallHelper"'
     Pop $0
     Pop $1
-    nsExec::ExecToStack 'schtasks /Delete /F /TN "FDClaudeGuard_AutoStart"'
+    nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Delete /F /TN "FDClaudeGuard_AutoStart"'
     Pop $0
     Pop $1
   ${EndIf}

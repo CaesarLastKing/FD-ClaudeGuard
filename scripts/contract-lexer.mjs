@@ -639,6 +639,15 @@ export function checkNsisHooksSafety(nsisHooks) {
         `[NsisJunctionGuard] hooks.nsh:${idx + 1} 严禁管理员安装器对用户可写目录执行 RMDir /r（NTFS Junction 任意目录删除红线）`
       );
     }
+    if (
+      /(?:nsExec::Exec\w*|ExecWait|ExecShellWait|ExecShell|Exec)\s+['"`]\s*(?:taskkill|powershell|schtasks|netsh|cmd|sc|reg|icacls|wmic)(?:\.exe)?\b/i.test(
+        trimmed
+      )
+    ) {
+      issues.push(
+        `[NsisSystemExeAbsolutePath] hooks.nsh:${idx + 1} 管理员安装器严禁裸名调用系统命令（Downloads/CWD 劫持 LPE 红线），请显式锁定 "$SYSDIR\\..." 绝对路径`
+      );
+    }
   }
   return issues;
 }

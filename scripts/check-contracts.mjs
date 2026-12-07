@@ -618,7 +618,8 @@ for (const f of rsFiles) {
   }
   // P0-3 静态门禁：禁止生产代码裸名调用 Windows 系统命令（防 High IL / 仓库 CWD 劫持 RCE/LPE）
   if (rel !== "src-tauri/src/config/mod.rs") {
-    const bareCmdRe = /\bCommand::new\(\s*"(cmd|cmd\.exe|powershell|powershell\.exe|netsh|netsh\.exe|sc|sc\.exe|schtasks|schtasks\.exe|taskkill|taskkill\.exe|ipconfig|ipconfig\.exe|explorer|explorer\.exe|rundll32|rundll32\.exe)"\s*\)/gi;
+    const bareCmdRe =
+      /\bCommand::new\(\s*"(cmd|cmd\.exe|powershell|powershell\.exe|netsh|netsh\.exe|sc|sc\.exe|schtasks|schtasks\.exe|taskkill|taskkill\.exe|ipconfig|ipconfig\.exe|explorer|explorer\.exe|rundll32|rundll32\.exe|reg|reg\.exe|icacls|icacls\.exe|wmic|wmic\.exe|where|where\.exe)"\s*\)/gi;
     for (const m of prod.matchAll(bareCmdRe)) {
       const ln = prod.slice(0, m.index).split("\n").length;
       errors.push(
@@ -626,15 +627,17 @@ for (const f of rsFiles) {
       );
     }
   }
-  // P0-1 静态门禁：禁止绕过 is_safe_claude_config_dir 直读 CLAUDE_CONFIG_DIR
-  if (rel !== "src-tauri/src/config/mod.rs" && rel !== "src-tauri/quota-bridge/src/main.rs") {
-    const rawEnvIdx = prod.indexOf('var("CLAUDE_CONFIG_DIR")');
-    if (rawEnvIdx !== -1) {
-      const ctxSlice = prod.slice(Math.max(0, rawEnvIdx - 200), rawEnvIdx + 400);
-      if (!ctxSlice.includes("is_safe_claude_config_dir")) {
-        const ln = prod.slice(0, rawEnvIdx).split("\n").length;
+  // P0-1 静态门禁：全量 matchAll 扫描所有 CLAUDE_CONFIG_DIR 读取点（含 var 与 var_os），严禁绕过安全路径校验
+  if (rel !== "src-tauri/src/config/mod.rs") {
+    const cfgEnvRe = /\benv::var(?:_os)?\s*\(\s*"CLAUDE_CONFIG_DIR"\s*\)/g;
+    for (const m of prod.matchAll(cfgEnvRe)) {
+      const ctxSlice = prod.slice(Math.max(0, m.index - 200), m.index + 420);
+      const hasGuard =
+        ctxSlice.includes("is_safe_claude_config_dir") || ctxSlice.includes("is_safe_local_dir");
+      if (!hasGuard) {
+        const ln = prod.slice(0, m.index).split("\n").length;
         errors.push(
-          `[ClaudeConfigDirGuard] ${rel}:${ln} 禁止绕过 is_safe_claude_config_dir 直接读取 CLAUDE_CONFIG_DIR`
+          `[ClaudeConfigDirGuard] ${rel}:${ln} 禁止绕过 is_safe_claude_config_dir / is_safe_local_dir 直接读取 CLAUDE_CONFIG_DIR`
         );
       }
     }

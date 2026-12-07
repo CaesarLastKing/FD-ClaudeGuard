@@ -212,6 +212,7 @@ export interface RouteCompare {
 }
 
 export interface RiskModalState {
+  id?: number;
   open: boolean;
   tone?: "ok" | "warn" | "danger";
   badge?: string;

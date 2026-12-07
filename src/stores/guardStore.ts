@@ -137,8 +137,9 @@ interface GuardStore {
     options?: { badge?: string; action?: ToastAction; durationMs?: number }
   ) => void;
   dismissToast: (id: string) => void;
-  openRiskModal: (modal: Omit<RiskModalState, "open">) => void;
+  openRiskModal: (modal: Omit<RiskModalState, "open" | "id">) => number;
   closeRiskModal: () => void;
+  closeRiskModalIf: (id: number) => void;
   openCleanModal: (modal?: Omit<CleanModalState, "open">) => void;
   closeCleanModal: () => void;
   setSnapshot: (snap: GuardSnapshot) => void;
@@ -190,9 +191,11 @@ let preflightEventGen = 0;
 let snapshotEventGen = 0;
 let nodesReqSeq = 0;
 let ackLogReqSeq = 0;
+let ackFlowReqSeq = 0;
 let accountAuditReqSeq = 0;
 let accountAuditInFlightCount = 0;
 let configReqSeq = 0;
+let riskModalIdSeq = 0;
 // 深度核验事件版本号：防止 invoke 返回值晚于事件终态倒灌 running:true 永锁主按钮
 let deepAuditEventSeq = 0;
 
@@ -255,23 +258,23 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         ipc.getNodesAndQuality(),
         ipc.getDeepAuditStatus(),
       ]);
-      // 等 runPreflightChecks 就绪后再拉取账户审计与快照，消除冷启动未读数/拓扑竞态错乱
-      const [accountAudit, snapshot] = await Promise.all([
-        ipc.auditAccountLocal().catch((e) => {
-          auditErr = String(e);
-          return null;
-        }),
-        ipc.getSnapshot(),
-      ]);
+      // 等 runPreflightChecks 就绪后再拉取账户审计，再捕获 snapshotEventGen 拉取最新快照（防冷启动事件被旧快照倒灌）
+      const accountAudit = await ipc.auditAccountLocal().catch((e) => {
+        auditErr = String(e);
+        return null;
+      });
+      const startSnapEventGen = snapshotEventGen;
+      const snapshot = await ipc.getSnapshot();
       applyThemeToDom(config.theme);
       const firstFail =
         preflight.items.find((x) => x.part === "must" && x.status !== "ok") ??
         preflight.items[0];
       const canApplyPreflight =
         seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
+      const canApplySnapshot = snapshotEventGen === startSnapEventGen;
       set((state) => ({
         config: seqCfg === configReqSeq ? config : state.config,
-        snapshot,
+        snapshot: canApplySnapshot ? snapshot : state.snapshot,
         preflight: canApplyPreflight ? preflight : state.preflight,
         startupAudit,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
@@ -310,12 +313,14 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         ipc.auditStartupItems(),
         ipc.getNodesAndQuality(),
       ]);
+      const startSnapEventGen = snapshotEventGen;
       const snapshot = await ipc.getSnapshot();
       if (seq !== preflightReqSeq) return;
       const eventArrivedDuringCall = preflightEventGen !== startEventGen;
+      const canApplySnapshot = snapshotEventGen === startSnapEventGen;
       set((state) => ({
         preflight: eventArrivedDuringCall ? state.preflight : preflight,
-        snapshot,
+        snapshot: canApplySnapshot ? snapshot : state.snapshot,
         startupAudit,
         // 仅当期间未发生更新的切节点/节点刷新请求时才写入 nodeReport，防旧节点快照倒灌
         nodeReport: nodeSeq === nodesReqSeq ? nodeReport : state.nodeReport,
@@ -745,6 +750,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const uniq = Array.from(new Set(ids.filter(Boolean)));
     if (uniq.length === 0) return true;
     const seq = ++ackLogReqSeq;
+    const startSnapEventGen = snapshotEventGen;
     const prevAcked = get().ackedLogIds;
     set((state) => ({
       ackedLogIds: Array.from(new Set([...state.ackedLogIds, ...uniq])),
@@ -752,7 +758,17 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     try {
       const snap = await ipc.ackLogEvents(uniq);
       if (seq === ackLogReqSeq) {
-        set({ snapshot: snap });
+        set((state) => ({
+          snapshot:
+            snapshotEventGen === startSnapEventGen
+              ? snap
+              : {
+                  ...state.snapshot,
+                  unreadLogAnomalies: snap.unreadLogAnomalies,
+                  unreadLogCritical: snap.unreadLogCritical,
+                  unreadLogWarnings: snap.unreadLogWarnings,
+                },
+        }));
       }
       return true;
     } catch (err) {
@@ -767,6 +783,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   async ackAllLogIds(ids) {
     const uniq = Array.from(new Set(ids.filter(Boolean)));
     const seq = ++ackLogReqSeq;
+    const startSnapEventGen = snapshotEventGen;
     const prevAcked = get().ackedLogIds;
     const prevSnap = get().snapshot;
     set((state) => ({
@@ -782,7 +799,17 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     try {
       const snap = await ipc.ackAllLogEvents();
       if (seq === ackLogReqSeq) {
-        set({ snapshot: snap });
+        set((state) => ({
+          snapshot:
+            snapshotEventGen === startSnapEventGen
+              ? snap
+              : {
+                  ...state.snapshot,
+                  unreadLogAnomalies: snap.unreadLogAnomalies,
+                  unreadLogCritical: snap.unreadLogCritical,
+                  unreadLogWarnings: snap.unreadLogWarnings,
+                },
+        }));
       }
       return true;
     } catch (err) {
@@ -805,16 +832,22 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
 
   async ackAllFlowIds(ids) {
     const uniq = Array.from(new Set(ids.filter(Boolean)));
+    const seq = ++ackFlowReqSeq;
+    const startSnapEventGen = snapshotEventGen;
     const prevAcked = get().ackedFlowIds;
     set((state) => ({
       ackedFlowIds: Array.from(new Set([...state.ackedFlowIds, ...uniq])),
     }));
     try {
       const snap = await ipc.ackFlowAnomalies(uniq);
-      set({ snapshot: snap });
+      if (seq === ackFlowReqSeq && snapshotEventGen === startSnapEventGen) {
+        set({ snapshot: snap });
+      }
       return true;
     } catch (err) {
-      set({ ackedFlowIds: prevAcked });
+      if (seq === ackFlowReqSeq) {
+        set({ ackedFlowIds: prevAcked });
+      }
       get().pushToast("同步流量已处理状态失败", String(err), "danger");
       return false;
     }
@@ -857,11 +890,25 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   openRiskModal(modal) {
-    set({ riskModal: { ...modal, open: true } });
+    const prev = get().riskModal;
+    if (prev?.open) {
+      try {
+        prev.onCancel?.();
+      } catch {
+        // 清理旧弹窗回调失败不阻断新弹窗展示
+      }
+    }
+    const id = ++riskModalIdSeq;
+    set({ riskModal: { ...modal, id, open: true } });
+    return id;
   },
 
   closeRiskModal() {
     set({ riskModal: null });
+  },
+
+  closeRiskModalIf(id) {
+    set((state) => (state.riskModal?.id === id ? { riskModal: null } : state));
   },
 
   openCleanModal(modal) {

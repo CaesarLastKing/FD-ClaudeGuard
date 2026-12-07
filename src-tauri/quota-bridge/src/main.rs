@@ -109,8 +109,46 @@ fn is_safe_local_dir(dir: &Path) -> bool {
     if !has_normal || is_reparse_or_symlink_path(dir) {
         return false;
     }
-    let norm = normalized_sep.trim_end_matches('\\').to_ascii_lowercase();
-    if norm.is_empty() || norm.ends_with(':') {
+    // 对最深已存在祖先执行 fs::canonicalize 归一化，彻底拦截 8.3 短路径（PROGRA~1/PROGRA~3）与尾随空格/点号绕过
+    let resolved_path = {
+        let mut probe = dir.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !probe.exists() {
+            let Some(name) = probe.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            if !probe.pop() {
+                break;
+            }
+        }
+        if probe.exists() {
+            if let Ok(mut canon) = fs::canonicalize(&probe) {
+                for seg in tail.into_iter().rev() {
+                    canon.push(seg);
+                }
+                canon
+            } else {
+                dir.to_path_buf()
+            }
+        } else {
+            dir.to_path_buf()
+        }
+    };
+    let norm_of = |p: &Path| -> String {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        // 同时裁剪各段尾随空格/点号，防 Windows Win32 路径归一化绕过前缀比对
+        stripped
+            .trim_end_matches('\\')
+            .split('\\')
+            .map(|seg| seg.trim_end_matches([' ', '.']))
+            .collect::<Vec<_>>()
+            .join("\\")
+            .to_ascii_lowercase()
+    };
+    let candidate_norms = [norm_of(dir), norm_of(&resolved_path)];
+    if candidate_norms.iter().any(|n| n.is_empty() || n.ends_with(':')) {
         return false;
     }
     let mut blocked: Vec<String> = vec![
@@ -119,17 +157,39 @@ fn is_safe_local_dir(dir: &Path) -> bool {
         r"c:\program files (x86)".into(),
         r"c:\programdata".into(),
     ];
-    for key in ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
-        if let Ok(val) = std::env::var(key) {
-            let s = val.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-            if !s.is_empty() && !blocked.contains(&s) {
-                blocked.push(s);
+    let mut push_blocked = |val: &str| {
+        let s = val.trim().replace('/', "\\");
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let lower = stripped.trim_end_matches('\\').to_ascii_lowercase();
+        if !lower.is_empty() && !blocked.contains(&lower) {
+            blocked.push(lower);
+        }
+    };
+    #[cfg(windows)]
+    {
+        // 通过权威 Win32 GetSystemDirectoryW 反推系统盘根目录（防非 C 盘安装或环境变量被污染）
+        let sys32 = resolve_system32_exe("cmd.exe");
+        if let Some(win_dir) = sys32.parent().and_then(|p| p.parent()) {
+            push_blocked(&win_dir.to_string_lossy());
+            if let Some(drive_root) = win_dir.parent() {
+                let root_s = drive_root.to_string_lossy();
+                let root_trim = root_s.trim_end_matches('\\');
+                for sub in ["Windows", "Program Files", "Program Files (x86)", "ProgramData"] {
+                    push_blocked(&format!(r"{root_trim}\{sub}"));
+                }
             }
         }
     }
-    for root in &blocked {
-        if norm == *root || norm.starts_with(&format!("{root}\\")) {
-            return false;
+    for key in ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Ok(val) = std::env::var(key) {
+            push_blocked(&val);
+        }
+    }
+    for cand in &candidate_norms {
+        for root in &blocked {
+            if cand == root || cand.starts_with(&format!("{root}\\")) {
+                return false;
+            }
         }
     }
     true
@@ -648,6 +708,16 @@ mod tests {
             resolve_data_dir_with(Some(r"C:\Windows\Temp"), false),
             default_app_data_dir(),
             "系统保护目录必须拒绝"
+        );
+        assert_eq!(
+            resolve_data_dir_with(Some(r"C:\PROGRA~1\FDTest"), false),
+            default_app_data_dir(),
+            "8.3 短路径 PROGRA~1 必须经 canonicalize 拦截"
+        );
+        assert_eq!(
+            resolve_data_dir_with(Some(r"C:\ProgramData.\FDTest"), false),
+            default_app_data_dir(),
+            "尾随点号/空格绕过 ProgramData 必须拦截"
         );
         assert!(
             is_reset_out_of_bounds(Some("not-a-timestamp"), 1_796_614_215_106, FIVE_HOUR_MAX_FUTURE_MS),

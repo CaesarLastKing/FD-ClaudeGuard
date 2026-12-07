@@ -548,7 +548,16 @@ pub fn resolve_windows_root_dir() -> PathBuf {
 /// 解析受保护的 Windows 原生系统可执行文件绝对路径（彻底封堵管理员 High IL 下的 CWD / PATH 劫持 LPE）
 #[cfg(windows)]
 pub fn resolve_system_exe(exe_name: &str) -> PathBuf {
-    let lower = exe_name.trim().to_ascii_lowercase();
+    let trimmed = exe_name.trim();
+    assert!(
+        !trimmed.is_empty()
+            && !trimmed.contains('\\')
+            && !trimmed.contains('/')
+            && !trimmed.contains(':')
+            && !trimmed.contains(".."),
+        "resolve_system_exe 仅接受纯系统可执行文件名: {exe_name}"
+    );
+    let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
         "powershell" | "powershell.exe" => resolve_system32_dir()
             .join("WindowsPowerShell")
@@ -557,9 +566,9 @@ pub fn resolve_system_exe(exe_name: &str) -> PathBuf {
         "explorer" | "explorer.exe" => resolve_windows_root_dir().join("explorer.exe"),
         _ => {
             let file = if lower.ends_with(".exe") {
-                exe_name.trim().to_string()
+                trimmed.to_string()
             } else {
-                format!("{}.exe", exe_name.trim())
+                format!("{trimmed}.exe")
             };
             resolve_system32_dir().join(file)
         }
@@ -593,7 +602,8 @@ pub fn read_text_bounded_safe(path: &Path, max_bytes: u64) -> Result<String, Str
             path.display()
         ));
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf)
+        .map_err(|e| format!("文件内容非有效 UTF-8 ({}): {e}", path.display()))
 }
 
 static CONFIG_WRITE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();

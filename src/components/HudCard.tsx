@@ -717,11 +717,11 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   const hasDualRings = !isSevenDayOnly && q7Pct != null;
   const q5Reset = quotaOutOfBounds
     ? "待刷新"
-    : formatResetCountdown(snapshot.quotaFiveHourResetsAt, true, FIVE_HOUR_RESET_MAX_MS) ??
+    : formatResetCountdown(snapshot.quotaFiveHourResetsAt, true, FIVE_HOUR_RESET_MAX_MS, nowMs) ??
       (q5Expired ? "待刷新" : null);
   const q7Reset = quotaOutOfBounds
     ? null
-    : formatResetCountdown(snapshot.quotaSevenDayResetsAt, true, SEVEN_DAY_RESET_MAX_MS);
+    : formatResetCountdown(snapshot.quotaSevenDayResetsAt, true, SEVEN_DAY_RESET_MAX_MS, nowMs);
 
   // 统一同心套环配色与几何参数：
   // - 常规 5h+7D：外环 = 7D（灰），内环 = 5h（蓝），中心只显示 5h 额度（不显示 7D 数值）

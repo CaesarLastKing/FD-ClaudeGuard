@@ -131,7 +131,7 @@ function scoreColorCss(colorToken: string): { pillCls: string; barColor: string 
   }
 }
 
-/** 唯一前端单号隔离回退真源：严格对齐后端 `allow_cli_ages` 白名单 */
+/** 唯一前端单号隔离回退真源：严格对齐后端 `allow_cli_ages` 白名单（含无 UUID 封号 bound_org 回退） */
 function canFallbackCliAges(r: AccountAuditReport): boolean {
   const src = r.primarySource;
   if (src !== "cli" && src !== "cli_stale" && src !== "cli_and_desktop") {
@@ -139,11 +139,15 @@ function canFallbackCliAges(r: AccountAuditReport): boolean {
   }
   if (!r.cloudVerified) return true;
   const cliOrg = r.local.claudeJson.orgUuidPrefix8?.trim().toLowerCase();
-  const cloudOrg = r.cloudSnapshot?.orgIdPrefix8?.trim().toLowerCase();
+  const cloudOrg = (r.cloudSnapshot?.orgIdPrefix8 ?? r.orgIdPrefix8)?.trim().toLowerCase();
   return Boolean(cliOrg && cloudOrg && cliOrg === cloudOrg);
 }
 
-/** 实时视图挂机时钟推进：将初次扫描时的显式小时数随 `nowMs - auditedAtMs` 同步推进，历史视图保持冻结 */
+/**
+ * 实时视图挂机时钟推进（R2-FE-P1-2 严格主源锁定）：
+ * - 当后端聚合字段 `explicitHours != null` 时，**只基于后端真源做线性时钟推进**，绝不用次级 `iso` 反向覆写后端聚合值（守住 `inferred_sub_pair` 覆盖与 `cli > cloud` 锁源）；
+ * - 仅当 `explicitHours == null`（兼容旧历史快照）时，才回退解析 `iso`。
+ */
 function resolveLiveAgeHours(
   explicitHours: number | null | undefined,
   iso: string | null | undefined,
@@ -151,17 +155,15 @@ function resolveLiveAgeHours(
   nowMs: number,
   isHistory: boolean,
 ): number | null {
-  if (!isHistory && iso && typeof iso === "string") {
-    const byIso = resolveAgeHours(null, iso, nowMs);
-    if (byIso != null) return byIso;
+  if (typeof explicitHours === "number" && Number.isFinite(explicitHours) && explicitHours >= 0) {
+    const base = Math.floor(explicitHours);
+    if (!isHistory && auditedAtMs > 0 && nowMs > auditedAtMs) {
+      const extraHours = Math.floor((nowMs - auditedAtMs) / 3_600_000);
+      return base + Math.max(0, extraHours);
+    }
+    return base;
   }
-  const base = resolveAgeHours(explicitHours, iso, nowMs);
-  if (base == null) return null;
-  if (!isHistory && explicitHours != null && auditedAtMs > 0 && nowMs > auditedAtMs) {
-    const extraHours = Math.floor((nowMs - auditedAtMs) / 3_600_000);
-    return base + Math.max(0, extraHours);
-  }
-  return base;
+  return resolveAgeHours(null, iso, nowMs);
 }
 
 function clampPct(pct: number | null | undefined): number {
@@ -185,7 +187,7 @@ export function AccountAuditPage() {
   const setSnapshot = useGuardStore((s) => s.setSnapshot);
   const openCleanModal = useGuardStore((s) => s.openCleanModal);
   const openRiskModal = useGuardStore((s) => s.openRiskModal);
-  const closeRiskModal = useGuardStore((s) => s.closeRiskModal);
+  const closeRiskModalIf = useGuardStore((s) => s.closeRiskModalIf);
   const pushToast = useGuardStore((s) => s.pushToast);
   const snapshot = useGuardStore((s) => s.snapshot);
   const config = useGuardStore((s) => s.config);
@@ -212,7 +214,7 @@ export function AccountAuditPage() {
   const mountedRef = useRef(true);
   const busyKeyRef = useRef<string | null>(null);
   const pendingMismatchSkRef = useRef<string>("");
-  const mismatchModalActiveRef = useRef(false);
+  const ownedMismatchModalIdRef = useRef<number | null>(null);
   const historyReqSeqRef = useRef(0);
 
   busyKeyRef.current = busyKey;
@@ -362,7 +364,7 @@ export function AccountAuditPage() {
 
   const extractedSk = useMemo(() => extractSkFromInput(skInput), [skInput]);
 
-  // R2-P1-14 + P1-4：页面卸载时彻底清空内存中的 sessionKey 输入态、待确认闭包引用并关闭所属跨端确认窗
+  // R2-P1-14 + R2-FE-P1-1：页面卸载时彻底清空内存中的 sessionKey 输入态，且仅按 owned id 关闭本页所属跨端确认窗（绝不误杀全局安全退出等无辜弹窗）
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -370,12 +372,13 @@ export function AccountAuditPage() {
       historyReqSeqRef.current += 1;
       pendingMismatchSkRef.current = "";
       setSkInput("");
-      if (mismatchModalActiveRef.current) {
-        mismatchModalActiveRef.current = false;
-        closeRiskModal();
+      if (ownedMismatchModalIdRef.current != null) {
+        const ownedId = ownedMismatchModalIdRef.current;
+        ownedMismatchModalIdRef.current = null;
+        closeRiskModalIf(ownedId);
       }
     };
-  }, [closeRiskModal]);
+  }, [closeRiskModalIf]);
 
   const focusCloudVerifyInput = () => {
     setGuideOpen(false);
@@ -401,7 +404,7 @@ export function AccountAuditPage() {
       // R2-P1-14：仅把正则提取出的最小 sessionKey 传入 IPC，避免整段 Copy as cURL 附带其他 Cookie/请求头穿过 IPC
       const updated = await ipc.verifyAccountCloudWithSk(skToUse, undefined, allowSwitchPrimary);
       pendingMismatchSkRef.current = "";
-      mismatchModalActiveRef.current = false;
+      ownedMismatchModalIdRef.current = null;
       if (!mountedRef.current) return;
       setSkInput("");
       setForceSkInputMode(false);
@@ -432,9 +435,8 @@ export function AccountAuditPage() {
       if (!allowSwitchPrimary && msg.includes("[ORG_MISMATCH_CONFIRM]") && mountedRef.current) {
         keepSkForMismatchConfirm = true;
         pendingMismatchSkRef.current = skToUse;
-        mismatchModalActiveRef.current = true;
         const cleanMsg = msg.replace(/^.*\[ORG_MISMATCH_CONFIRM\]\s*/, "");
-        openRiskModal({
+        ownedMismatchModalIdRef.current = openRiskModal({
           tone: "warn",
           badge: "跨端账号确认",
           title: "浏览器账号与本机账号存在差异，确认以此号写入主档案？",
@@ -456,20 +458,20 @@ export function AccountAuditPage() {
           onPrimary: async () => {
             const pendingSk = pendingMismatchSkRef.current;
             pendingMismatchSkRef.current = "";
-            mismatchModalActiveRef.current = false;
+            ownedMismatchModalIdRef.current = null;
             if (!pendingSk || !mountedRef.current) return;
             await runVerifyCloudWithSk(pendingSk, true);
           },
           onCancel: () => {
-            // 用户放弃跨端切换确认时立即清空内存中的 sessionKey，杜绝凭证滞留
+            // 用户取消或弹窗被外部全局弹窗顶替时均立即清零内存中的 sessionKey 与归属 ID，杜绝凭证滞留
             pendingMismatchSkRef.current = "";
-            mismatchModalActiveRef.current = false;
+            ownedMismatchModalIdRef.current = null;
             if (mountedRef.current) setSkInput("");
           },
         });
       } else {
         pendingMismatchSkRef.current = "";
-        mismatchModalActiveRef.current = false;
+        ownedMismatchModalIdRef.current = null;
         if (mountedRef.current) {
           pushToast("云端核验未通过", msg, "danger");
         }
@@ -632,20 +634,13 @@ export function AccountAuditPage() {
     const allowCliIsoFallback = canFallbackCliAges(cur);
     const regHours =
       cur.accountAgeHours != null
-        ? resolveLiveAgeHours(
-            cur.accountAgeHours,
-            cloudSnapshot?.accountCreatedAt ??
-              (allowCliIsoFallback ? local.claudeJson.accountCreatedAt : null),
-            cur.auditedAtMs,
-            nowRefMs,
-            isViewingHistory,
-          )
+        ? resolveLiveAgeHours(cur.accountAgeHours, null, cur.auditedAtMs, nowRefMs, isViewingHistory)
         : regDays != null
         ? resolveLiveAgeHours(
-            cloudSnapshot?.accountAgeHours ??
-              (allowCliIsoFallback ? local.claudeJson.accountAgeHours : null),
-            cloudSnapshot?.accountCreatedAt ??
-              (allowCliIsoFallback ? local.claudeJson.accountCreatedAt : null),
+            (allowCliIsoFallback ? local.claudeJson.accountAgeHours : null) ??
+              cloudSnapshot?.accountAgeHours,
+            (allowCliIsoFallback ? local.claudeJson.accountCreatedAt : null) ??
+              cloudSnapshot?.accountCreatedAt,
             cur.auditedAtMs,
             nowRefMs,
             isViewingHistory,
@@ -654,20 +649,13 @@ export function AccountAuditPage() {
     const subHours = isFreePlan
       ? null
       : cur.subscriptionAgeHours != null
-      ? resolveLiveAgeHours(
-          cur.subscriptionAgeHours,
-          cloudSnapshot?.subscriptionCreatedAt ??
-            (allowCliIsoFallback ? local.claudeJson.subscriptionCreatedAt : null),
-          cur.auditedAtMs,
-          nowRefMs,
-          isViewingHistory,
-        )
+      ? resolveLiveAgeHours(cur.subscriptionAgeHours, null, cur.auditedAtMs, nowRefMs, isViewingHistory)
       : subDays != null
       ? resolveLiveAgeHours(
-          cloudSnapshot?.subscriptionAgeHours ??
-            (allowCliIsoFallback ? local.claudeJson.subscriptionAgeHours : null),
-          cloudSnapshot?.subscriptionCreatedAt ??
-            (allowCliIsoFallback ? local.claudeJson.subscriptionCreatedAt : null),
+          (allowCliIsoFallback ? local.claudeJson.subscriptionAgeHours : null) ??
+            cloudSnapshot?.subscriptionAgeHours,
+          (allowCliIsoFallback ? local.claudeJson.subscriptionCreatedAt : null) ??
+            cloudSnapshot?.subscriptionCreatedAt,
           cur.auditedAtMs,
           nowRefMs,
           isViewingHistory,
@@ -690,24 +678,37 @@ export function AccountAuditPage() {
       isViewingHistory,
     );
     const kycAgeText = formatDurationAge(kycHours, null);
-    // 优先复用后端高敏观察窗单一真源（兼容旧历史快照无布尔字段时回退本地等式）
-    const recentLocalUpgrade24h = Boolean(cur.recentLocalUpgrade24h);
-    const inNewWindow =
-      typeof cur.inNewAcctWindow === "boolean"
-        ? cur.inNewAcctWindow
-        : regHours != null
-        ? regHours < 7 * 24
-        : regDays != null && regDays < 7;
-    const inPayWindow =
-      typeof cur.inPayWindow === "boolean"
-        ? cur.inPayWindow
-        : !isFreePlan &&
-          ((subHours != null ? subHours < 24 : subDays != null && subDays === 0) ||
-            recentLocalUpgrade24h);
-    const inKycWindow =
-      typeof cur.inKyc72hWindow === "boolean"
-        ? cur.inKyc72hWindow
-        : kycVerified && kycHours != null && kycHours < 72;
+    // R2-FE-P1-2：历史态冻结采用后端布尔真源；实时态下若挂机小时数已跨过 24h/72h/7d 阈值，同步联动窗口判定，彻底杜绝自相矛盾文案
+    const inferredUpgradeTs = local.desktop.inferredPaidUpgradeAtMs;
+    const liveRecentLocalUpgrade24h = Boolean(cur.recentLocalUpgrade24h) && (
+      isViewingHistory ||
+      inferredUpgradeTs == null ||
+      (inferredUpgradeTs > 0 && nowRefMs - inferredUpgradeTs < 86_400_000)
+    );
+    const recentLocalUpgrade24h = liveRecentLocalUpgrade24h;
+    const inNewWindow = isViewingHistory && typeof cur.inNewAcctWindow === "boolean"
+      ? cur.inNewAcctWindow
+      : regHours != null
+      ? regHours < 7 * 24
+      : typeof cur.inNewAcctWindow === "boolean"
+      ? cur.inNewAcctWindow
+      : regDays != null && regDays < 7;
+    const inPayWindow = isViewingHistory && typeof cur.inPayWindow === "boolean"
+      ? cur.inPayWindow
+      : !isFreePlan &&
+        ((subHours != null
+          ? subHours < 24
+          : typeof cur.inPayWindow === "boolean"
+          ? cur.inPayWindow
+          : subDays != null && subDays === 0) ||
+          recentLocalUpgrade24h);
+    const inKycWindow = isViewingHistory && typeof cur.inKyc72hWindow === "boolean"
+      ? cur.inKyc72hWindow
+      : kycVerified && kycHours != null
+      ? kycHours < 72
+      : typeof cur.inKyc72hWindow === "boolean"
+      ? cur.inKyc72hWindow
+      : false;
     const planChanged = local.desktop.planChangedHits > 0;
     const windowAnyWarn = inNewWindow || inPayWindow || inKycWindow || planChanged || kycBlocked;
     const windowMissingInfo =
@@ -2338,6 +2339,8 @@ export function AccountAuditPage() {
             disabled={loading}
             className="guard-btn guard-btn-flat guard-btn-sm"
             onClick={() => {
+              historyReqSeqRef.current += 1;
+              setHistoryLoading(false);
               setViewingHistoryOrg(null);
               setHistoryReport(null);
               void refreshAccountAudit(false);
@@ -2489,10 +2492,10 @@ export function AccountAuditPage() {
                       const q7Expired = quotaOob || (Number.isFinite(q7ResetTs) && q7ResetTs <= nowMs);
                       const q5Countdown = quotaOob
                         ? null
-                        : formatResetCountdown(report.quota.fiveHourResetsAt, true, FIVE_HOUR_RESET_MAX_MS);
+                        : formatResetCountdown(report.quota.fiveHourResetsAt, true, FIVE_HOUR_RESET_MAX_MS, nowMs);
                       const q7Countdown = quotaOob
                         ? null
-                        : formatResetCountdown(report.quota.sevenDayResetsAt, true, SEVEN_DAY_RESET_MAX_MS);
+                        : formatResetCountdown(report.quota.sevenDayResetsAt, true, SEVEN_DAY_RESET_MAX_MS, nowMs);
                       const rawSource = report.quota.sourceLabel?.trim() || "";
                       const displaySource =
                         rawSource === "状态栏实时" ? "状态栏本地" : rawSource;
@@ -2598,7 +2601,7 @@ export function AccountAuditPage() {
                             : report.pendingIssueCount > 0
                             ? "var(--warning-fg)"
                             : "var(--text-2)",
-                          fontWeight: report.pendingIssueCount > 0 ? 500 : 400,
+                          fontWeight: report.pendingIssueCount > 0 || report.hasDangerIssue ? 500 : 400,
                         }}
                       >
                         {report.pendingIssueCount > 0
@@ -2610,19 +2613,27 @@ export function AccountAuditPage() {
                       <span style={{ color: "var(--text-3)" }}>
                         {(() => {
                           const allowCardCliFallback = canFallbackCliAges(report);
+                          const cardNowMs = Date.now();
                           const cardRegHours =
                             report.accountAgeHours != null
-                              ? resolveAgeHours(report.accountAgeHours, null)
+                              ? resolveLiveAgeHours(
+                                  report.accountAgeHours,
+                                  null,
+                                  report.auditedAtMs,
+                                  cardNowMs,
+                                  false,
+                                )
                               : report.accountAgeDays != null
-                              ? resolveAgeHours(
-                                  report.cloudSnapshot?.accountAgeHours ??
-                                    (allowCardCliFallback
-                                      ? report.local.claudeJson.accountAgeHours
-                                      : null),
-                                  report.cloudSnapshot?.accountCreatedAt ??
-                                    (allowCardCliFallback
-                                      ? report.local.claudeJson.accountCreatedAt
-                                      : null),
+                              ? resolveLiveAgeHours(
+                                  (allowCardCliFallback
+                                    ? report.local.claudeJson.accountAgeHours
+                                    : null) ?? report.cloudSnapshot?.accountAgeHours,
+                                  (allowCardCliFallback
+                                    ? report.local.claudeJson.accountCreatedAt
+                                    : null) ?? report.cloudSnapshot?.accountCreatedAt,
+                                  report.auditedAtMs,
+                                  cardNowMs,
+                                  false,
                                 )
                               : null;
                           return (
@@ -2910,32 +2921,38 @@ export function AccountAuditPage() {
               <div className="audit-profile-top">
                 {(() => {
                   const isFreeAccount = viewReport.plan.toLowerCase().includes("free");
-                  const endsAtRaw = viewReport.cloudSnapshot?.subscriptionEndsAt;
-                  const isExpired = Boolean(
-                    endsAtRaw &&
-                      /^\d{4}-\d{2}-\d{2}/.test(endsAtRaw) &&
-                      Date.parse(endsAtRaw) < Date.now() - 86_400_000
-                  );
-                  const rawDays = viewReport.subscriptionAgeDays;
                   const profileNowMs =
                     isViewingHistory && viewReport.auditedAtMs > 0
                       ? viewReport.auditedAtMs
                       : Date.now();
+                  const endsAtRaw = viewReport.cloudSnapshot?.subscriptionEndsAt;
+                  const isExpired = Boolean(
+                    endsAtRaw &&
+                      /^\d{4}-\d{2}-\d{2}/.test(endsAtRaw) &&
+                      Date.parse(endsAtRaw) < profileNowMs - 86_400_000
+                  );
+                  const rawDays = viewReport.subscriptionAgeDays;
                   const allowProfileCliFallback = canFallbackCliAges(viewReport);
                   const profileRegHours =
                     viewReport.accountAgeHours != null
-                      ? resolveAgeHours(viewReport.accountAgeHours, null, profileNowMs)
-                      : viewReport.accountAgeDays != null
-                      ? resolveAgeHours(
-                          viewReport.cloudSnapshot?.accountAgeHours ??
-                            (allowProfileCliFallback
-                              ? viewReport.local.claudeJson.accountAgeHours
-                              : null),
-                          viewReport.cloudSnapshot?.accountCreatedAt ??
-                            (allowProfileCliFallback
-                              ? viewReport.local.claudeJson.accountCreatedAt
-                              : null),
+                      ? resolveLiveAgeHours(
+                          viewReport.accountAgeHours,
+                          null,
+                          viewReport.auditedAtMs,
                           profileNowMs,
+                          isViewingHistory,
+                        )
+                      : viewReport.accountAgeDays != null
+                      ? resolveLiveAgeHours(
+                          (allowProfileCliFallback
+                            ? viewReport.local.claudeJson.accountAgeHours
+                            : null) ?? viewReport.cloudSnapshot?.accountAgeHours,
+                          (allowProfileCliFallback
+                            ? viewReport.local.claudeJson.accountCreatedAt
+                            : null) ?? viewReport.cloudSnapshot?.accountCreatedAt,
+                          viewReport.auditedAtMs,
+                          profileNowMs,
+                          isViewingHistory,
                         )
                       : null;
                   const profileRegText = formatDurationAge(
@@ -2945,18 +2962,24 @@ export function AccountAuditPage() {
                   const profileSubHours = isFreeAccount
                     ? null
                     : viewReport.subscriptionAgeHours != null
-                    ? resolveAgeHours(viewReport.subscriptionAgeHours, null, profileNowMs)
-                    : rawDays != null
-                    ? resolveAgeHours(
-                        viewReport.cloudSnapshot?.subscriptionAgeHours ??
-                          (allowProfileCliFallback
-                            ? viewReport.local.claudeJson.subscriptionAgeHours
-                            : null),
-                        viewReport.cloudSnapshot?.subscriptionCreatedAt ??
-                          (allowProfileCliFallback
-                            ? viewReport.local.claudeJson.subscriptionCreatedAt
-                            : null),
+                    ? resolveLiveAgeHours(
+                        viewReport.subscriptionAgeHours,
+                        null,
+                        viewReport.auditedAtMs,
                         profileNowMs,
+                        isViewingHistory,
+                      )
+                    : rawDays != null
+                    ? resolveLiveAgeHours(
+                        (allowProfileCliFallback
+                          ? viewReport.local.claudeJson.subscriptionAgeHours
+                          : null) ?? viewReport.cloudSnapshot?.subscriptionAgeHours,
+                        (allowProfileCliFallback
+                          ? viewReport.local.claudeJson.subscriptionCreatedAt
+                          : null) ?? viewReport.cloudSnapshot?.subscriptionCreatedAt,
+                        viewReport.auditedAtMs,
+                        profileNowMs,
+                        isViewingHistory,
                       )
                     : null;
                   const profileSubText = isFreeAccount
