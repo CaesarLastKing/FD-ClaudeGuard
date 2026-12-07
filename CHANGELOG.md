@@ -7,6 +7,22 @@
 
 ---
 
+## [0.4.32] - 2026-12-07
+
+### [重要][安全] 多轮零记忆红队收敛（0 P0 / 0 P1）+ 系统命令绝对路径锁死 + 跨端观察窗与状态机全闭环
+- **高权限安全边界与安装器纵深加固（P0 根治）**：
+  - 全仓 Rust 后端统一收口至基于 `GetSystemDirectoryW` / `GetWindowsDirectoryW` 的 `config::system_command(...)` 绝对路径原语，NSIS 管理员安装/卸载钩子（`hooks.nsh`）全部 22 处系统命令同步锁定 `"$SYSDIR\..."`，`fd-quota-bridge` 同步锁定 `System32\cmd.exe` / `taskkill.exe`，彻底封堵管理员 High IL 与仓库 CWD / Downloads 目录劫持 LPE/RCE；
+  - `maintenance` 与 `statusline_bridge` 全面接入 `config::is_safe_claude_config_dir` 与重解析点校验，`fd-quota-bridge` 同步升级 `is_safe_local_dir`（祖先 `canonicalize` 拦截 `PROGRA~1`/`PROGRA~3` 8.3 短路径、尾随点号空格与 UNC/系统目录）；
+  - 封堵无 UUID 封号 `sessionKey` 误绑污染本机健康主号（未确认前触发二次确认且不落盘；二次确认后同步覆写 `org_snapshots` 防重载回弹）；`process::is_windows_explorer_running` 升级为 Fail-Closed 精确镜像路径校验；ZIP 备份校验与原子还原补齐条目数/单文件/总解压硬预算防 ZIP Bomb DoS；
+  - `hooks.nsh` 修复读取 `config.json` 的 `bootStart` camelCase 字段同步防自启复活；`scripts/contract-lexer.mjs` 与 `scripts/check-contracts.mjs` 升级拦截 CSP3 重复指令覆写、NSIS 裸名命令/参数换序、`xmlns` 跨空白吞噬与 `CLAUDE_CONFIG_DIR` 全量扫描，新增 14 项安全负例证伪单测。
+- **跨端高敏观察窗、额度物理上界与日志时区统一**：
+  - 精确收紧支付复审 `<24h` / 过 KYC 复核 `<72h` / 本地升级 `<86_400_000ms` 边界，`<7 天` 统一显示 `X 天 Yh`（含 `0h`）；引入全仓唯一 `elapsed_ms_checked` 与 `disambiguate::is_kyc_verified_status`（统一识别 `verified`/`approved`）；
+  - `AccountAuditReport` 透出后端观察窗真源并与前端实时时钟推进严格合取，杜绝挂机跨 24h 文案矛盾；Free 套餐强制清零残留额度缓存、HUD 异号 CLI Free 不误伤桌面老付费主号、物理重置时间上界校验改为 Fail-Closed；`watchdog` 统一解析 UTC `Z` / `±HH:MM` 时区偏移与按 `orgId` 严格隔离跨文件重登恢复；
+  - 云端致命高危态同步计入 `pendingIssueCount`，杜绝侧边栏绿灯 `OK` 与账户卡误显「状态安全」；修复顶部档案卡已过期文案遮蔽。
+- **前端状态机与顶栏安全更新降噪**：
+  - `WindowChrome` 顶栏更新微标剥离固定 `SECURITY-AUDIT.md` 页脚防常规补丁误亮，支持半角/全角 `[安全]`/`【安全】`/`[重要]`/`【重要】` 并分级提示安全更新；
+  - `guardStore` 全量 `snapshot` 写入补齐 `snapshotEventGen` 守卫；`RiskModal` 接入单调归属 `id` 与覆写前 `onCancel` 清理，确保跨端确认弹窗在取消/切页/被顶替/异步结束时 100% 清零内存 `sessionKey` 且绝不误关无辜全局弹窗；`SettingsModal` 清理恢复同步刷新账户审计。
+
 ## [0.4.31] - 2026-12-07
 
 ### [重要][安全] 7 轮红队终审收敛（0 P0 / 0 P1）+ 小时级精细时长展示 + 真机稳定性收口
