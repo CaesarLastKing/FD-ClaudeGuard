@@ -549,10 +549,22 @@ test("负例证伪 13：R4 单斜杠/单反斜杠/TAB 嵌入 URL 与 HTML5 孤�
       let d = "https://github.com\\n.evil8.example/d";
       let e = "https://github.com/ok\\nhttps://evil9.example/e";
       let f = "https://github.com/ok\\thttps://evil10.example/f";
+      let g = "https://github.com/ok\\nhttps://github.com\\t.evil11.example/x";
+      let h = "https://github.com/ok\\nht\\ttps://evil12.example/x";
+      let i = "https://github.com/ok\\nhttps://github.com\\t@evil13.example/x";
+      let j = "https://github.com/ok\\thttps://github.com\\n.evil14.example/x";
     }
   `;
   const v4 = findDisallowedOutboundUrls(stripRustTestsAndComments(r4UrlSrc), new Set(["github.com"]));
-  assert.equal(v4.length, 6, `单斜杠/单反斜杠/TAB/LF 嵌入主机与多行前置白名单夹带必须全部检出，实际=${JSON.stringify(v4)}`);
+  assert.equal(v4.length, 10, `全部单斜杠/TAB/多行前置白名单组合绕过必须 100% 检出，实际=${JSON.stringify(v4)}`);
+  // 多行合法白名单 URL 绝不因控制符剥离产生拼接误报
+  assert.equal(
+    findDisallowedOutboundUrls(
+      stripRustTestsAndComments('let ok = "https://github.com\\nhttps://github.com/a";'),
+      new Set(["github.com"])
+    ).length,
+    0
+  );
 
   // 2. HTML5 孤立 '=' 开头属性与短/bang 注释闭合全部拦截
   for (const sample of [

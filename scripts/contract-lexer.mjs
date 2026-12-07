@@ -405,9 +405,10 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
     if (stripWhatwgCtl) {
       sanitized = sanitized.replace(/[\t\r\n]+/g, "");
     }
-    // 匹配 special scheme 后 1 个及以上 '/' 或 '\'（WHATWG URL 与 reqwest 均将单斜杠/单反斜杠解析为 authority）
+    // 匹配 special scheme 后 1 个及以上 '/' 或 '\'，且用负向前瞻 (?!https?:[\\/]) 禁止单条 URL 吞并紧邻的下一条 URL
+    // （从根源彻底杜绝控制符剥离后前置白名单 URL 将后续未授权 URL 吞入 path，同时消除合法多行白名单 URL 拼接误报）
     const urlMatches = sanitized.matchAll(
-      /https?:[\\/]+(?:\[[0-9a-fA-F:.%]+\]|[^\s"'`<>()[\]{}])+/gi
+      /https?:[\\/]+(?:(?:\[[0-9a-fA-F:.%]+\])|(?:(?!https?:[\\/])[^\s"'`<>()[\]{}]))+/gi
     );
     for (const m of urlMatches) {
       const rawUrl = m[0].replace(/[.,;:]+$/, "");
@@ -421,14 +422,15 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
       const normalizedUrl = rawUrl.replace(/^(https?:)[\\/]+/i, "$1//");
       const afterScheme = normalizedUrl.replace(/^https?:\/\//i, "");
       const authority = afterScheme.split(/[/?#\\]/)[0];
+      const dedupLine = stripWhatwgCtl ? baseLine : lineNo;
       if (authority.includes("@")) {
         const realHostPort = authority.slice(authority.lastIndexOf("@") + 1);
         const realHost = realHostPort.replace(/:\d+$/, "").toLowerCase();
-        const dedup = `${lineNo}:at:${realHost || rawUrl}`;
+        const dedup = `${baseLine}:at:${realHost || rawUrl}`;
         if (!seen.has(dedup)) {
           seen.add(dedup);
           violations.push({
-            line: lineNo,
+            line: dedupLine,
             host: realHost || rawUrl,
             reason: `URL 含 userinfo '@'（真实目标 "${realHost}"），禁止在生产源码中硬编码凭据或混淆主机`,
           });
@@ -438,17 +440,17 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
 
       let host = "";
       try {
-        host = new URL(rawUrl).hostname.toLowerCase();
+        host = new URL(normalizedUrl).hostname.toLowerCase();
       } catch {
         host = authority.replace(/:\d+$/, "").toLowerCase();
       }
       if (!host) continue;
       if (!allowedHosts.has(host)) {
-        const dedup = `${lineNo}:host:${host}`;
+        const dedup = `${baseLine}:host:${host}`;
         if (!seen.has(dedup)) {
           seen.add(dedup);
           violations.push({
-            line: lineNo,
+            line: dedupLine,
             host,
             reason: `未登记在安全白名单的外连域名 "${host}"`,
           });
