@@ -256,21 +256,25 @@ fn evaluate_anti_naked_launch_action(
             fatal_reasons.push(format!("{}（红灯）", item.title));
             continue;
         }
-        // CheckStatus::Warn：只有当核心代理/路由/出口项命中明确裸连、禁区或静默漂移时才升级为致命拦截；
-        // 其余如「单号卫生锁待确认 (claude_acct)」「持久化 Script.js 建议升级 (node_group)」「隐私变量未齐 (claude_tel)」均属软提醒，绝不误杀
+        // P1-8：CheckStatus::Warn 严禁对拼接了用户节点名的 item.evidence 做裸子串匹配（防止 `🇺🇸US-DIRECT-IEPL` / `非禁区` 误杀）；
+        // 仅依据结构化快照标志（node_down / node_drift_warn）与 item.summary 固定系统结论前缀判定是否升级致命拦截
         let is_core_net = matches!(
             item.id.as_str(),
             "node_proxy" | "node_group" | "node_tun" | "node_dns" | "node_geo"
         );
-        let combined = format!("{} {}", item.summary, item.evidence);
-        let hits_direct_or_banned = combined.contains("DRIFT DETECTED")
-            || combined.contains("禁区")
-            || combined.contains("GLOBAL")
-            || combined.contains("DIRECT")
-            || combined.contains("未连接")
-            || combined.contains("离线")
-            || combined.contains("不可达");
-        if is_core_net && hits_direct_or_banned {
+        let hits_structured_fatal = (item.id == "node_geo" && (snapshot.node_down || snapshot.node_drift_warn))
+            || (is_core_net
+                && (item.summary.contains("DRIFT DETECTED")
+                    || item.summary.contains("代理未连接")
+                    || item.summary.contains("代理离线")
+                    || item.summary.contains("未运行")
+                    || item.summary.contains("处于全局")
+                    || item.summary.contains("处于直连")
+                    || item.summary.contains("全局直连")
+                    || item.summary.contains("禁区节点")
+                    || item.summary.contains("落入禁区")
+                    || item.summary.contains("无法连通")));
+        if is_core_net && hits_structured_fatal {
             fatal_reasons.push(format!("{}（{}）", item.title, item.summary));
         } else {
             soft_reasons.push(item.title.clone());
@@ -316,7 +320,8 @@ fn build_residual_firewall_killswitch_state() -> KillSwitchState {
     }
 }
 
-/// 若系统 Windows Defender 防火墙仍存在本工具活跃阻断规则但内存熔断态为 false，立即同步为熔断态并广播至前端
+/// 若系统 Windows Defender 防火墙仍存在本工具永久熔断阻断规则（BlockOut*，严格排除临时 WakeWindow*）但内存熔断态为 false，
+/// 立即同步为熔断态、挂载 Kill-Hold 事务锁并广播至前端
 async fn sync_residual_killswitch_firewall_if_present(app: &AppHandle, state: &AppState) -> bool {
     let already_active = state
         .killswitch
@@ -326,9 +331,12 @@ async fn sync_residual_killswitch_firewall_if_present(app: &AppHandle, state: &A
     if already_active {
         return true;
     }
-    let has_residual = tokio::task::spawn_blocking(has_active_guard_firewall_rules)
-        .await
-        .unwrap_or(false);
+    // P1-7：仅检查永久 BlockOut* 规则，排除唤醒临时 WakeWindow* 规则，彻底杜绝冷启动遇 NTP 跳变/唤醒窗口误置永久假熔断死锁
+    let has_residual = tokio::task::spawn_blocking(
+        crate::killswitch::has_active_permanent_block_firewall_rules,
+    )
+    .await
+    .unwrap_or(false);
     if !has_residual {
         return false;
     }
@@ -340,6 +348,7 @@ async fn sync_residual_killswitch_firewall_if_present(app: &AppHandle, state: &A
     if let Ok(mut guard) = state.killswitch.write() {
         *guard = ks.clone();
     }
+    acquire_killswitch_tx_once(app, state, "检测到残留防火墙阻断规则，锁定防复活直到解除熔断");
     let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
         snap.kill_switch_active = true;
         snap.health_level = "danger".into();
@@ -4813,6 +4822,8 @@ fn apply_quota_to_snapshot(
     quota: &crate::account_audit::QuotaDisplaySummary,
 ) {
     snap.quota_five_hour_pct = quota.five_hour_pct;
+    snap.quota_five_hour_expired =
+        quota.five_hour_pct.is_none() && quota.five_hour_offline_note.is_some();
     snap.quota_five_hour_resets_at = quota.five_hour_resets_at.clone();
     snap.quota_seven_day_pct = quota.seven_day_pct;
     snap.quota_seven_day_resets_at = quota.seven_day_resets_at.clone();
@@ -4889,6 +4900,7 @@ fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot)
         if let Ok(prev) = state.snapshot.try_read() {
             if !prev.quota_stamp_short.is_empty() {
                 snap.quota_five_hour_pct = prev.quota_five_hour_pct;
+                snap.quota_five_hour_expired = prev.quota_five_hour_expired;
                 snap.quota_five_hour_resets_at = prev.quota_five_hour_resets_at.clone();
                 snap.quota_seven_day_pct = prev.quota_seven_day_pct;
                 snap.quota_seven_day_resets_at = prev.quota_seven_day_resets_at.clone();
@@ -5399,6 +5411,7 @@ fn spawn_background_engines(app: AppHandle) {
         let mut last_mihomo_sig: Option<(bool, bool, String, String, String)> = None;
         let mut disconnect_burst = DisconnectBurstTracker::default();
         let mut web_flow_poll_tick: u8 = 0;
+        let mut last_wake_handled_at: Option<Instant> = None;
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         // 严禁 MissedTickBehavior::Burst：防止偶发耗时后瞬间连爆多轮空转轰炸磁盘与管道
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5425,13 +5438,16 @@ fn spawn_background_engines(app: AppHandle) {
                 .unwrap_or(true);
             crate::process::set_power_preblock_enabled(wake_guard_enabled);
 
-            // 1A. NET-P0-6 / P0-5：优先响应 Win32 WM_POWERBROADCAST 唤醒事件（睡前已 0ms 挂锁），并以墙钟跳变 >= 15s 兜底；
-            //     按单调递增世代号隔离连续休眠，严禁旧恢复协程误解新锁；即使开关中途关闭，若仍有唤醒锁残留仍须负责清理。
+            // 1A. NET-P0-6 / P0-5 / P1-7：优先响应 Win32 WM_POWERBROADCAST 唤醒事件，并以墙钟跳变 >= 15s 兜底；
+            //     增加 2.5s 去抖合并窗防止同一次休眠唤醒时 ticker.tick() 与 power_resume.notified() 连续双触发顶掉前一恢复协程。
             let wall_jump_secs = SystemTime::now()
                 .duration_since(before_tick_wall)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let should_handle_wake = if power_resumed_event || wall_jump_secs >= 15 {
+            let wake_debounced = last_wake_handled_at
+                .map(|ts| ts.elapsed() < Duration::from_millis(2500))
+                .unwrap_or(false);
+            let should_handle_wake = if !wake_debounced && (power_resumed_event || wall_jump_secs >= 15) {
                 if wake_guard_enabled {
                     true
                 } else {
@@ -5443,6 +5459,7 @@ fn spawn_background_engines(app: AppHandle) {
                 false
             };
             if should_handle_wake {
+                last_wake_handled_at = Some(Instant::now());
                 let trigger_desc = if power_resumed_event {
                     "Win32 电源唤醒广播 (WM_POWERBROADCAST)".to_string()
                 } else {
@@ -5496,9 +5513,9 @@ fn spawn_background_engines(app: AppHandle) {
                     let applied = if power_resumed_event && fully_locked {
                         true
                     } else {
-                        tokio::task::spawn_blocking(
-                            crate::killswitch::ensure_wake_preblock_rules_all_targets,
-                        )
+                        tokio::task::spawn_blocking(move || {
+                            crate::killswitch::ensure_wake_preblock_rules_all_targets_for_gen(my_gen)
+                        })
                         .await
                         .unwrap_or(false)
                     };
@@ -7082,9 +7099,8 @@ async fn set_statusline_quota_bridge(
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
     ensure_main_window_caller(&window, "set_statusline_quota_bridge")?;
-    let cli_dir = dirs::home_dir()
-        .map(|h| h.join(".claude"))
-        .ok_or_else(|| "无法定位用户主目录 ~/.claude".to_string())?;
+    let cli_dir = crate::config::resolve_claude_cli_dir()
+        .ok_or_else(|| "无法定位 Claude Code CLI 配置目录（CLAUDE_CONFIG_DIR / ~/.claude）".to_string())?;
     let msg = tokio::task::spawn_blocking(move || {
         crate::account_audit::statusline_bridge::set_claude_statusline_quota_bridge(
             &cli_dir, enabled,
@@ -7110,9 +7126,8 @@ async fn fix_claude_telemetry_env(
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
     ensure_main_window_caller(&window, "fix_claude_telemetry_env")?;
-    let cli_dir = dirs::home_dir()
-        .map(|h| h.join(".claude"))
-        .ok_or_else(|| "无法定位用户主目录 ~/.claude".to_string())?;
+    let cli_dir = crate::config::resolve_claude_cli_dir()
+        .ok_or_else(|| "无法定位 Claude Code CLI 配置目录（CLAUDE_CONFIG_DIR / ~/.claude）".to_string())?;
     let msg = tokio::task::spawn_blocking(move || {
         crate::account_audit::apply_claude_privacy_env_fix(&cli_dir)
     })
@@ -7135,9 +7150,8 @@ async fn clean_claude_telemetry_dir(
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
     ensure_main_window_caller(&window, "clean_claude_telemetry_dir")?;
-    let cli_dir = dirs::home_dir()
-        .map(|h| h.join(".claude"))
-        .ok_or_else(|| "无法定位用户主目录 ~/.claude".to_string())?;
+    let cli_dir = crate::config::resolve_claude_cli_dir()
+        .ok_or_else(|| "无法定位 Claude Code CLI 配置目录（CLAUDE_CONFIG_DIR / ~/.claude）".to_string())?;
     let (removed, freed) = tokio::task::spawn_blocking(move || {
         crate::account_audit::clean_claude_telemetry_dir(&cli_dir)
     })
@@ -7160,7 +7174,7 @@ async fn restore_claude_official_endpoint(
     profile_id: Option<String>,
 ) -> Result<crate::account_audit::AccountAuditActionResult, String> {
     ensure_main_window_caller(&window, "restore_claude_official_endpoint")?;
-    let cli_dir = dirs::home_dir().map(|h| h.join(".claude"));
+    let cli_dir = crate::config::resolve_claude_cli_dir();
     let msg = tokio::task::spawn_blocking(move || {
         crate::account_audit::restore_claude_official_endpoint(cli_dir.as_deref(), true)
     })
@@ -7644,8 +7658,31 @@ pub fn run() {
                         bundle.detected_landing_sig.as_deref(),
                         bundle.detected_org_id.as_deref(),
                     );
-                    let _ = sync_residual_killswitch_firewall_if_present(&bg_handle, &st).await;
+                    let residual_active =
+                        sync_residual_killswitch_firewall_if_present(&bg_handle, &st).await;
                     merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+                    if residual_active {
+                        bundle.snapshot.kill_switch_active = true;
+                        bundle.snapshot.health_level = "danger".into();
+                        bundle.snapshot.status_label = "防火墙阻断生效中".into();
+                        if !bundle
+                            .snapshot
+                            .hud_events
+                            .iter()
+                            .any(|e| e.message.contains("残留防火墙阻断规则"))
+                        {
+                            bundle.snapshot.hud_events.insert(
+                                0,
+                                HudEventLine {
+                                    message: "检测到残留防火墙阻断规则，请点「解除熔断」放行 Claude".into(),
+                                    time: chrono::Local::now().format("%H:%M").to_string(),
+                                    level: "danger".into(),
+                                    target_tab: "console".into(),
+                                },
+                            );
+                            bundle.snapshot.hud_events.truncate(4);
+                        }
+                    }
                     apply_post_preflight_runtime_risk(
                         &bg_handle,
                         &st,

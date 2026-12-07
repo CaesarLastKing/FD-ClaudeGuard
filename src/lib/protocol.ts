@@ -134,6 +134,8 @@ export function formatResetCountdown(iso?: string | null, compact = true): strin
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return null;
   const diffMs = ts - Date.now();
+  // P1-5：已过重置点 (diffMs <= 0) 诚实显示已重置待刷新，绝不永久挂「即将」假状态
+  if (diffMs <= 0) return compact ? "待刷新" : "已过重置点，待刷新";
   if (diffMs <= 60_000) return compact ? "即将" : "即将重置";
   const totalMins = Math.floor(diffMs / 60_000);
   const days = Math.floor(totalMins / (60 * 24));

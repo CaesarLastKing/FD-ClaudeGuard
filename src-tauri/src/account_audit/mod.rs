@@ -260,7 +260,12 @@ pub fn load_profile_cloud_cache_for_local(
                 .and_then(|s| s.org_id_prefix8.as_deref())
                 .or(prof.bound_org_prefix8.as_deref())
                 .map(|s| s.trim().to_ascii_lowercase());
-            if cached_org.as_deref() == Some(cur_org.as_str()) {
+            let is_unattributed_ban = prof
+                .last_snapshot
+                .as_ref()
+                .map(|s| s.is_banned && cached_org.is_none())
+                .unwrap_or(false);
+            if cached_org.as_deref() == Some(cur_org.as_str()) || is_unattributed_ban {
                 return Some(prof.clone());
             }
         }
@@ -1759,13 +1764,18 @@ pub fn build_account_audit_report_with_known(
         _ => false,
     };
     // 只有当云端快照与本机当前活跃桌面账号一致（或桌面未登录且与 CLI 一致/无 CLI 冲突）时，才采用云端缓存作为主档案；
-    // 若本地桌面端或 CLI 新登录了与旧云端缓存不同的 orgId，绝不用老号缓存锁死覆写新号！
+    // P0-6：特例——若刚刚核验出实锤封号快照 (is_banned == true) 且因封号 401/403 拿不到 org UUID (cloud_org == None)，绝不静默丢弃，必须照实标红展示！
+    let unattributed_ban_snap = cloud_snap
+        .as_ref()
+        .map(|s| s.is_banned && cloud_org.is_none())
+        .unwrap_or(false);
     let cloud_applies_to_primary = cloud_verified
-        && (if desktop_first_org.is_some() {
-            cloud_matches_desktop
-        } else {
-            cli_org.is_none() || cloud_matches_cli
-        });
+        && (unattributed_ban_snap
+            || if desktop_first_org.is_some() {
+                cloud_matches_desktop
+            } else {
+                cli_org.is_none() || cloud_matches_cli
+            });
 
     let desktop_known = desktop_first_org
         .as_deref()
@@ -2360,10 +2370,15 @@ pub fn build_account_audit_report_with_known(
     }
     let portal_hold = cloud_snap.as_ref().map(|s| s.portal_hold).unwrap_or(false)
         || (local_portal_matches_primary && !cloud_clear_strictly_newer_than_portal);
-    // R2-P1-4：Portal 挂起态（portal_hold）往往导致 chat_conversations 返回 3xx/403，必须排除 portal_hold 避免反杀成永封 ≤15
+    // R2-P1-4 + P0-5：排除 portal_hold 及探针波动未知态 (chat_probe_state == "unknown")，仅实锤受限时触发半封号 ≤15 分
     let chat_restricted = cloud_snap
         .as_ref()
-        .map(|s| !s.chat_available && !s.is_banned && !portal_hold)
+        .map(|s| {
+            !s.chat_available
+                && s.chat_probe_state != "unknown"
+                && !s.is_banned
+                && !portal_hold
+        })
         .unwrap_or(false);
 
     let in_new_acct_window = account_age_days.map(|d| d < 7).unwrap_or(false);
@@ -2964,13 +2979,17 @@ pub fn collect_quick_hud_quota(ctx: &ProfileContext, cache_path: &Path) -> Quota
         .unwrap_or(false);
     let local_paid_overrides_cloud_free =
         cloud_is_free && (desktop_plan_newer_than_cloud || upgrade_usage_newer_than_cloud);
+    let local_desktop_confirms_paid =
+        local_paid_overrides_cloud_free || desktop_detected_paid.is_some() || local.desktop.inferred_paid_upgrade_at_ms.is_some();
 
-    let cli_plan_is_free = local
+    // P1-6：桌面端已明确升级付费时，同步覆盖旧 CLI ~/.claude.json 尚未刷新的 "Free" 标签，避免 HUD 仍被旧 Free 锁死
+    let cli_plan_is_free = (local
         .claude_json
         .plan_label
         .as_deref()
         .map(|s| s.eq_ignore_ascii_case("Free"))
         .unwrap_or(false)
+        && !local_desktop_confirms_paid)
         || (cloud_is_free && !local_paid_overrides_cloud_free);
     let allow_cli = !cli_plan_is_free && primary_matches_cli;
 
@@ -3071,18 +3090,17 @@ pub fn rollback_settings_json_env_keys(
     let env_map = env_val.as_object_mut().expect("env map");
 
     for (k, orig) in original_env {
-        // 仅允许回滚本工具管理的隐私降噪与官方端点白名单键，防止篡改 system-baseline.json 注入 NODE_OPTIONS 等任意 CLI 环境变量
+        // P1-2：统一复用 PRIVACY_ENV_KEYS + ALL_ANTHROPIC_ENDPOINT_ENV_KEYS（含 ANTHROPIC_API_URL），彻底消灭正向清理与撤回白名单分裂
+        let trimmed_k = k.trim();
         let allowed = matches!(
-            k.trim(),
+            trimmed_k,
             "DISABLE_TELEMETRY"
                 | "DISABLE_ERROR_REPORTING"
                 | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
                 | "DISABLE_BUG_COMMAND"
-                | "ANTHROPIC_BASE_URL"
-                | "ANTHROPIC_API_BASE_URL"
-                | "CLAUDE_CODE_API_BASE_URL"
-                | "CLAUDE_API_BASE_URL"
-        );
+        ) || crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS
+            .iter()
+            .any(|allowed_ep| allowed_ep.eq_ignore_ascii_case(trimmed_k));
         if !allowed {
             return Err(format!(
                 "安全拦截：拒绝向 settings.json 回滚非白名单环境变量键 ({k})"
@@ -3806,6 +3824,7 @@ mod tests {
             subscription_created_at: None,
             subscription_ends_at: Some("2026-12-22".into()),
             chat_available: true,
+            chat_probe_state: "ok".into(),
             is_banned: false,
             appeals_redirect_enabled: false,
             has_monitoring_notice: true,
@@ -4033,6 +4052,7 @@ mod tests {
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
+            chat_probe_state: "ok".into(),
             is_banned: false,
             appeals_redirect_enabled: false,
             has_monitoring_notice: false,
@@ -4545,6 +4565,7 @@ mod tests {
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
+            chat_probe_state: "ok".into(),
             is_banned: false,
             appeals_redirect_enabled: false,
             has_monitoring_notice: false,
@@ -4637,6 +4658,7 @@ mod tests {
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
+            chat_probe_state: "ok".into(),
             is_banned: false,
             appeals_redirect_enabled: false,
             has_monitoring_notice: false,
@@ -4792,6 +4814,7 @@ mod tests {
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
+            chat_probe_state: "ok".into(),
             is_banned: false,
             appeals_redirect_enabled: false,
             has_monitoring_notice: false,
@@ -4868,6 +4891,7 @@ mod tests {
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
+            chat_probe_state: "ok".into(),
             is_banned: false,
             appeals_redirect_enabled: false,
             has_monitoring_notice: true,
@@ -5110,6 +5134,7 @@ mod tests {
             subscription_created_at: Some("2026-11-15T00:00:00Z".into()),
             subscription_ends_at: Some("2026-12-15".into()),
             chat_available: true,
+            chat_probe_state: "ok".into(),
             is_banned: false,
             appeals_redirect_enabled: false,
             has_monitoring_notice: false,
@@ -5191,6 +5216,7 @@ mod tests {
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: true,
+            chat_probe_state: "ok".into(),
             is_banned: false,
             appeals_redirect_enabled: false,
             has_monitoring_notice: false,
@@ -5283,6 +5309,7 @@ mod tests {
                 subscription_created_at: None,
                 subscription_ends_at: None,
                 chat_available: true,
+                chat_probe_state: "ok".into(),
                 is_banned: false,
                 appeals_redirect_enabled: false,
                 has_monitoring_notice: false,
@@ -5376,6 +5403,7 @@ mod tests {
             subscription_created_at: None,
             subscription_ends_at: None,
             chat_available: !banned,
+            chat_probe_state: if banned { "restricted" } else { "ok" }.into(),
             is_banned: banned,
             appeals_redirect_enabled: false,
             has_monitoring_notice: false,
@@ -5519,6 +5547,7 @@ mod tests {
                 subscription_created_at: None,
                 subscription_ends_at: None,
                 chat_available: true,
+                chat_probe_state: "ok".into(),
                 is_banned: false,
                 appeals_redirect_enabled: false,
                 has_monitoring_notice: false,
@@ -5663,6 +5692,7 @@ mod tests {
                 subscription_created_at: None,
                 subscription_ends_at: None,
                 chat_available: true,
+                chat_probe_state: "ok".into(),
                 is_banned: false,
                 appeals_redirect_enabled: false,
                 has_monitoring_notice: false,

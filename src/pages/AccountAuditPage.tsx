@@ -478,8 +478,14 @@ export function AccountAuditPage() {
   };
 
   const unreadLogsCount = snapshot.unreadLogAnomalies ?? 0;
-  const unreadCriticalCount = snapshot.unreadLogCritical ?? 0;
-  const autoAckLogsRef = useRef(false);
+  // P0-7：与 Sidebar/HudCard 严格对齐，未拆分快照（unreadLogCritical/Warnings 均 undefined）保守视为存在高危，绝不静默自动清零
+  const hasExplicitLogSplit =
+    snapshot.unreadLogCritical !== undefined || snapshot.unreadLogWarnings !== undefined;
+  const unreadCriticalCount = hasExplicitLogSplit
+    ? (snapshot.unreadLogCritical ?? 0)
+    : unreadLogsCount;
+  const autoAckInFlightRef = useRef(false);
+  const autoAckedSigRef = useRef<string | null>(null);
   // 30 秒轻量时钟刷新，避免 5h / 7d 额度倒计时与云端核验相对时间长期冻结
   const [, setQuotaClockTick] = useState(0);
   useEffect(() => {
@@ -488,26 +494,28 @@ export function AccountAuditPage() {
   }, []);
 
   // 进入「实时日志」子页查看时，自动消除已查阅的普通 warn 级未读角标（侧边栏 / 顶栏 / 悬浮窗同步归零）；
-  // 高危 critical 异常（账号封禁、带 Cookie 403、地区封锁等）绝不自动清零，仍须人工核查后点击「全部标为已读」。
-  // 若 IPC 失败则不复位标记（避免回滚重渲染引发无限死循环与 Toast 风暴），用户可手动点「全部标为已读」或切页后重试。
+  // 高危 critical 异常绝不自动清零；P0-7：按待标已读 ID 签名防重入，即使后端 >500 截断导致未读仍 >0 也绝不进入无限 IPC 死循环。
   useEffect(() => {
     if (subTab !== "logs") {
-      autoAckLogsRef.current = false;
+      autoAckInFlightRef.current = false;
+      autoAckedSigRef.current = null;
       return;
     }
     if (unreadLogsCount <= 0 || unreadCriticalCount > 0) {
       return;
     }
-    if (autoAckLogsRef.current) return;
-    autoAckLogsRef.current = true;
     const allIds = report?.logFlowItems.map((i) => i.id) ?? [];
+    const batchSig = `${unreadLogsCount}:${allIds.join(",")}`;
+    if (autoAckInFlightRef.current || autoAckedSigRef.current === batchSig) {
+      return;
+    }
+    autoAckInFlightRef.current = true;
+    autoAckedSigRef.current = batchSig;
     void useGuardStore
       .getState()
       .ackAllLogIds(allIds)
-      .then((ok) => {
-        if (ok) {
-          autoAckLogsRef.current = false;
-        }
+      .finally(() => {
+        autoAckInFlightRef.current = false;
       });
   }, [subTab, unreadLogsCount, unreadCriticalCount, report]);
 

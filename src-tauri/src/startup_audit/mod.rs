@@ -229,6 +229,12 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
         if exe_str.trim().is_empty() || !exe.exists() {
             return Err("无法定位当前程序可执行文件，取消注册开机自启计划任务。".to_string());
         }
+        // 安全铁律：仅允许受系统 ACL 保护的 Program Files 目录注册 /RL HIGHEST 管理员自启任务，彻底堵死可写路径 LPE
+        if !crate::killswitch::is_protected_program_files_exe(&exe_str) {
+            return Err(
+                "安全拦截：为防止本地提权风险，仅允许安装于受系统保护的 Program Files 目录时注册管理员开机自启；请使用官方安装包安装至默认目录。".to_string(),
+            );
+        }
         let xml_body = build_autostart_task_xml(&exe_str);
         // UTF-16LE BOM 落盘临时 XML，确保中文路径与 Windows schtasks /XML 100% 兼容，用完即删零残留
         let tmp_xml = std::env::temp_dir().join(format!(
@@ -284,10 +290,18 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
             .args(["/Delete", "/F", "/TN", AUTOSTART_TASK_NAME])
             .output()
             .map_err(|e| format!("调用 schtasks 删除开机自启任务失败: {e}"))?;
-        // 若原本就不存在该任务（exit code 1）视为已关闭成功
-        if !out.status.success() && is_windows_autostart_task_enabled() {
-            let stderr = decode_windows_cmd_output(&out.stderr);
-            return Err(format!("删除开机自启计划任务失败: {}", stderr.trim()));
+        // 仅当任务确实已不存在（Query 退出码非 0）才视为删除成功，避免禁用/失效路径任务因权限不足删除失败却报假成功
+        if !out.status.success() {
+            let still_exists = Command::new("schtasks")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+                .output()
+                .map(|q| q.status.success())
+                .unwrap_or(true);
+            if still_exists {
+                let stderr = decode_windows_cmd_output(&out.stderr);
+                return Err(format!("删除开机自启计划任务失败: {}", stderr.trim()));
+            }
         }
         Ok(())
     }

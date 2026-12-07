@@ -70,9 +70,8 @@ impl ProfileContext {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "default".to_string());
-        let home = dirs::home_dir();
         let cli_config_dir = crate::config::resolve_claude_cli_dir();
-        let claude_json_path = home.as_ref().map(|h| h.join(".claude.json"));
+        let claude_json_path = crate::config::resolve_claude_json_path();
         let desktop_data_dirs = discover_desktop_data_dirs(
             dirs::data_local_dir().as_deref(),
             dirs::config_dir().as_deref(),

@@ -213,7 +213,8 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = Command::new("cmd.exe");
-        c.creation_flags(CREATE_NO_WINDOW).args(["/C", orig_cmd]);
+        c.creation_flags(CREATE_NO_WINDOW)
+            .raw_arg(format!("/C {orig_cmd}"));
         c
     };
     #[cfg(not(windows))]

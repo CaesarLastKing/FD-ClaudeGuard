@@ -78,6 +78,9 @@ pub struct CloudProbeSnapshot {
     pub subscription_created_at: Option<String>,
     pub subscription_ends_at: Option<String>,
     pub chat_available: bool,
+    /// P0-5：对话域探针三态（"ok" | "restricted" | "unknown"），防止网络超时/CF 弹盾/5xx 被误判为半封号 ≤15 分
+    #[serde(default)]
+    pub chat_probe_state: String,
     pub is_banned: bool,
     pub appeals_redirect_enabled: bool,
     pub has_monitoring_notice: bool,
@@ -743,6 +746,7 @@ pub fn assemble_cloud_snapshot(
                 subscription_created_at: None,
                 subscription_ends_at: None,
                 chat_available: false,
+                chat_probe_state: "restricted".into(),
                 is_banned: true,
                 appeals_redirect_enabled: appeals,
                 has_monitoring_notice: false,
@@ -1132,8 +1136,25 @@ pub fn assemble_cloud_snapshot(
         }
     };
 
-    // ACC-P1-2 + P1-12：对话域可读性仅在探针明确返回成功 (r.ok) 时为 true，网络超时 / CF 拦截 / 3xx / 4xx / 5xx 均不再伪造 true 绿灯
-    let chat_available = matches!(chat_resp, Some(r) if r.ok);
+    let mut warnings: Vec<String> = Vec::new();
+
+    // P0-5：区分「明确受限（非网络错、非 CF 盾的 3xx/400/401/403/451）」与「探针受网络/CF/5xx 波动未完成 (unknown)」，
+    // 绝不将瞬时超时或 CF 限流误判为半封号致命熔断 (≤15 分)，同时如实附带提示
+    let (chat_available, chat_probe_state) = match chat_resp {
+        Some(r) if r.ok => (true, "ok".to_string()),
+        Some(r)
+            if !r.network_error
+                && !r.cf_blocked
+                && (matches!(r.status_code, 400 | 401 | 403 | 451)
+                    || (300..400).contains(&r.status_code)) =>
+        {
+            (false, "restricted".to_string())
+        }
+        _ => {
+            warnings.push("对话域接口本次探测受网络/CF/服务端波动未完成（已按未知放行，未误判为封号）".into());
+            (true, "unknown".to_string())
+        }
+    };
 
     // 实时用量窗口
     let usage_data = usage_resp.and_then(|r| if r.ok { r.data.as_ref() } else { None });
@@ -1156,7 +1177,6 @@ pub fn assemble_cloud_snapshot(
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
 
-    let mut warnings = Vec::new();
     if !used_proxy {
         warnings.push("未指定独立代理节点，当前请求走了默认出口，建议传入个人固定干净代理".into());
     }
@@ -1177,6 +1197,7 @@ pub fn assemble_cloud_snapshot(
         subscription_created_at,
         subscription_ends_at,
         chat_available,
+        chat_probe_state,
         is_banned: false,
         appeals_redirect_enabled: false,
         has_monitoring_notice,
@@ -1709,5 +1730,28 @@ mod tests {
         assert!(snap_kyc.has_monitoring_notice);
         assert!(snap_kyc.active_flag_types.iter().any(|f| f == "verification_required"));
         assert!(snap_kyc.active_flag_types.iter().any(|f| f == "kyc_pending"));
+
+        // 5. RT2 P0-5：对话域接口遭遇单路网络超时或 CF 弹盾时绝不可误判为半封号（chat_available=false）
+        let chat_timeout = RawHttpResponse {
+            ok: false,
+            status_code: 0,
+            network_error: true,
+            ..Default::default()
+        };
+        let snap_timeout = assemble_cloud_snapshot(
+            &base_orgs,
+            None,
+            None,
+            None,
+            Some(&chat_timeout),
+            None,
+            None,
+            None,
+            true,
+            1_795_500_000_000,
+        )
+        .unwrap();
+        assert!(snap_timeout.chat_available, "单路网络超时绝不可误判为半封号受限");
+        assert_eq!(snap_timeout.chat_probe_state, "unknown");
     }
 }

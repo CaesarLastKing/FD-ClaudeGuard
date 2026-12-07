@@ -124,6 +124,8 @@ pub struct GuardSnapshot {
     #[serde(default)]
     pub quota_five_hour_pct: Option<u32>,
     #[serde(default)]
+    pub quota_five_hour_expired: bool,
+    #[serde(default)]
     pub quota_five_hour_resets_at: Option<String>,
     #[serde(default)]
     pub quota_seven_day_pct: Option<u32>,
@@ -256,6 +258,7 @@ pub fn build_initial_snapshot(cfg: &AppConfig) -> GuardSnapshot {
             target_tab: "console".to_string(),
         }],
         quota_five_hour_pct: None,
+        quota_five_hour_expired: false,
         quota_five_hour_resets_at: None,
         quota_seven_day_pct: None,
         quota_seven_day_resets_at: None,

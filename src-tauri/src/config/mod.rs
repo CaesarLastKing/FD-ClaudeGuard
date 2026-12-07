@@ -272,6 +272,20 @@ pub fn resolve_claude_cli_dir() -> Option<PathBuf> {
         .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
 }
 
+/// 全仓唯一 `.claude.json` 路径解析原语：若设置 `CLAUDE_CONFIG_DIR` 且其中存在 `.claude.json` 则优先返回，否则回退 `~/.claude.json`
+pub fn resolve_claude_json_path() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("CLAUDE_CONFIG_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed).join(".claude.json");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".claude.json"))
+}
+
 /// 全仓唯一官方 API 端点防反代检测与撤回环境变量白名单（account_audit / preflight / rollback 100% 同源）
 pub const ALL_ANTHROPIC_ENDPOINT_ENV_KEYS: [&str; 5] = [
     "ANTHROPIC_BASE_URL",
@@ -322,33 +336,44 @@ pub(crate) fn ensure_no_reparse_point_in_path(path: &Path, err_prefix: &str) -> 
         false
     }
 
+    fn normalize_cmp_path(p: &Path) -> String {
+        let raw = p.to_string_lossy().replace('/', "\\");
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped.trim_end_matches('\\').to_ascii_lowercase()
+    }
+
+    // P0-8：严禁按单段目录名（如 "local"/"temp"）提前 break 绕过检查！
+    // 仅按系统权威绝对路径精确比对公共祖先目录（既放行 OneDrive/迁盘用户的 %USERPROFILE%/%LOCALAPPDATA%/%APPDATA%，又 100% 拦住私有路径下名为 local/temp 的恶意 Junction）
     fn is_public_system_ancestor(dir: &Path) -> bool {
-        let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
-            return true;
-        };
-        let low = name.to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            "users" | "appdata" | "local" | "roaming" | "temp" | "tmp" | "programdata" | "windows"
-        ) {
+        let cur_norm = normalize_cmp_path(dir);
+        if cur_norm.is_empty() {
             return true;
         }
+        let mut known_roots: Vec<PathBuf> = Vec::with_capacity(10);
         if let Some(home) = dirs::home_dir() {
-            if dir == home {
-                return true;
+            if let Some(users_parent) = home.parent() {
+                known_roots.push(users_parent.to_path_buf());
             }
+            known_roots.push(home.join("AppData"));
+            known_roots.push(home);
         }
         if let Some(local) = dirs::data_local_dir() {
-            if dir == local {
-                return true;
-            }
+            known_roots.push(local);
         }
         if let Some(roam) = dirs::config_dir() {
-            if dir == roam {
-                return true;
+            known_roots.push(roam);
+        }
+        known_roots.push(std::env::temp_dir());
+        for env_key in ["SystemRoot", "WINDIR", "ProgramData", "PUBLIC"] {
+            if let Ok(val) = std::env::var(env_key) {
+                if !val.trim().is_empty() {
+                    known_roots.push(PathBuf::from(val));
+                }
             }
         }
-        dir == std::env::temp_dir()
+        known_roots
+            .iter()
+            .any(|root| normalize_cmp_path(root) == cur_norm)
     }
 
     // 1. 检查目标文件自身（若已存在）
@@ -394,12 +419,29 @@ pub(crate) fn atomic_write_text_safe(
     }
     let seq = CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
-    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
-    fs::write(&tmp_path, content).map_err(|e| format!("{err_prefix}（写入临时文件失败）: {e}"))?;
+    // P0-8：不可预测后缀 + OpenOptions::create_new(true) 独占创建（拒随预置 symlink/覆盖已存在文件），彻底封堵管理员提权任意文件覆写
+    let tmp_path = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}.{nanos:09x}"));
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("{err_prefix}（独占创建临时文件失败）: {e}"))?;
+        if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("{err_prefix}（写入临时文件失败）: {e}"));
+        }
+    }
 
     #[cfg(windows)]
     {

@@ -880,10 +880,42 @@ pub fn parse_claude_connections_with_options(
             format!("{host_raw}:{port}")
         };
 
+/// P0-4：精准提取主机名（正确剥离 IPv4:port 与 `[IPv6]:port`，不误截裸 IPv6 `::1`）并判断是否本机回环地址
+fn extract_host_without_port(host_raw: &str) -> String {
+    let trimmed = host_raw.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_string();
+        }
+    }
+    // 含单个冒号视为 host:port；含多个冒号为裸 IPv6（如 ::1 或 fe80::1），保留原样不按冒号截断
+    let colon_count = trimmed.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1 {
+        trimmed.split(':').next().unwrap_or(&trimmed).to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn is_loopback_host(host_only: &str) -> bool {
+    let h = host_only.trim().trim_end_matches('.');
+    if h.eq_ignore_ascii_case("localhost") || h.ends_with(".localhost") || h == "::1" {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
         let effective_proc_for_match = resolved_proc.unwrap_or(raw_process);
         let lower_proc = effective_proc_for_match.to_lowercase();
-        let lower_host = host.to_lowercase();
-        let host_only = lower_host.split(':').next().unwrap_or(&lower_host);
+        let host_only_owned = extract_host_without_port(host_raw);
+        let host_only = host_only_owned.as_str();
+        // P0-4：与 Clash 前置回环规则 `127.0.0.0/8,DIRECT` / `::1/128,DIRECT` 100% 对齐，豁免本地 MCP / OAuth 回调连接，绝不误判致命泄露秒杀
+        if is_loopback_host(host_only) {
+            continue;
+        }
         // R2-P1-1：彻底消除手写域名副本，直接复用 mihomo 唯一真源 CLAUDE_CORE_DOMAINS / CF_STRIPE_OPTIONAL_DOMAINS
         let is_kyc_domain = host_matches_suffix(host_only, "withpersona.com")
             || host_matches_suffix(host_only, "persona.co");
@@ -1291,17 +1323,31 @@ pub async fn trigger_four_layer_killswitch(
         fast_killed = before_fast.saturating_sub(after_fast);
     }
 
-    // 第 2 层（并发并行）：同时执行「Mihomo 掐断全部 Claude 活跃连接」与「全量多路径 Windows Defender 出站封锁」
+    // 第 2 层（并发并行）：同时执行「Mihomo 并发掐断全部 Claude 活跃连接」与「全量多路径 Windows Defender 出站封锁」
     let close_conns_fut = async {
         let mut closed = 0usize;
         if let Some(ep) = discover_endpoint().await {
             let conns = get_live_claude_connections_on(&ep).await;
-            for c in &conns {
-                let path = format!("/connections/{}", urlencoding::encode(&c.id));
-                if let Ok((status, _)) = mihomo_request(&ep, "DELETE", &path, None).await {
-                    if (200..300).contains(&status) {
-                        closed += 1;
-                    }
+            let mut set = tokio::task::JoinSet::new();
+            for c in conns {
+                // P1-9：跳过空 id 与已被 REJECT 拦截的连接，并用 JoinSet 并发关闭缩短止血延迟
+                let chain_up = c.chain.to_ascii_uppercase();
+                if c.id.trim().is_empty() || chain_up.contains("REJECT") {
+                    continue;
+                }
+                let ep_c = ep.clone();
+                let id_c = c.id;
+                set.spawn(async move {
+                    let path = format!("/connections/{}", urlencoding::encode(&id_c));
+                    matches!(
+                        mihomo_request(&ep_c, "DELETE", &path, None).await,
+                        Ok((status, _)) if (200..300).contains(&status)
+                    )
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                if matches!(res, Ok(true)) {
+                    closed += 1;
                 }
             }
         }
@@ -1439,15 +1485,18 @@ pub fn set_wake_preblock_rule_fast_for_suspend() -> bool {
     any_ok
 }
 
-/// 唤醒后幂等补齐全部目标的唤醒预锁（仅对尚不存在的规则补写，绝不删除已有规则撕开裸连窗）
-pub fn ensure_wake_preblock_rules_all_targets() -> bool {
-    let my_gen = current_wake_rule_generation();
+/// 唤醒后幂等补齐全部目标的唤醒预锁（绑定调用方 `expected_gen`，仅对尚不存在的规则补写，绝不删除已有规则撕开裸连窗）
+pub fn ensure_wake_preblock_rules_all_targets_for_gen(expected_gen: u64) -> bool {
     let targets = resolve_all_claude_firewall_targets();
-    let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(my_gen), true);
-    if all_ok {
+    let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(expected_gen), true);
+    if all_ok && current_wake_rule_generation() == expected_gen {
         WAKE_SUSPEND_ALL_APPLIED.store(true, std::sync::atomic::Ordering::Release);
     }
     any_ok
+}
+
+pub fn ensure_wake_preblock_rules_all_targets() -> bool {
+    ensure_wake_preblock_rules_all_targets_for_gen(current_wake_rule_generation())
 }
 
 fn apply_wake_preblock_rules_for_targets(
@@ -1562,7 +1611,8 @@ fn set_wake_preblock_rule_inner_release(expected_gen: Option<u64>) -> bool {
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(g) = expected_gen {
         if current_wake_rule_generation() != g {
-            return true;
+            // 世代已变更放弃释放，明确返回 false 让上层识别为“未释放（交由新世代接管）”
+            return false;
         }
     } else {
         let _ = bump_wake_rule_generation();
@@ -1706,6 +1756,48 @@ fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
 }
 
 #[cfg(windows)]
+fn list_existing_guard_firewall_rule_names_by_netsh() -> std::collections::HashSet<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut set = std::collections::HashSet::new();
+    if let Ok(o) = Command::new("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["advfirewall", "firewall", "show", "rule", "name=all"])
+        .output()
+    {
+        if o.status.success() {
+            let text = crate::startup_audit::decode_windows_cmd_output(&o.stdout);
+            for line in text.lines() {
+                if let Some((_, val)) = line.split_once(':') {
+                    let name = val.trim();
+                    if name.starts_with(FIREWALL_RULE_PREFIX) || name == LEGACY_FIREWALL_RULE_NAME {
+                        set.insert(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
+/// P1-7：仅扫描永久熔断阻断规则（`BlockOut*` 与旧版 `FDGuard_Block_Claude_Out`），排除临时 `WakeWindow*` / `WakePreBlock*`
+/// 供冷启动残留熔断同步专用，彻底根治 NTP 墙钟跳变/唤醒窗口期误置永久假熔断死锁
+#[cfg(windows)]
+pub fn has_active_permanent_block_firewall_rules() -> bool {
+    list_existing_guard_firewall_rule_names_by_netsh()
+        .iter()
+        .any(|name| {
+            name.starts_with("FDClaudeGuard_KillSwitch_BlockOut")
+                || name == LEGACY_FIREWALL_RULE_NAME
+        })
+}
+
+#[cfg(not(windows))]
+pub fn has_active_permanent_block_firewall_rules() -> bool {
+    false
+}
+
+#[cfg(windows)]
 pub fn has_active_wake_rules() -> bool {
     scan_guard_firewall_rules_by_prefix(true)
 }
@@ -1769,6 +1861,10 @@ pub fn cleanup_all_guard_firewall_rules() -> Result<String, String> {
                     let _ = remove_defender_rule_by_name(&rule);
                 }
             }
+        }
+        // P1-9：先通过纯 netsh 枚举并删除全部跨重启残留动态哈希规则（摆脱对 PowerShell NetSecurity 模块的单点依赖）
+        for discovered in list_existing_guard_firewall_rule_names_by_netsh() {
+            let _ = remove_defender_rule_by_name(&discovered);
         }
         if crate::rollback::is_current_process_elevated() {
             use std::os::windows::process::CommandExt;
@@ -2024,7 +2120,11 @@ pub fn install_firewall_helper_task() -> Result<String, String> {
         match crate::rollback::run_ps_elevated_checked(&inner_cmd, "验证 Windows 防火墙规则读写能力") {
             Ok(_) => {
                 crate::rollback::mark_firewall_touched(true, false);
-                if crate::rollback::is_current_process_elevated() {
+                // P1-9：先通过纯 netsh 枚举并删除全部跨重启残留动态哈希规则（摆脱对 PowerShell NetSecurity 模块的单点依赖）
+        for discovered in list_existing_guard_firewall_rule_names_by_netsh() {
+            let _ = remove_defender_rule_by_name(&discovered);
+        }
+        if crate::rollback::is_current_process_elevated() {
                     Ok("已实测通过 Windows Defender 防火墙规则读写探针验证（当前管理员直写就绪）。".into())
                 } else {
                     Ok("已通过 UAC 提权验证防火墙规则可写；当前进程仍为普通权限，建议以管理员身份运行本程序以实现无感热熔断直写。".into())
@@ -2697,5 +2797,45 @@ mod tests {
         let unlocked = parse_claude_connections_with_options(sample, &empty, &empty, &[], &[], false);
         assert!(unlocked.iter().all(|c| c.id != "c-hcaptcha-hk" && c.id != "c-cf-direct" && c.id != "c-stripe-other-us"));
         assert!(unlocked.iter().any(|c| c.id == "c-cowork-direct" && c.severe_leak));
+    }
+
+    #[test]
+    fn rt2_p0_loopback_mcp_and_oauth_callbacks_never_flagged_as_severe_leak() {
+        let sample = r#"{
+            "connections": [
+                {
+                    "id": "c-mcp-v4",
+                    "rule": "IP-CIDR",
+                    "chains": ["DIRECT"],
+                    "metadata": { "process": "Claude.exe", "host": "127.0.0.1", "destinationPort": "8787" }
+                },
+                {
+                    "id": "c-oauth-v6",
+                    "rule": "IP-CIDR6",
+                    "chains": ["DIRECT"],
+                    "metadata": { "process": "claude.exe", "host": "::1", "destinationPort": "54321" }
+                },
+                {
+                    "id": "c-local-host",
+                    "rule": "IP-CIDR",
+                    "chains": ["DIRECT"],
+                    "metadata": { "process": "cowork-svc.exe", "host": "localhost", "destinationPort": "3000" }
+                },
+                {
+                    "id": "c-real-leak",
+                    "rule": "MATCH",
+                    "chains": ["DIRECT"],
+                    "metadata": { "process": "Claude.exe", "host": "api.anthropic.com", "destinationPort": "443" }
+                }
+            ]
+        }"#;
+        let empty = std::collections::HashMap::new();
+        let conns = parse_claude_connections_with_options(sample, &empty, &empty, &[], &[], true);
+        assert!(
+            conns.iter().all(|c| !matches!(c.id.as_str(), "c-mcp-v4" | "c-oauth-v6" | "c-local-host")),
+            "本地回环 127.0.0.1 / ::1 / localhost 连接绝不能被 1s 防泄漏雷达纳管为泄露秒杀: {:?}",
+            conns
+        );
+        assert!(conns.iter().any(|c| c.id == "c-real-leak" && c.severe_leak));
     }
 }

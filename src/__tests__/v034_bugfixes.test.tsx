@@ -205,4 +205,46 @@ describe("v0.3.4 模块 05 回归：前端状态机、竞态防覆写与交互�
     expect(errBox).toHaveTextContent("读取撤回基线失败");
     expect(screen.getByTestId("btn-retry-rollback-overview")).toBeInTheDocument();
   });
+
+  it("RT2-P0-1: Tauri 后端先发 guard://preflight-updated / config-changed 再返回 invoke 时，绝不锁死 checking 也不吞 Toast", async () => {
+    vi.spyOn(ipc, "runPreflightChecks").mockImplementation(async () => {
+      // 模拟 Rust 后端在返回 Ok(report) 之前先 emit("guard://preflight-updated")
+      useGuardStore.getState().setPreflightFromEvent({ ...FALLBACK_PREFLIGHT });
+      return { ...FALLBACK_PREFLIGHT };
+    });
+    vi.spyOn(ipc, "auditStartupItems").mockResolvedValue({
+      claudeAutostartRisk: false,
+      entries: [],
+      guardAutostartEnabled: true,
+    });
+    vi.spyOn(ipc, "getNodesAndQuality").mockResolvedValue({
+      connected: true,
+      endpoint: "pipe",
+      groupName: "Claude-Fixed",
+      currentNode: "🇺🇸 US-01",
+      totalRawNodes: 1,
+      filteredBlockedCount: 0,
+      nodes: [],
+    });
+    vi.spyOn(ipc, "getSnapshot").mockResolvedValue({ ...FALLBACK_SNAPSHOT });
+
+    await useGuardStore.getState().refreshPreflight(false);
+    expect(useGuardStore.getState().checking).toBe(false);
+    expect(
+      useGuardStore.getState().toasts.some((t) => t.title.includes("已重跑全部真实探针"))
+    ).toBe(true);
+
+    // 同步验证 updateConfig 在返回前收到后端先发的 guard://config-changed 事件时不吞 Toast
+    useGuardStore.setState({ toasts: [] });
+    vi.spyOn(ipc, "updateConfig").mockImplementation(async (patch) => {
+      const next = { ...DEFAULT_CONFIG, ...patch };
+      useGuardStore.getState().setConfigFromEvent(next);
+      return next;
+    });
+    await useGuardStore.getState().updateConfig({ calm24h: true }, "24h 冷静保护");
+    expect(useGuardStore.getState().config.calm24h).toBe(true);
+    expect(
+      useGuardStore.getState().toasts.some((t) => t.title.includes("24h 冷静保护已开启"))
+    ).toBe(true);
+  });
 });

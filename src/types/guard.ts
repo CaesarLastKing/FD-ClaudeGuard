@@ -160,6 +160,7 @@ export interface GuardSnapshot {
   hudEvents: HudEventLine[];
   /** F-12 零风控 5h/7d 实时额度透传（供悬浮窗与主窗即时同步） */
   quotaFiveHourPct?: number | null;
+  quotaFiveHourExpired?: boolean;
   quotaFiveHourResetsAt?: string | null;
   quotaSevenDayPct?: number | null;
   quotaSevenDayResetsAt?: string | null;

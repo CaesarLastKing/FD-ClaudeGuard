@@ -65,10 +65,10 @@ function scrubSensitiveText(raw) {
     .replace(/[A-Za-z]:\/Users\/[^/\s"']+/gi, "<USER_HOME>");
 }
 
-/** 生成日轮换不可逆限流桶键（绝不在 D1 rate_limits 表落盘明文公网 IP） */
-async function hashRateBucketKey(scope, rawKey) {
+/** 生成日轮换不可逆限流桶键（支持可选服务端盐 RATE_LIMIT_SALT，绝不在 D1 rate_limits 表落盘明文公网 IP） */
+async function hashRateBucketKey(scope, rawKey, salt = "") {
   const dayUtc = new Date().toISOString().slice(0, 10);
-  const input = new TextEncoder().encode(`fd-rl:${dayUtc}:${scope}:${rawKey}`);
+  const input = new TextEncoder().encode(`fd-rl:${salt}:${dayUtc}:${scope}:${rawKey}`);
   const digest = await crypto.subtle.digest("SHA-256", input);
   const hex = Array.from(new Uint8Array(digest))
     .slice(0, 12)
@@ -78,10 +78,10 @@ async function hashRateBucketKey(scope, rawKey) {
 }
 
 /** 原子 SQL 限流（单条 UPSERT RETURNING hits，消除 SELECT+UPDATE 并发竞态，且不落盘明文 IP） */
-async function checkRateLimit(db, scope, rawKey, maxHits, windowSecs) {
+async function checkRateLimit(db, scope, rawKey, maxHits, windowSecs, salt = "") {
   const now = Math.floor(Date.now() / 1000);
   const nextExp = now + windowSecs;
-  const bucketKey = await hashRateBucketKey(scope, rawKey);
+  const bucketKey = await hashRateBucketKey(scope, rawKey, salt);
   const row = await db
     .prepare(
       `INSERT INTO rate_limits (bucket_key, hits, expires_at_unix)
@@ -100,7 +100,10 @@ async function checkRateLimit(db, scope, rawKey, maxHits, windowSecs) {
 async function readJsonWithLimit(request, maxBytes) {
   const raw = await request.text();
   const bytes = new TextEncoder().encode(raw).length;
-  if (bytes === 0 || bytes > maxBytes) {
+  if (bytes === 0) {
+    return { error: "请求体为空", status: 400 };
+  }
+  if (bytes > maxBytes) {
     return { error: `载荷大小超出限制 (${bytes} B / 上限 ${maxBytes} B)`, status: 413 };
   }
   try {
@@ -113,6 +116,24 @@ async function readJsonWithLimit(request, maxBytes) {
 
 export default {
   async fetch(request, env) {
+    try {
+      return await handleFetch(request, env);
+    } catch {
+      return jsonResp({ ok: false, message: "服务内部处理异常，请稍后重试" }, 500);
+    }
+  },
+
+  /** 定时仅清理过期限流桶；云端诊断工单、遥测日志、日活明细、总装机表与功能祈愿池全部长期留存不删除 */
+  async scheduled(_event, env) {
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM rate_limits WHERE expires_at_unix < ?").bind(now),
+    ]);
+  },
+};
+
+async function handleFetch(request, env) {
+    const rlSalt = String(env.RATE_LIMIT_SALT || "");
     const url = new URL(request.url);
     const path = url.pathname;
     const ip = request.headers.get("CF-Connecting-IP") || "unknown";
@@ -124,7 +145,7 @@ export default {
 
     // 1. 主动一键上报脱敏排障单号
     if (request.method === "POST" && path === "/api/v1/feedback/report") {
-      const allowed = await checkRateLimit(env.DB, "fb", ip, 10, 3600);
+      const allowed = await checkRateLimit(env.DB, "fb", ip, 10, 3600, rlSalt);
       if (!allowed) {
         return jsonResp({ ok: false, message: "上报过于频繁，请稍后再试" }, 429);
       }
@@ -173,7 +194,7 @@ export default {
 
     // 2. 后台 L2 低频高价值脱敏故障事件批量上报
     if (request.method === "POST" && path === "/api/v1/telemetry/batch") {
-      const allowed = await checkRateLimit(env.DB, "tel", ip, 20, 3600);
+      const allowed = await checkRateLimit(env.DB, "tel", ip, 20, 3600, rlSalt);
       if (!allowed) {
         return jsonResp({ ok: false, message: "rate limited" }, 429);
       }
@@ -222,7 +243,7 @@ export default {
 
     // 2.5 AI 工具箱「功能祈愿池」投票与自定义心愿提交（记录设备识别、IP 与提交内容）
     if (request.method === "POST" && path === "/api/v1/wishlist") {
-      const allowed = await checkRateLimit(env.DB, "wish", ip, 20, 3600);
+      const allowed = await checkRateLimit(env.DB, "wish", ip, 20, 3600, rlSalt);
       if (!allowed) {
         return jsonResp({ ok: false, message: "提交过于频繁，请稍后再试" }, 429);
       }
@@ -286,7 +307,13 @@ export default {
 
     // 2.6 匿名设备活跃心跳（启动 / 每 30 分钟 / 退出；不落盘明文 IP，仅保留脱敏网段与国家码）
     if (request.method === "POST" && path === "/api/v1/heartbeat") {
-      // P1-14：先校验载荷体积与解析 installHash，再按 (ip + installHash) 哈希分桶限流，避免共享机场/NAT 出口下多台设备互相挤爆 60 次/小时
+      // P1-12：双层限流防绕过——外层 per-IP 总量上限（300/小时，防随机 install_id_hash 打爆 D1 写配额与投毒统计），
+      // 内层按 (ip + installHash) 精细分桶（60/小时，避免共享机场/NAT 出口下正常多设备互相误杀）
+      const ipAllowed = await checkRateLimit(env.DB, "hb_ip", ip, 300, 3600, rlSalt);
+      if (!ipAllowed) {
+        return jsonResp({ ok: false, message: "同出口 IP 心跳频率超限，已静默限流" }, 429);
+      }
+
       const body = await readJsonWithLimit(request, 4 * 1024);
       if (body.error) {
         return jsonResp({ ok: false, message: body.error }, body.status);
@@ -302,7 +329,7 @@ export default {
         return jsonResp({ ok: false, message: "缺少有效的匿名设备标识" }, 400);
       }
 
-      const allowed = await checkRateLimit(env.DB, "hb", `${ip}:${installHash}`, 60, 3600);
+      const allowed = await checkRateLimit(env.DB, "hb", `${ip}:${installHash}`, 60, 3600, rlSalt);
       if (!allowed) {
         return jsonResp({ ok: false, message: "心跳频率超限，已静默限流" }, 429);
       }
@@ -547,13 +574,4 @@ export default {
     }
 
     return jsonResp({ ok: false, message: "Not Found" }, 404);
-  },
-
-  /** 定时仅清理过期限流桶；云端诊断工单、遥测日志、日活明细、总装机表与功能祈愿池全部长期留存不删除 */
-  async scheduled(_event, env) {
-    const now = Math.floor(Date.now() / 1000);
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM rate_limits WHERE expires_at_unix < ?").bind(now),
-    ]);
-  },
-};
+}

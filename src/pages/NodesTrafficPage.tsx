@@ -271,6 +271,8 @@ export function NodesTrafficPage() {
   const openRiskModal = useGuardStore((s) => s.openRiskModal);
   const pushToast = useGuardStore((s) => s.pushToast);
 
+  const connsErrorRef = useRef<string | null>(null);
+
   const loadConns = async () => {
     if (loadingConns) return;
     const seq = ++connsReqSeqRef.current;
@@ -279,16 +281,18 @@ export function NodesTrafficPage() {
       const list = await ipc.getLiveConnections();
       if (seq !== connsReqSeqRef.current) return;
       setConns(list);
+      connsErrorRef.current = null;
       setConnsError(null);
       setNowMs(Date.now());
     } catch (err) {
       if (seq !== connsReqSeqRef.current) return;
-      setConnsError(String(err));
-      pushToast("拉取实时连接失败", String(err), "danger");
+      const msg = String(err);
+      connsErrorRef.current = msg;
+      setConnsError(msg);
+      pushToast("拉取实时连接失败", msg, "danger");
     } finally {
-      if (seq === connsReqSeqRef.current) {
-        setLoadingConns(false);
-      }
+      // P0-3：无论期间 3s 轮询或切页是否推进了 connsReqSeqRef，手动刷新结束必须复位 loadingConns，绝不永久锁死刷新按钮
+      setLoadingConns(false);
     }
   };
 
@@ -296,27 +300,38 @@ export function NodesTrafficPage() {
     hideTip();
     if (subTab !== "traffic") return;
     let cancelled = false;
+    let pollInFlight = false;
     const pullLive = () => {
+      if (pollInFlight) return;
+      pollInFlight = true;
       const seq = ++connsReqSeqRef.current;
       void ipc
         .getLiveConnections()
         .then((list) => {
           if (cancelled || seq !== connsReqSeqRef.current) return;
           setConns(list);
+          connsErrorRef.current = null;
           setConnsError(null);
           setNowMs(Date.now());
         })
         .catch((err) => {
           if (cancelled || seq !== connsReqSeqRef.current) return;
-          setConnsError(String(err));
-          void ipc.logFrontendEvent("WARN", "NodesTrafficPage", `拉取实时连接失败: ${String(err)}`);
+          const msg = String(err);
+          connsErrorRef.current = msg;
+          setConnsError(msg);
+          void ipc.logFrontendEvent("WARN", "NodesTrafficPage", `拉取实时连接失败: ${msg}`);
+        })
+        .finally(() => {
+          pollInFlight = false;
         });
     };
     pullLive();
-    // 仅在停留在「实时连接」子页时以 3s 同步真实活跃连接、1s 刷新耗时，避免断开僵尸连接时长无限假增长
+    // 仅在停留在「实时连接」子页时以 3s 单飞同步真实活跃连接；拉取失联时冻结 1s 计时，避免僵尸连接时长假增长
     const pollTimer = window.setInterval(pullLive, 3000);
     const tickTimer = window.setInterval(() => {
-      setNowMs(Date.now());
+      if (!connsErrorRef.current) {
+        setNowMs(Date.now());
+      }
     }, 1000);
     return () => {
       cancelled = true;
@@ -1563,6 +1578,31 @@ export function NodesTrafficPage() {
                     >
                       已同步规则
                     </span>
+                  </div>
+                )}
+                {connsError && shownConns.length > 0 && (
+                  <div
+                    data-testid="live-conns-stale-banner"
+                    style={{
+                      padding: "8px 14px",
+                      fontSize: 11.5,
+                      color: "var(--bad-fg)",
+                      background: "var(--bad-bg)",
+                      borderBottom: "1px solid var(--bad-border)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
+                    <span>实时连接同步暂时失联（以下为上次快照，已暂停计时）：{connsError}</span>
+                    <button
+                      type="button"
+                      className="guard-btn guard-btn-flat guard-btn-xs"
+                      onClick={() => void loadConns()}
+                    >
+                      立即重连
+                    </button>
                   </div>
                 )}
                 <div className="table-scroll-x" data-testid="live-conns-table">

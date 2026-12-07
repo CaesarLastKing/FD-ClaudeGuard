@@ -463,7 +463,17 @@ export const ipc = {
 
   async updateConfig(patch: AppConfigPatch): Promise<AppConfig> {
     if (!isTauriRuntime()) {
-      memoryConfig = { ...memoryConfig, ...patch };
+      // P2-2：非 Tauri 预览态与 Rust enforce_locked_core_guards() 100% 对齐，6 项核心防线强制常驻为 true
+      memoryConfig = {
+        ...memoryConfig,
+        ...patch,
+        wakePreblockGuard: true,
+        antiNakedGuard: true,
+        autoKillSwitch: true,
+        antiUploadFlush: true,
+        safeExitPrompt: true,
+        lockCfAndStripeToClaude: true,
+      };
       if (patch.bootStart === false) memoryConfig.bootHudOnly = false;
       return { ...memoryConfig };
     }

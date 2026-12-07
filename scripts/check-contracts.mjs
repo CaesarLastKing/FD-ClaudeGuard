@@ -33,6 +33,11 @@ function walk(dir, exts, out = []) {
 }
 
 const toCamel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
+const normPath = (p) => String(p).replace(/\\/g, "/");
+const isTestTsFile = (p) => {
+  const n = normPath(p);
+  return n.includes("/__tests__/") || n.includes("/src/test/");
+};
 const rsFiles = [
   ...walk(path.join(ROOT, "src-tauri/src"), [".rs"]),
   ...(fs.existsSync(path.join(ROOT, "src-tauri/quota-bridge/src"))
@@ -132,7 +137,7 @@ for (const f of rsFiles) {
   }
 }
 for (const f of tsFiles) {
-  if (f.includes("__tests__") || f.includes("src/test/")) continue;
+  if (isTestTsFile(f)) continue;
   const txt = fs.readFileSync(f, "utf8");
   for (const m of txt.matchAll(/listen(?:<[^>]*>)?\(\s*"(guard:\/\/[^"]+)"/g)) {
     listened.add(m[1]);
@@ -221,8 +226,10 @@ for (const qm of workerJs.matchAll(/SELECT\s+([\s\S]+?)\s+FROM\s+([a-z_]+)/gi)) 
     }
   }
 }
-// P2-7：补齐 Worker INSERT INTO / UPDATE 表名与列名全量校验（消除 SQL 漂移盲区）
-for (const im of workerJs.matchAll(/INSERT\s+(?:OR\s+\w+\s+)?INTO\s+([a-z_]+)\s*\(([^)]+)\)/gi)) {
+// P2-7 + P1-13：补齐 Worker INSERT INTO / ON CONFLICT DO UPDATE / 独立 UPDATE 表名与列名全量校验（真正覆盖 UPSERT）
+for (const im of workerJs.matchAll(
+  /INSERT\s+(?:OR\s+\w+\s+)?INTO\s+([a-z_]+)\s*\(([^)]+)\)([\s\S]*?)(?:`|"|;)/gi
+)) {
   const tbl = im[1];
   const cols = tableCols.get(tbl);
   if (!cols) {
@@ -235,9 +242,26 @@ for (const im of workerJs.matchAll(/INSERT\s+(?:OR\s+\w+\s+)?INTO\s+([a-z_]+)\s*
       errors.push(`[Worker SQL] INSERT 表 ${tbl} 中不存在列 "${c}"`);
     }
   }
+  // 校验同一条语句内的 ON CONFLICT(...) DO UPDATE SET 列名
+  const upsertMatch = im[3].match(/ON\s+CONFLICT\s*\(([^)]+)\)\s*DO\s+UPDATE\s+SET\s+([\s\S]+?)(?:\s+WHERE\b|\s+RETURNING\b|$)/i);
+  if (upsertMatch) {
+    for (const conflictCol of upsertMatch[1].split(",")) {
+      const cc = conflictCol.trim();
+      if (cc && !cols.has(cc)) {
+        errors.push(`[Worker SQL] ON CONFLICT 表 ${tbl} 中不存在列 "${cc}"`);
+      }
+    }
+    for (const assign of splitTopLevelSqlItems(upsertMatch[2])) {
+      const lhs = assign.split("=")[0]?.trim();
+      if (lhs && /^[a-z_][a-z0-9_]*$/i.test(lhs) && !cols.has(lhs)) {
+        errors.push(`[Worker SQL] UPSERT 表 ${tbl} 中不存在列 "${lhs}"`);
+      }
+    }
+  }
 }
-for (const um of workerJs.matchAll(/UPDATE\s+([a-z_]+)\s+SET\s+([\s\S]+?)(?:\s+WHERE\b|\s+RETURNING\b|`|")/gi)) {
+for (const um of workerJs.matchAll(/\bUPDATE\s+([a-z_]+)\s+SET\s+([\s\S]+?)(?:\s+WHERE\b|\s+RETURNING\b|`|")/gi)) {
   const tbl = um[1];
+  if (tbl.toUpperCase() === "SET") continue;
   const cols = tableCols.get(tbl);
   if (!cols) {
     errors.push(`[Worker SQL] UPDATE 引用了 schema.sql 不存在的表: ${tbl}`);
@@ -255,7 +279,7 @@ for (const um of workerJs.matchAll(/UPDATE\s+([a-z_]+)\s+SET\s+([\s\S]+?)(?:\s+W
 const definedVars = new Set();
 const usedVars = [];
 for (const f of tsFiles) {
-  if (f.includes("__tests__") || f.includes("src/test/")) continue;
+  if (isTestTsFile(f)) continue;
   const txt = fs.readFileSync(f, "utf8");
   for (const m of txt.matchAll(/(--[A-Za-z0-9_-]+)\s*:/g)) definedVars.add(m[1]);
   for (const m of txt.matchAll(/var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,|\))/g)) {
@@ -427,7 +451,7 @@ const killswitchRs = stripRustTests(
   fs.readFileSync(path.join(ROOT, "src-tauri/src/killswitch/mod.rs"), "utf8")
 );
 const nsisHooks = fs.readFileSync(path.join(ROOT, "src-tauri/nsis/hooks.nsh"), "utf8");
-for (const m of killswitchRs.matchAll(/pub const FIREWALL_(?:WAKE_)?RULE(?:_[A-Z0-9]+)?_NAME\s*:\s*&str\s*=\s*"([^"]+)"/g)) {
+for (const m of killswitchRs.matchAll(/pub const FIREWALL_(?:WAKE_|PROBE_)?RULE(?:_[A-Z0-9]+)*_NAME\s*:\s*&str\s*=\s*"([^"]+)"/g)) {
   const ruleName = m[1];
   if (!nsisHooks.includes(`name="${ruleName}"`)) {
     errors.push(`[NsisUninstallFirewall] src-tauri/nsis/hooks.nsh 卸载钩子缺失防火墙规则清理: ${ruleName}`);
@@ -477,22 +501,48 @@ const NON_MAIN_ALLOWED_CMDS = new Set([
   "check_app_update",
 ]);
 const libRsProd = stripRustTests(fs.readFileSync(path.join(ROOT, "src-tauri/src/lib.rs"), "utf8"));
-// P2-7：先剥离单行与块注释再做主窗权限守卫匹配，杜绝注释里的字符串绕过门禁
+// P2-7 + P1-13：先剥离单行与块注释，并按真实 `{}` 大括号平衡截取每个命令自身的函数体，彻底杜绝跨函数体吞噬漏判与注释绕过
 const stripRustComments = (src) =>
   src
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\/\/[^\n]*/g, "");
+const extractRustFnBody = (src, openBraceIdx) => {
+  let depth = 0;
+  let inStr = false;
+  let escaped = false;
+  for (let i = openBraceIdx; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return src.slice(openBraceIdx + 1, i);
+    }
+  }
+  return src.slice(openBraceIdx + 1);
+};
+const libRsNoComments = stripRustComments(libRsProd);
 let guardedCmdCount = 0;
 for (const cmd of registeredCmds) {
   if (NON_MAIN_ALLOWED_CMDS.has(cmd)) continue;
   guardedCmdCount++;
-  const re = new RegExp(`#\\[tauri::command\\][\\s\\S]{0,600}?fn\\s+${cmd}\\s*\\([\\s\\S]{0,600}?\\{([\\s\\S]{0,600})`);
-  const m = libRsProd.match(re);
-  if (!m) {
+  const re = new RegExp(`#\\[tauri::command(?:\\([^)]*\\))?\\][\\s\\S]{0,200}?fn\\s+${cmd}\\s*\\([\\s\\S]{0,600}?\\{`);
+  const m = libRsNoComments.match(re);
+  if (!m || m.index === undefined) {
     errors.push(`[IpcWindowGuard] 未在 src-tauri/src/lib.rs 找到预期受控命令 ${cmd}`);
   } else {
-    const bodyNoComments = stripRustComments(m[1]);
-    if (!/ensure_main_window_caller\s*\(|window\.label\(\)\s*!=\s*"main"/.test(bodyNoComments)) {
+    const openBraceIdx = m.index + m[0].length - 1;
+    const fnBody = extractRustFnBody(libRsNoComments, openBraceIdx);
+    if (!/ensure_main_window_caller\s*\(|window\.label\(\)\s*!=\s*"main"/.test(fnBody)) {
       errors.push(`[IpcWindowGuard] 受控命令 ${cmd} 缺失主窗口权限隔离守卫 (ensure_main_window_caller)`);
     }
   }

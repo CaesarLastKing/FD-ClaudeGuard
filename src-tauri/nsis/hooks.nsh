@@ -4,6 +4,18 @@
 ; 3. 仅在真正卸载（$UpdateMode <> 1）时清理防火墙守护规则与计划任务，确保卸载后网络恢复正常
 
 !macro NSIS_HOOK_PREINSTALL
+  ; 锁死受系统 ACL 保护的默认安装目录（不允许自定义用户可写目录，彻底根除 /RL HIGHEST 自启 LPE 攻击面）
+  GetFullPathName $5 "$INSTDIR"
+  StrLen $7 "$PROGRAMFILES64\"
+  StrCpy $8 "$5" $7
+  StrLen $9 "$PROGRAMFILES32\"
+  StrCpy $R0 "$5" $9
+  ${If} $8 != "$PROGRAMFILES64\"
+  ${AndIf} $R0 != "$PROGRAMFILES32\"
+    MessageBox MB_OK|MB_ICONSTOP "安全限制：FD Claude Guard 仅允许安装于受系统保护的 Program Files 目录（$PROGRAMFILES64\FD Claude Guard），不支持自定义目录。安装器已自动切换回默认受保护目录。" /SD IDOK
+    StrCpy $INSTDIR "$PROGRAMFILES64\FD Claude Guard"
+  ${EndIf}
+
   ; 先静默结束可能仍在运行的旧实例（含旧版 currentUser 与 perMachine 实例），防止文件占用或单实例锁冲突
   nsExec::ExecToStack 'taskkill /F /T /IM fd-claude-guard.exe'
   Pop $0
@@ -34,9 +46,15 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; 全新安装时注册 Windows 管理员高权限登录开机自启任务；覆盖升级时若已有该任务则同步更新最新安装路径与电源策略（避免换目录升级后失效）
+  ; 仅当安装目录位于受系统 ACL 保护的 Program Files 目录时才注册 /RL HIGHEST 高权限登录自启任务（彻底封堵 LPE）
   GetFullPathName $6 "$INSTDIR"
+  StrLen $7 "$PROGRAMFILES64\"
+  StrCpy $8 "$6" $7
+  StrLen $9 "$PROGRAMFILES32\"
+  StrCpy $R0 "$6" $9
   ${If} $6 != ""
+  ${AndIf} $8 == "$PROGRAMFILES64\"
+  ${OrIf} $R0 == "$PROGRAMFILES32\"
     ${If} $UpdateMode <> 1
       nsExec::ExecToStack 'schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$6\fd-claude-guard.exe\" --autostart"'
       Pop $0
@@ -46,7 +64,8 @@
       Pop $0
       Pop $1
     ${Else}
-      nsExec::ExecToStack 'schtasks /Query /TN "FDClaudeGuard_AutoStart"'
+      ; 覆盖升级时仅当原有自启任务存在且处于启用态（State != Disabled）才刷新路径与电源策略，绝不复活用户主动禁用的自启任务（使用反引号避免 NSIS 单引号 '' 词法分裂）
+      nsExec::ExecToStack `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t -and $$t.State -ne 'Disabled') { exit 0 } else { exit 1 }"`
       Pop $0
       Pop $1
       ${If} $0 == 0

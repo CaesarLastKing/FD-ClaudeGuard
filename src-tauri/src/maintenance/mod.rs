@@ -1791,10 +1791,7 @@ pub fn backup_and_clean_claude_dirs_selected_with_options(
         selected_categories,
         skip_backup,
     )?;
-    // ACC-P0-1 + P1-12：清理登录态或 CLI 凭据/日志后同步删除本地 statusline-quota.json 并统一失效云端账号审计缓存（覆盖控制台 claude_ban 与设置页清理双入口）
-    if let Some(local_dir) = dirs::data_local_dir() {
-        let _ = fs::remove_file(local_dir.join("FDClaudeGuard").join("statusline-quota.json"));
-    }
+    // ACC-P0-1 + P1-12 + P2-3：仅当勾选清理登录态或日志时才删除 statusline-quota.json 并失效云端缓存（仅清 cache/telemetry 时不误删当前额度快照）
     let touches_auth_or_logs = selected_categories
         .map(|cats| {
             cats.iter()
@@ -1802,6 +1799,9 @@ pub fn backup_and_clean_claude_dirs_selected_with_options(
         })
         .unwrap_or(true);
     if touches_auth_or_logs {
+        if let Some(local_dir) = dirs::data_local_dir() {
+            let _ = fs::remove_file(local_dir.join("FDClaudeGuard").join("statusline-quota.json"));
+        }
         crate::account_audit::invalidate_profile_cloud_cache(
             &crate::account_audit::default_audit_cache_path(),
             "default",
@@ -2020,8 +2020,12 @@ fn clean_claude_cli_credentials_with_backup_with_dirs(
     home_dir: Option<&Path>,
     cli_dir: Option<&Path>,
 ) -> Result<BackupInfo, String> {
+    // 优先清理自定义 CLAUDE_CONFIG_DIR 下的 .claude.json，否则回退 home/.claude.json
+    let custom_claude_json = cli_dir
+        .map(|d| d.join(".claude.json"))
+        .filter(|p| p.exists());
     let roots = ClaudeDataRoots {
-        cli_claude_json: home_dir.map(|h| h.join(".claude.json")),
+        cli_claude_json: custom_claude_json.or_else(|| home_dir.map(|h| h.join(".claude.json"))),
         cli_credentials: cli_dir.map(|d| d.join(".credentials.json")),
         cli_backups_dir: cli_dir.map(|d| d.join("backups")),
         ..Default::default()
@@ -2030,7 +2034,7 @@ fn clean_claude_cli_credentials_with_backup_with_dirs(
     backup_and_clean_with_roots_selected(bdir, &roots, Some(&cats))
 }
 
-/// 供账户审计页直接调用的默认路径 CLI 备份清理（兼容 CLAUDE_CONFIG_DIR，强制循环强杀至 0 进程否则中止 + 清理旧 statusline-quota.json）
+/// 供账户审计页直接调用的默认路径 CLI 备份清理（兼容 CLAUDE_CONFIG_DIR，强制循环强杀至 0 进程否则中止 + 清理旧 statusline-quota.json 与云端缓存）
 pub fn clean_claude_cli_credentials_with_backup() -> Result<BackupInfo, String> {
     if !list_claude_processes().is_empty() {
         for _ in 0..10 {
@@ -2056,6 +2060,10 @@ pub fn clean_claude_cli_credentials_with_backup() -> Result<BackupInfo, String> 
     )?;
     let _ = fs::remove_file(
         crate::account_audit::statusline_bridge::default_statusline_quota_path(),
+    );
+    crate::account_audit::invalidate_profile_cloud_cache(
+        &crate::account_audit::default_audit_cache_path(),
+        "default",
     );
     Ok(info)
 }
@@ -2615,8 +2623,8 @@ fn collect_official_diag_metadata() -> Vec<(String, String)> {
         }
     }
 
-    // 仅以最小白名单提取 ~/.claude/settings.json 的排障所需字段（严禁整文件导出用户自定义 env / hooks / mcpServers 凭据）
-    if let Some(settings) = dirs::home_dir().map(|h| h.join(".claude").join("settings.json")) {
+    // 仅以最小白名单提取 CLI settings.json 的排障所需字段（统一复用 resolve_claude_cli_dir）
+    if let Some(settings) = crate::config::resolve_claude_cli_dir().map(|d| d.join("settings.json")) {
         if let Ok(raw) = fs::read_to_string(settings) {
             let safe_summary = extract_whitelisted_claude_settings_diag(&raw);
             collected.push((
@@ -2987,8 +2995,14 @@ fn default_allowed_explorer_roots() -> Vec<PathBuf> {
     if let Some(d) = dirs::desktop_dir() {
         roots.push(d);
     }
+    if let Some(cli) = crate::config::resolve_claude_cli_dir() {
+        roots.push(cli);
+    }
     if let Some(h) = dirs::home_dir() {
-        roots.push(h.join(".claude"));
+        let def_cli = h.join(".claude");
+        if !roots.contains(&def_cli) {
+            roots.push(def_cli);
+        }
     }
     roots.push(crate::logger::guard_logs_dir());
     roots.push(backups_dir());

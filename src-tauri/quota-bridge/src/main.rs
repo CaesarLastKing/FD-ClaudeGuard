@@ -170,6 +170,30 @@ fn atomic_replace_file_win32(src: &Path, dst: &Path) -> bool {
 }
 
 fn is_reparse_or_symlink_path(path: &Path) -> bool {
+    fn normalize_cmp(p: &Path) -> String {
+        let raw = p.to_string_lossy().replace('/', "\\");
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped.trim_end_matches('\\').to_ascii_lowercase()
+    }
+    fn is_public_ancestor(dir: &Path) -> bool {
+        let cur = normalize_cmp(dir);
+        let mut roots: Vec<PathBuf> = Vec::with_capacity(8);
+        if let Some(home) = dirs::home_dir() {
+            if let Some(up) = home.parent() {
+                roots.push(up.to_path_buf());
+            }
+            roots.push(home.join("AppData"));
+            roots.push(home);
+        }
+        if let Some(local) = dirs::data_local_dir() {
+            roots.push(local);
+        }
+        if let Some(roam) = dirs::config_dir() {
+            roots.push(roam);
+        }
+        roots.push(std::env::temp_dir());
+        roots.iter().any(|r| normalize_cmp(r) == cur)
+    }
     fn check(p: &Path) -> bool {
         let Ok(meta) = fs::symlink_metadata(p) else {
             return false;
@@ -192,7 +216,7 @@ fn is_reparse_or_symlink_path(path: &Path) -> bool {
     }
     let mut cur = path.parent();
     while let Some(dir) = cur {
-        if dir.parent().is_none() || dir.as_os_str().is_empty() {
+        if dir.parent().is_none() || dir.as_os_str().is_empty() || is_public_ancestor(dir) {
             break;
         }
         if check(dir) {
@@ -213,8 +237,18 @@ fn atomic_write_text(path: &Path, text: &str) {
     if is_reparse_or_symlink_path(path) {
         return;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    if fs::write(&tmp, text.as_bytes()).is_ok() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("tmp.{}.{nanos:09x}", std::process::id()));
+    let write_ok = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
+        .is_ok();
+    if write_ok {
         #[cfg(windows)]
         let moved = atomic_replace_file_win32(&tmp, path);
         #[cfg(not(windows))]
@@ -222,6 +256,8 @@ fn atomic_write_text(path: &Path, text: &str) {
         if !moved {
             let _ = fs::remove_file(&tmp);
         }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -280,7 +316,7 @@ fn is_current_process_elevated() -> bool {
     false
 }
 
-fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<String> {
+fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Vec<u8>> {
     // 环境变量深度守卫防短名/包装脚本自递归
     if std::env::var_os("FD_QUOTA_BRIDGE_CHAIN").is_some() {
         return None;
@@ -304,7 +340,8 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Strin
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = Command::new("cmd.exe");
-        c.args(["/C", &orig_cmd]);
+        // P1-10：使用 raw_arg 原样传给 cmd.exe /C，防止含空格双引号路径被 CRT 转义为 \" 导致透传失败
+        c.raw_arg(format!("/C {orig_cmd}"));
         c.creation_flags(CREATE_NO_WINDOW);
         c
     };
@@ -344,11 +381,8 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Strin
                 let bytes = stdout_reader
                     .and_then(|h| h.join().ok())
                     .unwrap_or_default();
-                if status.success() {
-                    let text = String::from_utf8_lossy(&bytes).to_string();
-                    if !text.trim().is_empty() {
-                        return Some(text);
-                    }
+                if status.success() && !bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                    return Some(bytes);
                 }
                 return None;
             }
@@ -390,7 +424,7 @@ fn main() {
         }
         if let Some(forwarded) = forward_to_original_chain(&chain_path, &raw) {
             let mut stdout = io::stdout().lock();
-            let _ = stdout.write_all(forwarded.as_bytes());
+            let _ = stdout.write_all(&forwarded);
             let _ = stdout.flush();
         }
     }

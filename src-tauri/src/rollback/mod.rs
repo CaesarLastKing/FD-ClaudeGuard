@@ -1396,28 +1396,20 @@ pub fn strip_claude_from_clash_yaml_with_baseline(
             if parts.contains(&"Claude-Fixed") {
                 return false;
             }
-            // 修复 E1 + ND-05 + P2-1：同步精准剥离本工具注入的第 3 层第三方遥测（兼容新版进程限定 AND 与旧版全局 DOMAIN-SUFFIX）及用户自定义 REJECT 规则
+            // 修复 E1 + ND-05 + P2-1：统一复用 mihomo 唯一原语剥离第 3 层第三方遥测规则（新旧格式、免疫空白差异）与自定义 REJECT 规则
+            if crate::mihomo::is_guard_claude_telemetry_reject_rule(trimmed) {
+                return false;
+            }
             if parts.len() >= 3
                 && parts[0].eq_ignore_ascii_case("DOMAIN-SUFFIX")
                 && parts[2].eq_ignore_ascii_case("REJECT")
-                && (crate::mihomo::TELEMETRY_REJECT_DOMAINS
+                && custom_rejects
                     .iter()
                     .any(|d| parts[1].eq_ignore_ascii_case(d))
-                    || custom_rejects
-                        .iter()
-                        .any(|d| parts[1].eq_ignore_ascii_case(d)))
             {
                 return false;
             }
-            let low = trimmed.to_ascii_lowercase();
-            !(low.starts_with("and,")
-                && (low.ends_with(",reject") || low.ends_with(",reject-drop"))
-                && (low.contains("(process-name,claude.exe)")
-                    || low.contains("(process-name,chrome-native-host.exe)")
-                    || low.contains("(process-name,cowork-svc.exe)"))
-                && crate::mihomo::TELEMETRY_REJECT_DOMAINS
-                    .iter()
-                    .any(|d| low.contains(&format!("(domain-suffix,{})", d.to_ascii_lowercase()))))
+            true
         });
         // v5 撤回对称：若首次基线中存在原 Google-Fixed 规则（合组时被并入 Claude-Fixed），撤回时无损补回原规则
         if let Some(bl) = baseline {

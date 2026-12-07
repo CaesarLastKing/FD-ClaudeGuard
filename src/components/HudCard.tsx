@@ -632,10 +632,9 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     snapshot.unreadLogCritical !== undefined || snapshot.unreadLogWarnings !== undefined;
   const logCritCount = hasExplicitSplit ? snapshot.unreadLogCritical ?? 0 : logTotalCount;
   const logWarnCount = hasExplicitSplit ? snapshot.unreadLogWarnings ?? 0 : 0;
+  // P1-5：238px 卡片三等分胶囊单格净宽 38px，同时存在 critical 与 warn 时必须优先显出最致命的 critical 异常数（完整明细放 title tooltip），绝不让高危数字被 ellipsis 裁切
   const logTileLabel =
-    logCritCount > 0 && logWarnCount > 0
-      ? `风险 ${logWarnCount} · 异常 ${logCritCount}`
-      : logCritCount > 0
+    logCritCount > 0
       ? `异常 ${logCritCount}`
       : logWarnCount > 0
       ? `风险 ${logWarnCount}`
@@ -691,9 +690,15 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   }, [snapshot.quotaFiveHourResetsAt, snapshot.quotaSevenDayResetsAt]);
 
   // 5h / 7D 实时额度（F-12 零风控本地透传，支持常规 5h+7D 与无 5h 仅 7D 的 Max 账号）
-  const q5Pct = snapshot.quotaFiveHourPct ?? null;
-  const q7Pct = snapshot.quotaSevenDayPct ?? null;
-  const isSevenDayOnly = q5Pct == null && q7Pct != null;
+  // P1-5：前端实时检测 5h/7d 重置点是否已过（防挂机文件不变时旧百分比永驻），且绝不把「5h 过窗」误判成「Max 仅 7D」塞错数字
+  const q5ResetsTs = snapshot.quotaFiveHourResetsAt ? Date.parse(snapshot.quotaFiveHourResetsAt) : NaN;
+  const q7ResetsTs = snapshot.quotaSevenDayResetsAt ? Date.parse(snapshot.quotaSevenDayResetsAt) : NaN;
+  const q5ClientExpired = Number.isFinite(q5ResetsTs) && q5ResetsTs <= Date.now();
+  const q7ClientExpired = Number.isFinite(q7ResetsTs) && q7ResetsTs <= Date.now();
+  const q5Expired = Boolean(snapshot.quotaFiveHourExpired) || q5ClientExpired;
+  const q5Pct = q5Expired ? null : (snapshot.quotaFiveHourPct ?? null);
+  const q7Pct = q7ClientExpired ? null : (snapshot.quotaSevenDayPct ?? null);
+  const isSevenDayOnly = q5Pct == null && !q5Expired && q7Pct != null;
   const hasDualRings = !isSevenDayOnly && q7Pct != null;
   const q5Reset = formatResetCountdown(snapshot.quotaFiveHourResetsAt, true);
   const q7Reset = formatResetCountdown(snapshot.quotaSevenDayResetsAt, true);
@@ -973,22 +978,26 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
           /* ===================== 形态 2：276×132 固定紧凑高度同心套环卡片悬浮窗 ===================== */
           <>
             <div className="hud-hd" data-testid="hud-header">
-              <div
-                className="hud-brand"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleNavigate("console", null, false);
-                }}
-              >
-                <img
-                  src="/app-icon.png"
-                  alt="FD Claude Guard"
-                  data-testid="hud-app-icon"
-                  width={13}
-                  height={13}
-                  className="hud-app-img"
-                />
-                <span className="hud-brand-name">FD Guard</span>
+              {/* P1-5：悬停窗控改为在左上角品牌区原地切换，右侧状态胶囊 1px 不动，彻底消除目标左移逃逸与误点关闭按钮 */}
+              <div className="hud-brand-slot">
+                <div
+                  className="hud-brand"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleNavigate("console", null, false);
+                  }}
+                >
+                  <img
+                    src="/app-icon.png"
+                    alt="FD Claude Guard"
+                    data-testid="hud-app-icon"
+                    width={13}
+                    height={13}
+                    className="hud-app-img"
+                  />
+                  <span className="hud-brand-name">FD Guard</span>
+                </div>
+                {renderHoverControls()}
               </div>
 
               <div className="hud-hd-right">
@@ -1002,7 +1011,6 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                   <span className={dotClass} />
                   <span>{chipText}</span>
                 </span>
-                {renderHoverControls()}
               </div>
             </div>
 
@@ -1371,12 +1379,20 @@ const HUD_STYLES = `
     justify-content: space-between;
     position: relative;
   }
+  .hud-brand-slot {
+    position: relative;
+    height: 19px;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
   .hud-brand {
     display: flex;
     align-items: center;
     gap: 5px;
     cursor: pointer;
     min-width: 0;
+    transition: opacity 140ms var(--ease);
   }
   .hud-brand-name {
     font-size: 11.5px;
@@ -1386,11 +1402,11 @@ const HUD_STYLES = `
     white-space: nowrap;
   }
   .hud-hd-right {
-    position: relative;
     height: 19px;
     display: flex;
     align-items: center;
     justify-content: flex-end;
+    flex-shrink: 0;
   }
   .hud-status-pill {
     height: 18px;
@@ -1402,11 +1418,11 @@ const HUD_STYLES = `
     align-items: center;
     gap: 4px;
     white-space: nowrap;
+    flex-shrink: 0;
     cursor: pointer;
     background: var(--ok-bg);
     border: 1px solid var(--ok-border);
     color: var(--ok-fg);
-    transition: opacity 150ms var(--ease), transform 150ms var(--ease);
   }
   .hud-status-pill.warn {
     background: var(--warning-soft);
@@ -1424,27 +1440,25 @@ const HUD_STYLES = `
     color: var(--primary);
   }
 
-  .hud-hd-right {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 4px;
-    min-width: 0;
-  }
   .hud-ctrls {
+    position: absolute;
+    left: 0;
+    top: 50%;
+    transform: translateY(-50%);
     display: flex;
     align-items: center;
-    gap: 3px;
-    max-width: 0;
+    gap: 4px;
     opacity: 0;
-    overflow: hidden;
     pointer-events: none;
-    transition: opacity 150ms var(--ease), max-width 150ms var(--ease);
+    transition: opacity 140ms var(--ease);
   }
-  /* P2-3：悬停/聚焦时状态胶囊保持可见可点击，右侧操作按钮平滑并列展开，绝不隐藏或覆盖状态胶囊 */
+  .hud-v3:hover .hud-brand,
+  .hud-v3:focus-within .hud-brand {
+    opacity: 0;
+    pointer-events: none;
+  }
   .hud-v3:hover .hud-ctrls,
   .hud-v3:focus-within .hud-ctrls {
-    max-width: 44px;
     opacity: 1;
     pointer-events: auto;
   }
@@ -1452,6 +1466,7 @@ const HUD_STYLES = `
   .h-btn {
     width: 18px;
     height: 18px;
+    flex-shrink: 0;
     border-radius: 5px;
     border: none;
     background: var(--hud-ctrl-bg);

@@ -185,6 +185,8 @@ let deepAuditNodesRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let nodesRefreshInFlight = false;
 // 请求代际序号：防止慢响应乱序覆盖新状态
 let preflightReqSeq = 0;
+let preflightInFlightCount = 0;
+let preflightEventGen = 0;
 let nodesReqSeq = 0;
 let ackLogReqSeq = 0;
 let accountAuditReqSeq = 0;
@@ -282,8 +284,12 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   async refreshPreflight(silent = false) {
+    // P0-1：彻底分离「in-flight 生命周期 (finally 必清 checking)」与「请求/事件代际 (仅防老响应倒灌)」
+    // 绝不因后端在 invoke 返回前先 emit("guard://preflight-updated") 而提前 return 锁死全控制台按钮！
     const seq = ++preflightReqSeq;
     const nodeSeq = ++nodesReqSeq;
+    const startEventGen = preflightEventGen;
+    preflightInFlightCount += 1;
     set({ checking: true });
     try {
       const [preflight, startupAudit, nodeReport] = await Promise.all([
@@ -293,13 +299,13 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       ]);
       const snapshot = await ipc.getSnapshot();
       if (seq !== preflightReqSeq) return;
+      const eventArrivedDuringCall = preflightEventGen !== startEventGen;
       set((state) => ({
-        preflight,
+        preflight: eventArrivedDuringCall ? state.preflight : preflight,
         snapshot,
         startupAudit,
         // 仅当期间未发生更新的切节点/节点刷新请求时才写入 nodeReport，防旧节点快照倒灌
         nodeReport: nodeSeq === nodesReqSeq ? nodeReport : state.nodeReport,
-        checking: false,
       }));
       if (!silent) {
         get().pushToast(
@@ -309,10 +315,12 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         );
       }
     } catch (err) {
-      if (seq === preflightReqSeq) {
+      get().pushToast("重新实测失败", String(err), "danger");
+    } finally {
+      preflightInFlightCount = Math.max(0, preflightInFlightCount - 1);
+      if (preflightInFlightCount === 0) {
         set({ checking: false });
       }
-      get().pushToast("重新实测失败", String(err), "danger");
     }
   },
 
@@ -536,36 +544,19 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         };
       });
 
-      if (patch.lockCfAndStripeToClaude !== undefined) {
-        let syncMsg = "";
-        let syncFailed = false;
-        try {
-          syncMsg = await ipc.syncClashRulePolicy();
-        } catch (syncErr) {
-          syncFailed = true;
-          syncMsg = `配置已保存，但热同步 Clash 规则失败：${String(syncErr)}`;
-        }
-        await get().refreshPreflight(true);
-        void get().refreshAccountAudit(true);
-        if (toastLabel) {
-          const enabled = patch.lockCfAndStripeToClaude;
-          get().pushToast(
-            `${toastLabel} ${enabled ? "已开启" : "已关闭"}`,
-            syncMsg || "已同步更新分流规则策略。",
-            syncFailed ? "danger" : enabled ? "ok" : "info"
-          );
-        }
-      } else if (toastLabel) {
-        const enabled = Object.values(patch)[0];
-        const isBool = typeof enabled === "boolean";
-        const suffix = isBool ? (enabled ? "已开启" : "已关闭") : "已更新";
+      // P2-2：6 项核心防线前后端均已锁死常驻保护，移除已不可达的 lockCfAndStripeToClaude 分支，并按后端真实落盘值 updated 生成提示文案
+      if (toastLabel) {
+        const firstKey = Object.keys(patch)[0] as keyof AppConfig | undefined;
+        const realVal = firstKey !== undefined ? updated[firstKey] : undefined;
+        const isBool = typeof realVal === "boolean";
+        const suffix = isBool ? (realVal ? "已开启" : "已关闭") : "已更新";
         const detail =
-          patch.bootHudOnly === true
+          patch.bootHudOnly === true && updated.bootHudOnly
             ? "下次开机将只显示桌面悬浮状态卡，不弹出主控制台。"
-            : patch.notifyEnabled === false
+            : patch.notifyEnabled === false && !updated.notifyEnabled
             ? "已静音普通预警；熔断与防裸奔等危急警报仍保持强制提醒。"
             : "配置策略已实时保存。";
-        get().pushToast(`${toastLabel}${suffix}`, detail, enabled === false ? "info" : "ok");
+        get().pushToast(`${toastLabel}${suffix}`, detail, realVal === false ? "info" : "ok");
       }
     } catch (err) {
       get().pushToast("保存配置失败", String(err), "danger");
@@ -846,8 +837,8 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   setPreflightFromEvent(report) {
-    // 推进代际号，阻断在途旧 runPreflightChecks 响应回写覆盖后端刚推送的最新预检事件
-    preflightReqSeq += 1;
+    // 仅推进事件代际号（不破坏正在进行的 refreshPreflight 的 checking 复位与 Toast）
+    preflightEventGen += 1;
     const prevGeo = get().preflight.items.find((x) => x.id === "node_geo");
     const nextGeo = report.items.find((x) => x.id === "node_geo");
     const geoChanged =
@@ -863,7 +854,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   setConfigFromEvent(cfg) {
-    configReqSeq += 1;
+    // P1-1：不递增 configReqSeq，避免后端在 update_config 返回前先广播 guard://config-changed 吞掉调用方自己的 Toast 与自启重扫
     applyThemeToDom(cfg.theme);
     set({ config: cfg, ackedLogIds: cfg.ackedLogIds ?? [] });
   },

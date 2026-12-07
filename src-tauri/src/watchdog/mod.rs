@@ -1642,10 +1642,16 @@ pub fn collect_log_analysis_with_acked(
         }
     }
 
-    // 统一 Free 套餐安全降噪口径，与账户审计页「7 类 403 消歧引擎」100% 对齐
-    let free_denoised = apply_free_plan_denoising(&mut all, |org_opt| {
-        crate::account_audit::is_known_safe_free_org_from_cache(org_opt)
-    });
+    // 统一 Free 套餐安全降噪口径，与账户审计页「7 类 403 消歧引擎」100% 对齐；
+    // P1-6：若本轮日志/用量历史已检测到「套餐变更（Free→付费）」，立即禁用 Free 背景 403 降噪，防止 24h 支付高敏期的真实 OAuth 403 被静默吞掉
+    let recent_paid_upgrade = all.iter().any(|e| e.tag == "套餐变更");
+    let free_denoised = if recent_paid_upgrade {
+        0
+    } else {
+        apply_free_plan_denoising(&mut all, |org_opt| {
+            crate::account_audit::is_known_safe_free_org_from_cache(org_opt)
+        })
+    };
     if free_denoised > 0 {
         ignored_noise_count = ignored_noise_count.saturating_add(free_denoised);
         *noise_totals

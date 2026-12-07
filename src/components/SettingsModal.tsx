@@ -163,6 +163,7 @@ export function SettingsModal() {
   const [rootsSummary, setRootsSummary] = useState<ClaudeDataRootsSummary | null>(null);
   const [claudeDesktopInfo, setClaudeDesktopInfo] = useState<ClaudeDesktopInstallInfo | null>(null);
   const [claudeDesktopLoading, setClaudeDesktopLoading] = useState(false);
+  const [claudeDesktopError, setClaudeDesktopError] = useState<string | null>(null);
 
   const autoUpdateCheckedRef = useRef(false);
   const recoveryReqSeqRef = useRef(0);
@@ -239,22 +240,22 @@ export function SettingsModal() {
         autoUpdateCheckedRef.current = true;
         void checkForAppUpdate(true);
       }
-      // 打开版本更新页时按需探测本机 Claude Desktop 安装状态与版本（不扫描 CLI，带卸载/切页防竞态保护）
+      // 打开版本更新页时按需探测本机 Claude Desktop 安装状态与版本（不扫描 CLI，带卸载/切页防竞态保护；报错如实提示不伪造未安装）
       let cancelled = false;
       setClaudeDesktopLoading(true);
+      setClaudeDesktopError(null);
       void ipc
         .inspectClaudeDesktopInstall()
         .then((info) => {
-          if (!cancelled) setClaudeDesktopInfo(info);
-        })
-        .catch(() => {
           if (!cancelled) {
-            setClaudeDesktopInfo({
-              installed: useGuardStore.getState().snapshot.bgClaudeProcs > 0,
-              version: null,
-              installKind: null,
-              exePath: null,
-            });
+            setClaudeDesktopInfo(info);
+            setClaudeDesktopError(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setClaudeDesktopInfo(null);
+            setClaudeDesktopError(String(err));
           }
         })
         .finally(() => {
@@ -1509,7 +1510,11 @@ export function SettingsModal() {
                     <div className="s-sec-hd">
                       <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                         <span className="s-sec-title">网络急救</span>
-                        {hasLoopbackDns ? (
+                        {overviewLoading && !overview ? (
+                          <span className="guard-chip guard-chip-neutral">检测中</span>
+                        ) : overviewError && !overview ? (
+                          <span className="guard-chip guard-chip-fail">检测失败</span>
+                        ) : hasLoopbackDns ? (
                           <span className="guard-chip guard-chip-fail">
                             检测到死 DNS：{overview?.loopbackDnsAdapters.join("、")}
                           </span>
@@ -1652,6 +1657,31 @@ export function SettingsModal() {
                     </div>
 
                     <div className="guard-card">
+                      {overviewError && overview && (
+                        <div
+                          data-testid="rollback-refresh-error"
+                          style={{
+                            padding: "8px 14px",
+                            fontSize: 11.5,
+                            color: "var(--bad-fg)",
+                            background: "var(--bad-bg)",
+                            borderBottom: "1px solid var(--bad-border)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                          }}
+                        >
+                          <span>刷新撤回状态失败（当前显示上次缓存）：{overviewError}</span>
+                          <button
+                            type="button"
+                            className="guard-btn guard-btn-flat guard-btn-xs"
+                            onClick={() => void loadRecoveryData(true)}
+                          >
+                            重试
+                          </button>
+                        </div>
+                      )}
                       {overviewLoading && !overview ? (
                         <div style={{ padding: "14px", fontSize: 12, color: "var(--text-3)" }}>
                           正在读取系统与 Clash 首次基线快照...
@@ -1823,7 +1853,7 @@ export function SettingsModal() {
                         <span className="s-sec-title">历史备份快照</span>
                         <span className="s-sec-note">按时间倒序 · 自动保留最近 10 份</span>
                       </div>
-                      {backups.length > 0 && (
+                      {!backupsError && backups.length > 0 && (
                         <button
                           type="button"
                           disabled={busy}
@@ -2154,6 +2184,8 @@ export function SettingsModal() {
                                   <span className="s-row-title">Claude Desktop</span>
                                   {claudeDesktopLoading && !claudeDesktopInfo ? (
                                     <span className="guard-chip guard-chip-neutral">检测中...</span>
+                                  ) : claudeDesktopError && !claudeRunning ? (
+                                    <span className="guard-chip guard-chip-warn">探测失败</span>
                                   ) : claudeInstalled ? (
                                     <>
                                       {verChipText && (
@@ -2173,6 +2205,8 @@ export function SettingsModal() {
                                 <div className="s-row-desc">
                                   {claudeRunning
                                     ? "Claude Desktop 正在运行，如需查看版本更新可前往微软商店或 Claude 官网"
+                                    : claudeDesktopError
+                                    ? `安装状态探测失败（${claudeDesktopError}），可重新打开设置重试`
                                     : claudeInstalled
                                     ? "已检测本机安装包，请在控制台体检通过后安全启动"
                                     : "尚未检测到本机安装 Claude Desktop，点击右侧直达微软商店下载安装"}
@@ -2273,7 +2307,10 @@ export function SettingsModal() {
                                 "所有客户端更新包均通过 GitHub Releases 官方渠道分发，并在安装前经过 Ed25519 公钥签名强校验，下载过程优先走本机代理，确保安全与高速。"
                               )}
                             </div>
-                            <div className="s-row-desc">
+                            <div
+                              className="s-row-desc"
+                              style={updateError ? { whiteSpace: "normal", overflow: "visible" } : undefined}
+                            >
                               {updateError ? (
                                 <>
                                   <span>{updateError} </span>

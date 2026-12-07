@@ -3189,6 +3189,46 @@ pub const AGY_TELEMETRY_DOMAINS: &[&str] = &[
     "businessaicode.googleapis.com",
 ];
 
+/// P0-2 / P2-1 全仓唯一 AND 规则归一化原语：去空白、去连字符、转小写，
+/// 兼容 Mihomo 运行态 `/rules` 无连字符序列化 `((DomainSuffix,sentry.io) && (ProcessName,Claude.exe))`
+/// 与 YAML/Script.js 带连字符格式 `AND,((DOMAIN-SUFFIX,sentry.io),(PROCESS-NAME,Claude.exe)),REJECT`
+pub fn normalize_clash_rule_compact(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 判断单条规则是否属于本工具注入的第 3 层 Claude 第三方遥测拦截规则（同时兼容新版进程限定 AND 与旧版全局 DOMAIN-SUFFIX，免疫空白/大小写差异）
+pub fn is_guard_claude_telemetry_reject_rule(rule: &str) -> bool {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let compact = normalize_clash_rule_compact(trimmed);
+    let ends_reject = compact.ends_with(",reject") || compact.ends_with(",rejectdrop");
+    if !ends_reject {
+        return false;
+    }
+    if compact.starts_with("domainsuffix,") {
+        return TELEMETRY_REJECT_DOMAINS.iter().any(|d| {
+            let dc = normalize_clash_rule_compact(d);
+            compact == format!("domainsuffix,{dc},reject")
+                || compact == format!("domainsuffix,{dc},rejectdrop")
+        });
+    }
+    if compact.starts_with("and,") {
+        let has_claude_proc = REQUIRED_CLAUDE_PROCESSES
+            .iter()
+            .any(|p| compact.contains(&format!("(processname,{})", normalize_clash_rule_compact(p))));
+        let has_tel_dom = TELEMETRY_REJECT_DOMAINS
+            .iter()
+            .any(|d| compact.contains(&format!("(domainsuffix,{})", normalize_clash_rule_compact(d))));
+        return has_claude_proc && has_tel_dom;
+    }
+    false
+}
+
 /// 判断一条规则是否为本工具注入的 AGY 进程精准遥测 REJECT 规则（供回滚精准对称剥离）
 pub fn is_guard_agy_telemetry_reject_rule(rule_line: &str) -> bool {
     let compact: String = rule_line
@@ -3743,15 +3783,18 @@ pub fn resolve_first_matching_rule_proxy(rules: &[Value], domain: &str) -> Optio
                 proxy != "Claude-Fixed" && opaque_ruleset_may_hijack_domain(&rtype, &payload, &target)
             }
             "and" => {
-                // 跳过纯 UDP 443 的 QUIC REJECT 规则与限定特定进程的 AGY 遥测规则（不影响常规 TCP 路由）
+                // 跳过纯 UDP 443 的 QUIC REJECT 规则与限定特定进程的遥测规则（不影响常规 TCP 路由）
+                // P0-2：使用 normalize_clash_rule_compact 兼容 Mihomo 运行态无连字符序列化 `ProcessName` / `DomainSuffix`
+                let compact = normalize_clash_rule_compact(&payload);
                 let is_quic_udp_443 =
-                    payload.contains("udp") && payload.contains("443") && is_reject_proxy(proxy);
-                let is_process_scoped = payload.contains("process-name,");
+                    compact.contains("udp") && compact.contains("443") && is_reject_proxy(proxy);
+                let is_process_scoped = compact.contains("processname,");
                 if is_quic_udp_443 || is_process_scoped {
                     false
                 } else {
-                    payload.contains(&format!("domain-suffix,{target}"))
-                        || payload.contains(&format!("domain,{target}"))
+                    let target_c = normalize_clash_rule_compact(&target);
+                    compact.contains(&format!("domainsuffix,{target_c}"))
+                        || compact.contains(&format!("domain,{target_c}"))
                 }
             }
             "match" => true,
@@ -3764,12 +3807,15 @@ pub fn resolve_first_matching_rule_proxy(rules: &[Value], domain: &str) -> Optio
     None
 }
 
-/// 针对 Claude 进程模拟自上而下首命中代理组（P2-1：同时识别进程限定遥测规则 `AND,((DOMAIN-SUFFIX,<d>),(PROCESS-NAME,<claude_proc>)),REJECT` 与传统域名规则）
+/// 针对单个指定 Claude 进程模拟自上而下首命中代理组（P0-2：兼容 Mihomo 运行态无连字符 `((DomainSuffix,x) && (ProcessName,y))` 与带连字符格式，并排除纯 UDP 443 QUIC 规则）
 fn resolve_first_matching_rule_proxy_for_claude_proc(
     rules: &[Value],
     domain: &str,
+    proc_name: &str,
 ) -> Option<String> {
     let target = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let target_c = normalize_clash_rule_compact(&target);
+    let proc_c = normalize_clash_rule_compact(proc_name);
     for r in rules {
         let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
         let payload = r
@@ -3798,12 +3844,17 @@ fn resolve_first_matching_rule_proxy_for_claude_proc(
                         .unwrap_or(false)
             }
             "and" => {
-                let dom_hit = payload.contains(&format!("domain-suffix,{target})"))
-                    || payload.contains(&format!("domain,{target})"));
-                let proc_hit = REQUIRED_CLAUDE_PROCESSES
-                    .iter()
-                    .any(|p| payload.contains(&format!("process-name,{})", p.to_ascii_lowercase())));
-                dom_hit && proc_hit
+                let compact = normalize_clash_rule_compact(&payload);
+                // 排除纯 UDP 443 QUIC 规则，避免误把仅禁 UDP 443 的规则当成全协议遥测拦截
+                let is_quic_udp_443 = compact.contains("udp") && compact.contains("443");
+                if is_quic_udp_443 {
+                    false
+                } else {
+                    let dom_hit = compact.contains(&format!("domainsuffix,{target_c})"))
+                        || compact.contains(&format!("domain,{target_c})"));
+                    let proc_hit = compact.contains(&format!("processname,{proc_c})"));
+                    dom_hit && proc_hit
+                }
             }
             "geosite" | "ruleset" => {
                 opaque_ruleset_may_hijack_domain(&rtype, &payload, &target)
@@ -3927,14 +3978,18 @@ pub fn audit_claude_rules(
         }
     }
 
-    // 3. 校验第 3 层第三方遥测域对 Claude 进程首命中必须为 REJECT（P2-1：支持进程限定 AND 规则防误伤浏览器，同时抓出后缀逃逸）
+    // 3. 校验第 3 层第三方遥测域对全部必需 Claude 进程首命中均必须为 REJECT（P0-2：支持 Mihomo 无连字符 AND 序列化，且缺任一必需进程均检出逃逸）
     for &domain in TELEMETRY_REJECT_DOMAINS {
-        let first = resolve_first_matching_rule_proxy_for_claude_proc(rules, domain);
-        if !first.as_deref().map(is_reject_proxy).unwrap_or(false) {
-            report.telemetry_escape_items.push((
-                domain.to_string(),
-                first.unwrap_or_else(|| "未拦截(放行)".into()),
-            ));
+        let mut escaped_proxy: Option<String> = None;
+        for &proc_name in REQUIRED_CLAUDE_PROCESSES {
+            let first = resolve_first_matching_rule_proxy_for_claude_proc(rules, domain, proc_name);
+            if !first.as_deref().map(is_reject_proxy).unwrap_or(false) {
+                escaped_proxy = Some(first.unwrap_or_else(|| "未拦截(放行)".into()));
+                break;
+            }
+        }
+        if let Some(proxy_desc) = escaped_proxy {
+            report.telemetry_escape_items.push((domain.to_string(), proxy_desc));
         }
     }
 
@@ -4894,5 +4949,46 @@ mod tests {
             "运行态缺少 v5 Google/AGY 规则时绝不允许报假绿: {:?}",
             rep
         );
+    }
+
+    #[test]
+    fn rt2_p0_mihomo_hyphenless_and_rules_audit_and_strip_symmetry() {
+        // 实证模拟 Mihomo 官方 GET /rules 返回的无连字符 AND 序列化格式：((DomainSuffix,x) && (ProcessName,y))
+        let mut live_rules = Vec::new();
+        for &d in TELEMETRY_REJECT_DOMAINS {
+            for &p in REQUIRED_CLAUDE_PROCESSES {
+                live_rules.push(serde_json::json!({
+                    "type": "AND",
+                    "payload": format!("((DomainSuffix,{d}) && (ProcessName,{p}))"),
+                    "proxy": "REJECT"
+                }));
+            }
+        }
+        // 同时测试仅缺 1 个必需进程（cowork-svc.exe）必须被抓出逃逸
+        let mut incomplete_rules = live_rules.clone();
+        incomplete_rules.retain(|r| {
+            !r.get("payload")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .contains("cowork-svc.exe")
+        });
+
+        let full_rep = audit_claude_rules(&live_rules, None, None, false);
+        assert!(
+            full_rep.telemetry_escape_items.is_empty(),
+            "Mihomo 无连字符 AND 规则覆盖全部必需进程时必须 0 逃逸，实际={:?}",
+            full_rep.telemetry_escape_items
+        );
+        let inc_rep = audit_claude_rules(&incomplete_rules, None, None, false);
+        assert!(
+            !inc_rep.telemetry_escape_items.is_empty(),
+            "缺失任一必需 Claude 进程的遥测规则时必须报逃逸"
+        );
+        // 撤回剥离原语兼容空格/新旧格式
+        assert!(is_guard_claude_telemetry_reject_rule(
+            "AND, ((DOMAIN-SUFFIX, sentry.io), (PROCESS-NAME, Claude.exe)), REJECT"
+        ));
+        assert!(is_guard_claude_telemetry_reject_rule("DOMAIN-SUFFIX, sentry.io, REJECT"));
+        assert!(!is_guard_claude_telemetry_reject_rule("DOMAIN-SUFFIX, claude.ai, Claude-Fixed"));
     }
 }

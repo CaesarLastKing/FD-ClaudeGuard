@@ -709,6 +709,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         triggered_playbook_ids,
         hud_events,
         quota_five_hour_pct: None,
+        quota_five_hour_expired: false,
         quota_five_hour_resets_at: None,
         quota_seven_day_pct: None,
         quota_seven_day_resets_at: None,
@@ -2440,19 +2441,12 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
             }
     };
 
-    let keys = [
-        "ANTHROPIC_BASE_URL",
-        "CLAUDE_API_BASE_URL",
-        "CLAUDE_CODE_API_BASE_URL",
-        "ANTHROPIC_API_BASE_URL",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-    ];
+    // 统一复用 ALL_ANTHROPIC_ENDPOINT_ENV_KEYS（含 ANTHROPIC_API_URL），彻底消灭巡检与清理键列表分裂
+    let mut keys: Vec<&str> = crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS.to_vec();
+    keys.extend_from_slice(&["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]);
     // 非 Windows 平台无注册表，退回检查当前进程环境；Windows 平台以持久化真源 HKCU/HKLM 为准，避免已清完注册表后自身进程旧快照永远卡红
     #[cfg(not(windows))]
-    for k in keys {
+    for &k in &keys {
         if let Ok(v) = std::env::var(k) {
             check_pair("Process ENV", k, &v);
         }
@@ -2465,7 +2459,7 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
         use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
         use winreg::RegKey;
         if let Ok(env_key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment") {
-            for k in keys {
+            for &k in &keys {
                 if let Ok(v) = env_key.get_value::<String, _>(k) {
                     check_pair("HKCU\\Environment", k, &v);
                 }
@@ -2474,7 +2468,7 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
         if let Ok(sys_env_key) = RegKey::predef(HKEY_LOCAL_MACHINE)
             .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
         {
-            for k in keys {
+            for &k in &keys {
                 if let Ok(v) = sys_env_key.get_value::<String, _>(k) {
                     check_pair("HKLM\\Environment", k, &v);
                 }
@@ -2516,18 +2510,18 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
         }
     }
 
-    // 检查 ~/.claude/settings.json 中是否存在第三方 ANTHROPIC_BASE_URL
+    // 检查 settings.json 中全部官方端点覆盖键（统一复用 ALL_ANTHROPIC_ENDPOINT_ENV_KEYS）
     if let Some(settings_path) = claude_settings_path() {
         if let Ok(raw) = fs::read_to_string(settings_path) {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(base_url) = val
-                    .get("env")
-                    .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
-                    .and_then(|v| v.as_str())
-                {
-                    if is_third_party_base_url(base_url) {
-                        oauth_relay = true;
-                        conflicts.push(format!("settings.json ANTHROPIC_BASE_URL={base_url}"));
+                if let Some(env_obj) = val.get("env").and_then(|e| e.as_object()) {
+                    for ep_key in crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS {
+                        if let Some(base_url) = env_obj.get(ep_key).and_then(|v| v.as_str()) {
+                            if is_third_party_base_url(base_url) {
+                                oauth_relay = true;
+                                conflicts.push(format!("settings.json {ep_key}={base_url}"));
+                            }
+                        }
                     }
                 }
             }
@@ -2716,24 +2710,32 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
         }
     }
 
-    // 同步移除 settings.json 中的第三方 ANTHROPIC_BASE_URL（不碰账号目录）
+    // 同步移除 settings.json 中全部第三方端点覆盖键（统一复用 ALL_ANTHROPIC_ENDPOINT_ENV_KEYS，不碰账号目录）
     if let Some(settings_path) = claude_settings_path() {
         if let Ok(raw) = fs::read_to_string(&settings_path) {
             if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
+                let mut modified = false;
                 if let Some(env_map) = val.get_mut("env").and_then(|e| e.as_object_mut()) {
-                    if let Some(base_url) = env_map
-                        .get("ANTHROPIC_BASE_URL")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                    {
-                        if is_third_party_base_url(&base_url) {
-                            settings_orig_base_url = Some(base_url.clone());
-                            backed_up.insert("settings:ANTHROPIC_BASE_URL".into(), Value::String(base_url));
-                            env_map.remove("ANTHROPIC_BASE_URL");
-                            if let Ok(serialized) = serde_json::to_string_pretty(&val) {
-                                let _ = atomic_write_text(&settings_path, &serialized);
+                    for ep_key in crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS {
+                        if let Some(base_url) = env_map
+                            .get(ep_key)
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                        {
+                            if is_third_party_base_url(&base_url) {
+                                if ep_key == "ANTHROPIC_BASE_URL" {
+                                    settings_orig_base_url = Some(base_url.clone());
+                                }
+                                backed_up.insert(format!("settings:{ep_key}"), Value::String(base_url));
+                                env_map.remove(ep_key);
+                                modified = true;
                             }
                         }
+                    }
+                }
+                if modified {
+                    if let Ok(serialized) = serde_json::to_string_pretty(&val) {
+                        let _ = atomic_write_text(&settings_path, &serialized);
                     }
                 }
             }
@@ -5698,12 +5700,13 @@ pub async fn execute_one_click_fix_all(
                 || i.summary.contains("争夺路由"))
     });
 
-    // 1. 合并单次重启前置门禁：只要 Clash 离线或 TUN 未开（且非端口冲突），按需拉起 Clash Verge 或开启 TUN
+    // 1. 合并单次重启前置门禁：
+    //    - P1-4：若 Clash 原本离线 (proxy_failed)，严禁因为 probe_tun_adapter(None) 必然报 Fail 就预先改写 verge.yaml 强开 TUN 并关系统代理；
+    //      先干净拉起 Clash 上线并复测，仅当 Clash 已在线且 TUN 确实未开时才执行 TUN 开启与平滑重启。
     let mut attempted_ids: Vec<String> = Vec::new();
     if (proxy_failed && !proxy_port_conflict) || tun_failed {
-        // P1-11：仅当 TUN 项本身未通过且服务就绪时才允许开启 TUN，绝不在仅 Clash 离线 (proxy_failed) 时擅自强开 TUN 并关系统代理
-        let mut can_enable_tun = tun_failed;
-        if tun_failed {
+        let mut can_enable_tun = !proxy_failed && tun_failed;
+        if can_enable_tun {
             let svc_ok = tokio::task::spawn_blocking(ensure_clash_verge_service_ready)
                 .await
                 .unwrap_or_else(|_| Err("检查 Clash Verge 服务状态失败".into()));
@@ -5726,12 +5729,12 @@ pub async fn execute_one_click_fix_all(
             }
         }
         let online = if proxy_failed {
-            // Clash 原本离线：直接启动（若进程僵死再重启）
+            // Clash 原本离线：直接启动（不篡改用户现有 TUN/系统代理偏好）
             if bring_clash_verge_to_front() && wait_clash_online_brief(6500).await {
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 true
             } else {
-                restart_clash_and_wait_online(can_enable_tun).await
+                restart_clash_and_wait_online(false).await
             }
         } else if can_enable_tun {
             // Clash 在线但 TUN 未开：平滑重启一次加载 verge.yaml 使界面开关与内核同步亮蓝（同时关闭系统代理防双开）
@@ -5746,8 +5749,21 @@ pub async fn execute_one_click_fix_all(
             current_bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
             if proxy_failed {
                 attempted_ids.push("node_proxy".to_string());
-            }
-            if tun_failed {
+                // 若刚才仅拉起 Clash 后发现该实例确实未开 TUN 且服务就绪，则热补一次 TUN 开启（不再遗留一轮修不完）
+                let still_tun_failed = current_bundle
+                    .report
+                    .items
+                    .iter()
+                    .any(|i| i.id == "node_tun" && i.status != CheckStatus::Ok);
+                if still_tun_failed {
+                    if let Ok(res) = execute_fix_item("node_tun", cfg, bg_claude_procs).await {
+                        if res.success {
+                            attempted_ids.push("node_tun".to_string());
+                            current_bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
+                        }
+                    }
+                }
+            } else if tun_failed {
                 attempted_ids.push("node_tun".to_string());
             }
             if group_failed_init {
@@ -6519,6 +6535,13 @@ pub fn detect_script_js_drift(script_raw: Option<&str>, lock_cf_and_stripe: bool
     }
     if !(code_only.contains("NETWORK,UDP") && code_only.contains("DST-PORT,443") && code_only.contains("claude.ai")) {
         missing.push("禁用 QUIC UDP 443 防双出口分裂");
+    }
+    // P1-1：检出旧版全局 DOMAIN-SUFFIX 遥测规则（防误杀浏览器 Sentry/Datadog/Intercom），引导升级为精准 Claude 进程限定 AND 规则
+    let has_legacy_global_tel = code_only.contains("\"DOMAIN-SUFFIX,sentry.io,REJECT\"")
+        || code_only.contains("'DOMAIN-SUFFIX,sentry.io,REJECT'");
+    let has_scoped_tel = code_only.contains("AND,((DOMAIN-SUFFIX,sentry.io),(PROCESS-NAME,Claude.exe)),REJECT");
+    if has_legacy_global_tel || !has_scoped_tel {
+        missing.push("进程限定第 3 层遥测拦截（防误伤浏览器 Sentry/Datadog）");
     }
     // 统一自定义脚本判定原语（与合并引擎 100% 同源，防止二次修复误覆写用户自定义脚本）
     let is_custom_user_script = is_custom_user_override_script(&code_only);
@@ -7332,6 +7355,11 @@ pub fn inject_claude_fixed_into_yaml_value_full(
             )
             .collect()
     };
+    // P1-1：热重载升级时自动清除旧版 14 条全局第三方遥测 REJECT 规则，避免老用户浏览器继续被残留旧规则误杀
+    for &tel_dom in TELEMETRY_REJECT_DOMAINS {
+        removable_rules.insert(format!("DOMAIN-SUFFIX,{tel_dom},REJECT"));
+        removable_rules.insert(format!("DOMAIN-SUFFIX,{tel_dom},REJECT-DROP"));
+    }
     for rr in removed_rules {
         removable_rules.insert(rr.clone());
         // 同步清理自定义 Claude 域自动配套生成的 QUIC UDP 443 REJECT 规则，避免移除后残留
