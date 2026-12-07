@@ -67,9 +67,9 @@
 | **Clash Verge 全局脚本与覆写规则**（`Script.js` / `profiles.yaml`） | 否（用户目录） | `src-tauri/src/preflight/mod.rs:6008,6956,7046,7125` | 改写前调用 `capture_clash_rules_baseline_if_needed()`（`src-tauri/src/rollback/mod.rs:859`）保留首次原文件快照，支持一键撤回；**严禁 `taskkill /F` 强杀 `clash-verge.exe`**（已受 `check-contracts.mjs` 第 8 维门禁强制锁定）。 |
 | **Claude Code CLI `settings.json` 降噪变量与 `statusLine` 实时额度桥接** | 否（`~/.claude/settings.json`） | `src-tauri/src/account_audit/mod.rs:2856,2910`、`src-tauri/src/account_audit/statusline_bridge.rs:395` | 改写前调用 `capture_claude_settings_env_baseline_if_needed()`（`rollback/mod.rs:1005`）与 `capture_claude_statusline_baseline_if_needed()`（`rollback/mod.rs:1034`）；且自动链式透传用户原有 `statusLine`，支持一键精准还原。 |
 | **系统环境变量冲突清理**（非官方 `ANTHROPIC_BASE_URL` 等） | 否（HKCU 环境变量） | `src-tauri/src/preflight/mod.rs:2629`、`src-tauri/src/account_audit/mod.rs:2994` | 改写前调用 `capture_sys_env_baseline_if_needed()`（`rollback/mod.rs:706`）备份原键值，可一键撤回。 |
-| **开机自启计划任务**（`schtasks`） | 否（当前用户登录触发） | `src-tauri/src/startup_audit/mod.rs:30-82` | 设置页开关或清理恢复页可随时删除对应计划任务。 |
+| **开机自启计划任务**（`schtasks`） | 否（当前用户登录触发，安装包锁死 `Program Files` 受保护目录） | `src-tauri/src/startup_audit/mod.rs`、`src-tauri/nsis/hooks.nsh` | 启用前强制校验程序位于受系统 ACL 保护的 `Program Files` 目录（NSIS 安装器禁止自定义安装路径），防止 `/RL HIGHEST` 低权限目录提权；设置页开关或清理恢复页可随时删除并实证校验任务已卸载。 |
 
-> **统一提权执行器与写盘审计**：全仓关键配置落盘 100% 经 `atomic_write_text_safe`（`src-tauri/src/config/mod.rs`）执行符号链接 / Windows NTFS Junction 重解析点校验 + Win32 `MoveFileExW` 真原子替换（生产源码 0 处裸 `fs::write`）；所有提权 PowerShell 经 `run_ps_elevated_checked` 采用 `-EncodedCommand`、UTF-8 编码头与 Base64 传参；全量 77 个 Tauri IPC 采用反白名单默认受控，全部写操作/外连/控制命令均受 `ensure_main_window_caller` 主窗口权限隔离。
+> **统一提权执行器与写盘审计**：全仓关键配置落盘 100% 经 `atomic_write_text_safe`（`src-tauri/src/config/mod.rs`）执行符号链接 / Windows NTFS Junction 重解析点校验 + 随机后缀 `create_new(true)` 独占创建 + Win32 `MoveFileExW` 真原子替换（生产源码 0 处裸 `fs::write`）；所有提权 PowerShell 经 `run_ps_elevated_checked` 采用 `-EncodedCommand`、UTF-8 编码头与 Base64 传参；全量 77 个 Tauri IPC 采用反白名单默认受控，全部写操作/外连/控制命令均受 `ensure_main_window_caller` 主窗口权限隔离。
 > **交易所策略组跨组提示**：`Claude-Fixed` 严格隔离且不触碰 `Binance-Proxy` 等独立交易所策略组；人机盾（`challenges.cloudflare.com`）与 Stripe 支付（`stripe.com` / `stripe.network`）已内置常驻锁定至 `Claude-Fixed`（不可关闭），若浏览器或 `Binance.exe` 触发的第三方验证码遇地区限制，建议为交易所使用独立浏览器环境或单独配置分流规则。
 
 ---
@@ -103,7 +103,7 @@
 在仓库根目录执行以下命令即可复现静态安全契约与代码校验：
 
 ```bash
-# 运行 10 维跨界静态契约检查（含 Rust 外连域名白名单、防裸连 sk、禁强杀 clash-verge、原子写与 UTF-8 门禁）
+# 运行 14 维跨界静态契约检查（含 Rust 外连域名白名单、全量 IPC 反白名单隔离、防裸连 sk、禁强杀 clash-verge、原子写、生产 CSP 与 UTF-8 门禁）
 npm run check:contracts
 ```
 

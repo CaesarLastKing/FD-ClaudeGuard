@@ -7,6 +7,22 @@
 
 ---
 
+## [0.4.28] - 2026-12-07
+
+### [系统性红队纵深加固] 锁定受保护安装目录、单一规则/路径原语、1s 雷达回环豁免、额度/封号语义闭环与前端状态机重构
+- **安装目录锁死与原子写盘/Sidecar 安全边界**：
+  - NSIS `hooks.nsh` 在 `NSIS_HOOK_PREINSTALL` 强制锁定 `$PROGRAMFILES64\FD Claude Guard` 禁止自定义安装目录，覆盖升级仅刷新非禁用状态计划任务；`startup_audit` 启用自启强制校验受保护 `Program Files` 路径并实证校验卸载结果，彻底堵死 `/RL HIGHEST` 低权限目录提权面。
+  - `atomic_write_text_safe` 升级不可预测随机后缀 + `OpenOptions::create_new(true)` 独占创建；公共系统目录豁免废除单段目录名碰撞改精确规范路径比对；`fd-quota-bridge` 透传 `cmd.exe` 改用 `CommandExt::raw_arg` 且原样透传 stdout 原始字节防 GBK 乱码。
+- **Mihomo 规则 / 1s 雷达 / 预检 / 撤回单一真源**：
+  - 抽取全仓唯一规则归一化与遥测匹配原语（兼容 Mihomo 真机无连字符规则，逐进程核验 `REQUIRED_CLAUDE_PROCESSES` 并排除 UDP 443），写入、预检、旧版 14 条全局遥测规则清洗与撤回 100% 对称。
+  - 1s 连接雷达精准豁免 IPv4/IPv6 本机回环（`127.0.0.0/8` / `::1` / `localhost`）防误杀本地 MCP 与 OAuth 回调；区分永久熔断与临时 `WakeWindow*` 防火墙规则并绑定唤醒世代锁 + 2.5s 去抖；紧急熔断改并发 `DELETE` 跳过空 `id`；统一 `ALL_ANTHROPIC_ENDPOINT_ENV_KEYS`、`resolve_claude_cli_dir()` 与 `resolve_claude_json_path()`；防裸奔决策改结构化判定禁扫节点名。
+- **遥测与心跳事件驱动 + 账号审计 / 额度语义闭环**：
+  - 遥测与极简活跃心跳收敛为默认开启单开关，冷启/升级由「12 项必须项全部通过」事件驱动补报 `start`（无盲目高频重试），`Schema v2 → v3` 仅恢复 v0.4.25/26 被误关用户并尊重早期手动关闭用户；云端业务数据长期留存，心跳升级双层限流（per-IP + `ip:installHash`）与可选加盐。
+  - `cloud_probe` 区分 `chat_probe_state`（`ok` / `restricted` / `unknown`），网络/CF/5xx 波动不再误判半封号 ≤15 分；保留无 org 封号实锤快照；透传 `quota_five_hour_expired` 精准区分过窗「待刷新」与 Max 仅 7D；HUD 悬停窗控改左上角品牌区原地切换防误点关闭，日志胶囊优先直出红危异常数并以 `aria-label` 承载完整明细。
+- **前端单向状态机与发版门禁**：
+  - `guardStore` 引入 `preflightInFlightCount` 与事件世代号根治后端先 emit 再返回 invoke 锁死 `checking` 或吞 Toast；实时连接页 `finally` 必清 loading、3s 轮询单飞锁、失联顶部告警并冻结计时；日志自动已读按 ID 签名防 >500 死循环；撤回/探测失败不再假绿；6 项核心防线前后端永久锁死。
+  - CI 发布管线改用独立 `scripts/extract-release-notes.mjs`（强断言 Git Tag 与 `package.json` 版本一致），`scripts/check-contracts.mjs` 补齐 4 处扫描盲区达成 14 维零漏网静态守卫。
+
 ## [0.4.27] - 2026-12-06
 
 ### [实机红队对抗深度根治] 防裸奔分级去误杀、单号安全持久化确认、残留防火墙零失忆同步、深测并发互斥与笔记本自启电源修复
