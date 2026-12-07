@@ -1160,7 +1160,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                   <div
                     data-testid="hud-tile-log"
                     className={`hud-pill ${logTileTone}`}
-                    title={logTileTooltip}
+                    aria-label={logTileTooltip}
                     onClick={(e) => {
                       e.stopPropagation();
                       handleNavigate("audit", "logs", false);
