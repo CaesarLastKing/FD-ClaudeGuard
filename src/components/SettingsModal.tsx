@@ -2235,12 +2235,15 @@ export function SettingsModal() {
                                     setClaudeDesktopLoading(true);
                                     setClaudeDesktopError(null);
                                     void ipc
-                                      .getClaudeDesktopInstallInfo()
+                                      .inspectClaudeDesktopInstall()
                                       .then((info) => {
                                         setClaudeDesktopInfo(info);
                                         setClaudeDesktopError(null);
                                       })
-                                      .catch((e) => setClaudeDesktopError(String(e)))
+                                      .catch((err) => {
+                                        setClaudeDesktopInfo(null);
+                                        setClaudeDesktopError(String(err));
+                                      })
                                       .finally(() => setClaudeDesktopLoading(false));
                                   }}
                                 >
