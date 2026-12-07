@@ -394,21 +394,30 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
   const violations = [];
   const seen = new Set();
 
-  const scanText = (text, baseLine) => {
-    const sanitized = text.replace(
+  const scanText = (text, baseLine, stripWhatwgCtl = false) => {
+    // 仅替换精确的微软 XML 命名空间字面量，不跳过同一行的其他代码
+    let sanitized = text.replace(
       /xmlns\s*=\s*"http:\/\/schemas\.microsoft\.com\/[^"]*"/gi,
       ""
     );
+    // WHATWG URL Standard §4.3：解析前会剥离 ASCII TAB (0x09) / LF (0x0A) / CR (0x0D)，
+    // 对已词法提取出的单个 Rust 字符串字面量同步执行剥离，封堵 `https://github.com\t.evil.example` 截断绕过
+    if (stripWhatwgCtl) {
+      sanitized = sanitized.replace(/[\t\r\n]+/g, "");
+    }
+    // 匹配 special scheme 后 1 个及以上 '/' 或 '\'（WHATWG URL 与 reqwest 均将单斜杠/单反斜杠解析为 authority）
     const urlMatches = sanitized.matchAll(
-      /https?:[\\/]{2,}(?:\[[0-9a-fA-F:.%]+\]|[^\s"'`<>()[\]{}])+/gi
+      /https?:[\\/]+(?:\[[0-9a-fA-F:.%]+\]|[^\s"'`<>()[\]{}])+/gi
     );
     for (const m of urlMatches) {
       const rawUrl = m[0].replace(/[.,;:]+$/, "");
       if (/^https?:[\\/]+$/i.test(rawUrl)) continue;
-      const lineOffset = sanitized.slice(0, m.index).split("\n").length - 1;
+      const lineOffset = stripWhatwgCtl
+        ? 0
+        : sanitized.slice(0, m.index).split("\n").length - 1;
       const lineNo = baseLine + lineOffset;
 
-      // WHATWG URL 与 Rust reqwest 会把 scheme 后的任意混合 '/' / '\' 序列归一化为 '//'（如 https:\\evil.com、https:/\evil.com、https:///\evil.com）
+      // WHATWG URL 与 Rust reqwest 会把 scheme 后的任意 '/' / '\' 序列归一化为 '//'
       const normalizedUrl = rawUrl.replace(/^(https?:)[\\/]+/i, "$1//");
       const afterScheme = normalizedUrl.replace(/^https?:\/\//i, "");
       const authority = afterScheme.split(/[/?#\\]/)[0];
@@ -448,12 +457,12 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
     }
   };
 
-  // 1. 词法提取并解码全部 Rust 字符串字面量（精确拦截 \xNN / \u{...} / 行延续 / 原始串）
+  // 1. 词法提取并解码全部 Rust 字符串字面量（按 WHATWG 规则剥除 ASCII TAB/LF/CR，拦截全部转义/反斜杠/单斜杠变体）
   for (const item of extractDecodedRustStrings(prodNoComments)) {
-    scanText(item.text, item.line);
+    scanText(item.text, item.line, true);
   }
   // 2. 额外扫描掩码外的非字符串源码区（防止极端宏参数字面 URL 漏检）
-  scanText(maskRustStrings(prodNoComments), 1);
+  scanText(maskRustStrings(prodNoComments), 1, false);
 
   return violations;
 }
@@ -474,10 +483,20 @@ function extractHtmlStartTags(html) {
       i++;
       continue;
     }
-    // 跳过 HTML 注释 <!-- ... -->
+    // 跳过 HTML5 注释（完整支持 <!-->、<!--->、<!-- ... --> 与 <!-- ... --!>）
     if (html.startsWith("<!--", i)) {
-      const endComment = html.indexOf("-->", i + 4);
-      i = endComment === -1 ? n : endComment + 3;
+      if (html[i + 4] === ">") {
+        i += 5;
+        continue;
+      }
+      if (html.startsWith("->", i + 4)) {
+        i += 6;
+        continue;
+      }
+      const closeRe = /--!?>/g;
+      closeRe.lastIndex = i + 4;
+      const cm = closeRe.exec(html);
+      i = cm ? cm.index + cm[0].length : n;
       continue;
     }
     const nameMatch = /^<([a-z][a-z0-9-]*)(?=[\s/>]|$)/i.exec(html.slice(i));
@@ -496,8 +515,11 @@ function extractHtmlStartTags(html) {
         j++;
         break;
       }
-      // 读取属性名（直到空白、=、/、>）
+      // 读取属性名（HTML5 §13.2.5.32：若以独立 '=' 开头，'=' 属于属性名首字符，不进入赋值引号态）
       const nameStart = j;
+      if (html[j] === "=") {
+        j++;
+      }
       while (j < n && !isSpace(html[j]) && html[j] !== "=" && html[j] !== "/" && html[j] !== ">") {
         j++;
       }

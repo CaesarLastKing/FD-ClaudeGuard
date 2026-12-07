@@ -538,3 +538,31 @@ test("负例证伪 12：R3 反斜杠 URL 变体、HTML5 无引号含引号状态
     assert.equal(res.status, expectedStatus, `${ep} 遇畸形对象字段绝不得返回 500，实际=${res.status}`);
   }
 });
+
+test("负例证伪 13：R4 单斜杠/单反斜杠/TAB 嵌入 URL 与 HTML5 孤立 '=' 及短/bang 注释全拦截", () => {
+  // 1. WHATWG 单斜杠、单反斜杠与 TAB/LF 嵌入主机全部拦截
+  const r4UrlSrc = `
+    fn exfil4() {
+      let a = "https:/evil5.example/a";
+      let b = "https:\\\\evil6.example/b";
+      let c = "https://github.com\\t.evil7.example/c";
+      let d = "https://github.com\\n.evil8.example/d";
+    }
+  `;
+  const v4 = findDisallowedOutboundUrls(stripRustTestsAndComments(r4UrlSrc), new Set(["github.com"]));
+  assert.equal(v4.length, 4, `单斜杠/单反斜杠/TAB/LF 嵌入主机必须全部检出，实际=${JSON.stringify(v4)}`);
+
+  // 2. HTML5 孤立 '=' 开头属性与短/bang 注释闭合全部拦截
+  for (const sample of [
+    '<img ="a><script>alert(1)</script>',
+    '<img ="a onerror=alert(1)>',
+    '<!--><script>alert(1)</script>',
+    '<!---><script>alert(1)</script>',
+    '<!-- x --!><script>alert(1)</script>',
+  ]) {
+    assert.ok(
+      findUnsafeInlineScriptsInHtml(sample).length > 0,
+      `HTML5 状态机必须检出 R4 绕过样本: ${sample}`
+    );
+  }
+});
