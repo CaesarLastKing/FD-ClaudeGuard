@@ -1473,8 +1473,8 @@ pub fn resolve_system_explorer_exe() -> Option<PathBuf> {
 }
 
 /// 检测**当前登录会话**的 Windows 桌面外壳 `explorer.exe` 是否处于运行状态：
-/// - 必须通过 `GetShellWindow()` + `GetWindowThreadProcessId` 确认当前会话真实存在桌面外壳句柄，
-///   并在 Toolhelp 快照中核对该 PID 确为 `explorer.exe`（杜绝多用户/RDP 跨会话误判导致 High IL 提权启动）。
+/// - 使用 `ProcessIdToSessionId` 严格限定为与当前进程相同的非 0 登录会话（杜绝多用户/RDP 跨会话误判与 Session 0 服务态提权）；
+/// - 不依赖 `GetShellWindow()`，确保在 Tokio 后台线程及管理员提权态下同样稳定可靠，绝不误杀正常桌面启动。
 pub fn is_windows_explorer_running() -> bool {
     #[cfg(windows)]
     {
@@ -1483,17 +1483,15 @@ pub fn is_windows_explorer_running() -> bool {
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
         };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetShellWindow, GetWindowThreadProcessId,
-        };
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+        }
         unsafe {
-            let shell_hwnd = GetShellWindow();
-            if shell_hwnd.is_null() {
-                return false;
-            }
-            let mut shell_pid: u32 = 0;
-            GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
-            if shell_pid == 0 {
+            let mut cur_session_id: u32 = 0;
+            if ProcessIdToSessionId(std::process::id(), &mut cur_session_id) == 0
+                || cur_session_id == 0
+            {
                 return false;
             }
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1505,17 +1503,20 @@ pub fn is_windows_explorer_running() -> bool {
             let mut alive = false;
             if Process32FirstW(snapshot, &mut entry) != 0 {
                 loop {
-                    if entry.th32ProcessID == shell_pid {
-                        let len = entry
-                            .szExeFile
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(entry.szExeFile.len());
-                        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                        if name.eq_ignore_ascii_case("explorer.exe") {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if name.eq_ignore_ascii_case("explorer.exe") {
+                        let mut proc_session_id: u32 = 0;
+                        if ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session_id) != 0
+                            && proc_session_id == cur_session_id
+                        {
                             alive = true;
+                            break;
                         }
-                        break;
                     }
                     if Process32NextW(snapshot, &mut entry) == 0 {
                         break;

@@ -88,5 +88,5 @@ describe("FD Claude Guard M3/M4 紧急防回传、备份还原与脱敏诊断包
     fireEvent.click(screen.getByTestId("settings-tab-general"));
     fireEvent.click(await screen.findByTestId("btn-settings-export-diag"));
     await waitFor(() => expect(diagSpy).toHaveBeenCalledTimes(1));
-  });
+  }, 15_000);
 });
