@@ -7,6 +7,25 @@
 
 ---
 
+## [0.4.30] - 2026-12-07
+
+### [7 轮零记忆红队终审收敛至 0 P0 / 0 P1 纵深安全加固 + 小时级精细时长展示]
+- **精细化小时级账号/订阅/连接时长展示与文档体系精简**：
+  - 后端（`cloud_probe` / `local_scan` / `account_audit`）与前端统一升级 `accountAgeHours` / `subscriptionAgeHours` / `localDeviceAgeHours` 精确小时推算与 `formatDurationAge` 原语（`<24h` 精确显示 `不足 1h` / `Xh`，`1–6 天` 显示 `X 天 Yh`，`≥7 天` 显示 `X 天`），彻底消除「0 天」粗糙文案；同步升级节点实时连接超 24h 显示 `X 天 Yh`、核验时间与 7d 重置倒计时精细格式，并严格遵守单号隔离绝不跨号串用 CLI 时间戳；
+  - 精简清理已完结历史文档与废弃草稿，全量对齐 `AGENTS.md` 目录真源与文档零断链守卫。
+- **Windows 系统层与提权边界零漏洞收口**：
+  - 加固 `is_safe_claude_config_dir`：严格拦截相对路径、`.`/`..` 穿越、UNC/`\\.\`/`\\?\`、连续斜杠与 8.3 短路径绕过，并结合 HKLM 权威系统目录黑名单校验；
+  - `bring_clash_verge_to_front` 与 `launch_claude_desktop_unelevated` 统一锁定受保护的 `%SystemRoot%\explorer.exe` 绝对路径，并通过 Win32 `GetShellWindow()` + `GetWindowThreadProcessId` 核验当前会话桌面外壳，彻底根除 High IL LPE 与 CWD 劫持；
+  - 加固备份 ZIP 原子还原：`msix/` 与 `claude-data/`（含 `<pkg>__<State>` 二次拆分）强制单一普通段与 Claude/Anthropic 包名白名单校验，Staging 目录改用 `PID + nanos + seq` 独占创建并经安全非 Junction 清理释放；
+  - 统一官方 API 端点防反代校验单一真源 `config::is_non_official_anthropic_url`（强制 `https://`、拒绝 `@` userinfo、限定空端口或 `:443`），消除 `preflight` 与 `account_audit` 口径分裂；消除 `settings.json` 端点双基线重复写入；
+  - 补齐 `is_known_safe_free_org_from_cache` 的 `org_snapshots` 同源查找与桌面端 `plan-usage-history` Free→Pro 升级信号校验；手动开关或撤回 `statusLine` 桥接同步置位 `statusline_bridge_auto_init_done` 防重启回写。
+- **NSIS 安装器 WOW64 注册表对齐与升级体验**：
+  - `hooks.nsh` 使用 `RegistryView::Registry64` 读写 `HKLM\Software\FD Claude Guard\AutoStartOptOut`，彻底消除 32 位安装器与 64 位应用视图分裂，确保手工双击新版按默认「先卸载旧版」升级绝不复活用户已禁用的自启任务；被动卸载模式补齐 `$PassiveMode <> 1` 守卫。
+- **前端状态机、Cloudflare Worker 与静态契约门禁深化**：
+  - `lib.rs` 在单项修复、一键全修、安全启动与切节点后同步推送 `guard://preflight-updated` 消除事件抢跑丢报告；`AccountAuditPage` 消费 `kycProbeOk: false` 消除假绿灯；`SettingsModal` 统一桌面端探测与清理恢复撤回请求序号，杜绝乱序覆写与红条残留；
+  - `diag-worker` 修复 `adm_fail` 10 次/小时前置熔断，将脱敏移至 `JSON.parse` 之后递归清洗并截断 >32 层嵌套，修复带空格 Windows 用户名脱敏与无原型对象标量安全转换；
+  - `scripts/contract-lexer.mjs` 对齐 WHATWG §4.3 与 HTML5 §13.2.5 规范，将 13 项安全负例单测直接串联入 `npm run check:contracts` 与 CI/Release 流水线。
+
 ## [0.4.29] - 2026-12-07
 
 ### [架构级安全边界、额度物理校验与全链路自动化门禁收口]
