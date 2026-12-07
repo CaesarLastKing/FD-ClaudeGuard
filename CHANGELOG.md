@@ -7,6 +7,18 @@
 
 ---
 
+## [0.4.29] - 2026-12-07
+
+### [架构级安全边界、额度物理校验与全链路自动化门禁收口]
+- **NSIS 安装与卸载安全边界彻底收口**：
+  - `hooks.nsh` 改写 `$INSTDIR` 锁定 `$PROGRAMFILES64\FD Claude Guard` 后立即重设 `SetOutPath "$INSTDIR"`，清理旧非法目录前用 `GetFileAttributesW` 校验非 NTFS Junction 且严禁管理员态执行 `$LOCALAPPDATA` 卸载器或递归 `RMDir /r`；
+  - 覆盖升级刷新快捷方式同步保留 `AppUserModelId`；卸载前经内置无窗 `--uninstall-cleanup` 安全还原 `~/.claude/settings.json` 的 `statusLine` 桥接配置。
+- **额度窗口物理上界与来源透明化（后端 + Sidecar + 前端单一标准）**：
+  - 全链路强制校验物理窗口上界（5h 窗口重置不得超 `now + 5h15m`，7d 不得超 `now + 7d1h`），拦截异常/过期缓存并自动回退有效源；UI 显式标明「Claude」与本地来源标签，彻底修复 Max 仅 7D 5h 过窗误退化与常规 5h 过窗「待刷新」回退。
+- **账户审计与云端 Worker/契约门禁深化**：
+  - 抽离 `resolve_local_paid_override_for_cloud_free` 单一原语统一主报告、HUD 与后台 watchdog 的 Free→付费跃迁识别；
+  - 抽离独立 Rust 词法扫描器 `scripts/contract-lexer.mjs` 并补齐 8 项安全门禁负例单测 `tests/check-contracts-security.test.mjs`（覆盖 `'\''` / `cr#` / 花括号 Fail-Closed / `#[cfg(test)]` 防截断 / userinfo 外连绕过 / NSIS 提权守卫 / `diag-worker` 防原型污染与超大流式包 OOM）。
+
 ## [0.4.28] - 2026-12-07
 
 ### [系统性红队纵深加固] 锁定受保护安装目录、单一规则/路径原语、1s 雷达回环豁免、额度/封号语义闭环与前端状态机重构
