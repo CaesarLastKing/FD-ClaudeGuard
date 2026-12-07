@@ -178,10 +178,9 @@ pub fn autostart_task_xml_needs_power_repair(xml: &str) -> bool {
 #[cfg(windows)]
 pub fn repair_autostart_task_power_settings_if_needed() -> Result<bool, String> {
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let out = Command::new("schtasks")
+    let out = crate::config::system_command("schtasks")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"])
         .output()
@@ -209,7 +208,6 @@ pub fn repair_autostart_task_power_settings_if_needed() -> Result<bool, String> 
 #[cfg(windows)]
 pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
     use winreg::RegKey;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -261,7 +259,7 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
         }
 
         let tmp_xml_str = tmp_xml.to_string_lossy().to_string();
-        let out = Command::new("schtasks")
+        let out = crate::config::system_command("schtasks")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "/Create",
@@ -296,14 +294,14 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
         }
         Ok(())
     } else {
-        let out = Command::new("schtasks")
+        let out = crate::config::system_command("schtasks")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["/Delete", "/F", "/TN", AUTOSTART_TASK_NAME])
             .output()
             .map_err(|e| format!("调用 schtasks 删除开机自启任务失败: {e}"))?;
         // 仅当任务确实已不存在（Query 退出码非 0）才视为删除成功，避免禁用/失效路径任务因权限不足删除失败却报假成功
         if !out.status.success() {
-            let still_exists = Command::new("schtasks")
+            let still_exists = crate::config::system_command("schtasks")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
                 .output()
@@ -333,9 +331,8 @@ pub fn sync_windows_autostart_task(_enable: bool) -> Result<(), String> {
 #[cfg(windows)]
 pub fn is_windows_autostart_task_enabled() -> bool {
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Ok(out) = Command::new("schtasks")
+    let Ok(out) = crate::config::system_command("schtasks")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"])
         .output()
@@ -508,12 +505,11 @@ pub fn parse_schtasks_xml_autostart_enabled(xml: &str) -> bool {
 #[cfg(windows)]
 fn detect_scheduled_task_match(exact_names: &[&str], keywords: &[&str]) -> bool {
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     // 1. 优先快速精确查询已知任务名（<20ms，无需启动 PowerShell）
     for task_name in exact_names {
-        if let Ok(out) = Command::new("schtasks")
+        if let Ok(out) = crate::config::system_command("schtasks")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["/Query", "/TN", task_name, "/XML"])
             .output()
@@ -536,7 +532,7 @@ fn detect_scheduled_task_match(exact_names: &[&str], keywords: &[&str]) -> bool 
                 Write-Output (\"$($_.TaskName) | $acts\").ToLowerInvariant() \
             } \
         }";
-    if let Ok(out) = Command::new("powershell")
+    if let Ok(out) = crate::config::system_command("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
         .output()

@@ -805,33 +805,45 @@ fn discover_claude_log_dirs_cached() -> Vec<PathBuf> {
         dirs_to_check.push(local.join("Claude").join("logs"));
         // 兼容 MSIX 新版 Claude 桌面端（%LOCALAPPDATA%\Claude-Data\claude_*\logs）
         let claude_data = local.join("Claude-Data");
-        if let Ok(entries) = fs::read_dir(claude_data) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    dirs_to_check.push(p.join("logs"));
+        if crate::config::ensure_no_reparse_point_in_path(&claude_data, "扫描日志目录").is_ok() {
+            if let Ok(entries) = fs::read_dir(&claude_data) {
+                for e in entries.flatten().take(256) {
+                    let p = e.path();
+                    if fs::symlink_metadata(&p)
+                        .map(|m| m.is_dir() && !crate::config::is_reparse_or_symlink_meta(&m))
+                        .unwrap_or(false)
+                    {
+                        dirs_to_check.push(p.join("logs"));
+                    }
                 }
             }
         }
         let packages = local.join("Packages");
-        if let Ok(entries) = fs::read_dir(packages) {
-            for e in entries.flatten() {
-                let n = e.file_name().to_string_lossy().to_lowercase();
-                if n.contains("claude") || n.contains("anthropic") {
-                    dirs_to_check.push(
-                        e.path()
-                            .join("LocalCache")
-                            .join("Roaming")
-                            .join("Claude")
-                            .join("logs"),
-                    );
-                    dirs_to_check.push(
-                        e.path()
-                            .join("LocalCache")
-                            .join("Local")
-                            .join("Claude")
-                            .join("logs"),
-                    );
+        if crate::config::ensure_no_reparse_point_in_path(&packages, "扫描 MSIX 目录").is_ok() {
+            if let Ok(entries) = fs::read_dir(&packages) {
+                for e in entries.flatten().take(1024) {
+                    let p = e.path();
+                    if fs::symlink_metadata(&p)
+                        .map(|m| crate::config::is_reparse_or_symlink_meta(&m))
+                        .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    let n = e.file_name().to_string_lossy().to_lowercase();
+                    if n.contains("claude") || n.contains("anthropic") {
+                        dirs_to_check.push(
+                            p.join("LocalCache")
+                                .join("Roaming")
+                                .join("Claude")
+                                .join("logs"),
+                        );
+                        dirs_to_check.push(
+                            p.join("LocalCache")
+                                .join("Local")
+                                .join("Claude")
+                                .join("logs"),
+                        );
+                    }
                 }
             }
         }
@@ -854,11 +866,20 @@ pub fn discover_claude_log_files() -> Vec<PathBuf> {
 
     let mut files = Vec::new();
     for dir in dirs_to_check {
-        let Ok(entries) = fs::read_dir(dir) else {
+        if crate::config::ensure_no_reparse_point_in_path(&dir, "扫描日志文件").is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
+        for entry in entries.flatten().take(512) {
             let path = entry.path();
+            if fs::symlink_metadata(&path)
+                .map(|m| !m.is_file() || crate::config::is_reparse_or_symlink_meta(&m))
+                .unwrap_or(true)
+            {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_lowercase();
             if name == "main.log" || name == "claude.ai-web.log" || name.ends_with(".log") {
                 files.push(path);
@@ -980,11 +1001,15 @@ pub fn audit_claude_logs_for_accounts() -> AccountLogAudit {
             continue;
         };
         let start_offset = meta.len().saturating_sub(MAX_AUDIT_TAIL_BYTES);
-        if start_offset > 0 {
-            let _ = file.seek(SeekFrom::Start(start_offset));
+        if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+            continue;
         }
         let mut bytes = Vec::new();
-        if file.read_to_end(&mut bytes).is_err() {
+        if file
+            .take(MAX_AUDIT_TAIL_BYTES)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
@@ -1003,41 +1028,43 @@ pub fn inspect_local_telemetry() -> TelemetryInspection {
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
 
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+    if crate::config::ensure_no_reparse_point_in_path(&dir, "扫描遥测目录").is_ok() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten().take(2048) {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() || crate::config::is_reparse_or_symlink_meta(&meta) {
+                    continue;
+                }
+                let size = meta.len();
+                total_bytes = total_bytes.saturating_add(size);
+                let modified_at = meta
+                    .modified()
+                    .ok()
+                    .map(|t| {
+                        let dt: chrono::DateTime<chrono::Local> = t.into();
+                        dt.format("%Y-%m-%d %H:%M:%S").to_string()
+                    })
+                    .unwrap_or_else(|| "-".into());
+                let raw_preview = std::fs::File::open(&path)
+                    .and_then(|f| {
+                        use std::io::Read;
+                        let mut buf = Vec::with_capacity(1200);
+                        f.take(1200).read_to_end(&mut buf)?;
+                        Ok(buf)
+                    })
+                    .map(|b| sanitize_sensitive_text(&String::from_utf8_lossy(&b)))
+                    .unwrap_or_else(|_| "(无法读取文件内容)".into());
+                files.push(TelemetryFilePreview {
+                    file_name: entry.file_name().to_string_lossy().to_string(),
+                    size_bytes: size,
+                    size_label: format_bytes_short(size),
+                    modified_at,
+                    preview_text: raw_preview,
+                });
             }
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
-            };
-            let size = meta.len();
-            total_bytes = total_bytes.saturating_add(size);
-            let modified_at = meta
-                .modified()
-                .ok()
-                .map(|t| {
-                    let dt: chrono::DateTime<chrono::Local> = t.into();
-                    dt.format("%Y-%m-%d %H:%M:%S").to_string()
-                })
-                .unwrap_or_else(|| "-".into());
-            let raw_preview = std::fs::File::open(&path)
-                .and_then(|f| {
-                    use std::io::Read;
-                    let mut buf = Vec::with_capacity(1200);
-                    f.take(1200).read_to_end(&mut buf)?;
-                    Ok(buf)
-                })
-                .map(|b| sanitize_sensitive_text(&String::from_utf8_lossy(&b)))
-                .unwrap_or_else(|_| "(无法读取文件内容)".into());
-            files.push(TelemetryFilePreview {
-                file_name: entry.file_name().to_string_lossy().to_string(),
-                size_bytes: size,
-                size_label: format_bytes_short(size),
-                modified_at,
-                preview_text: raw_preview,
-            });
         }
     }
     files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
@@ -1266,11 +1293,11 @@ fn scan_log_file_tail_with_meta(
     let len = meta.len();
     let max_bytes = 512 * 1024u64;
     let start_offset = len.saturating_sub(max_bytes);
-    if start_offset > 0 {
-        let _ = file.seek(SeekFrom::Start(start_offset));
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return (Vec::new(), 0, std::collections::BTreeMap::new(), None);
     }
     let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() {
+    if file.take(max_bytes).read_to_end(&mut buf).is_err() {
         return (Vec::new(), 0, std::collections::BTreeMap::new(), None);
     }
     let raw_text = String::from_utf8_lossy(&buf);
@@ -1562,17 +1589,30 @@ where
 }
 
 /// 零 sk 离线检测：从桌面端 `plan-usage-history.json` 捕获近 24 小时内同组织 `Free(u:{}) → 付费(fh/sd)` 跃迁，
-/// 自动产出「套餐变更」高敏窗口提醒并点亮 `pb_24h` 安全守则（严禁对老 Pro 号无 Free 前态样本误报）
+/// 自动产出「套餐变更」高敏窗口提醒并点亮 `pb_24h` 安全守则（严禁对老 Pro 号无 Free 前态样本或非当前活跃副号误报）
+#[cfg(test)]
 pub(crate) fn detect_recent_local_plan_upgrade_event_in(
     roots: &[crate::account_audit::local_scan::DesktopDataRoot],
     now_ms: i64,
 ) -> Option<LogEvent> {
-    let scan = crate::account_audit::local_scan::scan_desktop_plan_usage_detail_for_org(roots, None);
+    detect_recent_local_plan_upgrade_event_for_org(roots, None, now_ms)
+}
+
+pub(crate) fn detect_recent_local_plan_upgrade_event_for_org(
+    roots: &[crate::account_audit::local_scan::DesktopDataRoot],
+    preferred_org: Option<&str>,
+    now_ms: i64,
+) -> Option<LogEvent> {
+    let scan = crate::account_audit::local_scan::scan_desktop_plan_usage_detail_for_org(
+        roots,
+        preferred_org,
+    );
     let upgrade_ms = scan.inferred_paid_upgrade_at_ms?;
-    if upgrade_ms <= 0 || upgrade_ms > now_ms || now_ms.saturating_sub(upgrade_ms) >= 86_400_000 {
+    let elapsed_ms = crate::config::elapsed_ms_checked(upgrade_ms, now_ms)?;
+    if elapsed_ms >= 86_400_000 {
         return None;
     }
-    let elapsed_hours = (now_ms.saturating_sub(upgrade_ms) / 3_600_000) as u64;
+    let elapsed_hours = elapsed_ms / 3_600_000;
     let elapsed_label = if elapsed_hours < 1 {
         "不足 1h".to_string()
     } else {
@@ -1638,24 +1678,29 @@ pub fn collect_log_analysis_with_acked(
         }
     }
 
-    // 跨日志文件重登恢复消歧（防 main1.log 留存旧 session_stale_relogin 而 main.log 已完成重登恢复导致持续误报）
-    let mut latest_relogin_recovery_by_org: std::collections::HashMap<String, String> =
+    // 跨日志文件重登恢复消歧（严格用数值时间戳比较杜绝 "时间未知" 字典序吞警，且含 orgId 的事件严禁回退 global 防跨号误消解）
+    let mut latest_relogin_recovery_by_org: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
-    let mut latest_global_relogin_recovery: Option<String> = None;
+    let mut latest_global_relogin_recovery: Option<i64> = None;
     for ev in &all {
         if !ev.anomaly && ev.title.contains("已重登恢复") {
-            if latest_global_relogin_recovery
-                .as_deref()
-                .map(|cur| ev.time.as_str() > cur)
-                .unwrap_or(true)
-            {
-                latest_global_relogin_recovery = Some(ev.time.clone());
-            }
-            if let Some(org) = extract_org_prefix8_from_log_text(&ev.context) {
-                let key = org.to_ascii_lowercase();
-                let entry = latest_relogin_recovery_by_org.entry(key).or_default();
-                if ev.time > *entry {
-                    *entry = ev.time.clone();
+            if let Some(ev_secs) = parse_naive_secs(&ev.time) {
+                if latest_global_relogin_recovery
+                    .map(|cur| ev_secs > cur)
+                    .unwrap_or(true)
+                {
+                    latest_global_relogin_recovery = Some(ev_secs);
+                }
+                if let Some(org) = extract_org_prefix8_from_log_text(&ev.context) {
+                    let key = org.to_ascii_lowercase();
+                    latest_relogin_recovery_by_org
+                        .entry(key)
+                        .and_modify(|cur| {
+                            if ev_secs > *cur {
+                                *cur = ev_secs;
+                            }
+                        })
+                        .or_insert(ev_secs);
                 }
             }
         }
@@ -1663,10 +1708,12 @@ pub fn collect_log_analysis_with_acked(
     // 同时扫最新文件尾部的重登成功信号行（哪怕未生成事件）
     for f in &files {
         if let Ok(raw) = crate::account_audit::local_scan::read_tail_shared(f, 512 * 1024) {
-            let mut last_ts: Option<String> = None;
+            let mut last_ts_secs: Option<i64> = None;
             for line in raw.lines() {
                 if let Some(ts) = extract_timestamp(line) {
-                    last_ts = Some(ts);
+                    if let Some(secs) = parse_naive_secs(&ts) {
+                        last_ts_secs = Some(secs);
+                    }
                 }
                 let lower = line.to_ascii_lowercase();
                 let is_rec = lower.contains("clearing latched session_stale_relogin")
@@ -1674,20 +1721,23 @@ pub fn collect_log_analysis_with_acked(
                     || (lower.contains("[oauth-v2]") && lower.contains("using cached token"))
                     || lower.contains("[remote-tools-device] authenticated");
                 if is_rec {
-                    if let Some(ref ts) = last_ts {
+                    if let Some(ts_secs) = last_ts_secs {
                         if latest_global_relogin_recovery
-                            .as_deref()
-                            .map(|cur| ts.as_str() > cur)
+                            .map(|cur| ts_secs > cur)
                             .unwrap_or(true)
                         {
-                            latest_global_relogin_recovery = Some(ts.clone());
+                            latest_global_relogin_recovery = Some(ts_secs);
                         }
                         if let Some(org) = extract_org_prefix8_from_log_text(line) {
                             let key = org.to_ascii_lowercase();
-                            let entry = latest_relogin_recovery_by_org.entry(key).or_default();
-                            if *ts > *entry {
-                                *entry = ts.clone();
-                            }
+                            latest_relogin_recovery_by_org
+                                .entry(key)
+                                .and_modify(|cur| {
+                                    if ts_secs > *cur {
+                                        *cur = ts_secs;
+                                    }
+                                })
+                                .or_insert(ts_secs);
                         }
                     }
                 }
@@ -1702,11 +1752,18 @@ pub fn collect_log_analysis_with_acked(
             if !ev.context.to_ascii_lowercase().contains("session_stale_relogin") {
                 continue;
             }
-            let rec_ts = extract_org_prefix8_from_log_text(&ev.context)
-                .and_then(|org| latest_relogin_recovery_by_org.get(&org.to_ascii_lowercase()))
-                .or(latest_global_relogin_recovery.as_ref());
-            if let Some(rts) = rec_ts {
-                if rts.as_str() >= ev.time.as_str() {
+            let Some(ev_secs) = parse_naive_secs(&ev.time) else {
+                continue;
+            };
+            // 若事件明确含 orgId，严格只接受同 org 的重登恢复，绝不回退 global 防止号 B 吞掉号 A 告警
+            let rec_secs = match extract_org_prefix8_from_log_text(&ev.context) {
+                Some(org) => latest_relogin_recovery_by_org
+                    .get(&org.to_ascii_lowercase())
+                    .copied(),
+                None => latest_global_relogin_recovery,
+            };
+            if let Some(rts) = rec_secs {
+                if rts >= ev_secs {
                     ev.anomaly = false;
                     ev.acked = true;
                     ev.level = "ok".into();
@@ -1722,21 +1779,41 @@ pub fn collect_log_analysis_with_acked(
         }
     }
 
-    // 零 sk 补充：若日志中尚未直接打出 plan_changed 字面量，从桌面端 plan-usage-history.json 检测 24h 内 Free→付费 跃迁
-    if !all.iter().any(|e| e.tag == "套餐变更") {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_local_secs = chrono::Local::now().naive_local().and_utc().timestamp();
+    let is_recent_plan_change = |e: &LogEvent| -> bool {
+        if e.tag != "套餐变更" {
+            return false;
+        }
+        match parse_naive_secs(&e.time) {
+            Some(secs) => {
+                let diff = now_local_secs - secs;
+                (0..86_400).contains(&diff) || (-300..0).contains(&diff)
+            }
+            None => false,
+        }
+    };
+
+    // 零 sk 补充：仅围绕当前活跃桌面组织检测 24h 内 Free→付费 跃迁（与 account_audit 100% 同源，防止副号升级误触发主号）
+    if !all.iter().any(is_recent_plan_change) {
         let desktop_roots = crate::account_audit::local_scan::discover_desktop_data_dirs(
             dirs::data_local_dir().as_deref(),
             dirs::config_dir().as_deref(),
         );
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        if let Some(upgrade_ev) = detect_recent_local_plan_upgrade_event_in(&desktop_roots, now_ms) {
+        let active_org = crate::account_audit::local_scan::scan_desktop_logs(&desktop_roots)
+            .latest_active_org_prefix;
+        if let Some(upgrade_ev) = detect_recent_local_plan_upgrade_event_for_org(
+            &desktop_roots,
+            active_org.as_deref(),
+            now_ms,
+        ) {
             all.push(upgrade_ev);
         }
     }
 
     // 统一 Free 套餐安全降噪口径，与账户审计页「7 类 403 消歧引擎」100% 对齐；
-    // P1-6：若本轮日志/用量历史已检测到「套餐变更（Free→付费）」，立即禁用 Free 背景 403 降噪，防止 24h 支付高敏期的真实 OAuth 403 被静默吞掉
-    let recent_paid_upgrade = all.iter().any(|e| e.tag == "套餐变更");
+    // P1-6：仅在 24h 内的真实套餐升级窗口内禁用 Free 背景 403 降噪（防止 >24h 历史 plan_changed 永久锁死降噪）
+    let recent_paid_upgrade = all.iter().any(is_recent_plan_change);
     let free_denoised = if recent_paid_upgrade {
         0
     } else {
@@ -2424,6 +2501,52 @@ mod tests {
         );
         assert!(
             classify_ignored_log_noise("cowork_vm_node.log", "missing sessiondata.vhdx").is_some()
+        );
+    }
+
+    #[test]
+    fn v0432_local_upgrade_strict_24h_boundary_and_future_clock_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let now_ms = 1_796_614_215_106i64;
+        let root = crate::account_audit::local_scan::DesktopDataRoot {
+            kind: "test".into(),
+            dir: dir.path().to_path_buf(),
+        };
+        let hist_path = dir.path().join("plan-usage-history.json");
+
+        // 1. 距今 23h59m（< 86_400_000ms）应命中并显示 23h
+        let upgrade_23h59m = now_ms - (86_400_000 - 60_000);
+        let free_ts = upgrade_23h59m - 3_600_000;
+        let payload_in = format!(
+            r#"{{"version":2,"samples":[{{"t":{free_ts},"org":"abcd1234-xxxx","u":{{}}}},{{"t":{upgrade_23h59m},"org":"abcd1234-xxxx","u":{{"fh":5,"sd":2}}}}]}}"#
+        );
+        std::fs::write(&hist_path, payload_in).unwrap();
+        let ev_in = detect_recent_local_plan_upgrade_event_in(std::slice::from_ref(&root), now_ms)
+            .expect("23h59m 应命中 <24h 本地升级提醒");
+        assert!(ev_in.cause.contains("23h"), "cause 应包含精确小时 23h，实际={}", ev_in.cause);
+
+        // 2. 距今恰好 24h00m（== 86_400_000ms）必须退出窗口返回 None
+        let upgrade_exact_24h = now_ms - 86_400_000;
+        let payload_out = format!(
+            r#"{{"version":2,"samples":[{{"t":{},"org":"abcd1234-xxxx","u":{{}}}},{{"t":{upgrade_exact_24h},"org":"abcd1234-xxxx","u":{{"fh":5,"sd":2}}}}]}}"#,
+            upgrade_exact_24h - 3_600_000
+        );
+        std::fs::write(&hist_path, payload_out).unwrap();
+        assert!(
+            detect_recent_local_plan_upgrade_event_in(std::slice::from_ref(&root), now_ms).is_none(),
+            "恰好 24h 整点必须退出 <24h 窗口"
+        );
+
+        // 3. 未来超前 2 小时时间戳必须被时钟原语拒绝返回 None
+        let upgrade_future = now_ms + 2 * 3_600_000;
+        let payload_future = format!(
+            r#"{{"version":2,"samples":[{{"t":{},"org":"abcd1234-xxxx","u":{{}}}},{{"t":{upgrade_future},"org":"abcd1234-xxxx","u":{{"fh":5,"sd":2}}}}]}}"#,
+            now_ms - 3_600_000
+        );
+        std::fs::write(&hist_path, payload_future).unwrap();
+        assert!(
+            detect_recent_local_plan_upgrade_event_in(&[root], now_ms).is_none(),
+            "明显未来时间戳不得误触发本地升级提醒"
         );
     }
 }

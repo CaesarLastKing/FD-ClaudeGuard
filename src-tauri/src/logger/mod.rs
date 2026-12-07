@@ -372,7 +372,7 @@ pub fn open_logs_directory() -> Result<String, String> {
 
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer")
+        crate::config::system_command("explorer")
             .arg(&dir_str)
             .spawn()
             .map_err(|e| format!("打开日志目录失败: {e}"))?;

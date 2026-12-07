@@ -212,7 +212,11 @@ function formatChainSummary(
 /** 基于 startedAtMs 实时格式化持续时长；阻断态显「已阻断」；缺时间戳优雅回退 c.time */
 function formatConnDuration(conn: ClaudeConn, nowMs: number, isRejected: boolean): string {
   if (isRejected) return "已阻断";
-  if (typeof conn.startedAtMs === "number" && Number.isFinite(conn.startedAtMs)) {
+  if (
+    typeof conn.startedAtMs === "number" &&
+    Number.isFinite(conn.startedAtMs) &&
+    conn.startedAtMs > 0
+  ) {
     const secs = Math.max(0, Math.floor((nowMs - conn.startedAtMs) / 1000));
     if (secs < 60) return `${secs}s`;
     const mins = Math.floor(secs / 60);

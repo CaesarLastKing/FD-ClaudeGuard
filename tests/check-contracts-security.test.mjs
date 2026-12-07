@@ -1,5 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 import {
   stripRustCommentsLexical,
   extractRustBraceBlock,
@@ -579,4 +584,46 @@ test("负例证伪 13：R4 单斜杠/单反斜杠/TAB 嵌入 URL 与 HTML5 孤�
       `HTML5 状态机必须检出 R4 绕过样本: ${sample}`
     );
   }
+});
+
+test("负例证伪 14：CSP 重复指令覆写、NSIS ExecShellWait/RMDir 参数换序、xmlns 跨空白吞噬与 hooks.nsh bootStart 一致性", () => {
+  // 1. W3C CSP3 重复指令以首次为准：禁止后者覆盖前者绕过 unsafe-inline/unsafe-eval 检测
+  const dupCspIssues = validateCspDirectives(
+    "script-src 'unsafe-inline' 'unsafe-eval'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"
+  );
+  assert.ok(
+    dupCspIssues.some((s) => s.includes("重复指令")) &&
+      dupCspIssues.some((s) => s.includes("unsafe-inline")),
+    `重复 script-src 指令必须报错且保留首次不安全值，实际=${JSON.stringify(dupCspIssues)}`
+  );
+
+  // 2. NSIS ExecShellWait 与 RMDir /REBOOTOK /r 参数换序必须被检出
+  const nsisBypass = [
+    'ExecShellWait "" "$LOCALAPPDATA\\FD Claude Guard\\evil.exe"',
+    'RMDir /REBOOTOK /r "$LOCALAPPDATA\\FD Claude Guard"',
+  ].join("\n");
+  const nsisIssues = checkNsisHooksSafety(nsisBypass);
+  assert.equal(
+    nsisIssues.length,
+    2,
+    `ExecShellWait 与 RMDir /REBOOTOK /r 绕过必须全部检出，实际=${JSON.stringify(nsisIssues)}`
+  );
+
+  // 3. xmlns 剥离绝不可跨空白吞噬同一字符串内的未授权外连 URL（同时保证标准无空白 xmlns 零误报）
+  const xmlnsSmuggle = 'let x = r#"xmlns="http://schemas.microsoft.com/x https://evil.xmlns.example/steal""#;';
+  const xmlnsUrls = findDisallowedOutboundUrls(stripRustTestsAndComments(xmlnsSmuggle), new Set(["github.com"]));
+  assert.ok(
+    xmlnsUrls.some((u) => u.host === "evil.xmlns.example"),
+    `xmlns 跨空白夹带外连 URL 必须被拦截，实际=${JSON.stringify(xmlnsUrls)}`
+  );
+  const validXmlns = 'let ok = r#"xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings""#;';
+  assert.equal(
+    findDisallowedOutboundUrls(stripRustTestsAndComments(validXmlns), new Set(["github.com"])).length,
+    0,
+    "标准无空白微软 xmlns 声明必须零误报"
+  );
+
+  // 4. 真实 hooks.nsh 必须检查 AppConfig camelCase 键名 bootStart
+  const hooksContent = fs.readFileSync(path.join(ROOT, "src-tauri/nsis/hooks.nsh"), "utf8");
+  assert.ok(hooksContent.includes("bootStart"), "hooks.nsh 必须检查 camelCase 键名 bootStart");
 });

@@ -477,6 +477,125 @@ pub const ALL_ANTHROPIC_ENDPOINT_ENV_KEYS: [&str; 5] = [
     "CLAUDE_CODE_API_BASE_URL",
 ];
 
+/// 允许的最大时钟正向抖动宽限（5 分钟）：超过 `now_ms + 5min` 的明显未来时间戳返回 `None`，防时钟回拨误判高敏观察窗
+pub const MAX_FUTURE_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
+
+/// 全仓唯一时间差安全计算原语：
+/// - `ts_ms <= 0` 或明显超前于当前时间（`ts_ms > now_ms + 5min`）返回 `None`；
+/// - 5 分钟以内轻微时钟抖动钳位为 `0`，杜绝有符号 `saturating_sub` 负值误判为 `<24h` / `<72h`。
+pub fn elapsed_ms_checked(ts_ms: i64, now_ms: i64) -> Option<u64> {
+    if ts_ms <= 0 || now_ms <= 0 {
+        return None;
+    }
+    if ts_ms > now_ms.saturating_add(MAX_FUTURE_CLOCK_SKEW_MS) {
+        return None;
+    }
+    if ts_ms >= now_ms {
+        Some(0)
+    } else {
+        Some((now_ms - ts_ms) as u64)
+    }
+}
+
+/// 解析 Windows 系统盘 System32 绝对目录（基于 Win32 `GetSystemDirectoryW`，防 PATH / CWD 劫持）
+#[cfg(windows)]
+pub fn resolve_system32_dir() -> PathBuf {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len > 0 && (len as usize) < buf.len() {
+        let dir = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        if dir.is_dir() {
+            return dir;
+        }
+    }
+    if let Ok(sysroot) = std::env::var("SystemRoot") {
+        let dir = PathBuf::from(sysroot).join("System32");
+        if dir.is_dir() {
+            return dir;
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32")
+}
+
+/// 解析 Windows 系统根目录 `%SystemRoot%`（基于 Win32 `GetWindowsDirectoryW`）
+#[cfg(windows)]
+pub fn resolve_windows_root_dir() -> PathBuf {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len > 0 && (len as usize) < buf.len() {
+        let dir = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        if dir.is_dir() {
+            return dir;
+        }
+    }
+    if let Ok(sysroot) = std::env::var("SystemRoot") {
+        let dir = PathBuf::from(sysroot);
+        if dir.is_dir() {
+            return dir;
+        }
+    }
+    PathBuf::from(r"C:\Windows")
+}
+
+/// 解析受保护的 Windows 原生系统可执行文件绝对路径（彻底封堵管理员 High IL 下的 CWD / PATH 劫持 LPE）
+#[cfg(windows)]
+pub fn resolve_system_exe(exe_name: &str) -> PathBuf {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "powershell" | "powershell.exe" => resolve_system32_dir()
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe"),
+        "explorer" | "explorer.exe" => resolve_windows_root_dir().join("explorer.exe"),
+        _ => {
+            let file = if lower.ends_with(".exe") {
+                exe_name.trim().to_string()
+            } else {
+                format!("{}.exe", exe_name.trim())
+            };
+            resolve_system32_dir().join(file)
+        }
+    }
+}
+
+/// 全仓唯一受信任系统命令构造原语：Windows 下始终锁定 System32 / SystemRoot 绝对路径，严禁裸名 CWD 劫持
+pub fn system_command(exe_name: &str) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        std::process::Command::new(resolve_system_exe(exe_name))
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new(exe_name)
+    }
+}
+
+/// 全仓唯一有界安全文本读取原语：先校验路径无符号链接/NTFS 重解析点，再按 `max_bytes` 流式封顶读取（防 TOCTOU OOM）
+pub fn read_text_bounded_safe(path: &Path, max_bytes: u64) -> Result<String, String> {
+    use std::io::Read;
+    ensure_no_reparse_point_in_path(path, "读取文件安全校验失败")?;
+    let file = fs::File::open(path).map_err(|e| format!("打开文件失败 ({}): {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取文件失败 ({}): {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "文件体积超过安全上限 ({max_bytes} 字节): {}",
+            path.display()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 static CONFIG_WRITE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 static CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 

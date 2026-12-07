@@ -17,7 +17,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -548,7 +547,7 @@ pub fn run_ps_elevated_checked(script: &str, action_label: &str) -> Result<Strin
     );
     let encoded = encode_ps_utf16le_base64(&wrapped);
     if is_current_process_elevated() {
-        let out = Command::new("powershell")
+        let out = crate::config::system_command("powershell")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
             .output()
@@ -568,7 +567,7 @@ pub fn run_ps_elevated_checked(script: &str, action_label: &str) -> Result<Strin
     let runner = format!(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; try {{ $p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'); if (-not $p) {{ exit 1 }}; exit $p.ExitCode }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
     );
-    let out = Command::new("powershell")
+    let out = crate::config::system_command("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", &runner])
         .output()
@@ -598,7 +597,7 @@ pub fn detect_loopback_dns_physical_adapters() -> Vec<(u32, String)> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let out = Command::new("powershell")
+        let out = crate::config::system_command("powershell")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
@@ -657,7 +656,7 @@ pub fn capture_ipv6_baseline_if_needed() {
             use winreg::enums::HKEY_LOCAL_MACHINE;
             use winreg::RegKey;
 
-            let out = Command::new("powershell")
+            let out = crate::config::system_command("powershell")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "-NoProfile",
@@ -2622,14 +2621,14 @@ fn rollback_firewall_inner() -> Result<String, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let query = Command::new("schtasks")
+        let query = crate::config::system_command("schtasks")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["/Query", "/TN", FIREWALL_HELPER_TASK_NAME])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
         if query {
-            let del_direct = Command::new("schtasks")
+            let del_direct = crate::config::system_command("schtasks")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(["/Delete", "/F", "/TN", FIREWALL_HELPER_TASK_NAME])
                 .status()
@@ -3071,7 +3070,7 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            let _ = Command::new("ipconfig")
+            let _ = crate::config::system_command("ipconfig")
                 .creation_flags(CREATE_NO_WINDOW)
                 .arg("/flushdns")
                 .status();

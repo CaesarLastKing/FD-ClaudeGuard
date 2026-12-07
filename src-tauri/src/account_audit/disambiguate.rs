@@ -117,6 +117,14 @@ pub fn is_kyc_blocked_status(status: Option<&str>) -> bool {
     )
 }
 
+/// 全仓唯一真源：判定 Persona KYC 状态是否已正式通过（统一识别 verified / approved，与前端口径 100% 同源）
+pub fn is_kyc_verified_status(status: Option<&str>) -> bool {
+    matches!(
+        status.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("verified" | "approved")
+    )
+}
+
 fn is_kyc_blocked(status: Option<&str>) -> bool {
     is_kyc_blocked_status(status)
 }

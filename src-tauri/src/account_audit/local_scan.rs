@@ -173,19 +173,25 @@ pub fn open_shared_readonly(path: &Path) -> std::io::Result<File> {
     opts.open(path)
 }
 
-/// 共享只读读取小文本文件（上限 16 MiB）
+/// 共享只读读取小文本文件（上限 16 MiB，使用 `.take()` 消除先查 metadata 再读的 TOCTOU OOM，同时拦截重解析点）
 pub fn read_text_shared(path: &Path) -> std::io::Result<String> {
-    let mut f = open_shared_readonly(path)?;
-    let meta = f.metadata()?;
-    if meta.len() > 16 * 1024 * 1024 {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    if crate::config::ensure_no_reparse_point_in_path(path, "读取文本安全校验").is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "拒绝跟随符号链接或 NTFS 重解析点",
+        ));
+    }
+    let f = open_shared_readonly(path)?;
+    let mut bytes = Vec::new();
+    f.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "文件体积超出安全上限 (16MB)",
         ));
     }
-    let mut buf = String::new();
-    f.read_to_string(&mut buf)?;
-    Ok(buf)
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// 共享只读读取大日志文件尾部（上限 `max_bytes`，使用 `take().read_to_end` 防并发截断 UnexpectedEof）
@@ -432,6 +438,9 @@ pub struct DesktopLogsSummary {
     /// 从 `plan-usage-history.json` 检测到的同组织 `Free(u:{}) → 付费(fh/sd 非空)` 精确跃迁毫秒时间戳（防新机登老 Pro 号误报）
     #[serde(default)]
     pub inferred_paid_upgrade_at_ms: Option<i64>,
+    /// 上述本地跃迁对应的组织前 8 位（供 `account_audit` 做严格同号核验，防跨号污染 24h 高敏窗）
+    #[serde(default)]
+    pub inferred_upgrade_org_prefix8: Option<String>,
     /// 桌面端主日志（main.log / claude.ai-web.log / cowork_vm_node.log）最近一次写入毫秒时间戳（防跨端误归零）
     #[serde(default)]
     pub last_active_ms: Option<i64>,
@@ -567,12 +576,8 @@ pub fn format_merchant_channel(
 
 fn hours_since_iso(iso: &str, now_ms: i64) -> Option<u64> {
     let dt = DateTime::parse_from_rfc3339(iso).ok()?;
-    let diff = now_ms - dt.timestamp_millis();
-    Some(if diff > 0 {
-        (diff / 3_600_000) as u64
-    } else {
-        0
-    })
+    let elapsed = crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms)?;
+    Some(elapsed / 3_600_000)
 }
 
 fn prefix8(raw: Option<&str>) -> Option<String> {
@@ -2168,6 +2173,7 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
         scan_desktop_plan_usage_detail_for_org(roots, summary.latest_active_org_prefix.as_deref());
     summary.cached_usage = usage_detail.latest_usage;
     summary.inferred_paid_upgrade_at_ms = usage_detail.inferred_paid_upgrade_at_ms;
+    summary.inferred_upgrade_org_prefix8 = usage_detail.inferred_upgrade_org_prefix8;
     summary.recent_samples = sample_map.into_values().collect();
     summary
 }

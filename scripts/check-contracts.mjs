@@ -616,6 +616,40 @@ for (const f of rsFiles) {
       `[OutboundDomainAllowlist] ${rel}:${v.line} ${v.reason}（如需新增，请同步更新 SECURITY-AUDIT.md 与 ALLOWED_RUST_OUTBOUND_HOSTS）`
     );
   }
+  // P0-3 静态门禁：禁止生产代码裸名调用 Windows 系统命令（防 High IL / 仓库 CWD 劫持 RCE/LPE）
+  if (rel !== "src-tauri/src/config/mod.rs") {
+    const bareCmdRe = /\bCommand::new\(\s*"(cmd|cmd\.exe|powershell|powershell\.exe|netsh|netsh\.exe|sc|sc\.exe|schtasks|schtasks\.exe|taskkill|taskkill\.exe|ipconfig|ipconfig\.exe|explorer|explorer\.exe|rundll32|rundll32\.exe)"\s*\)/gi;
+    for (const m of prod.matchAll(bareCmdRe)) {
+      const ln = prod.slice(0, m.index).split("\n").length;
+      errors.push(
+        `[SystemExeAbsolutePath] ${rel}:${ln} 禁止裸名调用系统命令 ${m[0]}，请统一改用 crate::config::system_command(...) 或 System32 绝对路径原语`
+      );
+    }
+  }
+  // P0-1 静态门禁：禁止绕过 is_safe_claude_config_dir 直读 CLAUDE_CONFIG_DIR
+  if (rel !== "src-tauri/src/config/mod.rs" && rel !== "src-tauri/quota-bridge/src/main.rs") {
+    const rawEnvIdx = prod.indexOf('var("CLAUDE_CONFIG_DIR")');
+    if (rawEnvIdx !== -1) {
+      const ctxSlice = prod.slice(Math.max(0, rawEnvIdx - 200), rawEnvIdx + 400);
+      if (!ctxSlice.includes("is_safe_claude_config_dir")) {
+        const ln = prod.slice(0, rawEnvIdx).split("\n").length;
+        errors.push(
+          `[ClaudeConfigDirGuard] ${rel}:${ln} 禁止绕过 is_safe_claude_config_dir 直接读取 CLAUDE_CONFIG_DIR`
+        );
+      }
+    }
+  }
+}
+
+// P1-1 静态门禁：NSIS hooks.nsh 读取 config.json 自启开关必须兼容 AppConfig camelCase 键名 bootStart
+const nsisHooksPath = path.join(ROOT, "src-tauri/nsis/hooks.nsh");
+if (fs.existsSync(nsisHooksPath)) {
+  const nsisHooksRaw = fs.readFileSync(nsisHooksPath, "utf8");
+  if (nsisHooksRaw.includes("config.json") && !nsisHooksRaw.includes("bootStart")) {
+    errors.push(
+      `[NsisConfigKeySync] src-tauri/nsis/hooks.nsh 读取 config.json 时缺失 camelCase 键名 bootStart（与 AppConfig 序列化真源不一致）`
+    );
+  }
 }
 
 if (errors.length > 0) {

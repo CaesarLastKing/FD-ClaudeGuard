@@ -898,12 +898,8 @@ pub fn assemble_cloud_snapshot(
 
     let parse_hours = |iso: Option<&str>| -> Option<u64> {
         let dt = DateTime::parse_from_rfc3339(iso?).ok()?;
-        let diff = now_ms - dt.timestamp_millis();
-        Some(if diff > 0 {
-            (diff / 3_600_000) as u64
-        } else {
-            0
-        })
+        let elapsed = crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms)?;
+        Some(elapsed / 3_600_000)
     };
     let account_created_at = acct_data
         .and_then(|a| a.get("created_at"))
@@ -1071,14 +1067,8 @@ pub fn assemble_cloud_snapshot(
     let persona_kyc_age_hours = persona_kyc_completed_at
         .as_deref()
         .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
-        .map(|dt| {
-            let diff = now_ms - dt.timestamp_millis();
-            if diff > 0 {
-                (diff / 3_600_000) as u64
-            } else {
-                0
-            }
-        });
+        .and_then(|dt| crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms))
+        .map(|elapsed| elapsed / 3_600_000);
 
     // Portal 挂起状态（严格遵循不造假绿灯原则：多路探测响应体与错误码，接口不可达/无 hold_notice 诚实返回 unknown 而非 clear）
     let resp_signals_portal_hold = |resp: Option<&RawHttpResponse>| -> bool {
@@ -1164,26 +1154,54 @@ pub fn assemble_cloud_snapshot(
         }
     };
 
-    // 实时用量窗口
+    // 实时用量窗口（过滤 NaN/Inf 并钳位 0..=100，同步执行物理上界 Fail-Closed 校验防异常上游载荷污染缓存）
     let usage_data = usage_resp.and_then(|r| if r.ok { r.data.as_ref() } else { None });
-    let five_hour_pct = usage_data
+    let raw_five_pct = usage_data
         .and_then(|u| u.get("five_hour"))
         .and_then(|f| f.get("utilization"))
-        .and_then(|v| v.as_f64());
-    let five_hour_resets_at = usage_data
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 100.0));
+    let raw_five_resets = usage_data
         .and_then(|u| u.get("five_hour"))
         .and_then(|f| f.get("resets_at"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let seven_day_pct = usage_data
+    let raw_seven_pct = usage_data
         .and_then(|u| u.get("seven_day"))
         .and_then(|f| f.get("utilization"))
-        .and_then(|v| v.as_f64());
-    let seven_day_resets_at = usage_data
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 100.0));
+    let raw_seven_resets = usage_data
         .and_then(|u| u.get("seven_day"))
         .and_then(|f| f.get("resets_at"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+
+    let five_oob = super::statusline_bridge::is_quota_reset_out_of_bounds(
+        raw_five_resets.as_deref(),
+        now_ms,
+        super::statusline_bridge::FIVE_HOUR_MAX_FUTURE_MS,
+    );
+    let seven_oob = super::statusline_bridge::is_quota_reset_out_of_bounds(
+        raw_seven_resets.as_deref(),
+        now_ms,
+        super::statusline_bridge::SEVEN_DAY_MAX_FUTURE_MS,
+    );
+    let (five_hour_pct, five_hour_resets_at, seven_day_pct, seven_day_resets_at) =
+        if is_free_plan {
+            (None, None, None, None)
+        } else if five_oob || seven_oob {
+            warnings.push("云端额度窗口返回了超出物理上界或畸形的重置时间，已拦截本次异常额度样本".into());
+            (None, None, None, None)
+        } else {
+            (raw_five_pct, raw_five_resets, raw_seven_pct, raw_seven_resets)
+        };
 
     if !used_proxy {
         warnings.push("未指定独立代理节点，当前请求走了默认出口，建议传入个人固定干净代理".into());

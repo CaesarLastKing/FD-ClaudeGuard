@@ -131,6 +131,44 @@ function scoreColorCss(colorToken: string): { pillCls: string; barColor: string 
   }
 }
 
+/** 唯一前端单号隔离回退真源：严格对齐后端 `allow_cli_ages` 白名单 */
+function canFallbackCliAges(r: AccountAuditReport): boolean {
+  const src = r.primarySource;
+  if (src !== "cli" && src !== "cli_stale" && src !== "cli_and_desktop") {
+    return false;
+  }
+  if (!r.cloudVerified) return true;
+  const cliOrg = r.local.claudeJson.orgUuidPrefix8?.trim().toLowerCase();
+  const cloudOrg = r.cloudSnapshot?.orgIdPrefix8?.trim().toLowerCase();
+  return Boolean(cliOrg && cloudOrg && cliOrg === cloudOrg);
+}
+
+/** 实时视图挂机时钟推进：将初次扫描时的显式小时数随 `nowMs - auditedAtMs` 同步推进，历史视图保持冻结 */
+function resolveLiveAgeHours(
+  explicitHours: number | null | undefined,
+  iso: string | null | undefined,
+  auditedAtMs: number,
+  nowMs: number,
+  isHistory: boolean,
+): number | null {
+  if (!isHistory && iso && typeof iso === "string") {
+    const byIso = resolveAgeHours(null, iso, nowMs);
+    if (byIso != null) return byIso;
+  }
+  const base = resolveAgeHours(explicitHours, iso, nowMs);
+  if (base == null) return null;
+  if (!isHistory && explicitHours != null && auditedAtMs > 0 && nowMs > auditedAtMs) {
+    const extraHours = Math.floor((nowMs - auditedAtMs) / 3_600_000);
+    return base + Math.max(0, extraHours);
+  }
+  return base;
+}
+
+function clampPct(pct: number | null | undefined): number {
+  if (typeof pct !== "number" || !Number.isFinite(pct)) return 0;
+  return Math.max(0, Math.min(100, pct));
+}
+
 export function AccountAuditPage() {
   const report = useGuardStore((s) => s.accountAudit);
   const loading = useGuardStore((s) => s.accountAuditLoading);
@@ -147,6 +185,7 @@ export function AccountAuditPage() {
   const setSnapshot = useGuardStore((s) => s.setSnapshot);
   const openCleanModal = useGuardStore((s) => s.openCleanModal);
   const openRiskModal = useGuardStore((s) => s.openRiskModal);
+  const closeRiskModal = useGuardStore((s) => s.closeRiskModal);
   const pushToast = useGuardStore((s) => s.pushToast);
   const snapshot = useGuardStore((s) => s.snapshot);
   const config = useGuardStore((s) => s.config);
@@ -170,6 +209,13 @@ export function AccountAuditPage() {
   const [historyLoading, setHistoryLoading] = useState(false);
 
   const skInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const busyKeyRef = useRef<string | null>(null);
+  const pendingMismatchSkRef = useRef<string>("");
+  const mismatchModalActiveRef = useRef(false);
+  const historyReqSeqRef = useRef(0);
+
+  busyKeyRef.current = busyKey;
 
   const isViewingHistory = Boolean(viewingHistoryOrg && historyReport);
   const activeReport = isViewingHistory ? historyReport : report;
@@ -218,6 +264,8 @@ export function AccountAuditPage() {
   };
 
   const handleSelectCurrentAccount = () => {
+    historyReqSeqRef.current += 1;
+    setHistoryLoading(false);
     setViewingHistoryOrg(null);
     setHistoryReport(null);
     setSubTab("audit");
@@ -225,9 +273,11 @@ export function AccountAuditPage() {
 
   const handleSelectHistoryAccount = async (item: ArchivedAccountSummary) => {
     if (historyLoading) return;
+    const seq = ++historyReqSeqRef.current;
     setHistoryLoading(true);
     try {
       const loaded = await ipc.getAccountAuditHistoryReport(item.orgPrefix8);
+      if (!mountedRef.current || seq !== historyReqSeqRef.current) return;
       if (loaded) {
         setViewingHistoryOrg(item.orgPrefix8);
         setHistoryReport(loaded);
@@ -237,9 +287,12 @@ export function AccountAuditPage() {
         pushToast("未找到该历史档案", `组织 ${item.orgPrefix8} 的历史快照不存在或已被删除。`, "info");
       }
     } catch (err) {
+      if (!mountedRef.current || seq !== historyReqSeqRef.current) return;
       pushToast("加载历史档案失败", String(err), "danger");
     } finally {
-      setHistoryLoading(false);
+      if (mountedRef.current && seq === historyReqSeqRef.current) {
+        setHistoryLoading(false);
+      }
     }
   };
 
@@ -309,18 +362,29 @@ export function AccountAuditPage() {
 
   const extractedSk = useMemo(() => extractSkFromInput(skInput), [skInput]);
 
-  // R2-P1-14：页面卸载时确保清空内存中的 sessionKey 输入态
+  // R2-P1-14 + P1-4：页面卸载时彻底清空内存中的 sessionKey 输入态、待确认闭包引用并关闭所属跨端确认窗
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      historyReqSeqRef.current += 1;
+      pendingMismatchSkRef.current = "";
       setSkInput("");
+      if (mismatchModalActiveRef.current) {
+        mismatchModalActiveRef.current = false;
+        closeRiskModal();
+      }
     };
-  }, []);
+  }, [closeRiskModal]);
 
   const focusCloudVerifyInput = () => {
     setGuideOpen(false);
-    // P2-3：若当前正在查看历史归档快照，先自动切回本机实时档案再展开重验输入，避免历史态下按钮点击无实效并留脏状态
-    if (viewingHistoryOrg) {
+    // P2-3 + P2-5：若当前正在查看历史归档快照，先作废在途历史加载并清理 historyReport，切回本机实时档案
+    historyReqSeqRef.current += 1;
+    setHistoryLoading(false);
+    if (viewingHistoryOrg || historyReport) {
       setViewingHistoryOrg(null);
+      setHistoryReport(null);
     }
     setSubTab("audit");
     setForceSkInputMode(true);
@@ -328,13 +392,17 @@ export function AccountAuditPage() {
     window.setTimeout(() => skInputRef.current?.focus(), 40);
   };
 
-  const handleVerifyCloud = async (allowSwitchPrimary = false) => {
-    if (!extractedSk || busyKey) return;
+  const runVerifyCloudWithSk = async (skToUse: string, allowSwitchPrimary: boolean) => {
+    if (!skToUse || busyKeyRef.current || !mountedRef.current) return;
+    busyKeyRef.current = "verify_sk";
     setBusyKey("verify_sk");
     let keepSkForMismatchConfirm = false;
     try {
       // R2-P1-14：仅把正则提取出的最小 sessionKey 传入 IPC，避免整段 Copy as cURL 附带其他 Cookie/请求头穿过 IPC
-      const updated = await ipc.verifyAccountCloudWithSk(extractedSk, undefined, allowSwitchPrimary);
+      const updated = await ipc.verifyAccountCloudWithSk(skToUse, undefined, allowSwitchPrimary);
+      pendingMismatchSkRef.current = "";
+      mismatchModalActiveRef.current = false;
+      if (!mountedRef.current) return;
       setSkInput("");
       setForceSkInputMode(false);
       setAccountAudit(updated);
@@ -361,15 +429,17 @@ export function AccountAuditPage() {
       void refreshPreflight(true);
     } catch (err) {
       const msg = String(err);
-      if (!allowSwitchPrimary && msg.includes("[ORG_MISMATCH_CONFIRM]")) {
+      if (!allowSwitchPrimary && msg.includes("[ORG_MISMATCH_CONFIRM]") && mountedRef.current) {
         keepSkForMismatchConfirm = true;
+        pendingMismatchSkRef.current = skToUse;
+        mismatchModalActiveRef.current = true;
         const cleanMsg = msg.replace(/^.*\[ORG_MISMATCH_CONFIRM\]\s*/, "");
         openRiskModal({
           tone: "warn",
           badge: "跨端账号确认",
-          title: "浏览器账号与本机 CLI 账号不同，确认以此号为主力核验？",
+          title: "浏览器账号与本机账号存在差异，确认以此号写入主档案？",
           subtitle:
-            "大多数用户以桌面端/网页端为主力号；确认后将以当前浏览器账号写入主审计档案，不影响本机 CLI 文件",
+            "确认后将以当前浏览器账号写入主审计档案，不影响本机 CLI 文件；取消或离开页面将立即清零内存凭据",
           rows: [
             {
               label: "账号对比",
@@ -378,28 +448,45 @@ export function AccountAuditPage() {
             },
             {
               label: "继续核验",
-              value: "以当前浏览器/桌面端账号为主力档案完成云端核验，并在「多号混登」中如实保留 CLI 残留提示",
+              value: "以当前浏览器/桌面端账号为主力档案完成云端核验，并在「多号混登」中如实保留本机残留提示",
               tone: "ok",
             },
           ],
-          primaryLabel: "以此浏览器/桌面端账号核验",
+          primaryLabel: "确认并写入主档案",
           onPrimary: async () => {
-            await handleVerifyCloud(true);
+            const pendingSk = pendingMismatchSkRef.current;
+            pendingMismatchSkRef.current = "";
+            mismatchModalActiveRef.current = false;
+            if (!pendingSk || !mountedRef.current) return;
+            await runVerifyCloudWithSk(pendingSk, true);
           },
           onCancel: () => {
             // 用户放弃跨端切换确认时立即清空内存中的 sessionKey，杜绝凭证滞留
-            setSkInput("");
+            pendingMismatchSkRef.current = "";
+            mismatchModalActiveRef.current = false;
+            if (mountedRef.current) setSkInput("");
           },
         });
       } else {
-        pushToast("云端核验未通过", msg, "danger");
+        pendingMismatchSkRef.current = "";
+        mismatchModalActiveRef.current = false;
+        if (mountedRef.current) {
+          pushToast("云端核验未通过", msg, "danger");
+        }
       }
     } finally {
       if (!keepSkForMismatchConfirm) {
-        setSkInput("");
+        pendingMismatchSkRef.current = "";
+        if (mountedRef.current) setSkInput("");
       }
-      setBusyKey(null);
+      busyKeyRef.current = null;
+      if (mountedRef.current) setBusyKey(null);
     }
+  };
+
+  const handleVerifyCloud = async (allowSwitchPrimary = false) => {
+    if (!extractedSk) return;
+    await runVerifyCloudWithSk(extractedSk, allowSwitchPrimary);
   };
 
   const handleFixTelemetryEnv = async () => {
@@ -494,7 +581,7 @@ export function AccountAuditPage() {
   const autoAckInFlightRef = useRef(false);
   const autoAckedSigRef = useRef<string | null>(null);
   // 30 秒轻量时钟刷新，避免 5h / 7d 额度倒计时与云端核验相对时间长期冻结
-  const [, setQuotaClockTick] = useState(0);
+  const [quotaClockTick, setQuotaClockTick] = useState(0);
   useEffect(() => {
     const timer = window.setInterval(() => setQuotaClockTick((n) => n + 1), 30_000);
     return () => window.clearInterval(timer);
@@ -541,32 +628,49 @@ export function AccountAuditPage() {
     const subDays = cur.subscriptionAgeDays;
     const isFreePlan = cur.plan.toLowerCase().includes("free");
     const nowRefMs = isViewingHistory && cur.auditedAtMs > 0 ? cur.auditedAtMs : Date.now();
-    // 严格遵守后端单号隔离真源：仅在后端确认有同源数据时才按 ISO 补推小时精度，严禁跨号/Free 账号误回退读取异号 CLI 时间戳
-    const allowCliIsoFallback =
-      !cloudVerified && cur.primarySource !== "desktop_web" && cur.primarySource !== "cli_stale";
+    // 严格遵守后端单号隔离真源（与后端 allow_cli_ages 100% 一致）
+    const allowCliIsoFallback = canFallbackCliAges(cur);
     const regHours =
       cur.accountAgeHours != null
-        ? resolveAgeHours(cur.accountAgeHours, null, nowRefMs)
+        ? resolveLiveAgeHours(
+            cur.accountAgeHours,
+            cloudSnapshot?.accountCreatedAt ??
+              (allowCliIsoFallback ? local.claudeJson.accountCreatedAt : null),
+            cur.auditedAtMs,
+            nowRefMs,
+            isViewingHistory,
+          )
         : regDays != null
-        ? resolveAgeHours(
+        ? resolveLiveAgeHours(
             cloudSnapshot?.accountAgeHours ??
               (allowCliIsoFallback ? local.claudeJson.accountAgeHours : null),
             cloudSnapshot?.accountCreatedAt ??
               (allowCliIsoFallback ? local.claudeJson.accountCreatedAt : null),
+            cur.auditedAtMs,
             nowRefMs,
+            isViewingHistory,
           )
         : null;
     const subHours = isFreePlan
       ? null
       : cur.subscriptionAgeHours != null
-      ? resolveAgeHours(cur.subscriptionAgeHours, null, nowRefMs)
+      ? resolveLiveAgeHours(
+          cur.subscriptionAgeHours,
+          cloudSnapshot?.subscriptionCreatedAt ??
+            (allowCliIsoFallback ? local.claudeJson.subscriptionCreatedAt : null),
+          cur.auditedAtMs,
+          nowRefMs,
+          isViewingHistory,
+        )
       : subDays != null
-      ? resolveAgeHours(
+      ? resolveLiveAgeHours(
           cloudSnapshot?.subscriptionAgeHours ??
             (allowCliIsoFallback ? local.claudeJson.subscriptionAgeHours : null),
           cloudSnapshot?.subscriptionCreatedAt ??
             (allowCliIsoFallback ? local.claudeJson.subscriptionCreatedAt : null),
+          cur.auditedAtMs,
           nowRefMs,
+          isViewingHistory,
         )
       : null;
     const regAgeText = formatDurationAge(regHours, regDays);
@@ -578,16 +682,32 @@ export function AccountAuditPage() {
     const kycBlocked = isKycPendingOrBlocked(kycStatusRaw);
     const kycProbeUnknown =
       !isRealLocal && cloudSnapshot?.kycProbeOk === false && !kycVerified && !kycNotReq && !kycBlocked;
-    const kycHours = resolveAgeHours(
+    const kycHours = resolveLiveAgeHours(
       cloudSnapshot?.personaKycAgeHours,
       cloudSnapshot?.personaKycCompletedAt,
+      cur.auditedAtMs,
       nowRefMs,
+      isViewingHistory,
     );
     const kycAgeText = formatDurationAge(kycHours, null);
-    const inNewWindow = regHours != null ? regHours < 7 * 24 : regDays != null && regDays < 7;
+    // 优先复用后端高敏观察窗单一真源（兼容旧历史快照无布尔字段时回退本地等式）
+    const recentLocalUpgrade24h = Boolean(cur.recentLocalUpgrade24h);
+    const inNewWindow =
+      typeof cur.inNewAcctWindow === "boolean"
+        ? cur.inNewAcctWindow
+        : regHours != null
+        ? regHours < 7 * 24
+        : regDays != null && regDays < 7;
     const inPayWindow =
-      !isFreePlan && (subHours != null ? subHours < 24 : subDays != null && subDays === 0);
-    const inKycWindow = kycVerified && kycHours != null && kycHours < 72;
+      typeof cur.inPayWindow === "boolean"
+        ? cur.inPayWindow
+        : !isFreePlan &&
+          ((subHours != null ? subHours < 24 : subDays != null && subDays === 0) ||
+            recentLocalUpgrade24h);
+    const inKycWindow =
+      typeof cur.inKyc72hWindow === "boolean"
+        ? cur.inKyc72hWindow
+        : kycVerified && kycHours != null && kycHours < 72;
     const planChanged = local.desktop.planChangedHits > 0;
     const windowAnyWarn = inNewWindow || inPayWindow || inKycWindow || planChanged || kycBlocked;
     const windowMissingInfo =
@@ -622,7 +742,13 @@ export function AccountAuditPage() {
       ? "KYC 状态探测未完成（接口或网络波动）"
       : "未触发实名抽检";
 
-    const subCycleDay = subDays != null ? (subDays % 30) + 1 : null;
+    const safeSubDays =
+      subDays != null && Number.isFinite(subDays)
+        ? Math.max(0, Math.floor(subDays))
+        : subHours != null && Number.isFinite(subHours)
+        ? Math.max(0, Math.floor(subHours / 24))
+        : null;
+    const subCycleDay = safeSubDays != null ? (safeSubDays % 30) + 1 : null;
     const subSummaryPart = isFreePlan
       ? "Free 无订阅"
       : subCycleDay != null
@@ -631,6 +757,8 @@ export function AccountAuditPage() {
 
     const payWindowSummary = isFreePlan
       ? "Free 无订阅"
+      : recentLocalUpgrade24h && subAgeText == null
+      ? "24h 内本地升级（敏感期）"
       : subAgeText == null
       ? "支付时间待核"
       : inPayWindow
@@ -666,6 +794,8 @@ export function AccountAuditPage() {
           k: "支付复审 (<24h)",
           v: isFreePlan
             ? "Free 无订阅（不适用支付复审）"
+            : recentLocalUpgrade24h
+            ? `本地观测到 24h 内升级${subAgeText ? `（距今 ${subAgeText}）` : ""} · 敏感期内`
             : subAgeText == null
             ? "未读到订阅开通时间（待核验）"
             : inPayWindow
@@ -1481,6 +1611,7 @@ export function AccountAuditPage() {
     openCleanModal,
     refreshAccountAudit,
     setSubTab,
+    quotaClockTick,
   ]);
 
   const userGroups = groups.filter((g) => g.part === "user");
@@ -2416,7 +2547,7 @@ export function AccountAuditPage() {
                               <div
                                 className="audit-q-fill"
                                 style={{
-                                  width: `${q5Expired ? 0 : report.quota.fiveHourPct ?? 0}%`,
+                                  width: `${q5Expired ? 0 : clampPct(report.quota.fiveHourPct)}%`,
                                 }}
                               />
                             </div>
@@ -2450,7 +2581,7 @@ export function AccountAuditPage() {
                               <div
                                 className="audit-q-fill soft"
                                 style={{
-                                  width: `${q7Expired ? 0 : report.quota.sevenDayPct ?? 0}%`,
+                                  width: `${q7Expired ? 0 : clampPct(report.quota.sevenDayPct)}%`,
                                 }}
                               />
                             </div>
@@ -2472,14 +2603,13 @@ export function AccountAuditPage() {
                       >
                         {report.pendingIssueCount > 0
                           ? `${report.pendingIssueCount} 项待处理`
+                          : report.hasDangerIssue
+                          ? "存在高危"
                           : "状态安全"}
                       </span>
                       <span style={{ color: "var(--text-3)" }}>
                         {(() => {
-                          const allowCardCliFallback =
-                            !report.cloudVerified &&
-                            report.primarySource !== "desktop_web" &&
-                            report.primarySource !== "cli_stale";
+                          const allowCardCliFallback = canFallbackCliAges(report);
                           const cardRegHours =
                             report.accountAgeHours != null
                               ? resolveAgeHours(report.accountAgeHours, null)
@@ -2791,10 +2921,7 @@ export function AccountAuditPage() {
                     isViewingHistory && viewReport.auditedAtMs > 0
                       ? viewReport.auditedAtMs
                       : Date.now();
-                  const allowProfileCliFallback =
-                    !viewReport.cloudVerified &&
-                    viewReport.primarySource !== "desktop_web" &&
-                    viewReport.primarySource !== "cli_stale";
+                  const allowProfileCliFallback = canFallbackCliAges(viewReport);
                   const profileRegHours =
                     viewReport.accountAgeHours != null
                       ? resolveAgeHours(viewReport.accountAgeHours, null, profileNowMs)
@@ -2847,7 +2974,13 @@ export function AccountAuditPage() {
                       : null,
                     viewReport.localDeviceAgeDays,
                   );
-                  const cycleDay = rawDays != null ? (rawDays % 30) + 1 : null;
+                  const safeProfileRawDays =
+                    rawDays != null && Number.isFinite(rawDays)
+                      ? Math.max(0, Math.floor(rawDays))
+                      : profileSubHours != null && Number.isFinite(profileSubHours)
+                      ? Math.max(0, Math.floor(profileSubHours / 24))
+                      : null;
+                  const cycleDay = safeProfileRawDays != null ? (safeProfileRawDays % 30) + 1 : null;
                   const planTag =
                     viewReport.plan && viewReport.plan !== "未知" ? viewReport.plan : "订阅";
                   const subPrimaryLabel = isExpired
@@ -2966,6 +3099,8 @@ export function AccountAuditPage() {
                             <span>
                               {subShowExpire
                                 ? viewReport.subscriptionRenewLabel
+                                : isExpired
+                                ? `${planTag} 已过期`
                                 : profileSubText != null
                                 ? `订阅 ${profileSubText}`
                                 : subPrimaryLabel}

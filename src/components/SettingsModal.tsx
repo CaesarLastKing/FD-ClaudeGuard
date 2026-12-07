@@ -645,6 +645,7 @@ export function SettingsModal() {
           syncOverviewAndAlert(rep.overview);
           pushToast(rep.ok ? "单项撤回完成" : "单项撤回未完成", rep.message, rep.ok ? "ok" : "danger");
           void refreshPreflight(true);
+          void useGuardStore.getState().refreshAccountAudit(true);
         } catch (err) {
           pushToast("撤回失败", String(err), "danger");
         } finally {
@@ -680,6 +681,7 @@ export function SettingsModal() {
           syncOverviewAndAlert(rep.overview);
           pushToast(rep.allOk ? "已还原全部改动" : "部分项目撤回需关注", rep.summary, rep.allOk ? "ok" : "info");
           void refreshPreflight(true);
+          void useGuardStore.getState().refreshAccountAudit(true);
         } catch (err) {
           pushToast("批量撤回失败", String(err), "danger");
         } finally {
@@ -695,6 +697,7 @@ export function SettingsModal() {
       const rep = await ipc.killClaudeProcesses(true);
       pushToast("已完成应急清理", rep.message, "ok");
       void refreshPreflight(true);
+      void useGuardStore.getState().refreshAccountAudit(true);
     } catch (err) {
       pushToast("强制退出失败", String(err), "danger");
     } finally {
@@ -722,6 +725,7 @@ export function SettingsModal() {
       await loadRecoveryData();
       pushToast("原子快照还原完成", msg, "ok");
       void refreshPreflight(true);
+      void useGuardStore.getState().refreshAccountAudit(true);
     } catch (err) {
       pushToast("还原快照失败", String(err), "danger");
     } finally {

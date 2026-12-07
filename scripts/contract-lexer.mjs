@@ -395,9 +395,9 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
   const seen = new Set();
 
   const scanText = (text, baseLine, stripWhatwgCtl = false) => {
-    // 仅替换精确的微软 XML 命名空间字面量，不跳过同一行的其他代码
+    // 仅替换精确的微软 XML 命名空间字面量（禁止跨空白吞噬同一引号内后续外连 URL）
     let sanitized = text.replace(
-      /xmlns\s*=\s*"http:\/\/schemas\.microsoft\.com\/[^"]*"/gi,
+      /xmlns\s*=\s*"http:\/\/schemas\.microsoft\.com\/[^\s"']*"/gi,
       ""
     );
     // WHATWG URL Standard §4.3：解析前会剥离 ASCII TAB (0x09) / LF (0x0A) / CR (0x0D)，
@@ -586,6 +586,10 @@ export function validateCspDirectives(cspStr) {
     const tokens = trimmed.split(/\s+/);
     const name = tokens[0].toLowerCase();
     const values = tokens.slice(1).map((v) => v.toLowerCase());
+    if (directives.has(name)) {
+      issues.push(`CSP 存在重复指令 '${name}'（按 W3C CSP3 规范仅首次生效，严禁重复声明造成校验绕过）`);
+      continue;
+    }
     directives.set(name, values);
   }
   const scriptSrc = directives.get("script-src") || [];
@@ -625,12 +629,12 @@ export function checkNsisHooksSafety(nsisHooks) {
         `[NsisLexicalSplit] hooks.nsh:${idx + 1} 在 NSIS 单引号参数内使用 '' 会触发参数分裂与栈失衡，请改用反引号包裹命令`
       );
     }
-    if (/(?:nsExec::Exec|ExecWait|ExecShell|Exec)\b[^;\r\n]*\$LOCALAPPDATA\b/i.test(trimmed)) {
+    if (/(?:nsExec::Exec\w*|ExecWait|ExecShellWait|ExecShell|Exec)\b[^;\r\n]*\$LOCALAPPDATA\b/i.test(trimmed)) {
       issues.push(
         `[NsisLpeGuard] hooks.nsh:${idx + 1} 严禁管理员安装器执行用户可写目录 $LOCALAPPDATA 下的程序（LPE 高危红线）`
       );
     }
-    if (/RMDir\s+\/r\s+[^;\r\n]*(?:\$LOCALAPPDATA|\$SMPROGRAMS|\$APPDATA|\$DESKTOP)\b/i.test(trimmed)) {
+    if (/RMDir\b(?=[^;\r\n]*\/r\b)[^;\r\n]*(?:\$LOCALAPPDATA|\$SMPROGRAMS|\$APPDATA|\$DESKTOP)\b/i.test(trimmed)) {
       issues.push(
         `[NsisJunctionGuard] hooks.nsh:${idx + 1} 严禁管理员安装器对用户可写目录执行 RMDir /r（NTFS Junction 任意目录删除红线）`
       );

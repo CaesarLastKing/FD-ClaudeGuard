@@ -630,7 +630,7 @@ pub fn kill_claude_process_tree(clean_telemetry: bool) -> KillReport {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 for p in &remaining {
                     // remaining 已由 list_claude_kill_targets_win32 精确展开安全后代树，移去 /T 防止绕过保护白名单连杀宿主终端/代理
-                    let _ = Command::new("taskkill")
+                    let _ = crate::config::system_command("taskkill")
                         .creation_flags(CREATE_NO_WINDOW)
                         .args(["/F", "/PID", &p.pid.to_string()])
                         .output();
@@ -702,7 +702,7 @@ pub fn resolve_claude_exe_path() -> Option<PathBuf> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = Command::new("powershell")
+        let out = crate::config::system_command("powershell")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
@@ -817,7 +817,7 @@ pub fn resolve_all_claude_firewall_targets() -> Vec<(String, PathBuf)> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Ok(out) = Command::new("powershell")
+        if let Ok(out) = crate::config::system_command("powershell")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
@@ -1015,7 +1015,7 @@ pub fn stop_cowork_vm_service_if_elevated() -> bool {
         }
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ok = Command::new("sc")
+        let ok = crate::config::system_command("sc")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["stop", "CoworkVMService"])
             .output()
@@ -1048,7 +1048,7 @@ pub fn start_cowork_vm_service_if_elevated() -> bool {
         }
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        Command::new("sc")
+        crate::config::system_command("sc")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["start", "CoworkVMService"])
             .output()
@@ -1388,7 +1388,7 @@ foreach ($p in (Get-AppxPackage | Where-Object { $_.Name -match 'Anthropic|Claud
     } catch {}
   }
 }"#;
-        let out = Command::new("powershell")
+        let out = crate::config::system_command("powershell")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["-NoProfile", "-Command", script])
             .output()
@@ -1514,8 +1514,20 @@ pub fn is_windows_explorer_running() -> bool {
                         if ProcessIdToSessionId(entry.th32ProcessID, &mut proc_session_id) != 0
                             && proc_session_id == cur_session_id
                         {
-                            alive = true;
-                            break;
+                            // 叠加真实镜像路径校验，防同会话同名伪造进程误判外壳存活
+                            let expected = crate::config::resolve_system_exe("explorer.exe")
+                                .to_string_lossy()
+                                .to_ascii_lowercase();
+                            let path_ok = query_process_image_path_win32(entry.th32ProcessID)
+                                .map(|p| {
+                                    let norm = p.trim().to_ascii_lowercase();
+                                    norm == expected || norm.ends_with(r"\windows\explorer.exe")
+                                })
+                                .unwrap_or(true);
+                            if path_ok {
+                                alive = true;
+                                break;
+                            }
                         }
                     }
                     if Process32NextW(snapshot, &mut entry) == 0 {

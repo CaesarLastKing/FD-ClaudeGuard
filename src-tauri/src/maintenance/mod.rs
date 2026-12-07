@@ -8,7 +8,7 @@ use crate::watchdog::LogEvent;
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use zip::write::SimpleFileOptions;
@@ -715,7 +715,7 @@ fn classify_claude_file(
     FileDisposition::Category(CLEAN_CAT_AUTH, true)
 }
 
-/// 递归扫描单个根目录（严格使用 symlink_metadata，严禁跟随符号链接 / NTFS Junction）
+/// 递归扫描单个根目录（严格使用 symlink_metadata + 祖先重解析点校验，严禁跟随符号链接 / NTFS Junction，且限制单根遍历上限防 DoS）
 #[allow(clippy::too_many_arguments)]
 fn scan_root_dir(
     src_dir: &Path,
@@ -728,10 +728,15 @@ fn scan_root_dir(
     entries_out: &mut Vec<ScannedEntry>,
     protected_reasons: &mut std::collections::BTreeSet<String>,
 ) {
+    const MAX_SCAN_ENTRIES_PER_ROOT: usize = 100_000;
+    if crate::config::ensure_no_reparse_point_in_path(src_dir, "扫描根目录安全校验失败").is_err() {
+        protected_reasons.insert("符号链接 / NTFS Junction 外部目标".to_string());
+        return;
+    }
     let Ok(root_meta) = fs::symlink_metadata(src_dir) else {
         return;
     };
-    if root_meta.file_type().is_symlink() {
+    if crate::config::is_reparse_or_symlink_meta(&root_meta) {
         protected_reasons.insert("符号链接 / NTFS Junction 外部目标".to_string());
         return;
     }
@@ -740,17 +745,22 @@ fn scan_root_dir(
     }
 
     let mut stack = vec![src_dir.to_path_buf()];
+    let mut visited_entries = 0usize;
     while let Some(current) = stack.pop() {
         let Ok(rd) = fs::read_dir(&current) else {
             continue;
         };
         for entry in rd.flatten() {
+            visited_entries += 1;
+            if visited_entries > MAX_SCAN_ENTRIES_PER_ROOT {
+                return;
+            }
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
             // 严禁跟随软链接/Junction，避免死循环或误删外部目录
-            if meta.file_type().is_symlink() {
+            if crate::config::is_reparse_or_symlink_meta(&meta) {
                 protected_reasons.insert("符号链接 / NTFS Junction 外部目标".to_string());
                 continue;
             }
@@ -976,11 +986,13 @@ pub fn discover_claude_data_roots_from(
 ) -> ClaudeDataRoots {
     let classic_roaming = config_dir.map(|d| d.join("Claude"));
     let classic_local = data_local_dir.map(|d| d.join("Claude"));
+    // P0-1：严禁直接信任原始 CLAUDE_CONFIG_DIR，强制复用全仓唯一安全目录校验原语（拦截系统目录 / UNC / .. / NTFS Junction）
     let custom_cli_dir = std::env::var("CLAUDE_CONFIG_DIR")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .filter(|p| crate::config::is_safe_claude_config_dir(p));
     let cli_root = custom_cli_dir
         .clone()
         .or_else(|| home_dir.map(|h| h.join(".claude")));
@@ -1928,11 +1940,21 @@ pub fn backup_and_clean_with_roots_selected_with_options(
                     continue;
                 }
                 if cid == CLEAN_CAT_CLI_AUTH && e.zip_name == "cli/.claude.json" {
-                    match strip_oauth_account_from_claude_json(&e.abs_path) {
-                        Ok(_) => removed_files += 1,
-                        Err(err) => locked_auth_failures.push(format!("{} ({err})", e.display_hint)),
+                    if let Err(err) = crate::config::ensure_no_reparse_point_in_path(&e.abs_path, "清理 .claude.json 前置安全校验失败") {
+                        locked_auth_failures.push(format!("{} ({err})", e.display_hint));
+                    } else {
+                        match strip_oauth_account_from_claude_json(&e.abs_path) {
+                            Ok(_) => removed_files += 1,
+                            Err(err) => locked_auth_failures.push(format!("{} ({err})", e.display_hint)),
+                        }
                     }
                 } else {
+                    if let Err(err) = crate::config::ensure_no_reparse_point_in_path(&e.abs_path, "清理目标路径重解析点拦截") {
+                        if is_critical_auth {
+                            locked_auth_failures.push(format!("{} ({err})", e.display_hint));
+                        }
+                        continue;
+                    }
                     match fs::remove_file(&e.abs_path) {
                         Ok(()) => {
                             removed_files += 1;
@@ -2140,12 +2162,23 @@ pub(crate) fn is_safe_zip_entry_name(name: &str) -> bool {
         .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
-/// 校验 ZIP 完整性并计算总解压体积（流式分块校验防大快照 OOM）
+/// ZIP 安全解压硬预算（彻底防高压缩比 ZIP Bomb 造成磁盘爆满或 OOM）
+const MAX_ZIP_ENTRIES: usize = 20_000;
+const MAX_ZIP_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// 校验 ZIP 完整性并计算总解压体积（流式分块校验 + 条目/单文件/总量硬预算，防 ZIP Bomb 与大快照 OOM）
 pub fn verify_zip_integrity(zip_path: &Path) -> Result<(usize, u64), String> {
     let file = File::open(zip_path)
         .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 打开备份 ZIP 失败: {e}"))?;
     let mut archive = ZipArchive::new(file)
         .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 备份 ZIP 格式损坏: {e}"))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "[{FD_ERR_BACKUP_TX}] 备份 ZIP 条目数超过安全上限 ({} > {MAX_ZIP_ENTRIES})，已拒绝校验",
+            archive.len()
+        ));
+    }
     let mut total_uncompressed = 0u64;
     let mut file_count = 0usize;
 
@@ -2158,9 +2191,23 @@ pub fn verify_zip_integrity(zip_path: &Path) -> Result<(usize, u64), String> {
             return Err(format!("[{FD_ERR_BACKUP_TX}] 检测到非法路径穿越条目: {name}"));
         }
         if !entry.is_dir() {
-            let copied = std::io::copy(&mut entry, &mut std::io::sink())
+            let remaining_total = MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+            let single_cap = MAX_ZIP_SINGLE_FILE_BYTES.min(remaining_total);
+            let mut limited = (&mut entry).take(single_cap.saturating_add(1));
+            let copied = std::io::copy(&mut limited, &mut std::io::sink())
                 .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] ZIP 条目 CRC/解压校验失败 ({name}): {e}"))?;
+            if copied > MAX_ZIP_SINGLE_FILE_BYTES {
+                return Err(format!(
+                    "[{FD_ERR_BACKUP_TX}] ZIP 单文件解压体积超过安全上限 ({name} > {} 字节)，已拦截",
+                    MAX_ZIP_SINGLE_FILE_BYTES
+                ));
+            }
             total_uncompressed = total_uncompressed.saturating_add(copied);
+            if total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
+                return Err(format!(
+                    "[{FD_ERR_BACKUP_TX}] ZIP 总解压体积超过安全上限 ({MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES} 字节)，已拦截潜在 ZIP Bomb"
+                ));
+            }
             file_count += 1;
         }
     }
@@ -2185,7 +2232,7 @@ fn check_free_disk_space(target_dir: &Path, required_bytes: u64) -> Result<(), S
     else {
         return Ok(());
     };
-    let out = std::process::Command::new("powershell")
+    let out = crate::config::system_command("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
@@ -2297,8 +2344,15 @@ pub fn atomic_extract_and_swap_with_roots(
         .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 打开备份 ZIP 失败: {e}"))?;
     let mut archive = ZipArchive::new(file)
         .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 解析备份 ZIP 失败: {e}"))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "[{FD_ERR_BACKUP_TX}] 备份 ZIP 条目数超过安全上限 ({} > {MAX_ZIP_ENTRIES})，已拒绝还原",
+            archive.len()
+        ));
+    }
 
     let mut extracted = 0usize;
+    let mut extracted_total_bytes = 0u64;
     let mut has_roaming = false;
     let mut has_local = false;
     let mut has_telemetry = false;
@@ -2386,8 +2440,22 @@ pub fn atomic_extract_and_swap_with_roots(
             }
             let mut out_f = File::create(&dest)
                 .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 创建临时还原文件失败: {e}"))?;
-            std::io::copy(&mut entry, &mut out_f)
+            let remaining_total = MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(extracted_total_bytes);
+            let single_cap = MAX_ZIP_SINGLE_FILE_BYTES.min(remaining_total);
+            let mut limited = (&mut entry).take(single_cap.saturating_add(1));
+            let copied = std::io::copy(&mut limited, &mut out_f)
                 .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 流式解压文件失败: {e}"))?;
+            if copied > MAX_ZIP_SINGLE_FILE_BYTES {
+                return Err(format!(
+                    "[{FD_ERR_BACKUP_TX}] 单文件解压超限 ({name} > {MAX_ZIP_SINGLE_FILE_BYTES} 字节)，已中止还原"
+                ));
+            }
+            extracted_total_bytes = extracted_total_bytes.saturating_add(copied);
+            if extracted_total_bytes > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
+                return Err(format!(
+                    "[{FD_ERR_BACKUP_TX}] 总解压体积超限 ({MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES} 字节)，已中止还原"
+                ));
+            }
             extracted += 1;
         }
     }
@@ -3082,7 +3150,7 @@ pub fn open_folder_and_select(path: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         if p.is_dir() {
-            std::process::Command::new("explorer")
+            crate::config::system_command("explorer")
                 .arg(p)
                 .spawn()
                 .map_err(|e| format!("打开文件夹失败: {e}"))?;
@@ -3090,19 +3158,19 @@ pub fn open_folder_and_select(path: &str) -> Result<(), String> {
             let display = p.to_string_lossy();
             if display.contains(',') {
                 if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
-                    std::process::Command::new("explorer")
+                    crate::config::system_command("explorer")
                         .arg(parent)
                         .spawn()
                         .map_err(|e| format!("打开文件夹失败: {e}"))?;
                 }
             } else {
-                std::process::Command::new("explorer")
+                crate::config::system_command("explorer")
                     .arg(format!("/select,{}", p.display()))
                     .spawn()
                     .map_err(|e| format!("打开文件夹失败: {e}"))?;
             }
         } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
-            std::process::Command::new("explorer")
+            crate::config::system_command("explorer")
                 .arg(parent)
                 .spawn()
                 .map_err(|e| format!("打开文件夹失败: {e}"))?;

@@ -11,6 +11,7 @@ import {
   resolveAgeHours,
 } from "@/lib/protocol";
 import { AccountAuditPage } from "@/pages/AccountAuditPage";
+import { classifyTopbarUpdate, shouldHighlightTopbarUpdate } from "@/components/WindowChrome";
 import { useGuardStore } from "@/stores/guardStore";
 import type { AccountAuditReport, GuardSnapshot } from "@/types/guard";
 
@@ -160,9 +161,14 @@ describe("Claude 额度物理窗口上界防呆与显式来源标注回归单测
   it("formatDurationAge 精细展示小时级时长，且跨号/Free 账号绝不串用异号 CLI 订阅与注册时间", async () => {
     expect(formatDurationAge(0, 0)).toBe("不足 1h");
     expect(formatDurationAge(5, 0)).toBe("5h");
+    expect(formatDurationAge(23, 0)).toBe("23h");
+    expect(formatDurationAge(24, 1)).toBe("1 天 0h");
     expect(formatDurationAge(27, 1)).toBe("1 天 3h");
+    expect(formatDurationAge(6 * 24, 6)).toBe("6 天 0h");
+    expect(formatDurationAge(7 * 24, 7)).toBe("7 天");
     expect(formatDurationAge(7 * 24 + 5, 7)).toBe("7 天");
     expect(formatDurationAge(null, 0)).toBe("不足 1 天");
+    expect(formatDurationAge(48, 2, { showHoursBelowDays: Number.NaN })).toBe("2 天 0h");
     expect(resolveAgeHours(null, "2026-12-06T00:00:00Z", Date.parse("2026-12-06T05:30:00Z"))).toBe(5);
 
     const base = await ipc.auditAccountLocal("default");
@@ -223,6 +229,43 @@ describe("Claude 额度物理窗口上界防呆与显式来源标注回归单测
       expect(container.textContent).toContain("Free 免费版");
       expect(container.textContent).not.toContain("96 天");
       expect(container.textContent).not.toContain("35 天");
+    });
+  });
+
+  it("classifyTopbarUpdate 剥离固定 SECURITY-AUDIT 页脚并支持全角/半角安全与重要标签", () => {
+    const routinePatchNotes = [
+      "## v0.4.32 - 常规体验微调",
+      "",
+      "- 修复列表排序细节",
+      "",
+      "---",
+      "- 完整变更记录：[CHANGELOG.md](https://example.com) · 安全与隐私边界：[SECURITY-AUDIT.md](https://example.com/SECURITY-AUDIT.md)",
+    ].join("\n");
+    expect(classifyTopbarUpdate("0.4.31", "0.4.32", routinePatchNotes)).toBe("none");
+    expect(shouldHighlightTopbarUpdate("0.4.31", "0.4.32", routinePatchNotes)).toBe(false);
+
+    expect(classifyTopbarUpdate("0.4.31", "0.4.32", "## v0.4.32 [重要][安全] 红队加固")).toBe("security");
+    expect(classifyTopbarUpdate("0.4.31", "0.4.32", "## v0.4.32 【安全】紧急修复")).toBe("security");
+    expect(classifyTopbarUpdate("0.4.31", "0.4.32", "## v0.4.32 【重要】新功能")).toBe("feature");
+    expect(classifyTopbarUpdate("0.4.31", "0.5.0", "## v0.5.0 常规次版本")).toBe("feature");
+    expect(classifyTopbarUpdate(" v0.4.32 ", "0.4.32", "[安全] 同版本")).toBe("none");
+    expect(classifyTopbarUpdate("0.4.33", "0.4.32", "[安全] 旧版本")).toBe("none");
+  });
+
+  it("云端致命高危态即使 pendingIssueCount=0 也绝不显示「状态安全」", async () => {
+    const base = await ipc.auditAccountLocal("default");
+    const dangerReport: AccountAuditReport = {
+      ...base,
+      pendingIssueCount: 0,
+      hasDangerIssue: true,
+    };
+    vi.spyOn(ipc, "auditAccountLocal").mockResolvedValue(dangerReport);
+
+    render(<AccountAuditPage />);
+    await waitFor(() => {
+      const card = screen.getByTestId("audit-current-account-card");
+      expect(card.textContent).toContain("存在高危");
+      expect(card.textContent).not.toContain("状态安全");
     });
   });
 });

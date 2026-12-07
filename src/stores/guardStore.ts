@@ -187,6 +187,7 @@ let nodesRefreshInFlight = false;
 let preflightReqSeq = 0;
 let preflightInFlightCount = 0;
 let preflightEventGen = 0;
+let snapshotEventGen = 0;
 let nodesReqSeq = 0;
 let ackLogReqSeq = 0;
 let accountAuditReqSeq = 0;
@@ -342,6 +343,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
+    const startSnapEventGen = snapshotEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, fixingItemId: itemId });
     try {
@@ -352,9 +354,10 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       ]);
       const canApplyPreflight =
         seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
+      const canApplySnapshot = snapshotEventGen === startSnapEventGen;
       set((state) => ({
         preflight: canApplyPreflight ? res.report : state.preflight,
-        snapshot: res.snapshot,
+        snapshot: canApplySnapshot ? res.snapshot : state.snapshot,
         startupAudit,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
         fixing: false,
@@ -377,6 +380,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
+    const startSnapEventGen = snapshotEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, fixingItemId: "__all__" });
     try {
@@ -387,9 +391,10 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       ]);
       const canApplyPreflight =
         seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
+      const canApplySnapshot = snapshotEventGen === startSnapEventGen;
       set((state) => ({
         preflight: canApplyPreflight ? res.report : state.preflight,
-        snapshot: res.snapshot,
+        snapshot: canApplySnapshot ? res.snapshot : state.snapshot,
         startupAudit,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
         selectedCheckId: res.skippedManualId ?? state.selectedCheckId,
@@ -517,6 +522,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
+    const startSnapEventGen = snapshotEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, switchingNodeName: name });
     try {
@@ -524,9 +530,10 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       const nodeReport = await ipc.getNodesAndQuality();
       const canApplyPreflight =
         seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
+      const canApplySnapshot = snapshotEventGen === startSnapEventGen;
       set((state) => ({
         preflight: canApplyPreflight ? res.report : state.preflight,
-        snapshot: res.snapshot,
+        snapshot: canApplySnapshot ? res.snapshot : state.snapshot,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
         fixing: false,
         switchingNodeName: null,
@@ -866,6 +873,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   setSnapshot(snap) {
+    snapshotEventGen += 1;
     set({ snapshot: snap });
   },
 

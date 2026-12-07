@@ -278,7 +278,7 @@ export function Sidebar() {
                   const auditDanger = Boolean(accountAudit?.hasDangerIssue);
                   const total = Math.max(auditPending, logTotal);
                   const isCrit = crit > 0 || auditDanger;
-                  if (total <= 0) {
+                  if (total <= 0 && !isCrit) {
                     return (
                       <span
                         data-testid="nav-badge-audit"
@@ -293,6 +293,7 @@ export function Sidebar() {
                       </span>
                     );
                   }
+                  const badgeText = crit > 0 ? crit : total > 0 ? total : "!";
                   return (
                     <span
                       data-testid="nav-badge-audit"
@@ -304,7 +305,7 @@ export function Sidebar() {
                         color: isCrit ? "var(--bad-fg)" : "var(--warning-fg)",
                       }}
                     >
-                      {crit > 0 ? crit : total}
+                      {badgeText}
                     </span>
                   );
                 })()}

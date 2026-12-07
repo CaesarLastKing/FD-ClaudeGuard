@@ -725,6 +725,7 @@ export interface DesktopLogsSummary {
   detectedPlan?: string | null;
   detectedPlanAtMs?: number | null;
   inferredPaidUpgradeAtMs?: number | null;
+  inferredUpgradeOrgPrefix8?: string | null;
   recentSamples: LocalLogSample[];
 }
 
@@ -890,6 +891,10 @@ export interface AccountAuditReport {
   logFlowItems: AuditLogFlowItem[];
   pendingIssueCount: number;
   hasDangerIssue: boolean;
+  inNewAcctWindow?: boolean;
+  inPayWindow?: boolean;
+  inKyc72hWindow?: boolean;
+  recentLocalUpgrade24h?: boolean;
   primarySource?: string;
   detectedAccounts?: DetectedAccountBadge[];
   topology?: LocalAccountTopology;

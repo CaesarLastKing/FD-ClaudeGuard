@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::atomic_write_text;
@@ -31,18 +31,18 @@ pub const FIVE_HOUR_MAX_FUTURE_MS: i64 = 5 * 3_600_000 + 15 * 60_000;
 /// 7d 滚动窗口最大允许超前时长（7 天 + 1 小时时钟误差宽限）
 pub const SEVEN_DAY_MAX_FUTURE_MS: i64 = 7 * 86_400_000 + 60 * 60_000;
 
-/// 单一真源校验：判断重置时间是否超出对应额度窗口的物理上界（例如 5h 窗口超过 5h15m 必为异常数据）
+/// 单一真源校验：判断重置时间是否超出对应额度窗口的物理上界（例如 5h 窗口超过 5h15m 必为异常数据；非空畸形 RFC3339 严格 Fail-Closed 拦截）
 pub fn is_quota_reset_out_of_bounds(
     resets_at: Option<&str>,
     now_ms: i64,
     max_future_ms: i64,
 ) -> bool {
-    let Some(iso) = resets_at else {
+    let Some(iso) = resets_at.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
     DateTime::parse_from_rfc3339(iso)
         .map(|dt| dt.timestamp_millis().saturating_sub(now_ms) > max_future_ms)
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 /// 落盘的脱敏官方 `statusLine` 额度快照（绝不含聊天正文、本地路径与凭据）
@@ -145,16 +145,10 @@ fn extract_rate_bucket(bucket: Option<&Value>) -> (Option<f64>, Option<String>) 
     (pct, resets)
 }
 
-/// 从本机 `CLAUDE_CONFIG_DIR/.claude.json` 或 `~/.claude.json` 快速读取当前 `oauthAccount.organizationUuid` 前 8 位（防多号串账）
+/// 从本机受安全校验的 `CLAUDE_CONFIG_DIR/.claude.json` 或 `~/.claude.json` 快速读取当前 `oauthAccount.organizationUuid` 前 8 位（防多号串账）
 fn read_current_cli_org_prefix8() -> Option<String> {
-    let path = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(|dir| std::path::PathBuf::from(dir).join(".claude.json"))
-        .filter(|p| p.exists())
-        .or_else(|| dirs::home_dir().map(|h| h.join(".claude.json")))?;
-    let raw = fs::read_to_string(path).ok()?;
+    let path = crate::config::resolve_claude_json_path()?;
+    let raw = crate::config::read_text_bounded_safe(&path, 8 * 1024 * 1024).ok()?;
     let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let org = val
         .get("oauthAccount")
@@ -239,7 +233,7 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut c = Command::new("cmd.exe");
+        let mut c = crate::config::system_command("cmd.exe");
         c.creation_flags(CREATE_NO_WINDOW)
             .raw_arg(format!("/S /C \"{orig_cmd}\""));
         c
@@ -296,7 +290,7 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
                     {
                         use std::os::windows::process::CommandExt;
                         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                        let _ = Command::new("taskkill")
+                        let _ = crate::config::system_command("taskkill")
                             .creation_flags(CREATE_NO_WINDOW)
                             .args(["/F", "/T", "/PID", &child_pid.to_string()])
                             .output();

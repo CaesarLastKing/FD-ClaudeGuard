@@ -1732,7 +1732,7 @@ pub fn is_valid_clash_verge_config_dir(dir: &Path) -> bool {
 fn detect_live_clash_verge_config_dir() -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("powershell")
+    let out = crate::config::system_command("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",

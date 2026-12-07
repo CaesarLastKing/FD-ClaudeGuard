@@ -376,9 +376,12 @@ pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&st
     let Some(snap) = find_cached_snapshot_for_org(&store, org_prefix8) else {
         return false;
     };
-    // ACC-P0-4：强制校验 7 天 TTL，过期 Free 快照永久失效，绝不压制后续新发生的真实 403
+    // ACC-P0-4：强制校验 7 天 TTL，过期或未来异常时间戳 Free 快照永久失效，绝不压制后续新发生的真实 403
     let now_ms = chrono::Utc::now().timestamp_millis();
-    if snap.verified_at_ms <= 0 || now_ms.saturating_sub(snap.verified_at_ms) > CLOUD_CACHE_TTL_MS {
+    let Some(snap_age_ms) = crate::config::elapsed_ms_checked(snap.verified_at_ms, now_ms) else {
+        return false;
+    };
+    if snap_age_ms > CLOUD_CACHE_TTL_MS as u64 {
         return false;
     }
     if !snap.plan.eq_ignore_ascii_case("Free") {
@@ -557,6 +560,7 @@ pub(crate) fn is_known_safe_free_org_with_local_signals(
             target_org,
         );
         desktop.inferred_paid_upgrade_at_ms = usage_detail.inferred_paid_upgrade_at_ms;
+        desktop.inferred_upgrade_org_prefix8 = usage_detail.inferred_upgrade_org_prefix8;
     }
     let probe_local = LocalAccountAudit {
         claude_json,
@@ -1671,6 +1675,18 @@ pub struct AccountAuditReport {
     pub log_flow_items: Vec<AuditLogFlowItem>,
     pub pending_issue_count: usize,
     pub has_danger_issue: bool,
+    /// 后端单一真源：当前是否处于新号观察窗 (<7天)
+    #[serde(default)]
+    pub in_new_acct_window: bool,
+    /// 后端单一真源：当前是否处于支付复审高敏窗 (<24h，含本地 24h 内 Free→付费 跃迁)
+    #[serde(default)]
+    pub in_pay_window: bool,
+    /// 后端单一真源：当前是否处于过 Persona KYC 复核观察窗 (<72h)
+    #[serde(default)]
+    pub in_kyc_72h_window: bool,
+    /// 后端单一真源：本地是否观测到当前主号 24h 内 Free→付费 跃迁
+    #[serde(default)]
+    pub recent_local_upgrade_24h: bool,
     /// 主力档案来源标注（"desktop_web" | "cli_and_desktop" | "cli" | "cli_stale" | "none"）
     #[serde(default)]
     pub primary_source: String,
@@ -1760,7 +1776,9 @@ pub fn detect_multi_account_quota_relay(
             if cur_lower.as_deref() == Some(key.as_str()) {
                 return false;
             }
-            now_ms.saturating_sub(item.audited_at_ms) <= SEVEN_DAYS_MS
+            crate::config::elapsed_ms_checked(item.audited_at_ms, now_ms)
+                .map(|elapsed| elapsed <= SEVEN_DAYS_MS as u64)
+                .unwrap_or(false)
         })
         .collect();
 
@@ -1834,13 +1852,13 @@ pub fn build_account_audit_report_with_known(
     // 动态随 now_ms 推进缓存里的注册天数、订阅天数与 KYC 已过小时数，并修正 Free 账号误标订阅天数
     let mut cloud_snap = cache.and_then(|c| c.last_snapshot.clone());
     if let Some(ref mut snap) = cloud_snap {
-        let elapsed_ms = now_ms.saturating_sub(snap.verified_at_ms).max(0);
-        let elapsed_days = (elapsed_ms / 86_400_000) as u64;
-        let elapsed_hours = (elapsed_ms / 3_600_000) as u64;
+        let elapsed_ms = crate::config::elapsed_ms_checked(snap.verified_at_ms, now_ms).unwrap_or(0);
+        let elapsed_days = elapsed_ms / 86_400_000;
+        let elapsed_hours = elapsed_ms / 3_600_000;
         let calc_hours_from_iso = |iso: Option<&str>| -> Option<u64> {
             let dt = DateTime::parse_from_rfc3339(iso?).ok()?;
-            let diff = now_ms.saturating_sub(dt.timestamp_millis()).max(0);
-            Some((diff / 3_600_000) as u64)
+            let elapsed = crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms)?;
+            Some(elapsed / 3_600_000)
         };
         if let Some(h) = calc_hours_from_iso(snap.account_created_at.as_deref()) {
             snap.account_age_hours = Some(h);
@@ -1872,8 +1890,9 @@ pub fn build_account_audit_report_with_known(
         }
         if let Some(iso) = snap.persona_kyc_completed_at.as_deref() {
             if let Ok(dt) = DateTime::parse_from_rfc3339(iso) {
-                let diff = now_ms.saturating_sub(dt.timestamp_millis()).max(0);
-                snap.persona_kyc_age_hours = Some((diff / 3_600_000) as u64);
+                snap.persona_kyc_age_hours =
+                    crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms)
+                        .map(|elapsed| elapsed / 3_600_000);
             }
         } else if let Some(prev_h) = snap.persona_kyc_age_hours {
             snap.persona_kyc_age_hours = Some(prev_h.saturating_add(elapsed_hours));
@@ -2097,11 +2116,21 @@ pub fn build_account_audit_report_with_known(
     );
     let local_paid_overrides_cloud_free = local_paid_override.is_some();
 
-    // 本地观测到的精确升级时间（优先 plan-usage-history.json 的 Free→付费 跃迁时间戳，次选晚于旧 Free 云端核验的套餐日志/CLI 凭据时间戳）
-    let inferred_local_upgrade_at_ms = local
-        .desktop
-        .inferred_paid_upgrade_at_ms
-        .or_else(|| local_paid_override.as_ref().and_then(|(_, ts)| *ts));
+    // 本地观测到的精确升级时间：严格同号隔离（仅当 desktop 跃迁 org 与主号 org 一致或未分号时才采纳，防桌面副号污染 CLI 主号 24h 高敏窗）
+    let desktop_upgrade_matches_primary = match (
+        org_id_prefix8.as_deref(),
+        local.desktop.inferred_upgrade_org_prefix8.as_deref(),
+    ) {
+        (Some(p), Some(u)) if !p.is_empty() && !u.is_empty() => p.eq_ignore_ascii_case(u),
+        (Some(_), None) if local.cross_client_org_mismatch && primary_source == "cli" => false,
+        _ => true,
+    };
+    let inferred_local_upgrade_at_ms = if desktop_upgrade_matches_primary {
+        local.desktop.inferred_paid_upgrade_at_ms
+    } else {
+        None
+    }
+    .or_else(|| local_paid_override.as_ref().and_then(|(_, ts)| *ts));
 
     let plan = if let Some((paid_label, _)) = local_paid_override {
         paid_label
@@ -2123,7 +2152,15 @@ pub fn build_account_audit_report_with_known(
             })
             .or_else(|| {
                 if primary_source == "desktop_web" {
-                    desktop_known.and_then(|k| k.plan.clone())
+                    let has_desktop_paid_usage = local
+                        .desktop
+                        .cached_usage
+                        .as_ref()
+                        .map(|u| u.five_hour_pct.is_some() || u.seven_day_pct.is_some())
+                        .unwrap_or(false);
+                    desktop_known
+                        .and_then(|k| k.plan.clone())
+                        .filter(|p| !(has_desktop_paid_usage && p.eq_ignore_ascii_case("Free")))
                 } else {
                     None
                 }
@@ -2204,8 +2241,8 @@ pub fn build_account_audit_report_with_known(
 
     let inferred_sub_age_hours = if !plan.eq_ignore_ascii_case("Free") {
         inferred_local_upgrade_at_ms
-            .filter(|&ts| ts > 0 && ts <= now_ms)
-            .map(|ts| ((now_ms - ts) / 3_600_000) as u64)
+            .and_then(|ts| crate::config::elapsed_ms_checked(ts, now_ms))
+            .map(|elapsed| elapsed / 3_600_000)
     } else {
         None
     };
@@ -2223,10 +2260,15 @@ pub fn build_account_audit_report_with_known(
         cloud_snap.as_ref().and_then(|s| s.subscription_age_days),
         cloud_snap.as_ref().and_then(|s| s.subscription_age_hours),
     );
+    let has_recent_inferred_upgrade_24h = !plan.eq_ignore_ascii_case("Free")
+        && inferred_local_upgrade_at_ms
+            .and_then(|ts| crate::config::elapsed_ms_checked(ts, now_ms))
+            .map(|elapsed| elapsed < 86_400_000)
+            .unwrap_or(false);
     let (subscription_age_days, subscription_age_hours) = if plan.eq_ignore_ascii_case("Free") {
         // Free 账号顶层强制清零订阅时长，避免降级/残留 ~/.claude.json 泄漏旧付费订阅时长
         (None, None)
-    } else if local_paid_overrides_cloud_free {
+    } else if local_paid_overrides_cloud_free || (!cloud_verified && has_recent_inferred_upgrade_24h) {
         inferred_sub_pair
     } else {
         pick_age_pair(&[cli_sub_pair, cloud_sub_pair, inferred_sub_pair])
@@ -2365,6 +2407,7 @@ pub fn build_account_audit_report_with_known(
         cloud_stale,
         now_ms,
         allow_cli_usage_fallback,
+        primary_is_free,
         active_org_prefix,
     );
 
@@ -2575,7 +2618,7 @@ pub fn build_account_audit_report_with_known(
         .map(|h| h < 7 * 24)
         .or_else(|| account_age_days.map(|d| d < 7))
         .unwrap_or(false);
-    // 若云端已证实为持续付费 >1 天老订阅（且非本地覆盖旧 Free 缓存），不再被本地历史推算噪声误触发 24h 升级敏感期
+    // 若云端已证实为持续付费 ≥24h 老订阅（且非本地覆盖旧 Free 缓存），不再被本地历史推算噪声误触发 24h 升级敏感期
     let recent_local_upgrade_24h = !primary_is_free
         && (local_paid_overrides_cloud_free
             || !cloud_verified
@@ -2584,7 +2627,8 @@ pub fn build_account_audit_report_with_known(
                 .or_else(|| subscription_age_days.map(|d| d == 0))
                 .unwrap_or(true))
         && inferred_local_upgrade_at_ms
-            .map(|ts| ts > 0 && now_ms.saturating_sub(ts) < 86_400_000)
+            .and_then(|ts| crate::config::elapsed_ms_checked(ts, now_ms))
+            .map(|elapsed| elapsed < 86_400_000)
             .unwrap_or(false);
     let in_pay_window = (!primary_is_free
         && subscription_age_hours
@@ -2592,11 +2636,17 @@ pub fn build_account_audit_report_with_known(
             .or_else(|| subscription_age_days.map(|d| d == 0))
             .unwrap_or(false))
         || recent_local_upgrade_24h;
-    let in_kyc_72h_window = cloud_snap
+    // 严格复用全仓唯一 is_kyc_verified_status（统一识别 verified / approved），仅已通过实名才进入 72h 复核观察窗与 +10 护城河
+    let persona_kyc_verified_over_72h = cloud_snap
         .as_ref()
-        .and_then(|s| s.persona_kyc_age_hours)
-        .map(|h| h < 72)
+        .map(|s| disambiguate::is_kyc_verified_status(s.persona_kyc_status.as_deref()))
         .unwrap_or(false);
+    let in_kyc_72h_window = persona_kyc_verified_over_72h
+        && cloud_snap
+            .as_ref()
+            .and_then(|s| s.persona_kyc_age_hours)
+            .map(|h| h < 72)
+            .unwrap_or(false);
     let in_high_risk_window = in_new_acct_window
         || in_pay_window
         || in_kyc_72h_window
@@ -2609,11 +2659,6 @@ pub fn build_account_audit_report_with_known(
         None
     };
 
-    // 过完 Persona 实名即解锁 +10 护城河（上限 110）；72h 复核观察期仍走 in_kyc_72h_window 扣 -4（得 106/110）
-    let persona_kyc_verified_over_72h = cloud_snap
-        .as_ref()
-        .map(|s| s.persona_kyc_status.as_deref() == Some("verified"))
-        .unwrap_or(false);
     // ACC-P0-3：仅当云端 `clear` 严格晚于本机日志中的 Portal 拦截时间戳且对话可用时，才实证已过 Portal 并解锁 +10
     let portal_verified_passed =
         local_portal_matches_primary && cloud_clear_strictly_newer_than_portal;
@@ -2822,12 +2867,21 @@ pub fn build_account_audit_report_with_known(
     {
         pending_issue_count += 1;
     }
-    if account_banned
-        || portal_hold
-        || chat_restricted
-        || cloud_severe_flag_active
-        || persona_kyc_pending_or_expired
-    {
+    // P0-4：云端致命高危态必须同步计入 pending_issue_count，绝不允许本机洁净时侧边栏显示绿灯 OK 或账户卡写「状态安全」
+    if account_banned || chat_restricted {
+        pending_issue_count += 1;
+        has_danger_issue = true;
+    }
+    if portal_hold {
+        pending_issue_count += 1;
+        has_danger_issue = true;
+    }
+    if cloud_severe_flag_active {
+        pending_issue_count += 1;
+        has_danger_issue = true;
+    }
+    if persona_kyc_pending_or_expired {
+        pending_issue_count += 1;
         has_danger_issue = true;
     }
 
@@ -2875,6 +2929,10 @@ pub fn build_account_audit_report_with_known(
         log_flow_items,
         pending_issue_count,
         has_danger_issue,
+        in_new_acct_window,
+        in_pay_window,
+        in_kyc_72h_window,
+        recent_local_upgrade_24h,
         primary_source,
         detected_accounts,
         topology,
@@ -2898,6 +2956,7 @@ struct QuotaCandidate {
 }
 
 /// 4 路零风控官方真值源按「同账号过滤 + 最新时间戳」择优，叠加跨端活跃联判防误归零
+#[allow(clippy::too_many_arguments)]
 fn build_quota_summary(
     local: &LocalAccountAudit,
     cloud_snap: Option<&CloudProbeSnapshot>,
@@ -2905,6 +2964,7 @@ fn build_quota_summary(
     cloud_stale: bool,
     now_ms: i64,
     allow_cli_usage_fallback: bool,
+    primary_is_free: bool,
     active_org_prefix: Option<&str>,
 ) -> QuotaDisplaySummary {
     let soft_locked = local.desktop.five_hour_soft_lock_hits > 0
@@ -2915,6 +2975,23 @@ fn build_quota_summary(
                 .as_ref()
                 .map(|u| u.five_hour_locked_reason.is_some() || u.seven_day_locked_reason.is_some())
                 .unwrap_or(false));
+
+    // P1-3：确认当前主号为 Free 套餐时强制清零额度候选（杜绝退订回 Free 后残留同 org statusline/桌面/云端缓存误显旧付费额度）
+    if primary_is_free {
+        return QuotaDisplaySummary {
+            five_hour_pct: None,
+            seven_day_pct: None,
+            five_hour_resets_at: None,
+            seven_day_resets_at: None,
+            stamp_short: "无额度窗口".into(),
+            source_label: "Free 无订阅".into(),
+            stamp_tooltip: "Free 免费账号无 5h/7d 付费订阅额度窗口".into(),
+            five_hour_offline_note: Some("Free 账号无 5h 订阅额度窗口".into()),
+            seven_day_offline_note: Some("Free 账号无 7d 订阅额度窗口".into()),
+            soft_locked: false,
+            source: DataSource::LocalConfig,
+        };
+    }
 
     let org_matches = |cand_org: Option<&str>| -> bool {
         match (active_org_prefix, cand_org) {
@@ -3054,16 +3131,18 @@ fn build_quota_summary(
             format!("{}{}", best.source_label, best.action_verb)
         };
 
-        // 跨端活跃联判：不仅看 CLI .jsonl，还叠加 Desktop 主日志最近写入时间，彻底杜绝纯 Desktop 用户被误归零
+        // 跨端活跃联判：不仅看 CLI .jsonl，还叠加 Desktop 主日志最近写入时间（复用 checked 时间原语杜绝未来时间戳误判）
         let desktop_active_5h = local
             .desktop
             .last_active_ms
-            .map(|m| m > 0 && now_ms.saturating_sub(m) <= FIVE_HOUR_MS)
+            .and_then(|m| crate::config::elapsed_ms_checked(m, now_ms))
+            .map(|e| e <= FIVE_HOUR_MS as u64)
             .unwrap_or(false);
         let desktop_active_7d = local
             .desktop
             .last_active_ms
-            .map(|m| m > 0 && now_ms.saturating_sub(m) <= CLOUD_CACHE_TTL_MS)
+            .and_then(|m| crate::config::elapsed_ms_checked(m, now_ms))
+            .map(|e| e <= CLOUD_CACHE_TTL_MS as u64)
             .unwrap_or(false);
         let any_activity_5h = local.behavior.last_5h.assistant_turns > 0 || desktop_active_5h;
         let any_activity_7d = local.behavior.last_7d.assistant_turns > 0 || desktop_active_7d;
@@ -3248,6 +3327,7 @@ pub fn collect_quick_hud_quota(ctx: &ProfileContext, cache_path: &Path) -> Quota
         cloud_stale,
         now_ms,
         allow_cli,
+        cli_plan_is_free,
         active_org,
     )
 }
@@ -3366,9 +3446,11 @@ pub fn rollback_settings_json_env_keys(
     serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 settings.json 失败: {e}"))
 }
 
-/// Windows 共享只读读取文本文件（严格返回错误，绝不静默吞错导致空覆写）
+/// Windows 共享只读读取文本文件（严格返回错误 + 拦截重解析点 + 16 MiB 流式上限防 OOM，绝不静默吞错导致空覆写）
 pub(crate) fn read_text_shared_strict(path: &Path) -> Result<String, String> {
     use std::io::Read;
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    crate::config::ensure_no_reparse_point_in_path(path, "读取配置安全校验失败")?;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
@@ -3377,11 +3459,15 @@ pub(crate) fn read_text_shared_strict(path: &Path) -> Result<String, String> {
         // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
         opts.share_mode(0x7);
     }
-    let mut file = opts.open(path).map_err(|e| format!("打开文件失败: {e}"))?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf)
+    let file = opts.open(path).map_err(|e| format!("打开文件失败: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("读取文件失败: {e}"))?;
-    Ok(buf)
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("文件体积超出安全上限 (16MB)".into());
+    }
+    String::from_utf8(bytes).map_err(|e| format!("文件内容非有效 UTF-8: {e}"))
 }
 
 /// 共享给桌面端与控制台的一键补齐 4/4 降噪（自动捕获 First-Write-Wins 基线）
@@ -3565,7 +3651,8 @@ pub fn persist_cloud_snapshot_and_history_for_org(
                 .as_ref()
                 .and_then(|p| p.bound_workspace_geo.clone())
         }),
-        // 若封号 401/403 导致云端未返回 org UUID，绑定当前本机活跃 org（如有），防止切登全新健康号时张冠李戴
+        // P0-2：若封号 401/403 导致云端未返回 org UUID，仅在显式批准写入主档案（update_default_profile）时才允许绑定本机活跃 org，
+        // 严禁未确认的无归属封号 sk 静默污染健康主号缓存
         bound_org_prefix8: snap
             .org_id_prefix8
             .clone()
@@ -3575,7 +3662,7 @@ pub fn persist_cloud_snapshot_and_history_for_org(
                     .and_then(|p| p.bound_org_prefix8.clone())
             })
             .or_else(|| {
-                if snap.is_banned {
+                if snap.is_banned && update_default_profile {
                     local
                         .desktop
                         .latest_active_org_prefix
@@ -3705,6 +3792,32 @@ pub async fn run_desktop_cloud_verify(
         },
     )
     .await?;
+
+    // P0-2：若本次 sessionKey 实锤封号但云端未返回 org_id_prefix8，且本机已识别到桌面端或 CLI 活跃账号，
+    // 在用户未显式二次确认前严禁自动绑定覆写本机健康主号缓存（杜绝误贴小号封号 sk 导致健康主号永久锁死 ≤15 分）
+    if !allow_switch_primary && snap.is_banned && snap.org_id_prefix8.is_none() {
+        let local_active_org = local
+            .desktop
+            .latest_active_org_prefix
+            .as_deref()
+            .or_else(|| local.desktop.org_id_prefixes.first().map(String::as_str))
+            .or(local.claude_json.org_uuid_prefix8.as_deref());
+        if let Some(local_org) = local_active_org {
+            let local_email = local
+                .claude_json
+                .email_masked
+                .as_deref()
+                .unwrap_or("本机已登录账号");
+            return Err(CloudProbeError {
+                code: CloudProbeErrorCode::OrgMismatch,
+                http_status: 409,
+                message: format!(
+                    "[ORG_MISMATCH_CONFIRM] 检测到该浏览器 sessionKey 对应账号已触发官方封禁/吊销，但接口未返回组织编号（无法自动核实是否属于本机主号 {local_email} · {local_org}）。为防止误把副号封禁态写入健康主号，本次尚未落盘；若确认该 sessionKey 确实属于本机当前主号，请点击确认继续绑定。"
+                ),
+                retry_after_secs: None,
+            });
+        }
+    }
 
     // 无论后续是否触发跨号确认或切换主档案，先立即持久化 org_snapshots 与完整历史档案（绝不丢失已查询的 sk 云端实证）
     let mut needs_org_mismatch_confirm = false;
@@ -3878,18 +3991,22 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
         snap.workspace_geo.as_deref(),
         snap.edge_country.as_deref(),
     );
+    let is_free_plan = snap.plan.eq_ignore_ascii_case("Free");
+    let persona_kyc_verified_over_72h =
+        disambiguate::is_kyc_verified_status(snap.persona_kyc_status.as_deref());
     let in_high_risk_window = snap
         .account_age_hours
         .map(|h| h < 7 * 24)
         .or_else(|| snap.account_age_days.map(|d| d < 7))
         .unwrap_or(false)
-        || snap
-            .subscription_age_hours
-            .map(|h| h < 24)
-            .or_else(|| snap.subscription_age_days.map(|d| d == 0))
-            .unwrap_or(false)
-        || snap.persona_kyc_age_hours.map(|h| h < 72).unwrap_or(false);
-    let persona_kyc_verified_over_72h = snap.persona_kyc_status.as_deref() == Some("verified");
+        || (!is_free_plan
+            && snap
+                .subscription_age_hours
+                .map(|h| h < 24)
+                .or_else(|| snap.subscription_age_days.map(|d| d == 0))
+                .unwrap_or(false))
+        || (persona_kyc_verified_over_72h
+            && snap.persona_kyc_age_hours.map(|h| h < 72).unwrap_or(false));
 
     let cloud_severe_flag_active = has_severe_cloud_flag(&snap.active_flag_types);
     let persona_kyc_pending_or_expired =
@@ -3899,7 +4016,10 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
         confidence_mode: Some(ScoreConfidenceMode::CloudOnly),
         account_banned: snap.is_banned,
         portal_hold: snap.portal_hold,
-        chat_restricted: !snap.chat_available && !snap.is_banned && !snap.portal_hold,
+        chat_restricted: !snap.chat_available
+            && snap.chat_probe_state != "unknown"
+            && !snap.is_banned
+            && !snap.portal_hold,
         geo_cross_continent_mismatch: geo_cmp == GeoConsistency::CrossContinentMismatch,
         geo_mismatch_detail: if geo_cmp == GeoConsistency::CrossContinentMismatch {
             Some(format!(
@@ -5608,7 +5728,8 @@ mod tests {
             exit_country: Some("US".into()),
             ..Default::default()
         };
-        let rep_max = build_account_audit_report(local_max, Some(&old_cloud), &rt);
+        let rep_max =
+            build_account_audit_report_with_known(local_max, Some(&old_cloud), &rt, &HashMap::new());
         assert_eq!(rep_max.quota.five_hour_pct, None, "更新的 Max 仅 7d 状态栏应覆盖旧云端 5h 残留");
         assert_eq!(rep_max.quota.seven_day_pct, Some(34));
         assert_eq!(rep_max.quota.source, DataSource::StatuslineBridge);
@@ -5630,7 +5751,8 @@ mod tests {
             seven_day_resets_at: None,
             ..Default::default()
         });
-        let rep_desktop = build_account_audit_report(local_desktop, None, &rt);
+        let rep_desktop =
+            build_account_audit_report_with_known(local_desktop, None, &rt, &HashMap::new());
         assert_ne!(
             rep_desktop.quota.five_hour_pct,
             Some(0),
@@ -6040,7 +6162,7 @@ mod tests {
             cached_extra_usage_disabled_reason: None,
         });
 
-        let blocked = build_quota_summary(&local, None, None, false, now_ms, true, Some("a4722ea6"));
+        let blocked = build_quota_summary(&local, None, None, false, now_ms, true, false, Some("a4722ea6"));
         assert_eq!(blocked.five_hour_pct, None, "超 5h 上限的脏缓存不得透传 5h 百分比");
         assert_eq!(blocked.seven_day_pct, None, "同份脏缓存的 7d 假百分比也不得放行");
         assert_eq!(blocked.five_hour_resets_at, None);
@@ -6067,7 +6189,7 @@ mod tests {
             seven_day_locked_reason: None,
             cached_extra_usage_disabled_reason: None,
         });
-        let fallback = build_quota_summary(&local, None, None, false, now_ms, true, Some("a4722ea6"));
+        let fallback = build_quota_summary(&local, None, None, false, now_ms, true, false, Some("a4722ea6"));
         assert_eq!(fallback.five_hour_pct, Some(3));
         assert_eq!(fallback.seven_day_pct, Some(0));
         assert_eq!(fallback.source_label, "桌面端缓存");
@@ -6311,5 +6433,175 @@ mod tests {
         assert!(rep_free.plan.eq_ignore_ascii_case("Free"));
         assert_eq!(rep_free.subscription_age_days, None, "Free 账号顶层必须清零 subscription_age_days");
         assert_eq!(rep_free.subscription_age_hours, None, "Free 账号顶层必须清零 subscription_age_hours");
+    }
+
+    #[test]
+    fn redteam_v0432_window_boundaries_kyc_parity_free_quota_clear_and_cloud_danger_count() {
+        let now_ms = 1_796_614_215_106i64;
+        let runtime = RuntimeGuardContext {
+            clash_online: true,
+            tun_online: true,
+            clash_port: 7897,
+            exit_country: Some("US".into()),
+            ..Default::default()
+        };
+
+        let make_cloud_snap = |plan: &str,
+                               sub_h: Option<u64>,
+                               sub_d: Option<u64>,
+                               kyc_status: Option<&str>,
+                               kyc_h: Option<u64>| {
+            CloudProbeSnapshot {
+                verified_at_ms: now_ms,
+                checked_at_iso: "2026-12-07T03:30:15Z".into(),
+                email_masked: Some("u***@example.com".into()),
+                org_id_prefix8: Some("abcd1234".into()),
+                plan: plan.into(),
+                merchant_channel: Some("Stripe".into()),
+                workspace_geo: Some("US".into()),
+                edge_country: Some("US".into()),
+                edge_colo: Some("LAX".into()),
+                account_age_days: Some(30),
+                account_age_hours: Some(30 * 24),
+                account_created_at: None,
+                subscription_age_days: sub_d,
+                subscription_age_hours: sub_h,
+                subscription_created_at: None,
+                subscription_ends_at: None,
+                chat_available: true,
+                chat_probe_state: "ok".into(),
+                is_banned: false,
+                appeals_redirect_enabled: false,
+                has_monitoring_notice: false,
+                active_flag_types: Vec::new(),
+                warning_summary_zh: None,
+                persona_kyc_status: kyc_status.map(ToString::to_string),
+                kyc_probe_ok: true,
+                persona_kyc_completed_at: None,
+                persona_kyc_age_hours: kyc_h,
+                portal_hold: false,
+                portal_state: "clear".into(),
+                five_hour_pct: None,
+                five_hour_resets_at: None,
+                seven_day_pct: None,
+                seven_day_resets_at: None,
+                warnings: Vec::new(),
+            }
+        };
+
+        let mut base_local = LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
+        base_local.desktop.latest_active_org_prefix = Some("abcd1234".into());
+        base_local.desktop.org_id_prefixes = vec!["abcd1234".into()];
+
+        // 1. 支付复审精确 <24h 边界：23h 进窗、24h 出窗；无 hours 旧缓存 sub_days=0 进窗、1 出窗
+        for (sub_h, sub_d, expect_pay) in [
+            (Some(23), Some(0), true),
+            (Some(24), Some(1), false),
+            (None, Some(0), true),
+            (None, Some(1), false),
+        ] {
+            let cache = ProfileCloudCache {
+                profile_id: "default".into(),
+                bound_workspace_geo: Some("US".into()),
+                bound_org_prefix8: Some("abcd1234".into()),
+                verify_count: 1,
+                last_verified_at_ms: Some(now_ms),
+                last_snapshot: Some(make_cloud_snap("Pro", sub_h, sub_d, Some("not_required"), None)),
+            };
+            let rep = build_account_audit_report_with_known(
+                base_local.clone(),
+                Some(&cache),
+                &runtime,
+                &HashMap::new(),
+            );
+            assert_eq!(
+                rep.in_pay_window, expect_pay,
+                "sub_h={sub_h:?}, sub_d={sub_d:?} 的支付复审 <24h 边界判定错误"
+            );
+        }
+
+        // 2. KYC 72h 精确边界 + verified/approved 均享 +10 护城河 + failed 不误入 72h 复核窗
+        let cache_kyc_71 = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("abcd1234".into()),
+            verify_count: 1,
+            last_verified_at_ms: Some(now_ms),
+            last_snapshot: Some(make_cloud_snap("Pro", Some(48), Some(2), Some("approved"), Some(71))),
+        };
+        let rep_71 = build_account_audit_report_with_known(
+            base_local.clone(),
+            Some(&cache_kyc_71),
+            &runtime,
+            &HashMap::new(),
+        );
+        assert!(rep_71.in_kyc_72h_window, "approved + 71h 应进入 KYC 72h 复核窗");
+        assert_eq!(rep_71.score_result.max_score, 110, "approved 必须与 verified 同等解锁 +10 护城河上限 110");
+
+        let cache_kyc_72 = ProfileCloudCache {
+            last_snapshot: Some(make_cloud_snap("Pro", Some(48), Some(2), Some("approved"), Some(72))),
+            ..cache_kyc_71.clone()
+        };
+        let rep_72 = build_account_audit_report_with_known(
+            base_local.clone(),
+            Some(&cache_kyc_72),
+            &runtime,
+            &HashMap::new(),
+        );
+        assert!(!rep_72.in_kyc_72h_window, "72h 整点必须退出 <72h KYC 复核窗");
+
+        let cache_kyc_failed = ProfileCloudCache {
+            last_snapshot: Some(make_cloud_snap("Pro", Some(48), Some(2), Some("failed"), Some(10))),
+            ..cache_kyc_71.clone()
+        };
+        let rep_failed = build_account_audit_report_with_known(
+            base_local.clone(),
+            Some(&cache_kyc_failed),
+            &runtime,
+            &HashMap::new(),
+        );
+        assert!(!rep_failed.in_kyc_72h_window, "KYC failed 状态绝不得误判进入已过 KYC 的 72h 复核窗");
+        assert!(rep_failed.has_danger_issue && rep_failed.pending_issue_count >= 1, "KYC 阻塞致命态必须递增 pending_issue_count 杜绝假绿灯");
+
+        // 3. 未来时间戳（now_ms + 2h）不得被 saturating_sub 负值误判为 <24h 本地升级
+        let mut future_local = base_local.clone();
+        future_local.desktop.inferred_paid_upgrade_at_ms = Some(now_ms + 2 * 3_600_000);
+        future_local.desktop.inferred_upgrade_org_prefix8 = Some("abcd1234".into());
+        let rep_future = build_account_audit_report_with_known(
+            future_local,
+            None,
+            &runtime,
+            &HashMap::new(),
+        );
+        assert!(!rep_future.recent_local_upgrade_24h, "未来超前时间戳绝不得误触发 24h 本地升级窗口");
+
+        // 4. Free 套餐即使同 org 残留 statusline 缓存也必须强制清零额度
+        let mut free_local = base_local.clone();
+        free_local.statusline_usage = Some(local_scan::CachedUsageSummary {
+            fetched_at_ms: Some(now_ms - 60_000),
+            org_prefix8: Some("abcd1234".into()),
+            five_hour_pct: Some(55.0),
+            five_hour_resets_at: Some("2026-12-07T06:20:00Z".into()),
+            ..Default::default()
+        });
+        let free_q = build_quota_summary(&free_local, None, None, false, now_ms, false, true, Some("abcd1234"));
+        assert_eq!(free_q.five_hour_pct, None, "Free 套餐必须强制清零残留同 org 额度");
+
+        // 5. build_check_sk_response 在 chat_probe_state=unknown 不误判 chat_restricted，且 Free 不进支付窗
+        let mut unknown_chat_snap = make_cloud_snap("Free", Some(2), Some(0), Some("not_required"), None);
+        unknown_chat_snap.chat_available = false;
+        unknown_chat_snap.chat_probe_state = "unknown".into();
+        let sk_resp = build_check_sk_response(unknown_chat_snap);
+        assert!(
+            !sk_resp.score_result.deductions.iter().any(|d| d.id == "chat_restricted"),
+            "chat_probe_state=unknown 时 check_sk 绝不得误判半封号"
+        );
+        assert!(
+            !sk_resp.score_result.deductions.iter().any(|d| d.id == "high_risk_window"),
+            "Free 账号在 check_sk 中绝不得触发支付复审高敏窗"
+        );
     }
 }

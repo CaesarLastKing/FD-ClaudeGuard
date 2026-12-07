@@ -76,7 +76,9 @@ jobs:
 
       - name: Verify Tag/Version alignment & extract release notes from CHANGELOG.md
         id: release_notes
+        shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           node scripts/extract-release-notes.mjs
           $eof = "FD_NOTES_EOF_" + [guid]::NewGuid().ToString("N")
           Add-Content -Path $env:GITHUB_OUTPUT -Value "body<<$eof" -Encoding utf8

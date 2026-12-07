@@ -50,12 +50,97 @@ fn default_app_data_dir() -> PathBuf {
         .join("FDClaudeGuard")
 }
 
-/// 解析数据落盘目录：非提权态下允许通过 `FD_QUOTA_BRIDGE_DATA_DIR` 指定绝对隔离目录，提权态严格忽略环境变量防劫持
+/// 解析 Windows System32 绝对路径下的系统命令（严禁裸名触发仓库 CWD 劫持 RCE）
+#[cfg(windows)]
+fn resolve_system32_exe(exe_name: &str) -> PathBuf {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if len > 0 && (len as usize) < buf.len() {
+        let candidate = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])).join(exe_name);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    if let Ok(sysroot) = std::env::var("SystemRoot") {
+        let candidate = PathBuf::from(sysroot).join("System32").join(exe_name);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32").join(exe_name)
+}
+
+/// 校验用户可控目录环境变量（`FD_QUOTA_BRIDGE_DATA_DIR` / `CLAUDE_CONFIG_DIR`）安全边界：
+/// - 必须为标准本地盘符绝对路径，拒绝 UNC / 设备命名空间 / `..` / `.` / 盘符根 / 系统保护目录 / 重解析点
+fn is_safe_local_dir(dir: &Path) -> bool {
+    use std::path::Component;
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !dir.is_absolute() || dir.parent().is_none() {
+        return false;
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return false;
+    }
+    let normalized_sep = trimmed.replace('/', "\\");
+    if normalized_sep.contains("\\\\") {
+        return false;
+    }
+    let mut has_normal = false;
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(p) => {
+                use std::path::Prefix;
+                if !matches!(p.kind(), Prefix::Disk(_)) {
+                    return false;
+                }
+            }
+            Component::RootDir => {}
+            Component::Normal(_) => {
+                has_normal = true;
+            }
+            Component::CurDir | Component::ParentDir => return false,
+        }
+    }
+    if !has_normal || is_reparse_or_symlink_path(dir) {
+        return false;
+    }
+    let norm = normalized_sep.trim_end_matches('\\').to_ascii_lowercase();
+    if norm.is_empty() || norm.ends_with(':') {
+        return false;
+    }
+    let mut blocked: Vec<String> = vec![
+        r"c:\windows".into(),
+        r"c:\program files".into(),
+        r"c:\program files (x86)".into(),
+        r"c:\programdata".into(),
+    ];
+    for key in ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Ok(val) = std::env::var(key) {
+            let s = val.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+            if !s.is_empty() && !blocked.contains(&s) {
+                blocked.push(s);
+            }
+        }
+    }
+    for root in &blocked {
+        if norm == *root || norm.starts_with(&format!("{root}\\")) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 解析数据落盘目录：非提权态下允许通过 `FD_QUOTA_BRIDGE_DATA_DIR` 指定安全的本地绝对隔离目录，提权态严格忽略环境变量防劫持
 fn resolve_data_dir_with(override_dir: Option<&str>, elevated: bool) -> PathBuf {
     if !elevated {
         if let Some(raw) = override_dir.map(str::trim).filter(|s| !s.is_empty()) {
             let candidate = PathBuf::from(raw);
-            if candidate.is_absolute() && !is_reparse_or_symlink_path(&candidate) {
+            if is_safe_local_dir(&candidate) {
                 return candidate;
             }
         }
@@ -127,10 +212,21 @@ fn read_current_cli_org_prefix8() -> Option<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .map(|dir| PathBuf::from(dir).join(".claude.json"))
+        .map(PathBuf::from)
+        .filter(|dir| is_safe_local_dir(dir))
+        .map(|dir| dir.join(".claude.json"))
         .filter(|p| p.exists())
         .or_else(|| dirs::home_dir().map(|h| h.join(".claude.json")))?;
-    let raw = fs::read_to_string(path).ok()?;
+    if is_reparse_or_symlink_path(&path) {
+        return None;
+    }
+    let file = fs::File::open(&path).ok()?;
+    let mut buf = Vec::new();
+    file.take(2 * 1024 * 1024 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&buf);
     let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let org = val
         .get("oauthAccount")
@@ -146,12 +242,12 @@ fn read_current_cli_org_prefix8() -> Option<String> {
 }
 
 fn is_reset_out_of_bounds(resets_at: Option<&str>, now_ms: i64, max_future_ms: i64) -> bool {
-    let Some(iso) = resets_at else {
+    let Some(iso) = resets_at.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
     DateTime::parse_from_rfc3339(iso)
         .map(|dt| dt.timestamp_millis().saturating_sub(now_ms) > max_future_ms)
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 fn parse_stdin_payload(raw: &str, now_ms: i64) -> Option<StatusLineQuotaFile> {
@@ -379,7 +475,7 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Vec<u
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut c = Command::new("cmd.exe");
+        let mut c = Command::new(resolve_system32_exe("cmd.exe"));
         // P1-10：使用 /S /C "{orig_cmd}" 严格剥离最外层双引号，完整保留内部含空格的双引号路径与参数
         c.raw_arg(format!("/S /C \"{orig_cmd}\""));
         c.creation_flags(CREATE_NO_WINDOW);
@@ -433,7 +529,7 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Vec<u
                     {
                         use std::os::windows::process::CommandExt;
                         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                        let _ = Command::new("taskkill")
+                        let _ = Command::new(resolve_system32_exe("taskkill.exe"))
                             .creation_flags(CREATE_NO_WINDOW)
                             .args(["/F", "/T", "/PID", &child_pid.to_string()])
                             .output();
@@ -537,6 +633,25 @@ mod tests {
             resolve_data_dir_with(Some("relative/path"), false),
             default_app_data_dir(),
             "相对路径必须拒绝并回退默认目录"
+        );
+        assert_eq!(
+            resolve_data_dir_with(Some(r"\\attacker\share\fd"), false),
+            default_app_data_dir(),
+            "UNC 网络路径必须拒绝"
+        );
+        assert_eq!(
+            resolve_data_dir_with(Some(r"C:\Temp\..\Windows\System32"), false),
+            default_app_data_dir(),
+            "含 .. 穿越段必须拒绝"
+        );
+        assert_eq!(
+            resolve_data_dir_with(Some(r"C:\Windows\Temp"), false),
+            default_app_data_dir(),
+            "系统保护目录必须拒绝"
+        );
+        assert!(
+            is_reset_out_of_bounds(Some("not-a-timestamp"), 1_796_614_215_106, FIVE_HOUR_MAX_FUTURE_MS),
+            "非空畸形 RFC3339 必须 Fail-Closed 拦截"
         );
     }
 }

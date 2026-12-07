@@ -153,11 +153,12 @@ export function formatResetCountdown(
   iso?: string | null,
   compact = true,
   maxWindowMs?: number,
+  nowMs: number = Date.now(),
 ): string | null {
   if (!iso) return null;
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return null;
-  const diffMs = ts - Date.now();
+  const diffMs = ts - nowMs;
   if (maxWindowMs != null && Number.isFinite(maxWindowMs) && diffMs > maxWindowMs) {
     return null;
   }
@@ -217,7 +218,9 @@ export function formatDurationAge(
   fallbackDays?: number | null,
   options?: { showHoursBelowDays?: number },
 ): string | null {
-  const showHoursBelowDays = options?.showHoursBelowDays ?? 7;
+  const rawBelow = options?.showHoursBelowDays;
+  const showHoursBelowDays =
+    typeof rawBelow === "number" && Number.isFinite(rawBelow) ? Math.max(0, Math.floor(rawBelow)) : 7;
   if (typeof totalHours === "number" && Number.isFinite(totalHours) && totalHours >= 0) {
     const h = Math.floor(totalHours);
     if (h < 1) return "不足 1h";

@@ -2372,7 +2372,7 @@ async fn probe_system_proxy_and_env(mixed_port: u16) -> (PreflightItem, bool) {
 fn detect_physical_adapters_with_loopback_dns() -> Vec<(u32, String)> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = Command::new("powershell")
+    let out = crate::config::system_command("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
@@ -2866,7 +2866,7 @@ fn inspect_windows_location_privacy_sync() -> LocationPrivacyState {
             .ok()
             .and_then(|k| k.get_value::<u32, _>("Start").ok());
 
-        let lfsvc_running = Command::new("sc")
+        let lfsvc_running = crate::config::system_command("sc")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["query", "lfsvc"])
             .output()
@@ -3042,7 +3042,7 @@ fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Optio
         .ok()
         .and_then(|k| k.get_value::<u32, _>("DisabledComponents").ok());
 
-    let output = Command::new("powershell")
+    let output = crate::config::system_command("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
@@ -3088,7 +3088,7 @@ fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Optio
         }
     }
 
-    let teredo_enabled = Command::new("netsh")
+    let teredo_enabled = crate::config::system_command("netsh")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["interface", "teredo", "show", "state"])
         .output()
@@ -3128,7 +3128,7 @@ enum ClashServiceState {
 fn inspect_clash_verge_service_state() -> ClashServiceState {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = Command::new("sc")
+    let out = crate::config::system_command("sc")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["query", "clash_verge_service"])
         .output();
@@ -3196,7 +3196,7 @@ fn ensure_clash_verge_service_ready() -> Result<bool, String> {
         ClashServiceState::Running => Ok(false),
         ClashServiceState::Stopped => {
             // 进程本身在 Release 下已是管理员，先直接 sc start；若失败再走统一提权 helper 捕获真实拒绝/错误原因
-            let direct_ok = Command::new("sc")
+            let direct_ok = crate::config::system_command("sc")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(["start", "clash_verge_service"])
                 .status()
@@ -3321,7 +3321,7 @@ async fn probe_tun_adapter(mihomo_cfg: Option<&MihomoConfigs>) -> PreflightItem 
 fn inspect_wintun_adapter() -> Option<String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = Command::new("powershell")
+    let output = crate::config::system_command("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
@@ -5372,7 +5372,7 @@ pub async fn execute_fix_item(
                                 let _ = tokio::task::spawn_blocking(|| {
                                     use std::os::windows::process::CommandExt;
                                     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                                    let _ = Command::new("ipconfig")
+                                    let _ = crate::config::system_command("ipconfig")
                                         .creation_flags(CREATE_NO_WINDOW)
                                         .arg("/flushdns")
                                         .status();
@@ -5454,7 +5454,7 @@ pub async fn execute_fix_item(
             {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let _ = Command::new("cmd")
+                let _ = crate::config::system_command("cmd")
                     .creation_flags(CREATE_NO_WINDOW)
                     .args(["/C", "start", "", "ms-settings:startupapps"])
                     .spawn();
@@ -5515,7 +5515,7 @@ pub async fn execute_fix_item(
             {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let _ = Command::new("cmd")
+                let _ = crate::config::system_command("cmd")
                     .creation_flags(CREATE_NO_WINDOW)
                     .args(["/C", "start", "", "ms-settings:dateandtime"])
                     .spawn();
@@ -8370,7 +8370,7 @@ async fn apply_fake_ip_dns_and_reload_with_options(
             let _ = tokio::task::spawn_blocking(|| {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let _ = Command::new("ipconfig")
+                let _ = crate::config::system_command("ipconfig")
                     .creation_flags(CREATE_NO_WINDOW)
                     .arg("/flushdns")
                     .status();

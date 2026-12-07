@@ -5,7 +5,6 @@ use crate::process::{
 use crate::protocol::FD_ERR_KILL_SWITCH;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 全进程热熔断并发抢占锁，防止 2s 哨兵、500ms 雷达与预检三条路径同时重复落锁
@@ -1550,7 +1549,7 @@ fn list_existing_wake_rule_names() -> std::collections::HashSet<String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut set = std::collections::HashSet::new();
-    if let Ok(o) = Command::new("netsh")
+    if let Ok(o) = crate::config::system_command("netsh")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["advfirewall", "firewall", "show", "rule", "name=all"])
         .output()
@@ -1642,7 +1641,7 @@ fn set_wake_preblock_rule_inner_release(expected_gen: Option<u64>) -> bool {
     if crate::rollback::is_current_process_elevated() {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("powershell")
+        let _ = crate::config::system_command("powershell")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
@@ -1676,7 +1675,7 @@ pub fn set_wake_preblock_rule(enable: bool) -> bool {
 fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    if let Ok(o) = Command::new("netsh")
+    if let Ok(o) = crate::config::system_command("netsh")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["advfirewall", "firewall", "show", "rule", "name=all"])
         .output()
@@ -1731,7 +1730,7 @@ fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
         }
     }
     for rule in candidates {
-        let exists = Command::new("netsh")
+        let exists = crate::config::system_command("netsh")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "advfirewall",
@@ -1755,7 +1754,7 @@ fn list_existing_guard_firewall_rule_names_by_netsh() -> std::collections::HashS
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut set = std::collections::HashSet::new();
-    if let Ok(o) = Command::new("netsh")
+    if let Ok(o) = crate::config::system_command("netsh")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["advfirewall", "firewall", "show", "rule", "name=all"])
         .output()
@@ -1864,7 +1863,7 @@ pub fn cleanup_all_guard_firewall_rules() -> Result<String, String> {
         if crate::rollback::is_current_process_elevated() {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = Command::new("powershell")
+            let _ = crate::config::system_command("powershell")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "-NoProfile",
@@ -1977,7 +1976,7 @@ fn check_firewall_helper_ready_uncached() -> (bool, bool, String) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let task_installed = Command::new("schtasks")
+        let task_installed = crate::config::system_command("schtasks")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["/Query", "/TN", FIREWALL_HELPER_TASK_NAME])
             .output()
@@ -1985,7 +1984,7 @@ fn check_firewall_helper_ready_uncached() -> (bool, bool, String) {
             .unwrap_or(false);
 
         // 轻量实测读写一条临时探针规则后立即删除（验证当前权限是否可直接写 Defender 规则）
-        let probe_add = Command::new("netsh")
+        let probe_add = crate::config::system_command("netsh")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "advfirewall",
@@ -2143,7 +2142,7 @@ fn apply_defender_block_rule(rule_name: &str, exe_path: Option<&str>) -> bool {
 
     let _ = remove_defender_rule_by_name(rule_name);
 
-    let out = Command::new("netsh")
+    let out = crate::config::system_command("netsh")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "advfirewall",
@@ -2191,7 +2190,7 @@ fn apply_defender_block_rule(_rule_name: &str, _exe_path: Option<&str>) -> bool 
 fn remove_defender_rule_by_name(rule_name: &str) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    Command::new("netsh")
+    crate::config::system_command("netsh")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "advfirewall",

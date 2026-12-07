@@ -11,24 +11,56 @@ const BRAND_SUBTITLE_TOOLTIP = "Claude is awesome, but fuck Dario!";
  * 仅主/次版本号递增（如 0.3.x -> 0.4.0）或更新日志含重要/安全/紧急标记时才在顶栏点亮微标；
  * 常规小修订版（如 0.3.7 -> 0.3.8）静默留在「系统设置 → 版本更新」供用户按需自查，零打扰。
  */
-function shouldHighlightTopbarUpdate(
+export type TopbarUpdateHighlight = "none" | "feature" | "security";
+
+/**
+ * 大/小版本顶栏提醒分级降噪（M5-03）：
+ * - 严格先 trim + SemVer 校验 `latest > current`；
+ * - 剥离 `extract-release-notes.mjs` 末尾 `\n---` 固定页脚（防 `SECURITY-AUDIT.md` 误命中常规 PATCH）；
+ * - 仅主/次版本号递增，或正文显式包含半角/全角 `[安全]`/`【安全】`/`[重要]`/`【重要】`/`[紧急]`/`【紧急】` 标签时才在顶栏点亮；
+ * - 常规小修订版（如 0.4.31 -> 0.4.32 无重要/安全标签）静默留在「系统设置 → 版本更新」，零打扰。
+ */
+export function classifyTopbarUpdate(
+  currentVersion: string,
+  latestVersion: string,
+  notes?: string | null
+): TopbarUpdateHighlight {
+  const parse = (v: string): [number, number, number] | null => {
+    const cleaned = String(v || "")
+      .trim()
+      .replace(/^v/i, "")
+      .split("-")[0];
+    const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(cleaned);
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3])];
+  };
+  const cur = parse(currentVersion);
+  const lat = parse(latestVersion);
+  if (!cur || !lat) return "none";
+  const isNewer =
+    lat[0] > cur[0] ||
+    (lat[0] === cur[0] && lat[1] > cur[1]) ||
+    (lat[0] === cur[0] && lat[1] === cur[1] && lat[2] > cur[2]);
+  if (!isNewer) return "none";
+
+  // 截去固定底栏（`---` 分隔线之后常含 SECURITY-AUDIT.md 链接），避免常规补丁误触发安全高亮
+  const body = String(notes || "").split(/\r?\n---\s*\r?\n/)[0] ?? "";
+  const isSecurity = /(?:\[|【)(?:安全|紧急|critical|security)(?:\]|】)/i.test(body);
+  if (isSecurity) return "security";
+  const isImportant = /(?:\[|【)(?:重要|major)(?:\]|】)/i.test(body);
+  if (isImportant) return "feature";
+  if (lat[0] > cur[0] || (lat[0] === cur[0] && lat[1] > cur[1])) {
+    return "feature";
+  }
+  return "none";
+}
+
+export function shouldHighlightTopbarUpdate(
   currentVersion: string,
   latestVersion: string,
   notes?: string | null
 ): boolean {
-  const parse = (v: string) =>
-    v
-      .replace(/^v/i, "")
-      .split(".")
-      .map((n) => parseInt(n, 10) || 0);
-  const cur = parse(currentVersion);
-  const lat = parse(latestVersion);
-  if ((lat[0] ?? 0) > (cur[0] ?? 0)) return true;
-  if ((lat[0] ?? 0) === (cur[0] ?? 0) && (lat[1] ?? 0) > (cur[1] ?? 0)) return true;
-  if (notes && /(\[重要\]|\[安全\]|\[紧急\]|\[major\]|critical|security)/i.test(notes)) {
-    return true;
-  }
-  return false;
+  return classifyTopbarUpdate(currentVersion, latestVersion, notes) !== "none";
 }
 
 export function WindowChrome() {
@@ -135,7 +167,7 @@ export function WindowChrome() {
                 padding: "5px 10px",
                 borderRadius: 7,
                 background: "var(--tooltip-bg)",
-                border: "1px solid rgba(255, 255, 255, 0.08)",
+                border: "1px solid var(--divider-strong)",
                 color: "var(--tooltip-fg)",
                 fontSize: 11,
                 fontWeight: 400,
@@ -148,65 +180,72 @@ export function WindowChrome() {
             </span>
           )}
         </span>
-        {updateInfo?.available &&
-          updateInfo.latestVersion &&
-          shouldHighlightTopbarUpdate(
+        {(() => {
+          if (!updateInfo?.available || !updateInfo.latestVersion) return null;
+          const highlight = classifyTopbarUpdate(
             updateInfo.currentVersion,
             updateInfo.latestVersion,
             updateInfo.notes
-          ) && (
-          <button
-            type="button"
-            data-testid="topbar-new-version-badge"
-            onClick={() => openSettingsModal("update")}
-            onMouseEnter={() => setUpdateHover(true)}
-            onMouseLeave={() => setUpdateHover(false)}
-            style={{
-              position: "relative",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 5,
-              height: 22,
-              padding: "0 9px",
-              marginLeft: 2,
-              borderRadius: 999,
-              border: "1px solid var(--primary-border)",
-              background: "var(--primary-soft)",
-              color: "var(--primary)",
-              fontSize: 11,
-              fontWeight: 500,
-              cursor: "pointer",
-              lineHeight: 1,
-              whiteSpace: "nowrap",
-            }}
-          >
-            <span>✨ 新版本发布！！</span>
-            {updateHover && (
-              <span
-                role="tooltip"
-                data-testid="topbar-new-version-tooltip"
-                style={{
-                  position: "absolute",
-                  top: "calc(100% + 7px)",
-                  left: 0,
-                  whiteSpace: "nowrap",
-                  padding: "6px 10px",
-                  borderRadius: 7,
-                  background: "var(--tooltip-bg)",
-                  border: "1px solid var(--divider-strong)",
-                  color: "var(--tooltip-fg)",
-                  fontSize: 11,
-                  fontWeight: 400,
-                  boxShadow: "0 10px 26px rgba(0, 0, 0, 0.32)",
-                  pointerEvents: "none",
-                  zIndex: 300,
-                }}
-              >
-                发现新版本 v{updateInfo.latestVersion} · 点击前往「版本更新」一键更新
-              </span>
-            )}
-          </button>
-        )}
+          );
+          if (highlight === "none") return null;
+          const isSec = highlight === "security";
+          return (
+            <button
+              type="button"
+              data-testid="topbar-new-version-badge"
+              data-update-level={highlight}
+              onClick={() => openSettingsModal("update")}
+              onMouseEnter={() => setUpdateHover(true)}
+              onMouseLeave={() => setUpdateHover(false)}
+              style={{
+                position: "relative",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                height: 22,
+                padding: "0 9px",
+                marginLeft: 2,
+                borderRadius: 999,
+                border: isSec ? "1px solid var(--bad-border)" : "1px solid var(--primary-border)",
+                background: isSec ? "var(--bad-bg)" : "var(--primary-soft)",
+                color: isSec ? "var(--bad-fg)" : "var(--primary)",
+                fontSize: 11,
+                fontWeight: 500,
+                cursor: "pointer",
+                lineHeight: 1,
+                whiteSpace: "nowrap",
+              }}
+            >
+              <span>{isSec ? "🛡️ 安全更新发布！！" : "✨ 新版本发布！！"}</span>
+              {updateHover && (
+                <span
+                  role="tooltip"
+                  data-testid="topbar-new-version-tooltip"
+                  style={{
+                    position: "absolute",
+                    top: "calc(100% + 7px)",
+                    left: 0,
+                    whiteSpace: "nowrap",
+                    padding: "6px 10px",
+                    borderRadius: 7,
+                    background: "var(--tooltip-bg)",
+                    border: "1px solid var(--divider-strong)",
+                    color: "var(--tooltip-fg)",
+                    fontSize: 11,
+                    fontWeight: 400,
+                    boxShadow: "0 10px 26px rgba(0, 0, 0, 0.32)",
+                    pointerEvents: "none",
+                    zIndex: 300,
+                  }}
+                >
+                  {isSec
+                    ? `发现重要安全更新 v${updateInfo.latestVersion} · 建议立即前往「版本更新」升级`
+                    : `发现新版本 v${updateInfo.latestVersion} · 点击前往「版本更新」一键更新`}
+                </span>
+              )}
+            </button>
+          );
+        })()}
       </div>
 
       {/* 右侧：28×25 纯图标快捷开关组 + 1×13px 细竖线 + 38px 系统窗控三键 */}

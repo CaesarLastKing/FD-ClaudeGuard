@@ -2444,7 +2444,7 @@ async fn safe_launch_claude(
             let _ = tokio::task::spawn_blocking(|| {
                 use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let _ = std::process::Command::new("ipconfig")
+                let _ = crate::config::system_command("ipconfig")
                     .creation_flags(CREATE_NO_WINDOW)
                     .arg("/flushdns")
                     .status();
@@ -2570,7 +2570,7 @@ async fn switch_locked_node(
         let _ = tokio::task::spawn_blocking(|| {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("ipconfig")
+            let _ = crate::config::system_command("ipconfig")
                 .creation_flags(CREATE_NO_WINDOW)
                 .arg("/flushdns")
                 .status();
@@ -4487,21 +4487,21 @@ async fn open_external_url(window: tauri::WebviewWindow, url: String) -> Result<
             if trimmed.starts_with("ms-windows-store://") {
                 if is_ms_store_protocol_registered() {
                     // 使用 explorer.exe 原生拉起 UWP/MSIX 商店深度链接，避免 rundll32 解析查询参数异常
-                    std::process::Command::new("explorer.exe")
+                    crate::config::system_command("explorer.exe")
                         .arg(&trimmed)
                         .spawn()
                         .map_err(|e| format!("打开 Microsoft Store 失败: {e}"))?;
                     return Ok(());
                 }
                 // 无微软商店的精简系统（如 LTSC）自动降级为 Anthropic 官方下载页
-                std::process::Command::new("rundll32.exe")
+                crate::config::system_command("rundll32.exe")
                     .creation_flags(CREATE_NO_WINDOW)
                     .args(["url.dll,FileProtocolHandler", "https://claude.ai/download"])
                     .spawn()
                     .map_err(|e| format!("打开系统浏览器失败: {e}"))?;
                 return Ok(());
             }
-            std::process::Command::new("rundll32.exe")
+            crate::config::system_command("rundll32.exe")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args(["url.dll,FileProtocolHandler", &trimmed])
                 .spawn()
