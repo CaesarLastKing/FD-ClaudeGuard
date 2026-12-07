@@ -206,9 +206,10 @@ export function resolveAgeHours(
 
 /**
  * 统一时长格式化原语（注册时长 / 订阅时长 / 本机使用时长 / KYC 复核时长）：
- * - 不足 1 天：精确显示 `不足 1h` 或 `${hours}h`，绝不出现 `0 天` / `0 小时`；
- * - 满 1 天且小于 `showHoursBelowDays`（默认 7 天）：显示 `${days} 天 ${remHours}h`（整天省略 `0h`）；
- * - 满 `showHoursBelowDays` 天：简洁显示 `${days} 天`；
+ * - 不足 1 小时：`不足 1h`；
+ * - 1~23 小时：精确显示 `${hours}h`（如 `5h`、`23h`）；
+ * - 满 1 天且小于 `showHoursBelowDays`（默认 7 天）：精确显示 `${days} 天 ${remHours}h`（如 `1 天 0h`、`2 天 6h`），避免模糊成笼统天数；
+ * - 满 `showHoursBelowDays` 天：简洁显示 `${days} 天`（如 `96 天`）；
  * - 无小时精度仅剩旧缓存天数时：0 天回退为 `不足 1 天`，正数显示 `${days} 天`。
  */
 export function formatDurationAge(
@@ -223,7 +224,7 @@ export function formatDurationAge(
     if (h < 24) return `${h}h`;
     const days = Math.floor(h / 24);
     const remHours = h % 24;
-    if (days < showHoursBelowDays && remHours > 0) {
+    if (days < showHoursBelowDays) {
       return `${days} 天 ${remHours}h`;
     }
     return `${days} 天`;

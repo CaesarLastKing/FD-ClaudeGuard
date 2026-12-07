@@ -511,7 +511,7 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
             tone: "warn".into(),
             title: "处于高敏观察窗（观察窗与降噪 · 6 分）".into(),
             desc: input.high_risk_window_detail.clone().unwrap_or_else(|| {
-                "新号(<7天)、支付/升级(≤24h)或过 KYC 前 72h 容错率偏低，建议稳健低频使用".into()
+                "新号(<7天)、支付/升级(<24h)或过 KYC 前 72h 容错率偏低，建议稳健低频使用".into()
             }),
         });
     }

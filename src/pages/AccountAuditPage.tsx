@@ -586,8 +586,8 @@ export function AccountAuditPage() {
     const kycAgeText = formatDurationAge(kycHours, null);
     const inNewWindow = regHours != null ? regHours < 7 * 24 : regDays != null && regDays < 7;
     const inPayWindow =
-      !isFreePlan && (subHours != null ? subHours <= 24 : subDays != null && subDays <= 1);
-    const inKycWindow = kycVerified && kycHours != null && kycHours <= 72;
+      !isFreePlan && (subHours != null ? subHours < 24 : subDays != null && subDays === 0);
+    const inKycWindow = kycVerified && kycHours != null && kycHours < 72;
     const planChanged = local.desktop.planChangedHits > 0;
     const windowAnyWarn = inNewWindow || inPayWindow || inKycWindow || planChanged || kycBlocked;
     const windowMissingInfo =
@@ -622,8 +622,7 @@ export function AccountAuditPage() {
       ? "KYC 状态探测未完成（接口或网络波动）"
       : "未触发实名抽检";
 
-    const subCycleDay =
-      subDays != null ? (subDays === 0 ? 1 : ((subDays - 1) % 30) + 1) : null;
+    const subCycleDay = subDays != null ? (subDays % 30) + 1 : null;
     const subSummaryPart = isFreePlan
       ? "Free 无订阅"
       : subCycleDay != null
@@ -664,7 +663,7 @@ export function AccountAuditPage() {
           boxState: inNewWindow ? "is-warn" : "",
         },
         {
-          k: "支付复审 (≤24h)",
+          k: "支付复审 (<24h)",
           v: isFreePlan
             ? "Free 无订阅（不适用支付复审）"
             : subAgeText == null
@@ -676,7 +675,7 @@ export function AccountAuditPage() {
           boxState: inPayWindow ? "is-warn" : "",
         },
         {
-          k: "过 KYC 复核 (≤72h)",
+          k: "过 KYC 复核 (<72h)",
           v: isRealLocal
             ? "待核 KYC 状态与时间（需云端核验）"
             : kycBlocked && kycStatusRaw
@@ -2848,8 +2847,7 @@ export function AccountAuditPage() {
                       : null,
                     viewReport.localDeviceAgeDays,
                   );
-                  const cycleDay =
-                    rawDays != null ? (rawDays === 0 ? 1 : ((rawDays - 1) % 30) + 1) : null;
+                  const cycleDay = rawDays != null ? (rawDays % 30) + 1 : null;
                   const planTag =
                     viewReport.plan && viewReport.plan !== "未知" ? viewReport.plan : "订阅";
                   const subPrimaryLabel = isExpired
@@ -3015,7 +3013,7 @@ export function AccountAuditPage() {
                           else {
                             const d = Math.floor(diffMins / 1440);
                             const remH = Math.floor((diffMins % 1440) / 60);
-                            label = d < 7 && remH > 0 ? `${d} 天 ${remH}h 前核验` : `${d} 天前核验`;
+                            label = d < 7 ? `${d} 天 ${remH}h 前核验` : `${d} 天前核验`;
                           }
                         } else if (typeof viewReport.cloudAgeDays === "number" && viewReport.cloudAgeDays > 0) {
                           label = `${viewReport.cloudAgeDays} 天前核验`;

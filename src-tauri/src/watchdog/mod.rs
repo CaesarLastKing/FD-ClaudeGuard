@@ -1569,9 +1569,15 @@ pub(crate) fn detect_recent_local_plan_upgrade_event_in(
 ) -> Option<LogEvent> {
     let scan = crate::account_audit::local_scan::scan_desktop_plan_usage_detail_for_org(roots, None);
     let upgrade_ms = scan.inferred_paid_upgrade_at_ms?;
-    if upgrade_ms <= 0 || upgrade_ms > now_ms || now_ms.saturating_sub(upgrade_ms) > 86_400_000 {
+    if upgrade_ms <= 0 || upgrade_ms > now_ms || now_ms.saturating_sub(upgrade_ms) >= 86_400_000 {
         return None;
     }
+    let elapsed_hours = (now_ms.saturating_sub(upgrade_ms) / 3_600_000) as u64;
+    let elapsed_label = if elapsed_hours < 1 {
+        "不足 1h".to_string()
+    } else {
+        format!("{elapsed_hours}h")
+    };
     let org_tag = scan
         .inferred_upgrade_org_prefix8
         .as_deref()
@@ -1601,7 +1607,9 @@ pub(crate) fn detect_recent_local_plan_upgrade_event_in(
         file: "plan-usage-history.json".into(),
         line: 1,
         title: "检测到订阅套餐升级，进入 24 小时支付复审高敏窗口".into(),
-        cause: "触发归因：本地观测到同一账号从 Free 首次升级为付费套餐（距今 ≤ 24h），当前处于支付复审高敏期。处理建议：建议在「系统设置 → 安全策略」开启「24h 冷静保护模式」，锁死单一稳定节点、严禁频繁切换节点与高并发请求。".into(),
+        cause: format!(
+            "触发归因：本地观测到同一账号从 Free 首次升级为付费套餐（距今 {elapsed_label}，不足 24h），当前处于支付复审高敏期。处理建议：建议在「系统设置 → 安全策略」开启「24h 冷静保护模式」，锁死单一稳定节点、严禁频繁切换节点与高并发请求。"
+        ),
         context,
     })
 }

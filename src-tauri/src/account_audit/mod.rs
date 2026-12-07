@@ -2579,20 +2579,23 @@ pub fn build_account_audit_report_with_known(
     let recent_local_upgrade_24h = !primary_is_free
         && (local_paid_overrides_cloud_free
             || !cloud_verified
-            || subscription_age_days.map(|d| d <= 1).unwrap_or(true))
+            || subscription_age_hours
+                .map(|h| h < 24)
+                .or_else(|| subscription_age_days.map(|d| d == 0))
+                .unwrap_or(true))
         && inferred_local_upgrade_at_ms
-            .map(|ts| ts > 0 && now_ms.saturating_sub(ts) <= 86_400_000)
+            .map(|ts| ts > 0 && now_ms.saturating_sub(ts) < 86_400_000)
             .unwrap_or(false);
     let in_pay_window = (!primary_is_free
         && subscription_age_hours
-            .map(|h| h <= 24)
-            .or_else(|| subscription_age_days.map(|d| d <= 1))
+            .map(|h| h < 24)
+            .or_else(|| subscription_age_days.map(|d| d == 0))
             .unwrap_or(false))
         || recent_local_upgrade_24h;
     let in_kyc_72h_window = cloud_snap
         .as_ref()
         .and_then(|s| s.persona_kyc_age_hours)
-        .map(|h| h <= 72)
+        .map(|h| h < 72)
         .unwrap_or(false);
     let in_high_risk_window = in_new_acct_window
         || in_pay_window
@@ -3882,10 +3885,10 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
         .unwrap_or(false)
         || snap
             .subscription_age_hours
-            .map(|h| h <= 24)
-            .or_else(|| snap.subscription_age_days.map(|d| d <= 1))
+            .map(|h| h < 24)
+            .or_else(|| snap.subscription_age_days.map(|d| d == 0))
             .unwrap_or(false)
-        || snap.persona_kyc_age_hours.map(|h| h <= 72).unwrap_or(false);
+        || snap.persona_kyc_age_hours.map(|h| h < 72).unwrap_or(false);
     let persona_kyc_verified_over_72h = snap.persona_kyc_status.as_deref() == Some("verified");
 
     let cloud_severe_flag_active = has_severe_cloud_flag(&snap.active_flag_types);
