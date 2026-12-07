@@ -593,6 +593,86 @@ describe("diag-dashboard 分源同步、4h 增量与调度单测", { skip: !HAS_
     assert.equal(parsed.stargazers_count, 5);
   });
 
+  it("UT-19: buildGrowthFromD1Rows 排除 stop 在线误判、严格匹配今日 UTC 时长，且 computeDeltas 对齐 hideQa", () => {
+    const nowUnix = 1796600000;
+    const onlineCutoff = nowUnix - 35 * 60;
+    const res = mod.buildGrowthFromD1Rows({
+      kpiRow: { total_installs: 2, dau_today: 0, wau_7d: 2, mau_30d: 2 },
+      dailyRows: [
+        { day: "2026-12-05", dau: 1, avg_guard_min: 451, avg_claude_min: 179, total_guard_min: 451, total_claude_min: 179 },
+      ],
+      devRows: [
+        {
+          install_id_hash: "dev-stopped",
+          first_version: "0.4.24",
+          last_version: "0.4.26",
+          os_arch: "windows/x86_64",
+          install_event: "stop",
+          install_last_unix: nowUnix - 60,
+          latest_act_event: "stop",
+          latest_act_unix: nowUnix - 60,
+          today_guard_min: 10,
+          today_claude_min: 5,
+        },
+        {
+          install_id_hash: "dev-online",
+          first_version: "0.4.24",
+          last_version: "0.4.26",
+          os_arch: "windows/x86_64",
+          install_event: "tick",
+          install_last_unix: nowUnix - 120,
+          latest_act_event: "tick",
+          latest_act_unix: nowUnix - 120,
+          today_guard_min: 30,
+          today_claude_min: 15,
+        },
+      ],
+      onlineCutoff,
+      todayUtc: "2026-12-06",
+    });
+
+    // 今天无记录时绝不拿昨天 451m 冒充今日时长
+    assert.equal(res.summary.avgGuardMinutesToday, 0);
+    assert.equal(res.summary.avgClaudeMinutesToday, 0);
+    // stop 事件虽在 35 分钟内，仍必须判为离线
+    assert.equal(res.summary.online35m, 1);
+    assert.equal(res.devices.find((d) => d.installIdHash === "dev-stopped").onlineNow, false);
+    assert.equal(res.devices.find((d) => d.installIdHash === "dev-online").onlineNow, true);
+
+    // hideQa=true 时，QA 测试票不应污染近 4h 增量
+    const prevSnap = {
+      counts: {},
+      feedbackReports: [],
+      telemetryEvents: [],
+      wishlist: {
+        summary: { totalEffectiveVotes: 1, uniqueDevices: 1 },
+        submissions: [
+          { id: 1, installIdHash: "u1", selectedItems: ["A"], customWishes: [], isQaTest: false },
+        ],
+      },
+      growth: { summary: { online35m: 1, totalInstalls: 1 }, github: { totalInstallerDownloads: 1 } },
+    };
+    const latestSnap = {
+      counts: {},
+      feedbackReports: [],
+      telemetryEvents: [],
+      wishlist: {
+        summary: { totalEffectiveVotes: 2, uniqueDevices: 2 },
+        submissions: [
+          { id: 1, installIdHash: "u1", selectedItems: ["A"], customWishes: [], isQaTest: false },
+          { id: 2, installIdHash: "qa-1", selectedItems: ["B"], customWishes: [], isQaTest: true },
+        ],
+      },
+      growth: { summary: { online35m: 1, totalInstalls: 1 }, github: { totalInstallerDownloads: 1 } },
+    };
+    const deltaHideQa = mod.computeDeltas(latestSnap, prevSnap, { ops: {}, hideQa: true });
+    assert.equal(deltaHideQa.wish.effectiveVotesDelta, 0);
+    assert.equal(deltaHideQa.wish.uniqueDevicesDelta, 0);
+    const deltaShowQa = mod.computeDeltas(latestSnap, prevSnap, { ops: {}, hideQa: false });
+    assert.equal(deltaShowQa.wish.effectiveVotesDelta, 1);
+    assert.equal(deltaShowQa.wish.uniqueDevicesDelta, 1);
+  });
+
   it("L-01: 查看线上工单与日志.cmd 使用 Start-Process -WindowStyle Hidden 脱离启动并轮询就绪", () => {
     const cmdPath = path.join(REPO_ROOT, ".local-private", "查看线上工单与日志.cmd");
     const cmdText = fs.readFileSync(cmdPath, "utf8");

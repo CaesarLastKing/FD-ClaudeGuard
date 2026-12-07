@@ -34,25 +34,17 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; 全新安装且规范化后的安装目录位于受系统 ACL 保护的 Program Files 目录时，默认注册 Windows 管理员高权限登录开机自启任务
-  ; 使用 GetFullPathName 解析并消除 .. / . 路径穿越，防止手工输入如 C:\Program Files\..\Users\foo 绕过前缀校验
+  ; 全新安装时注册 Windows 管理员高权限登录开机自启任务（使用 GetFullPathName 规范化路径消除 .. / . 相对段，支持任意自定义安装目录）
   ${If} $UpdateMode <> 1
     GetFullPathName $6 "$INSTDIR"
-    StrLen $2 "$PROGRAMFILES64\"
-    StrCpy $3 "$6" $2
-    StrLen $4 "$PROGRAMFILES32\"
-    StrCpy $5 "$6" $4
     ${If} $6 != ""
-      ${If} $3 == "$PROGRAMFILES64\"
-      ${OrIf} $5 == "$PROGRAMFILES32\"
-        nsExec::ExecToStack 'schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$6\fd-claude-guard.exe\" --autostart"'
-        Pop $0
-        Pop $1
-        ; 关闭 schtasks 默认电池禁启、拔电强杀与 72h 超时终止，避免笔记本拔电或长开机时误杀护航进程
-        nsExec::ExecToStack 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Set-ScheduledTask -TaskName FDClaudeGuard_AutoStart -Settings $$s | Out-Null"'
-        Pop $0
-        Pop $1
-      ${EndIf}
+      nsExec::ExecToStack 'schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$6\fd-claude-guard.exe\" --autostart"'
+      Pop $0
+      Pop $1
+      ; 关闭 schtasks 默认电池禁启、拔电强杀与 72h 超时终止，避免笔记本拔电或长开机时误杀护航进程
+      nsExec::ExecToStack 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Set-ScheduledTask -TaskName FDClaudeGuard_AutoStart -Settings $$s | Out-Null"'
+      Pop $0
+      Pop $1
     ${EndIf}
   ${EndIf}
   ; 安装进度条完成后自动跳到「安装完成」页，不再停留在 Completed 界面多点一次 Next

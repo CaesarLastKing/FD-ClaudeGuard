@@ -11,8 +11,7 @@
 const MAX_FEEDBACK_BYTES = 512 * 1024; // 单次主动排障上报上限 512 KB
 const MAX_BATCH_BYTES = 128 * 1024; // 单次 L2 批量事件上限 128 KB
 const MAX_EVENTS_PER_BATCH = 15;
-const RETENTION_DAYS = 14;
-const ACTIVITY_RETENTION_DAYS = 180;
+// 云端诊断工单、遥测日志、日活明细、总装机表与功能祈愿投票均长期留存不自动删除（定时任务仅清理过期限流桶）
 
 /** 对客户端来源 IP 进行不可逆网段脱敏（IPv4 保留前三段 + .*；IPv6 保留前三组 + ::*） */
 function maskIpAddress(rawIp) {
@@ -330,8 +329,8 @@ export default {
       const countryCode = country.slice(0, 8);
 
       // 写入极简优化：
-      // - device_daily_activity 每次仅 1 行 UPSERT（记录日活、实时在线、双维度时长）
-      // - device_installs 在 start/stop 更新最新态，tick 仅用 INSERT OR IGNORE 兜底防跨天/冷启漏记
+      // - device_daily_activity 每次仅 1 行 UPSERT（记录日活、双维度时长）
+      // - device_installs 每次同步 UPSERT（保持 last_seen_unix / last_version / last_event / total_heartbeats 实时准确，支持精确在线判定）
       const dailyStmt = env.DB.prepare(
         `INSERT INTO device_daily_activity
          (install_id_hash, day_utc, app_version, os_arch, ip_masked, client_country, guard_minutes, claude_minutes, heartbeat_count, first_seen_unix, last_seen_unix, last_event)
@@ -360,54 +359,33 @@ export default {
         event
       );
 
-      if (event === "start" || event === "stop") {
-        const installStmt = env.DB.prepare(
-          `INSERT INTO device_installs
-           (install_id_hash, first_seen_unix, first_seen_iso, last_seen_unix, last_seen_iso, first_version, last_version, os_arch, ip_masked, client_country, last_event, total_heartbeats)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-           ON CONFLICT(install_id_hash) DO UPDATE SET
-             last_seen_unix = excluded.last_seen_unix,
-             last_seen_iso = excluded.last_seen_iso,
-             last_version = excluded.last_version,
-             os_arch = excluded.os_arch,
-             ip_masked = CASE WHEN excluded.ip_masked != '' THEN excluded.ip_masked ELSE device_installs.ip_masked END,
-             client_country = CASE WHEN excluded.client_country != '' THEN excluded.client_country ELSE device_installs.client_country END,
-             last_event = excluded.last_event,
-             total_heartbeats = device_installs.total_heartbeats + 1`
-        ).bind(
-          installHash,
-          nowUnix,
-          nowIso,
-          nowUnix,
-          nowIso,
-          appVersion,
-          appVersion,
-          osArch,
-          ipMasked,
-          countryCode,
-          event
-        );
-        await env.DB.batch([dailyStmt, installStmt]);
-      } else {
-        const installEnsureStmt = env.DB.prepare(
-          `INSERT OR IGNORE INTO device_installs
-           (install_id_hash, first_seen_unix, first_seen_iso, last_seen_unix, last_seen_iso, first_version, last_version, os_arch, ip_masked, client_country, last_event, total_heartbeats)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-        ).bind(
-          installHash,
-          nowUnix,
-          nowIso,
-          nowUnix,
-          nowIso,
-          appVersion,
-          appVersion,
-          osArch,
-          ipMasked,
-          countryCode,
-          event
-        );
-        await env.DB.batch([dailyStmt, installEnsureStmt]);
-      }
+      const installStmt = env.DB.prepare(
+        `INSERT INTO device_installs
+         (install_id_hash, first_seen_unix, first_seen_iso, last_seen_unix, last_seen_iso, first_version, last_version, os_arch, ip_masked, client_country, last_event, total_heartbeats)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+         ON CONFLICT(install_id_hash) DO UPDATE SET
+           last_seen_unix = excluded.last_seen_unix,
+           last_seen_iso = excluded.last_seen_iso,
+           last_version = excluded.last_version,
+           os_arch = excluded.os_arch,
+           ip_masked = CASE WHEN excluded.ip_masked != '' THEN excluded.ip_masked ELSE device_installs.ip_masked END,
+           client_country = CASE WHEN excluded.client_country != '' THEN excluded.client_country ELSE device_installs.client_country END,
+           last_event = excluded.last_event,
+           total_heartbeats = device_installs.total_heartbeats + 1`
+      ).bind(
+        installHash,
+        nowUnix,
+        nowIso,
+        nowUnix,
+        nowIso,
+        appVersion,
+        appVersion,
+        osArch,
+        ipMasked,
+        countryCode,
+        event
+      );
+      await env.DB.batch([dailyStmt, installStmt]);
 
       return jsonResp({ ok: true, server_unix: nowUnix });
     }
@@ -506,7 +484,7 @@ export default {
           await Promise.all([
             env.DB.prepare("SELECT COUNT(*) AS cnt FROM device_installs").first(),
             env.DB.prepare(
-              "SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE last_seen_unix >= ?"
+              "SELECT COUNT(*) AS cnt FROM device_installs WHERE last_seen_unix >= ? AND last_event != 'stop'"
             )
               .bind(onlineCutoff)
               .first(),
@@ -567,19 +545,11 @@ export default {
     return jsonResp({ ok: false, message: "Not Found" }, 404);
   },
 
-  /** 定时清理超过 14 天的诊断旧记录、过期限流桶及超过 180 天的日活明细（总装机表永久留存） */
+  /** 定时仅清理过期限流桶；云端诊断工单、遥测日志、日活明细、总装机表与功能祈愿池全部长期留存不删除 */
   async scheduled(_event, env) {
-    const cutoff = Math.floor(Date.now() / 1000) - RETENTION_DAYS * 86400;
-    const activityCutoffDay = new Date(Date.now() - ACTIVITY_RETENTION_DAYS * 86400 * 1000)
-      .toISOString()
-      .slice(0, 10);
     const now = Math.floor(Date.now() / 1000);
     await env.DB.batch([
-      env.DB.prepare("DELETE FROM feedback_reports WHERE created_at_unix < ?").bind(cutoff),
-      env.DB.prepare("DELETE FROM telemetry_events WHERE created_at_unix < ?").bind(cutoff),
-      env.DB.prepare("DELETE FROM wishlist_submissions WHERE created_at_unix < ?").bind(cutoff),
       env.DB.prepare("DELETE FROM rate_limits WHERE expires_at_unix < ?").bind(now),
-      env.DB.prepare("DELETE FROM device_daily_activity WHERE day_utc < ?").bind(activityCutoffDay),
     ]);
   },
 };

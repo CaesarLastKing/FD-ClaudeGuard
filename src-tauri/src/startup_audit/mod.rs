@@ -170,11 +170,8 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
     if enable {
         let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
         let exe_str = exe.to_string_lossy();
-        if !crate::killswitch::is_protected_program_files_exe(&exe_str) {
-            return Err(
-                "安全拦截：当前程序不在受系统 ACL 保护的 Program Files 目录内，已拒绝注册 RL HIGHEST 开机自启计划任务。请通过官方安装包安装后再启用开机自启。"
-                    .to_string(),
-            );
+        if exe_str.trim().is_empty() || !exe.exists() {
+            return Err("无法定位当前程序可执行文件，取消注册开机自启计划任务。".to_string());
         }
         let xml_body = build_autostart_task_xml(&exe_str);
         // UTF-16LE BOM 落盘临时 XML，确保中文路径与 Windows schtasks /XML 100% 兼容，用完即删零残留

@@ -23,8 +23,9 @@ pub struct MainWindowBounds {
 
 /// 当前配置模式版本（每次需要将默认护航/隐私策略一次性迁移同步时递增）
 /// - v1：v0.4.1 护航默认开启迁移
-/// - v2：v0.4.25 隐私合规迁移（确保旧版磁盘遗留 true 的遥测/心跳开关一次性迁移为默认关闭，后续用户手动开启永久尊重）
-pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
+/// - v2：v0.4.25 历史迁移（曾误将遥测/心跳开关迁为关闭）
+/// - v3：恢复遥测与匿名活跃心跳默认开启（与诊断日志共用单开关，随时可一键关闭；迁至 v3 后若用户主动关闭则永久尊重）
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 3;
 
 /// 全局守护配置（持久化至 ~/.fd-claude-guard/config.json）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,9 +84,11 @@ pub struct AppConfig {
     /// T-202：已读日志事件 ID 集合（持久化游标，防止标为已读后悬浮窗不消或重启复发，滚动保留最近 300 条）
     #[serde(default)]
     pub acked_log_ids: Vec<String>,
-    /// T-302：上报本工具运行异常与一键修复诊断开关（默认关闭，严格脱敏，可随时开启/关闭）
+    /// T-302：上报本工具运行异常、一键修复诊断与匿名活跃心跳总开关（默认开启，严格脱敏，随时可一键关闭）
+    #[serde(default = "default_true")]
     pub telemetry_tool_diag_enabled: bool,
-    /// T-302：上报 Claude 报错类型与 72h 封号前置归因摘要开关（默认关闭，零隐私脱敏，可随时开启/关闭）
+    /// T-302：上报 Claude 报错类型与 72h 封号前置归因摘要开关（默认开启，与诊断日志共用单开关，零隐私脱敏，随时可一键关闭）
+    #[serde(default = "default_true")]
     pub telemetry_claude_summary_enabled: bool,
     /// 将 Cloudflare 人机盾 (challenges.cloudflare.com) 与 Stripe 支付 (stripe.com / stripe.network) 同步锁至 Claude-Fixed（默认开启，可按需关闭）
     #[serde(default = "default_true")]
@@ -136,8 +139,8 @@ impl Default for AppConfig {
             confirmed_single_account_key: None,
             kill_hold_seconds: 45,
             acked_log_ids: Vec::new(),
-            telemetry_tool_diag_enabled: false,
-            telemetry_claude_summary_enabled: false,
+            telemetry_tool_diag_enabled: true,
+            telemetry_claude_summary_enabled: true,
             lock_cf_and_stripe_to_claude: true,
             custom_claude_domains: Vec::new(),
             custom_reject_domains: Vec::new(),
@@ -394,7 +397,7 @@ pub fn should_start_hud_only(args: &[String], cfg: &AppConfig) -> bool {
 
 /// 一次性配置基线迁移：
 /// - v0 → v1（v0.4.1）：恢复默认开启悬浮窗、桌面预警提醒与开机自启；
-/// - v1 → v2（v0.4.25）：将旧版默认写入磁盘的遥测与心跳开关一次性迁移为默认关闭（迁移后用户主动开启则永久保留）。
+/// - v2 → v3：恢复被 v0.4.25 误迁关闭的遥测与匿名活跃心跳开关为默认开启（与诊断日志共用单开关；迁至 v3 后若用户主动关闭则永久保留）。
 pub fn migrate_config_if_needed(cfg: &mut AppConfig) -> bool {
     if cfg.config_schema_version >= CURRENT_CONFIG_SCHEMA_VERSION {
         return false;
@@ -405,9 +408,9 @@ pub fn migrate_config_if_needed(cfg: &mut AppConfig) -> bool {
         cfg.boot_start = true;
         cfg.boot_hud_only = true;
     }
-    if cfg.config_schema_version < 2 {
-        cfg.telemetry_tool_diag_enabled = false;
-        cfg.telemetry_claude_summary_enabled = false;
+    if cfg.config_schema_version < 3 {
+        cfg.telemetry_tool_diag_enabled = true;
+        cfg.telemetry_claude_summary_enabled = true;
     }
     cfg.config_schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
     true
@@ -529,34 +532,36 @@ mod tests {
         assert!(legacy.boot_hud_only);
         assert_eq!(legacy.theme, "light");
 
-        // 2. 已迁移至最新 schema 后用户手动关闭悬浮窗/提醒或主动开启遥测 -> 再次启动绝不覆盖用户新选择
+        // 2. 已迁移至最新 schema 后用户手动关闭悬浮窗/提醒或手动关闭遥测 -> 再次启动绝不覆盖用户新选择
         legacy.show_hud = false;
         legacy.notify_enabled = false;
-        legacy.telemetry_tool_diag_enabled = true;
+        legacy.telemetry_tool_diag_enabled = false;
+        legacy.telemetry_claude_summary_enabled = false;
         save_config(&path, &legacy).unwrap();
         let mut reloaded = load_config(&path);
         assert!(!migrate_config_if_needed(&mut reloaded));
         assert!(!reloaded.show_hud);
         assert!(!reloaded.notify_enabled);
-        assert!(reloaded.telemetry_tool_diag_enabled);
+        assert!(!reloaded.telemetry_tool_diag_enabled);
+        assert!(!reloaded.telemetry_claude_summary_enabled);
 
-        // 3. v1 老配置（曾默认落盘 telemetry=true 且用户关闭了悬浮窗）升至 v2：仅关闭遥测，绝不覆写用户已关闭的悬浮窗
-        let p_v1 = dir.path().join("config-v1.json");
+        // 3. v2 配置（曾被 v0.4.25 迁为 telemetry=false 且用户关闭了悬浮窗）升至 v3：仅恢复遥测默认开启，绝不覆写用户已关闭的悬浮窗
+        let p_v2 = dir.path().join("config-v2.json");
         fs::write(
-            &p_v1,
-            r#"{"configSchemaVersion":1,"showHud":false,"telemetryToolDiagEnabled":true,"telemetryClaudeSummaryEnabled":true}"#,
+            &p_v2,
+            r#"{"configSchemaVersion":2,"showHud":false,"telemetryToolDiagEnabled":false,"telemetryClaudeSummaryEnabled":false}"#,
         )
         .unwrap();
-        let mut cfg_v1 = load_config(&p_v1);
-        assert!(migrate_config_if_needed(&mut cfg_v1));
-        assert_eq!(cfg_v1.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
-        assert!(!cfg_v1.show_hud, "v1->v2 迁移不得覆盖用户原有悬浮窗偏好");
-        assert!(!cfg_v1.telemetry_tool_diag_enabled);
-        assert!(!cfg_v1.telemetry_claude_summary_enabled);
+        let mut cfg_v2 = load_config(&p_v2);
+        assert!(migrate_config_if_needed(&mut cfg_v2));
+        assert_eq!(cfg_v2.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert!(!cfg_v2.show_hud, "v2->v3 迁移不得覆盖用户原有悬浮窗偏好");
+        assert!(cfg_v2.telemetry_tool_diag_enabled);
+        assert!(cfg_v2.telemetry_claude_summary_enabled);
     }
 
     #[test]
-    fn serde_empty_object_matches_default_config_and_keeps_telemetry_off() {
+    fn serde_empty_object_matches_default_config_and_keeps_telemetry_on() {
         let from_empty: AppConfig = serde_json::from_str("{}").expect("empty json");
         // 旧版配置缺失 configSchemaVersion 时按 0 反序列化以触发一次性迁移，其余全部字段必须严格对齐 Default
         let expected = AppConfig {
@@ -564,8 +569,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(from_empty, expected);
-        assert!(!from_empty.telemetry_tool_diag_enabled);
-        assert!(!from_empty.telemetry_claude_summary_enabled);
+        assert!(from_empty.telemetry_tool_diag_enabled);
+        assert!(from_empty.telemetry_claude_summary_enabled);
         assert!(from_empty.lock_cf_and_stripe_to_claude);
     }
 }

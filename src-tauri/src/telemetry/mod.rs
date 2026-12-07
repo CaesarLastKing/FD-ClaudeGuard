@@ -38,6 +38,10 @@ pub const FEEDBACK_SUBMIT_COOLDOWN_SECS: i64 = 60;
 
 static FEEDBACK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static LAST_FEEDBACK_SUCCESS: OnceLock<Mutex<Option<(i64, String)>>> = OnceLock::new();
+/// 本次进程生命周期内是否已成功送达过 start 心跳（避免重复发 start）
+static START_HEARTBEAT_SENT: AtomicBool = AtomicBool::new(false);
+/// start 心跳并发互斥标志（防止多路自检同时并发双发）
+static START_HEARTBEAT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 fn last_feedback_success_mutex() -> &'static Mutex<Option<(i64, String)>> {
     LAST_FEEDBACK_SUCCESS.get_or_init(|| Mutex::new(None))
@@ -197,7 +201,6 @@ fn telemetry_http_client() -> &'static reqwest::Client {
     TELEMETRY_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -207,7 +210,6 @@ fn feedback_http_client() -> &'static reqwest::Client {
     FEEDBACK_HTTP_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(6))
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
@@ -658,8 +660,9 @@ pub async fn flush_telemetry_events_if_enabled(
     }
 }
 
-/// 当日双维度活跃时长累加器（跨 UTC 零点自动重置，仅存于内存，不落盘个人轨迹）
-#[derive(Debug, Clone, Default)]
+/// 当日双维度活跃时长累加器（跨 UTC 零点自动重置，仅存当日匿名累计秒数，不记录任何轨迹或时间戳）
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ActivityDurationTracker {
     pub day_utc: String,
     pub guard_secs: u64,
@@ -687,10 +690,61 @@ impl ActivityDurationTracker {
     }
 }
 
+fn activity_store_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".fd-claude-guard").join("activity-today.json"))
+}
+
+fn load_activity_tracker_from(path: &Path, today_utc: &str) -> ActivityDurationTracker {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return ActivityDurationTracker {
+            day_utc: today_utc.to_string(),
+            ..Default::default()
+        };
+    };
+    let mut loaded = serde_json::from_str::<ActivityDurationTracker>(&raw).unwrap_or_default();
+    if loaded.day_utc != today_utc {
+        loaded = ActivityDurationTracker {
+            day_utc: today_utc.to_string(),
+            guard_secs: 0,
+            claude_secs: 0,
+        };
+    } else {
+        loaded.guard_secs = loaded.guard_secs.min(86_400);
+        loaded.claude_secs = loaded.claude_secs.min(loaded.guard_secs);
+    }
+    loaded
+}
+
+fn persist_activity_tracker_to(path: &Path, tracker: &ActivityDurationTracker) {
+    if let Ok(json_str) = serde_json::to_string(tracker) {
+        let _ = crate::config::atomic_write_text_safe(path, &json_str, "保存当日活跃时长失败");
+    }
+}
+
 static ACTIVITY_TRACKER: OnceLock<Mutex<ActivityDurationTracker>> = OnceLock::new();
 
 fn activity_tracker_mutex() -> &'static Mutex<ActivityDurationTracker> {
-    ACTIVITY_TRACKER.get_or_init(|| Mutex::new(ActivityDurationTracker::default()))
+    ACTIVITY_TRACKER.get_or_init(|| {
+        let today_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let loaded = activity_store_path()
+            .map(|p| load_activity_tracker_from(&p, &today_utc))
+            .unwrap_or_else(|| ActivityDurationTracker {
+                day_utc: today_utc,
+                ..Default::default()
+            });
+        Mutex::new(loaded)
+    })
+}
+
+/// 将内存中的当日活跃时长轻量原子落盘，防止同日重启后重置归零丢失时长
+pub fn persist_activity_tracker() {
+    let snapshot = activity_tracker_mutex()
+        .lock()
+        .ok()
+        .map(|g| g.clone());
+    if let (Some(snap), Some(path)) = (snapshot, activity_store_path()) {
+        persist_activity_tracker_to(&path, &snap);
+    }
 }
 
 /// 记录一次后台运行时长采样（供守护协程每 60 秒调用一次）
@@ -753,12 +807,8 @@ pub async fn send_anonymous_heartbeat(
     let url = format!("{}/api/v1/heartbeat", base.trim_end_matches('/'));
     let timeout = Duration::from_millis(timeout_ms.clamp(600, 6000));
 
-    // 1) 优先直连快发（低延迟不依赖代理，禁自动重定向）
-    if let Ok(client) = reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+    // 1) 优先直连快发（低延迟不依赖代理）
+    if let Ok(client) = reqwest::Client::builder().timeout(timeout).build() {
         if let Ok(resp) = client.post(&url).json(&payload).send().await {
             if resp.status().is_success() {
                 return true;
@@ -766,14 +816,13 @@ pub async fn send_anonymous_heartbeat(
         }
     }
 
-    // 2) 非退出场景直连失败且本机代理在线时，安静通过代理兜底一次（禁自动重定向）
+    // 2) 非退出场景直连失败且本机代理在线时，安静通过代理兜底一次
     if event != "stop" {
         if let Some(port) = clash_port.filter(|p| *p > 0) {
             if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
                 if let Ok(client) = reqwest::Client::builder()
                     .proxy(proxy)
                     .timeout(timeout)
-                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                 {
                     if let Ok(resp) = client.post(&url).json(&payload).send().await {
@@ -789,8 +838,73 @@ pub async fn send_anonymous_heartbeat(
     false
 }
 
+/// 纯函数：判定在自检完成后是否应当触发一次 start 心跳（零盲轮询、仅在 12 项必须全部通过后触发）
+pub fn should_trigger_preflight_heartbeat(
+    enabled: bool,
+    start_sent: bool,
+    in_flight: bool,
+    must_passed: u32,
+    must_total: u32,
+) -> bool {
+    enabled && !start_sent && !in_flight && must_total > 0 && must_passed >= must_total
+}
+
+/// 查询当前进程是否已成功送达过首次 start 心跳
+pub fn has_sent_start_heartbeat() -> bool {
+    START_HEARTBEAT_SENT.load(Ordering::Acquire)
+}
+
+/// 标记当前进程已成功送达首次心跳（供 30 分钟常规 tick 成功时同步收口）
+pub fn mark_start_heartbeat_sent() {
+    START_HEARTBEAT_SENT.store(true, Ordering::Release);
+}
+
+/// 自检完成 / 12 项全部通过后的唯一事件驱动 start 心跳入口：
+/// - 未开启开关、已成功发送过、正在发送中、或必须项未全绿时直接跳过；
+/// - 若发送失败则仅释放并发锁，绝不做定时盲重试，静待下次自检完成且必须项全绿时再试。
+pub fn trigger_start_heartbeat_if_preflight_passed(
+    enabled: bool,
+    clash_port: Option<u16>,
+    must_passed: u32,
+    must_total: u32,
+) {
+    if !should_trigger_preflight_heartbeat(
+        enabled,
+        START_HEARTBEAT_SENT.load(Ordering::Acquire),
+        START_HEARTBEAT_IN_FLIGHT.load(Ordering::Acquire),
+        must_passed,
+        must_total,
+    ) {
+        return;
+    }
+    if START_HEARTBEAT_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    #[cfg(not(test))]
+    {
+        tauri::async_runtime::spawn(async move {
+            persist_activity_tracker();
+            let ok = send_anonymous_heartbeat(true, "start", clash_port, 4000).await;
+            if ok {
+                START_HEARTBEAT_SENT.store(true, Ordering::Release);
+            }
+            START_HEARTBEAT_IN_FLIGHT.store(false, Ordering::Release);
+        });
+    }
+    #[cfg(test)]
+    {
+        let _ = clash_port;
+        START_HEARTBEAT_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 /// 退出前尽力发送一次 stop 心跳（严格 1.2 秒硬上限，必须在隐藏窗口与托盘后调用，确保零体感卡顿）
 pub fn send_shutdown_heartbeat_blocking(enabled: bool, clash_port: Option<u16>) {
+    persist_activity_tracker();
     if !enabled || telemetry_api_endpoint().is_none() {
         return;
     }
@@ -945,6 +1059,38 @@ mod tests {
         assert_eq!(payload["claude_minutes"], 42);
         assert!(payload.get("ip").is_none());
         assert!(payload.get("email").is_none());
+    }
+
+    #[test]
+    fn heartbeat_tracker_persists_across_same_day_restart_and_resets_next_utc_day() {
+        let dir = tempdir().unwrap();
+        let store_path = dir.path().join("activity-today.json");
+
+        // 同日第一次启动累计 180 分钟常驻 + 60 分钟护航
+        let mut t1 = ActivityDurationTracker::default();
+        t1.record_sample("2026-12-06", 180 * 60, false);
+        t1.record_sample("2026-12-06", 60 * 60, true);
+        persist_activity_tracker_to(&store_path, &t1);
+
+        // 同日重启后继承已累计时长并继续累加 30 分钟
+        let mut t2 = load_activity_tracker_from(&store_path, "2026-12-06");
+        assert_eq!(t2.snapshot_minutes(), (240, 60));
+        t2.record_sample("2026-12-06", 30 * 60, true);
+        assert_eq!(t2.snapshot_minutes(), (270, 90));
+
+        // 跨 UTC 次日启动自动清零
+        let t_next_day = load_activity_tracker_from(&store_path, "2026-12-07");
+        assert_eq!(t_next_day.snapshot_minutes(), (0, 0));
+    }
+
+    #[test]
+    fn heartbeat_only_triggers_when_preflight_must_all_passed_and_not_sent() {
+        assert!(should_trigger_preflight_heartbeat(true, false, false, 12, 12));
+        assert!(!should_trigger_preflight_heartbeat(true, false, false, 11, 12));
+        assert!(!should_trigger_preflight_heartbeat(true, false, false, 0, 0));
+        assert!(!should_trigger_preflight_heartbeat(false, false, false, 12, 12));
+        assert!(!should_trigger_preflight_heartbeat(true, true, false, 12, 12));
+        assert!(!should_trigger_preflight_heartbeat(true, false, true, 12, 12));
     }
 
     #[test]

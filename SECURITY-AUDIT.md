@@ -39,12 +39,14 @@
 
 ### 1.3 `diag.rookiebird.org` 透明边界与关闭方式
 
-- **服务架构与源码可查**：后端为本仓库开源的 Cloudflare Worker + D1 服务，完整服务端代码位于仓库 [`diag-worker/`](./diag-worker/) 目录，故障诊断与遥测数据留存期 **14 天自动清理**，匿名日活统计明细留存 **180 天**。
-- **触发条件**：
+- **服务架构与源码可查**：后端为本仓库开源的 Cloudflare Worker + D1 服务，完整服务端代码位于仓库 [`diag-worker/`](./diag-worker/) 目录。留存策略公开透明：客户端本地运行日志保留 **30 天** 自动滚动清理；云端故障诊断工单、L2 遥测事件、匿名日活明细、总装机计数与功能祈愿池投票均 **长期留存不自动删除**（云端定时任务仅清理过期限流桶）。
+- **触发条件与默认策略**：
   1. **主动排障工单（`POST /api/v1/feedback/report`）**：仅在用户手动点击「提交脱敏排障报告」后发送，返回脱敏工单号；
-  2. **高危日志静默遥测（`POST /api/v1/telemetry/batch`，默认关闭、可选开启）**：默认 `telemetryToolDiagEnabled = false` / `telemetryClaudeSummaryEnabled = false`（全新安装与旧版升级均默认关闭），仅在用户主动开启开关后采集非模拟实锤高危事件（`level == "fail"`），绝不采集对话正文、凭据或普通 `warn`；
-  3. **极简匿名活跃心跳（`POST /api/v1/heartbeat`，默认关闭、可选开启）**：严格受同一设置开关控制（默认关闭），仅在用户主动开启后发送极简计数载荷（`install_id_hash`、`app_version`、`os_arch`、`event`、`guard_minutes`、`claude_minutes`），服务端对来源 IP 执行不可逆网段脱敏（IPv4 抹去末段为 `x.x.x.*`、IPv6 仅保留前三组前缀）且不关联任何账号或节点信息；
-  4. **功能祈愿池投票（`POST /api/v1/wishlist`）**：仅在用户于 AI 工具箱内主动点击祈愿提交时发送所选功能与自定义心愿。
+  2. **高危日志静默遥测与极简匿名活跃心跳共用设置页同一开关（「允许自动上传脱敏诊断日志」，默认开启、随时可一键关闭）**：
+     - **高危故障遥测（`POST /api/v1/telemetry/batch`）**：仅在发生真实故障（4 层热熔断、防裸奔拦截、修复实测失败）或 Claude 高危实锤报错（`level == "fail"`）时低频上报强脱敏摘要（单机每日硬上限 10 条 / 3 批、7 天去重），绝不采集对话正文、代码、凭据或普通 `warn`；
+     - **极简匿名活跃心跳（`POST /api/v1/heartbeat`）**：仅在启动 / 每 30 分钟 / 退出时发送极简计数载荷（8 位随机 FNV-1a 匿名安装哈希 `install_id_hash`、`app_version`、`os_arch`、`event`、当日 `guard_minutes` / `claude_minutes`），服务端对来源 IP 执行不可逆网段脱敏（IPv4 抹去末段为 `x.x.x.*`、IPv6 仅保留前三组前缀）且不关联任何账号、邮箱、聊天记录或节点信息；
+     - 用户在「系统设置 → 诊断日志与隐私」关闭该开关后，两类自动上报将同时彻底停止；
+  3. **功能祈愿池投票（`POST /api/v1/wishlist`）**：仅在用户于 AI 工具箱内主动点击祈愿提交时发送所选功能与自定义心愿（长期留存用于需求排期，来源 IP 经同源不可逆网段脱敏后入库）。
 - **强脱敏规则**：发送前经 [`src-tauri/src/maintenance/mod.rs:116-175`](./src-tauri/src/maintenance/mod.rs) 与 [`src-tauri/src/telemetry/mod.rs`](./src-tauri/src/telemetry/mod.rs) 执行二次正则强脱敏，自动抹除 JWT、`sk-ant-*`、`sk-*`、`sessionKey` / `oauth_token` / `cookie` / `cf_clearance`、代理账密、Windows 用户名路径、IPv4/IPv6 与订阅 Token。
 - **彻底禁发或自托管覆盖**：除在 UI 关闭开关外，启动前设置环境变量 `FD_TELEMETRY_API_URL=off`（或 `none` / `disabled`）可在代码层彻底阻断一切请求（含心跳），或将其指向自托管 Worker 地址（`src-tauri/src/telemetry/mod.rs:73-86`）。
 

@@ -1004,17 +1004,35 @@ fn update_config_inner(
         }
     }
 
-    let updated = {
+    let (prev_telemetry_enabled, updated) = {
         let mut guard = state
             .config
             .write()
             .map_err(|_| "写入配置锁失败".to_string())?;
+        let prev = guard.telemetry_tool_diag_enabled;
         guard.apply_patch(patch);
-        guard.clone()
+        (prev, guard.clone())
     };
     save_config(&state.config_path, &updated)?;
 
     logger::log_info("config", format!("配置已更新并持久化: {patch_summary}"));
+
+    // 若用户在运行中将脱敏诊断与心跳开关从关闭切为开启，且当前自检必须项已全绿，则按同一事件入口补发一次 start 心跳
+    if !prev_telemetry_enabled && updated.telemetry_tool_diag_enabled {
+        if let Ok(snap) = state.snapshot.read() {
+            let clash_port = if snap.clash_online && snap.clash_port > 0 {
+                Some(snap.clash_port)
+            } else {
+                None
+            };
+            crate::telemetry::trigger_start_heartbeat_if_preflight_passed(
+                true,
+                clash_port,
+                snap.must_passed,
+                snap.must_total,
+            );
+        }
+    }
 
     if let Some(show) = show_hud_changed {
         if let Some(hud) = app.get_webview_window("hud") {
@@ -4738,6 +4756,23 @@ fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot)
             }
         }
     }
+    // 唯一事件驱动收口：每次自检/修复/巡检完成且必须项全绿（12/12）时，若尚未送达 start 心跳则触发一次（失败不盲轮询，等下次自检通过再试）
+    let hb_enabled = state
+        .config
+        .read()
+        .map(|c| c.telemetry_tool_diag_enabled)
+        .unwrap_or(false);
+    let clash_port = if snap.clash_online && snap.clash_port > 0 {
+        Some(snap.clash_port)
+    } else {
+        None
+    };
+    crate::telemetry::trigger_start_heartbeat_if_preflight_passed(
+        hb_enabled,
+        clash_port,
+        snap.must_passed,
+        snap.must_total,
+    );
 }
 
 fn apply_hud_fold_size(app: &AppHandle, folded: bool) {
@@ -7246,12 +7281,12 @@ pub fn run() {
         if migrated {
             let msg = if prev_schema == 0 {
                 format!(
-                    "已完成配置基线迁移（schema v0 → v{}：初始化默认护航开关，并按隐私最小化原则默认关闭遥测上报）",
+                    "已完成配置基线迁移（schema v0 → v{}：初始化默认护航及脱敏诊断/匿名心跳开关）",
                     initial_cfg.config_schema_version
                 )
             } else {
                 format!(
-                    "已完成配置基线迁移（schema v{} → v{}：按隐私最小化原则一次性将遥测与心跳开关置为默认关闭，后续手动开启将永久保留）",
+                    "已完成配置基线迁移（schema v{} → v{}：恢复脱敏诊断与匿名活跃心跳默认开启，后续手动关闭将永久保留）",
                     prev_schema,
                     initial_cfg.config_schema_version
                 )
@@ -7299,13 +7334,27 @@ pub fn run() {
                 }
             }
 
-            // 持有单飞锁执行冷启动首轮真实探针，彻底消除 bootstrap 并发双跑；并先同步系统残留防火墙熔断规则杜绝「假绿死锁」
+            // 持有单飞锁执行冷启动首轮真实探针，彻底消除 bootstrap 并发双跑；并将残留防火墙同步放进锁内避免被前端抢锁后重复双跑
             let bg_handle = handle.clone();
             let bg_cfg = initial_cfg.clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(st) = bg_handle.try_state::<AppState>() {
-                    let _ = sync_residual_killswitch_firewall_if_present(&bg_handle, &st).await;
                     let _gate = st.preflight_gate.lock().await;
+                    let _ = sync_residual_killswitch_firewall_if_present(&bg_handle, &st).await;
+                    let recently_ran = st
+                        .last_preflight_at
+                        .read()
+                        .ok()
+                        .and_then(|g| *g)
+                        .map(|ts| ts.elapsed() < Duration::from_secs(PREFLIGHT_CACHE_TTL_SECS))
+                        .unwrap_or(false);
+                    if recently_ran {
+                        logger::log_info(
+                            "preflight",
+                            "启动后台探针命中单飞缓存，跳过重复双跑",
+                        );
+                        return;
+                    }
                     let bg_procs = list_claude_processes().len() as u32;
                     let mut bundle = run_all_preflight_checks(&bg_cfg, bg_procs).await;
                     persist_baseline_if_needed(
@@ -7528,21 +7577,22 @@ pub fn run() {
                 });
             }
 
-            // 启动匿名活跃心跳守护协程：冷启 8s 后发 start，每 60s 采样双维度时长，每 30 分钟发 tick（受设置开关约束）
+            // 匿名活跃时长采样与 30 分钟保活协程：
+            // - 首次 start 心跳完全由自检完成且必须项全绿（12/12）事件驱动，此处不做冷启盲发与定时盲重试；
+            // - 仅负责每 60s 采样双维度时长、每 5m 原子落盘，以及每 30m 在自检全绿/已上线后发送常规 tick 心跳。
             {
                 let hb_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(8)).await;
-                    let read_hb_ctx = |ah: &AppHandle| -> (bool, Option<u16>, bool) {
+                    let read_hb_ctx = |ah: &AppHandle| -> (bool, Option<u16>, bool, bool) {
                         let Some(st) = ah.try_state::<AppState>() else {
-                            return (false, None, false);
+                            return (false, None, false, false);
                         };
                         let enabled = st
                             .config
                             .read()
                             .map(|c| c.telemetry_tool_diag_enabled)
                             .unwrap_or(false);
-                        let (clash_port, claude_running) = st
+                        let (clash_port, claude_running, preflight_all_passed) = st
                             .snapshot
                             .read()
                             .map(|s| {
@@ -7553,24 +7603,43 @@ pub fn run() {
                                         None
                                     },
                                     s.bg_claude_procs > 0,
+                                    s.must_total > 0 && s.must_passed >= s.must_total,
                                 )
                             })
-                            .unwrap_or((None, false));
-                        (enabled, clash_port, claude_running)
+                            .unwrap_or((None, false, false));
+                        (enabled, clash_port, claude_running, preflight_all_passed)
                     };
-
-                    let (enabled, clash_port, _) = read_hb_ctx(&hb_app);
-                    let _ = crate::telemetry::send_anonymous_heartbeat(enabled, "start", clash_port, 4000).await;
 
                     let mut elapsed_mins: u32 = 0;
                     loop {
                         tokio::time::sleep(Duration::from_secs(60)).await;
-                        let (enabled, clash_port, claude_running) = read_hb_ctx(&hb_app);
+                        let (enabled, clash_port, claude_running, preflight_all_passed) =
+                            read_hb_ctx(&hb_app);
                         crate::telemetry::record_activity_sample(60, claude_running);
                         elapsed_mins = elapsed_mins.saturating_add(1);
+                        if elapsed_mins.is_multiple_of(5) {
+                            crate::telemetry::persist_activity_tracker();
+                        }
                         if elapsed_mins >= 30 {
                             elapsed_mins = 0;
-                            let _ = crate::telemetry::send_anonymous_heartbeat(enabled, "tick", clash_port, 4000).await;
+                            crate::telemetry::persist_activity_tracker();
+                            if enabled
+                                && (preflight_all_passed
+                                    || crate::telemetry::has_sent_start_heartbeat())
+                            {
+                                let ev = if crate::telemetry::has_sent_start_heartbeat() {
+                                    "tick"
+                                } else {
+                                    "start"
+                                };
+                                if crate::telemetry::send_anonymous_heartbeat(
+                                    true, ev, clash_port, 4000,
+                                )
+                                .await
+                                {
+                                    crate::telemetry::mark_start_heartbeat_sent();
+                                }
+                            }
                         }
                     }
                 });

@@ -69,8 +69,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   hudPosition: null,
   killHoldSeconds: 45,
   ackedLogIds: [],
-  telemetryToolDiagEnabled: false,
-  telemetryClaudeSummaryEnabled: false,
+  telemetryToolDiagEnabled: true,
+  telemetryClaudeSummaryEnabled: true,
   customClaudeDomains: [],
   customRejectDomains: [],
 };

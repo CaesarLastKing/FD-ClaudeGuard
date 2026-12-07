@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024; // 5 MB 单文件滚动上限（防止高频异常撑爆单日日志）
-const RETENTION_DAYS: i64 = 14;
+const RETENTION_DAYS: i64 = 30;
 const DEDUP_WINDOW_SECS: i64 = 10;
 
 /// 高频同类 WARN/ERROR 折叠槽位（按 (dir, level, module, msg) 分桶，防止多模块交错写日志互相顶掉折叠态）
@@ -241,7 +241,7 @@ pub fn write_structured_to_dir(
     Ok(())
 }
 
-/// 清理超过 14 天的历史运行日志
+/// 清理超过 30 天的历史运行日志
 pub fn cleanup_old_logs() {
     let dir = guard_logs_dir();
     let _ = cleanup_old_logs_in(&dir, RETENTION_DAYS);
