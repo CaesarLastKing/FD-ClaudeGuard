@@ -632,13 +632,21 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     snapshot.unreadLogCritical !== undefined || snapshot.unreadLogWarnings !== undefined;
   const logCritCount = hasExplicitSplit ? snapshot.unreadLogCritical ?? 0 : logTotalCount;
   const logWarnCount = hasExplicitSplit ? snapshot.unreadLogWarnings ?? 0 : 0;
-  // P1-5：238px 卡片三等分胶囊单格净宽 38px，同时存在 critical 与 warn 时必须优先显出最致命的 critical 异常数（完整明细放 title tooltip），绝不让高危数字被 ellipsis 裁切
+  // P1-5：238px 卡片三等分胶囊单格净宽受限，同时存在 critical 与 warn 时必须优先显出最致命的 critical 异常数（完整明细放 title tooltip），绝不让高危数字被 ellipsis 裁切
   const logTileLabel =
     logCritCount > 0
       ? `异常 ${logCritCount}`
       : logWarnCount > 0
       ? `风险 ${logWarnCount}`
       : "正常";
+  const logTileTooltip =
+    logCritCount > 0 && logWarnCount > 0
+      ? `未读日志：风险 ${logWarnCount} · 异常 ${logCritCount}（点击查看取证详情）`
+      : logCritCount > 0
+      ? `未读高危异常 ${logCritCount} 条（点击查看取证详情）`
+      : logWarnCount > 0
+      ? `未读风险告警 ${logWarnCount} 条（点击查看取证详情）`
+      : "日志监控正常（点击进入账户审计）";
 
   const flowAnomCount = snapshot.activeFlowAnomalies ?? 0;
   const liveFlowCount = snapshot.liveFlowAnomalies ?? 0;
@@ -1152,6 +1160,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
                   <div
                     data-testid="hud-tile-log"
                     className={`hud-pill ${logTileTone}`}
+                    title={logTileTooltip}
                     onClick={(e) => {
                       e.stopPropagation();
                       handleNavigate("audit", "logs", false);

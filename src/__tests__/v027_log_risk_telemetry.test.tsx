@@ -67,7 +67,12 @@ describe("v0.2.7 日志风险/异常分开统计、OAuth v2 拆分折叠与匿�
       />
     );
     expect(screen.getByTestId("hud-tile-log")).toHaveClass("is-fail");
-    expect(screen.getByTestId("hud-tile-log")).toHaveTextContent("风险 1 · 异常 2");
+    // 238px 紧凑悬浮窗三等分胶囊优先直出最致命的异常数，完整「风险 X · 异常 Y」放 title 悬停提示防裁切
+    expect(screen.getByTestId("hud-tile-log")).toHaveTextContent("异常 2");
+    expect(screen.getByTestId("hud-tile-log")).toHaveAttribute(
+      "title",
+      expect.stringContaining("风险 1 · 异常 2")
+    );
     expect(screen.queryByTestId("hud-cta")).not.toBeInTheDocument();
     second.unmount();
 
