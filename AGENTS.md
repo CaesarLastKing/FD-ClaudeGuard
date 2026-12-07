@@ -20,7 +20,6 @@
 ### `docs/` 子目录划分
 - `docs/active/`：活跃热表（未修 Bug、未做需求、待拍板问题，**随版本发布关闭即删**）
 - `docs/specs/`：进行中的复杂需求规格 `SPEC-<ID>-<slug>.md`（防上下文压缩失忆）
-- `docs/iterations/`：按版本沉淀的专题迭代文档（如 `v0.4.17/dashboard-auto-sync/`）
 - `docs/architecture/` & `docs/standards/`：系统架构、防封知识库、UI/开发/测试/协议常量真源
 - `docs/mockups/`：现行定稿 HTML 原型真源（**构建/组件对齐依赖，严禁随意删改**）
 - `docs/research/` & `docs/plans/`：专题技术调研与远期 RFC 方案

@@ -122,7 +122,6 @@ describe("文档结构化、真源唯一与路径守卫", () => {
       "docs/active/feature-backlog.md",
       "docs/active/bug-tracker.md",
       "docs/active/decisions-open.md",
-      "docs/active/remaining-backlog-ranked.md",
     ]);
     const budgets = [
       { rel: "docs/INDEX.md", maxBytes: 6144 },
