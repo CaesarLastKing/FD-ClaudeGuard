@@ -93,17 +93,7 @@ pub fn mask_ip_address(ip: &str) -> String {
 }
 
 pub fn is_third_party_base_url(raw: &str) -> bool {
-    let v = raw.trim().to_lowercase();
-    if v.is_empty() {
-        return false;
-    }
-    let normalized = v
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("");
-    !matches!(normalized, "api.anthropic.com" | "claude.ai" | "api.claude.ai")
+    crate::config::is_non_official_anthropic_url(raw)
 }
 
 pub fn merge_claude_privacy_settings(existing_json: Option<&str>) -> Result<String, String> {
@@ -2562,7 +2552,6 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
     let mut wininet_orig_server: Option<String> = None;
     let mut wininet_orig_auto_config: Option<String> = None;
     let mut wininet_orig_proxy_override: Option<String> = None;
-    let mut settings_orig_base_url: Option<String> = None;
     let mut dns_fix_err: Option<String> = None;
     let mut hklm_perm_err: Option<String> = None;
 
@@ -2750,9 +2739,6 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                                 );
                                 for (k, v) in &removed_settings_env {
                                     if let Some(orig) = v {
-                                        if k == "ANTHROPIC_BASE_URL" {
-                                            settings_orig_base_url = Some(orig.clone());
-                                        }
                                         backed_up.insert(
                                             format!("settings:{k}"),
                                             Value::String(orig.clone()),
@@ -2772,6 +2758,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
     }
 
     // 写入 First-Write-Wins 系统基线快照（含 WinINET AutoConfigURL / ProxyOverride），供「撤回中心」100% 对称还原
+    // 注意：settings.json 全部 5 个端点键已唯一收口至 `claude_settings` 基线，不再重复写入 `sys_env.claude_settings_base_url` 避免双基线冲突
     crate::rollback::capture_sys_env_baseline_with_wininet_extras(
         &hkcu_orig_pairs,
         &hklm_orig_pairs,
@@ -2779,7 +2766,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
         wininet_orig_server,
         wininet_orig_auto_config,
         wininet_orig_proxy_override,
-        settings_orig_base_url,
+        None,
     );
 
     if !backed_up.is_empty() {
@@ -8712,13 +8699,15 @@ pub(crate) fn is_clash_verge_installed() -> bool {
     }
 }
 
-/// 真正启动或唤起已安装的 Clash Verge 主窗口到前台（绝不空弹窗欺骗用户）
+/// 安全降权启动或唤起已安装的 Clash Verge 主窗口到前台：
+/// - 严禁以管理员 High IL 直接执行 `%LOCALAPPDATA%` 等用户可写目录程序或任意同名运行进程 `.Path`（封堵 LPE）；
+/// - 所有候选路径先校验无重解析点，并统一经普通权限桌面外壳 `explorer.exe` 降权拉起（Clash Verge 单实例自动将已有窗口置前）。
 fn bring_clash_verge_to_front() -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
+        if !crate::process::is_windows_explorer_running() {
+            return false;
+        }
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(pf) = std::env::var("ProgramFiles") {
             candidates.push(PathBuf::from(pf).join(r"Clash Verge\clash-verge.exe"));
@@ -8731,25 +8720,17 @@ fn bring_clash_verge_to_front() -> bool {
             candidates.push(local_app.join(r"Clash Verge\clash-verge.exe"));
         }
 
-        // 先尝试从已安装的固定路径直接拉起（Clash Verge 单实例会自动把已有窗口提到前台！）
         for path in candidates {
-            if path.exists()
-                && Command::new(&path).spawn().is_ok() {
-                    return true;
-                }
-        }
-
-        // 兜底：从正在运行的 clash-verge 进程路径启动唤起前台
-        let out = Command::new("powershell")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoProfile",
-                "-Command",
-                "$p = (Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue | Select-Object -First 1).Path; if ($p) { Start-Process -FilePath $p; Write-Output 'OK' }",
-            ])
-            .output();
-        if let Ok(o) = out {
-            if String::from_utf8_lossy(&o.stdout).contains("OK") {
+            if !path.is_file() {
+                continue;
+            }
+            if crate::config::ensure_no_reparse_point_in_path(&path, "校验 Clash Verge 路径失败")
+                .is_err()
+            {
+                continue;
+            }
+            // 通过桌面普通权限外壳 explorer.exe 委派执行，彻底杜绝管理员令牌继承（LPE）
+            if Command::new("explorer.exe").arg(&path).spawn().is_ok() {
                 return true;
             }
         }

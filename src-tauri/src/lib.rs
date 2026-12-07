@@ -7108,6 +7108,13 @@ async fn set_statusline_quota_bridge(
     })
     .await
     .map_err(|e| format!("切换 Claude Code 实时额度桥接异常: {e}"))??;
+    // 用户已显式操作过状态栏桥接（尤其手动关闭），立即置位 auto_init_done 防止后续重启静默写回
+    if let Ok(mut cfg) = state.config.write() {
+        if !cfg.statusline_bridge_auto_init_done {
+            cfg.statusline_bridge_auto_init_done = true;
+            let _ = save_config(&state.config_path, &cfg);
+        }
+    }
     crate::rollback::invalidate_rollback_overview_cache();
     let report = audit_account_local(app, state, profile_id).await.ok();
     Ok(crate::account_audit::AccountAuditActionResult {
@@ -7273,6 +7280,14 @@ async fn rollback_single_item_cmd(
         cancel_and_wait_deep_audit_idle().await;
     }
     let report = rollback_single_item(&item_id).await;
+    if item_id == "claude_settings" && report.ok {
+        if let Ok(mut cfg) = state.config.write() {
+            if !cfg.statusline_bridge_auto_init_done {
+                cfg.statusline_bridge_auto_init_done = true;
+                let _ = save_config(&state.config_path, &cfg);
+            }
+        }
+    }
     if item_id == "firewall" {
         sync_killswitch_cleared_if_firewall_gone(
             &app,
@@ -7302,6 +7317,12 @@ async fn rollback_all_changes_cmd(
         .map_err(|e| format!("进程门禁检查异常: {e}"))??;
     cancel_and_wait_deep_audit_idle().await;
     let report = rollback_all_changes().await;
+    if let Ok(mut cfg) = state.config.write() {
+        if !cfg.statusline_bridge_auto_init_done {
+            cfg.statusline_bridge_auto_init_done = true;
+            let _ = save_config(&state.config_path, &cfg);
+        }
+    }
     sync_killswitch_cleared_if_firewall_gone(
         &app,
         &state,
@@ -7405,12 +7426,16 @@ fn spawn_local_quota_watcher(app: AppHandle) {
                 if let Some(ref cli_dir) = ctx.cli_config_dir {
                     if cli_dir.exists() {
                         let settings_path = cli_dir.join("settings.json");
-                        let already_enabled = std::fs::read_to_string(&settings_path)
+                        let cur_exe = std::env::current_exe().ok();
+                        let bridge_state = std::fs::read_to_string(&settings_path)
+                            .ok()
                             .map(|raw| {
-                                raw.contains(crate::account_audit::statusline_bridge::STATUSLINE_BRIDGE_ARG)
-                                    || raw.contains("fd-quota-bridge")
-                            })
-                            .unwrap_or(false);
+                                crate::account_audit::statusline_bridge::inspect_statusline_bridge_state(
+                                    Some(&raw),
+                                    cur_exe.as_deref(),
+                                )
+                            });
+                        let already_enabled = bridge_state.map(|(enabled, _)| enabled).unwrap_or(false);
                         if already_enabled {
                             init_succeeded = true;
                         } else {

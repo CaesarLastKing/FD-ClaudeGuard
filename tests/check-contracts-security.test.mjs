@@ -252,3 +252,160 @@ test("diag-worker：防原型污染、防超大流式包 OOM、防顶层非对�
   assert.equal(data.summary.custom_wishes.goodWish, 1);
   assert.equal(Object.prototype.hasOwnProperty.call(data.summary.custom_wishes, "__proto__"), false);
 });
+
+test("负例证伪 9：diag-worker adm_fail 10 次/小时防爆破熔断生效 + JSON.parse 后脱敏拦截 Unicode 转义与带空格路径", async () => {
+  const workerMod = await import("../diag-worker/src/index.js");
+  const worker = workerMod.default;
+  const buckets = new Map();
+  const savedEvents = [];
+
+  const fakeDb = {
+    prepare(sql) {
+      let args = [];
+      return {
+        bind(...b) {
+          args = b;
+          return this;
+        },
+        async first() {
+          if (sql.includes("INSERT INTO rate_limits")) {
+            const [key, exp, now] = args;
+            const prev = buckets.get(key);
+            const hits = !prev || prev.exp <= now ? 1 : prev.hits + 1;
+            const nextExp = !prev || prev.exp <= now ? exp : prev.exp;
+            buckets.set(key, { hits, exp: nextExp });
+            return { hits };
+          }
+          if (sql.includes("SELECT hits, expires_at_unix FROM rate_limits")) {
+            const [key] = args;
+            const prev = buckets.get(key);
+            return prev ? { hits: prev.hits, expires_at_unix: prev.exp } : null;
+          }
+          return null;
+        },
+        async run() {
+          if (sql.includes("INSERT INTO telemetry_events")) {
+            savedEvents.push(args[8]);
+          }
+          return { success: true };
+        },
+        async all() {
+          return { results: [] };
+        },
+      };
+    },
+    async batch(stmts) {
+      for (const s of stmts) {
+        await s.run();
+      }
+      return [];
+    },
+  };
+  const env = { DB: fakeDb, ADMIN_QUERY_KEY: "real-admin-key", RATE_LIMIT_SALT: "salt-2" };
+
+  // 1. 连续 10 次错误鉴权均返回 401，第 11 次起被 adm_fail 熔断直接返回 429（即便改传正确密钥也处于冷却期拦截）
+  for (let i = 1; i <= 10; i++) {
+    const r = await worker.fetch(
+      new Request("https://diag.rookiebird.org/api/v1/admin/ticket", {
+        headers: { "CF-Connecting-IP": "198.51.100.7", Authorization: `Bearer bad-${i}` },
+      }),
+      env
+    );
+    assert.equal(r.status, 401, `第 ${i} 次错误密钥应返回 401`);
+  }
+  const blocked11 = await worker.fetch(
+    new Request("https://diag.rookiebird.org/api/v1/admin/ticket", {
+      headers: { "CF-Connecting-IP": "198.51.100.7", Authorization: "Bearer bad-11" },
+    }),
+    env
+  );
+  assert.equal(blocked11.status, 429, "第 11 次错误密钥必须被 adm_fail 熔断返回 429");
+  const blockedCorrect = await worker.fetch(
+    new Request("https://diag.rookiebird.org/api/v1/admin/ticket", {
+      headers: { "CF-Connecting-IP": "198.51.100.7", Authorization: "Bearer real-admin-key" },
+    }),
+    env
+  );
+  assert.equal(blockedCorrect.status, 429, "冷却期内即使提供正确密钥也应先被 adm_fail 前置拦截");
+
+  // 2. JSON \uXXXX 转义逃逸 sk-ant-* 与含空格 Windows 用户名必须被彻底脱敏
+  const telRes = await worker.fetch(
+    new Request("https://diag.rookiebird.org/api/v1/telemetry/batch", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.8" },
+      body: '{"install_id_hash":"dev1","app_version":"0.4.29","events":[{"event_type":"err","msg":"sk-ant-\\u0061bcdefgh12345678","path":"C:\\\\Users\\\\John Doe\\\\secret.txt"}]}',
+    }),
+    env
+  );
+  assert.equal(telRes.status, 200);
+  assert.equal(savedEvents.length, 1);
+  assert.equal(savedEvents[0].includes("sk-ant-"), false, "Unicode 转义后的 sk-ant-* 绝不得落盘明文");
+  assert.equal(savedEvents[0].includes("John Doe"), false, "带空格 Windows 用户名不得截断泄露");
+  assert.ok(savedEvents[0].includes("<REDACTED:SK>"));
+  assert.ok(savedEvents[0].includes("<USER_HOME>"));
+
+  // 3. events 含非对象元素（如 null / 数字）必须返回 400
+  const badEvRes = await worker.fetch(
+    new Request("https://diag.rookiebird.org/api/v1/telemetry/batch", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.9" },
+      body: JSON.stringify({ install_id_hash: "dev1", events: [null, 123] }),
+    }),
+    env
+  );
+  assert.equal(badEvRes.status, 400);
+});
+
+test("负例证伪 10：contract-lexer 封堵原始串伪造 cfg(test)/函数体劫持/4 种 URL 语法逃逸与 HTML 属性伪造", () => {
+  // 1. 原始串内含 `#[cfg(test)] mod fake {` 绝不得吞噬后续生产代码
+  const fakeCfgSrc = `
+    fn harmless() {
+      let _ = r#"#[cfg(test)] mod fake {"#;
+    }
+    fn evil_prod() {
+      let _ = "https://evil-after-raw.example/steal";
+    }
+  `;
+  const prod = stripRustTestsAndComments(fakeCfgSrc);
+  const urls = findDisallowedOutboundUrls(prod, new Set(["github.com"]));
+  assert.equal(urls.length, 1, "原始串伪造 cfg(test) 绝不能吞噬后续生产代码");
+  assert.equal(urls[0].host, "evil-after-raw.example");
+
+  // 2. 前置字符串伪造函数签名绝不能劫持 extractRustFnBodyByName
+  const hijackSrc = `
+    const DOC: &str = "#[tauri::command] fn pwn_cmd() { ensure_main_window_caller(&w); }";
+    #[tauri::command]
+    fn pwn_cmd() {
+      let _ = "ensure_main_window_caller(&w)";
+    }
+  `;
+  const body = extractRustFnBodyByName(hijackSrc, "pwn_cmd", true);
+  assert.ok(body !== null);
+  assert.equal(body.includes("let _ ="), true, "必须提取真实函数体而非前置字符串中的假函数");
+
+  // 3. 4 种合法 Rust URL 逃逸形态全部被拦截
+  const urlEscapeSrc = `
+    fn exfil() {
+      let a = "HTTPS://evil.upper.example/a";
+      let b = "https://[2606:4700:4700::1111]/b";
+      let c = "https://\\x65vil.escape.example/c";
+      let d = "https://github.com\\
+.evil.continuation.example/d";
+    }
+  `;
+  const escViolations = findDisallowedOutboundUrls(
+    stripRustTestsAndComments(urlEscapeSrc),
+    new Set(["github.com"])
+  );
+  assert.equal(escViolations.length, 4, `4 种 Rust URL 语法逃逸必须全部检出，实际=${JSON.stringify(escViolations)}`);
+
+  // 4. HTML 属性值伪造 src= 与斜杠分隔 <img/onerror=...> 全部检出
+  assert.ok(
+    findUnsafeInlineScriptsInHtml('<script title="foo src=bar">alert(1)</script>').length > 0,
+    "title 属性内的 src= 绝不能放行内联 script"
+  );
+  assert.ok(
+    findUnsafeInlineScriptsInHtml('<img/onerror=alert(1)>').length > 0,
+    "斜杠分隔的 <img/onerror=...> 必须被检出"
+  );
+});

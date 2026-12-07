@@ -18,7 +18,7 @@
 | `status.anthropic.com` | 只读拉取官方故障状态摘要 `/api/v2/summary.json`，用于在控制台异常时提示「Claude官网异常」 | 预检轮询（可选降级） | `src-tauri/src/preflight/mod.rs:350` |
 | `api.ipapi.is` / `ipinfo.io` / `ip-api.com` / `api.country.is` | 经本机代理探测当前出口落地 IP 的国家、ASN 与机房/共享/滥用评级（多源按序降级） | 预检 / 节点体检 | `src-tauri/src/preflight/mod.rs:1882,1942,1989,2037` |
 | `cp.cloudflare.com` | 代理通路最小化连通探测（`generate_204`） | 代理探测 / 延迟测速 | `src-tauri/src/preflight/mod.rs:1392`、`src-tauri/src/mihomo/mod.rs:1059` |
-| `cloudflare.com` | 经本机代理只读请求无状态 `/cdn-cgi/trace`，用于单节点连续 3 次采样检测动态多 IP 池与远程 IPv6 逃逸（不带任何 Cookie/账号信息） | 仅在用户锁定/单行重测主力节点时 | `src-tauri/src/mihomo/mod.rs:1130` |
+| `cloudflare.com` / `[2606:4700:4700::1111]` | 经本机代理只读请求无状态 `/cdn-cgi/trace`，用于单节点连续 3 次采样检测动态多 IP 池与远程 IPv6 逃逸（不带任何 Cookie/账号信息） | 仅在用户锁定/单行重测主力节点时 | `src-tauri/src/mihomo/mod.rs:1130,1162` |
 | `1.1.1.1` / `8.8.8.8` | 写入 Clash Fake-IP DoH 上游配置（`https://1.1.1.1/dns-query` 等）与 DNS 防泄漏对照 | 仅写入本地 Clash 覆写配置 | `src-tauri/src/preflight/mod.rs:6775-6776`、`src-tauri/src/rollback/mod.rs:910-911` |
 | `www.google.com` / `generativelanguage.googleapis.com` / `daily-cloudcode-pa.sandbox.googleapis.com` | 节点页无状态只读探测 Gemini / Google 服务地区可用性（不带任何用户凭据） | 用户手动执行节点双平台测速 | `src-tauri/src/mihomo/mod.rs:959,978,981` |
 | `www.baidu.com` / `connect.rom.miui.com` | 「一键网络急救（提权）」后验证宿主本机网络恢复连通性 | 仅用户手动点击网络急救时 | `src-tauri/src/rollback/mod.rs:2592-2593` |

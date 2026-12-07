@@ -262,20 +262,101 @@ pub fn default_config_path() -> PathBuf {
     base.join(".fd-claude-guard").join("config.json")
 }
 
-/// 校验用户可控的 `CLAUDE_CONFIG_DIR` 路径是否安全（拒绝盘符根、Windows/Program Files/ProgramData 等系统目录、或含符号链接/NTFS Junction 的路径）
+/// 校验用户可控的 `CLAUDE_CONFIG_DIR` 路径是否安全：
+/// - 必须为标准绝对路径，拒绝相对路径、UNC / `\\.\` / `\\?\` 设备前缀、连续分隔符与任何 `.` / `..` 路径穿越段；
+/// - 拒绝盘符根、系统目录（综合 Win32/HKLM 权威路径 + 环境变量 + 固定兜底，并对已存在祖先 `canonicalize` 防止 8.3 短路径绕过）；
+/// - 拒绝含符号链接 / Windows NTFS Junction 的路径。
 pub(crate) fn is_safe_claude_config_dir(dir: &Path) -> bool {
-    if dir.as_os_str().is_empty() || dir.parent().is_none() {
+    use std::path::Component;
+
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !dir.is_absolute() || dir.parent().is_none() {
         return false;
     }
-    let norm = dir
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_start_matches(r"\\?\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    if norm.is_empty() || norm.ends_with(':') {
+    // 拒绝 UNC、设备命名空间（\\.\ / \\?\）以及任何重复分隔符（防字符串前缀绕过）
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
         return false;
     }
+    let normalized_sep = trimmed.replace('/', "\\");
+    if normalized_sep.contains("\\\\") {
+        return false;
+    }
+    // 严格校验每个路径组件，禁止 `.` 与 `..` 穿越，且 Windows 必须是标准盘符绝对路径
+    let mut has_normal = false;
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(p) => {
+                use std::path::Prefix;
+                if !matches!(p.kind(), Prefix::Disk(_)) {
+                    return false;
+                }
+            }
+            Component::RootDir => {}
+            Component::Normal(_) => {
+                has_normal = true;
+            }
+            Component::CurDir | Component::ParentDir => return false,
+        }
+    }
+    if !has_normal {
+        return false;
+    }
+    // 先校验目标及已存在祖先无重解析点，再对其最深已存在祖先 canonicalize 归一化（同时拦截 8.3 短路径如 PROGRA~1）
+    if ensure_no_reparse_point_in_path(dir, "校验 CLAUDE_CONFIG_DIR 失败").is_err() {
+        return false;
+    }
+
+    let resolved_path = {
+        let mut probe = dir.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !probe.exists() {
+            let Some(name) = probe.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            if !probe.pop() {
+                break;
+            }
+        }
+        if probe.exists() {
+            if let Ok(mut canon) = fs::canonicalize(&probe) {
+                for seg in tail.into_iter().rev() {
+                    canon.push(seg);
+                }
+                canon
+            } else {
+                dir.to_path_buf()
+            }
+        } else {
+            dir.to_path_buf()
+        }
+    };
+
+    let norm_of = |p: &Path| -> String {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        stripped.trim_end_matches('\\').to_ascii_lowercase()
+    };
+
+    let candidate_norms = [norm_of(dir), norm_of(&resolved_path)];
+    if candidate_norms
+        .iter()
+        .any(|n| n.is_empty() || n.ends_with(':'))
+    {
+        return false;
+    }
+
+    let mut blocked_roots: Vec<String> = Vec::with_capacity(12);
+    let mut push_blocked = |val: &str| {
+        let s = val.trim().replace('/', "\\");
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let lower = stripped.trim_end_matches('\\').to_ascii_lowercase();
+        if !lower.is_empty() && !blocked_roots.contains(&lower) {
+            blocked_roots.push(lower);
+        }
+    };
+
     for env_key in [
         "SystemRoot",
         "WINDIR",
@@ -284,19 +365,79 @@ pub(crate) fn is_safe_claude_config_dir(dir: &Path) -> bool {
         "ProgramData",
     ] {
         if let Ok(val) = std::env::var(env_key) {
-            let sys_norm = val
-                .trim()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_ascii_lowercase();
-            if !sys_norm.is_empty()
-                && (norm == sys_norm || norm.starts_with(&format!("{sys_norm}\\")))
-            {
+            push_blocked(&val);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+        use winreg::RegKey;
+        if let Ok(nt) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", KEY_READ)
+        {
+            if let Ok(sr) = nt.get_value::<String, _>("SystemRoot") {
+                push_blocked(&sr);
+            }
+        }
+        if let Ok(cv) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion", KEY_READ)
+        {
+            for key in ["ProgramFilesDir", "ProgramFilesDir (x86)"] {
+                if let Ok(v) = cv.get_value::<String, _>(key) {
+                    push_blocked(&v);
+                }
+            }
+        }
+        // 权威硬编码回退，防进程环境变量被污染时绕过
+        for fallback in [
+            r"C:\Windows",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\ProgramData",
+        ] {
+            push_blocked(fallback);
+        }
+    }
+
+    for cand in &candidate_norms {
+        for sys_norm in &blocked_roots {
+            if cand == sys_norm || cand.starts_with(&format!("{sys_norm}\\")) {
                 return false;
             }
         }
     }
-    ensure_no_reparse_point_in_path(dir, "校验 CLAUDE_CONFIG_DIR 失败").is_ok()
+    true
+}
+
+/// 全仓唯一官方 Anthropic API 端点防反代校验原语（preflight 与 account_audit/local_scan 100% 同源）：
+/// - 空串视为未设置（返回 false）；
+/// - 必须使用 `https://`（明文 `http://` 视为不安全/非官方）；
+/// - 严禁包含 `@` userinfo（封堵 `https://api.anthropic.com:tok@evil.cc` 绕过）；
+/// - 按 `/`、`?`、`#` 精确截断 authority，仅允许无端口或 `:443` 端口；
+/// - 主机名必须精确匹配 `api.anthropic.com` / `claude.ai` / `api.claude.ai`。
+pub fn is_non_official_anthropic_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("https://") else {
+        return true;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return true;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port {
+        if p != "443" {
+            return true;
+        }
+    }
+    !matches!(host, "api.anthropic.com" | "claude.ai" | "api.claude.ai")
 }
 
 /// 全仓唯一 Claude Code CLI 配置目录解析原语：优先遵守安全的 `CLAUDE_CONFIG_DIR`，未设或不安全时回退 `~/.claude`
@@ -851,5 +992,50 @@ mod tests {
         assert!(from_empty.telemetry_tool_diag_enabled);
         assert!(from_empty.telemetry_claude_summary_enabled);
         assert!(from_empty.lock_cf_and_stripe_to_claude);
+    }
+
+    #[test]
+    fn redteam_claude_config_dir_and_official_endpoint_url_guards() {
+        // 1. 路径穿越、相对路径、设备前缀、双反斜杠与系统目录必须全部拒收
+        for bad in [
+            r"relative\claude",
+            r"C:\Users\alice\..\..\Windows\System32",
+            r"C:\.\Program Files\Claude",
+            r"\\.\C:\Windows\System32",
+            r"\\server\share\claude",
+            r"C:\\Windows\\System32",
+            r"C:\",
+            r"C:\Windows\Temp\claude",
+            r"C:\Program Files\Claude",
+            r"C:\ProgramData\Claude",
+        ] {
+            assert!(
+                !is_safe_claude_config_dir(Path::new(bad)),
+                "危险 CLAUDE_CONFIG_DIR 必须被拒绝: {bad}"
+            );
+        }
+        let dir = tempdir().unwrap();
+        let safe_sub = dir.path().join("claude-work");
+        assert!(is_safe_claude_config_dir(&safe_sub), "合法用户子目录必须放行");
+
+        // 2. 官方 API 端点防反代唯一真源：拦截 userinfo '@'、明文 http、非 443 端口、非官方域
+        assert!(!is_non_official_anthropic_url(""));
+        assert!(!is_non_official_anthropic_url("https://api.anthropic.com"));
+        assert!(!is_non_official_anthropic_url("https://api.anthropic.com:443/v1"));
+        assert!(!is_non_official_anthropic_url("https://claude.ai/api"));
+        assert!(!is_non_official_anthropic_url("https://api.claude.ai?foo=1"));
+        for bad_url in [
+            "https://api.anthropic.com:token@evil-relay.cc/v1",
+            "https://api.anthropic.com@evil.cc/v1",
+            "http://api.anthropic.com/v1",
+            "https://api.anthropic.com:8443/v1",
+            "https://api.anthropic.com.evil.cc/v1",
+            "https://relay.example.com/v1",
+        ] {
+            assert!(
+                is_non_official_anthropic_url(bad_url),
+                "非官方/伪装端点必须被判定为第三方反代: {bad_url}"
+            );
+        }
     }
 }

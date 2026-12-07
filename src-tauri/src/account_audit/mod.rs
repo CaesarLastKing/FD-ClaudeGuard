@@ -309,20 +309,12 @@ pub fn load_known_accounts_map(path: &Path) -> HashMap<String, KnownAccountMeta>
     map
 }
 
-/// 判断缓存中指定组织（或默认主档案）是否已由官方云端核验为「安全 Free 套餐」（无封禁、无 Portal 拦截、无待完成/过期 KYC）。
-/// 仅供后台 `watchdog` 与 `account_audit` 统一 Free 套餐背景 OAuth 403 / auth_error 降噪口径，严禁对未知套餐、Pro/Max 或 KYC 异常账号放水。
-pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&str>) -> bool {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(store) = serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}'))
-    else {
-        return false;
-    };
-
-    let snap_opt: Option<&CloudProbeSnapshot> = if let Some(org) =
-        org_prefix8.map(str::trim).filter(|s| !s.is_empty())
-    {
+/// 全仓共用：在审计缓存中按 `org_prefix8`（或单号默认主档案）查找对应云端核验快照（优先 `org_snapshots`，再回退 `profiles` 与 `bound_org_prefix8`）
+fn find_cached_snapshot_for_org<'a>(
+    store: &'a AuditCacheStore,
+    org_prefix8: Option<&str>,
+) -> Option<&'a CloudProbeSnapshot> {
+    if let Some(org) = org_prefix8.map(str::trim).filter(|s| !s.is_empty()) {
         let key = org.to_ascii_lowercase();
         store
             .org_snapshots
@@ -350,7 +342,7 @@ pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&st
     } else {
         // ACC-P0-4：无明确 org_prefix8 时，若缓存存在多个历史组织，严禁跨号借用老 Free 快照静默降噪
         if store.org_snapshots.len() > 1 || store.known_accounts.len() > 1 {
-            return false;
+            return None;
         }
         store
             .profiles
@@ -367,9 +359,21 @@ pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&st
                     None
                 }
             })
+    }
+}
+
+/// 判断缓存中指定组织（或默认主档案）是否已由官方云端核验为「安全 Free 套餐」（无封禁、无 Portal 拦截、无待完成/过期 KYC）。
+/// 仅供后台 `watchdog` 与 `account_audit` 统一 Free 套餐背景 OAuth 403 / auth_error 降噪口径，严禁对未知套餐、Pro/Max 或 KYC 异常账号放水。
+pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&str>) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(store) = serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return false;
     };
 
-    let Some(snap) = snap_opt else {
+    let Some(snap) = find_cached_snapshot_for_org(&store, org_prefix8) else {
         return false;
     };
     // ACC-P0-4：强制校验 7 天 TTL，过期 Free 快照永久失效，绝不压制后续新发生的真实 403
@@ -501,37 +505,42 @@ pub(crate) fn resolve_local_paid_override_for_cloud_free(
 }
 
 /// 使用默认审计缓存路径判断指定组织（或默认主档案）是否为安全 Free 套餐；
-/// 额外轻量核对当前本地 CLI 凭据/配置，防止用户在旧 Free 缓存有效期内升级 Pro 后被后台 watchdog 误吞真实 OAuth 403。
+/// 额外轻量核对当前本地 CLI 与桌面端 `plan-usage-history` 升级信号，防止用户在旧 Free 缓存有效期内升级 Pro 后被后台 watchdog 误吞真实 OAuth 403。
 pub fn is_known_safe_free_org_from_cache(org_prefix8: Option<&str>) -> bool {
     let cache_path = default_audit_cache_path();
-    if !is_known_safe_free_org_in_cache_path(&cache_path, org_prefix8) {
+    let cli_dir = crate::config::resolve_claude_cli_dir();
+    let claude_json_path = crate::config::resolve_claude_json_path();
+    let desktop_roots = local_scan::discover_desktop_data_dirs(
+        dirs::data_local_dir().as_deref(),
+        dirs::config_dir().as_deref(),
+    );
+    is_known_safe_free_org_with_local_signals(
+        &cache_path,
+        org_prefix8,
+        cli_dir.as_deref(),
+        claude_json_path.as_deref(),
+        &desktop_roots,
+    )
+}
+
+/// 可参数化单测的 Free 安全降噪判定原语（与 `is_known_safe_free_org_in_cache_path` 共用 `find_cached_snapshot_for_org` 100% 同源，并同步核查桌面端 `plan-usage-history` 升级信号）
+pub(crate) fn is_known_safe_free_org_with_local_signals(
+    cache_path: &Path,
+    org_prefix8: Option<&str>,
+    cli_dir: Option<&Path>,
+    claude_json_path: Option<&Path>,
+    desktop_roots: &[local_scan::DesktopDataRoot],
+) -> bool {
+    if !is_known_safe_free_org_in_cache_path(cache_path, org_prefix8) {
         return false;
     }
-    let store = load_audit_cache_store(&cache_path);
-    let snap_opt = match org_prefix8.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(org) => store
-            .profiles
-            .values()
-            .filter_map(|p| p.last_snapshot.as_ref())
-            .find(|s| {
-                s.org_id_prefix8
-                    .as_deref()
-                    .map(|o| o.eq_ignore_ascii_case(org))
-                    .unwrap_or(false)
-            }),
-        None => store
-            .profiles
-            .get("default")
-            .and_then(|p| p.last_snapshot.as_ref()),
-    };
-    let Some(snap) = snap_opt else {
+    let store = load_audit_cache_store(cache_path);
+    let Some(snap) = find_cached_snapshot_for_org(&store, org_prefix8) else {
         return false;
     };
     let now_ms = Utc::now().timestamp_millis();
-    let cli_dir = crate::config::resolve_claude_cli_dir();
-    let claude_json_path = crate::config::resolve_claude_json_path();
-    let claude_json = local_scan::scan_claude_json(claude_json_path.as_deref(), now_ms);
-    let credentials = local_scan::scan_credentials_meta(cli_dir.as_deref(), now_ms);
+    let claude_json = local_scan::scan_claude_json(claude_json_path, now_ms);
+    let credentials = local_scan::scan_credentials_meta(cli_dir, now_ms);
     let target_org = org_prefix8
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -541,9 +550,18 @@ pub fn is_known_safe_free_org_from_cache(org_prefix8: Option<&str>) -> bool {
         (None, _) => credentials.exists,
         _ => false,
     };
+    let mut desktop = local_scan::DesktopLogsSummary::default();
+    if !desktop_roots.is_empty() {
+        let usage_detail = local_scan::scan_desktop_plan_usage_detail_for_org(
+            desktop_roots,
+            target_org,
+        );
+        desktop.inferred_paid_upgrade_at_ms = usage_detail.inferred_paid_upgrade_at_ms;
+    }
     let probe_local = LocalAccountAudit {
         claude_json,
         credentials,
+        desktop,
         ..Default::default()
     };
     resolve_local_paid_override_for_cloud_free(&probe_local, Some(snap), matches_cli).is_none()
@@ -5954,5 +5972,105 @@ mod tests {
         assert_eq!(fallback.five_hour_pct, Some(3));
         assert_eq!(fallback.seven_day_pct, Some(0));
         assert_eq!(fallback.source_label, "桌面端缓存");
+    }
+
+    #[test]
+    fn redteam_safe_free_cache_lookup_uses_org_snapshots_and_detects_desktop_paid_upgrade() {
+        let dir = tempdir().unwrap();
+        let cache_path = dir.path().join("audit-cache.json");
+        let now_ms = Utc::now().timestamp_millis();
+        let old_free_verified_ms = now_ms - 36 * 3_600_000;
+
+        // 仅保留 org_snapshots["deadbeef"]（模拟清理 profiles["default"] 后的缓存态）
+        let mut store = AuditCacheStore::default();
+        let snap = CloudProbeSnapshot {
+            verified_at_ms: old_free_verified_ms,
+            checked_at_iso: "2026-12-05T00:00:00Z".into(),
+            email_masked: Some("te***@example.com".into()),
+            org_id_prefix8: Some("deadbeef".into()),
+            plan: "Free".into(),
+            merchant_channel: Some("Free 无订阅".into()),
+            workspace_geo: Some("US".into()),
+            edge_country: Some("US".into()),
+            edge_colo: Some("SJC".into()),
+            account_age_days: Some(30),
+            account_created_at: None,
+            subscription_age_days: None,
+            subscription_created_at: None,
+            subscription_ends_at: None,
+            chat_available: true,
+            chat_probe_state: "ok".into(),
+            is_banned: false,
+            appeals_redirect_enabled: false,
+            has_monitoring_notice: false,
+            active_flag_types: Vec::new(),
+            warning_summary_zh: None,
+            persona_kyc_status: Some("verified".into()),
+            kyc_probe_ok: true,
+            persona_kyc_completed_at: None,
+            persona_kyc_age_hours: Some(200),
+            portal_hold: false,
+            portal_state: "clear".into(),
+            five_hour_pct: None,
+            five_hour_resets_at: None,
+            seven_day_pct: None,
+            seven_day_resets_at: None,
+            warnings: Vec::new(),
+        };
+        store.org_snapshots.insert(
+            "deadbeef".into(),
+            ProfileCloudCache {
+                profile_id: "default".into(),
+                bound_workspace_geo: Some("US".into()),
+                bound_org_prefix8: Some("deadbeef".into()),
+                verify_count: 1,
+                last_verified_at_ms: Some(old_free_verified_ms),
+                last_snapshot: Some(snap),
+            },
+        );
+        fs::write(&cache_path, serde_json::to_string(&store).unwrap()).unwrap();
+
+        // 1. 无桌面端付费跃迁时，必须命中 org_snapshots 返回 true（不再因 profiles 为空而误退化）
+        assert!(
+            is_known_safe_free_org_with_local_signals(
+                &cache_path,
+                Some("deadbeef"),
+                None,
+                None,
+                &[],
+            ),
+            "仅存在于 org_snapshots 的安全 Free 快照必须被识别"
+        );
+
+        // 2. 纯桌面端用户随后升级 Pro（plan-usage-history 出现 Free u:{} -> 付费 fh/sd 跃迁，时间戳晚于旧 Free 快照），必须立即返回 false 取消降噪
+        let desktop_dir = dir.path().join("Claude");
+        fs::create_dir_all(&desktop_dir).unwrap();
+        let upgrade_ts = now_ms - 60_000;
+        fs::write(
+            desktop_dir.join("plan-usage-history.json"),
+            format!(
+                r#"{{"version":2,"samples":[
+                    {{"t":{},"org":"deadbeef-1111-2222-3333-444444444444","u":{{}}}},
+                    {{"t":{},"org":"deadbeef-1111-2222-3333-444444444444","u":{{"fh":12,"sd":5}}}}
+                ]}}"#,
+                old_free_verified_ms - 10_000,
+                upgrade_ts
+            ),
+        )
+        .unwrap();
+        let roots = vec![local_scan::DesktopDataRoot {
+            kind: "LocalAppData".into(),
+            dir: desktop_dir,
+        }];
+        assert!(
+            !is_known_safe_free_org_with_local_signals(
+                &cache_path,
+                Some("deadbeef"),
+                None,
+                None,
+                &roots,
+            ),
+            "纯桌面端 Free->Pro 升级后必须立即解除 Free 降噪，绝不误吞真实 OAuth 403"
+        );
     }
 }

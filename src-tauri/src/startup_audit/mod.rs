@@ -283,6 +283,12 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
                 stdout.trim()
             ));
         }
+        // 同步清除管理员侧「用户已主动关闭自启」意图标记（供 NSIS 覆盖/卸载升级识别）
+        if let Ok((reg_key, _)) =
+            RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).create_subkey(r"Software\FD Claude Guard")
+        {
+            let _ = reg_key.set_value("AutoStartOptOut", &0u32);
+        }
         Ok(())
     } else {
         let out = Command::new("schtasks")
@@ -302,6 +308,12 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
                 let stderr = decode_windows_cmd_output(&out.stderr);
                 return Err(format!("删除开机自启计划任务失败: {}", stderr.trim()));
             }
+        }
+        // 写入受管理员 ACL 保护的持久意图标记，确保后续手工双击新版安装包选择「先卸载旧版」时绝不复活用户已禁用的自启任务
+        if let Ok((reg_key, _)) =
+            RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).create_subkey(r"Software\FD Claude Guard")
+        {
+            let _ = reg_key.set_value("AutoStartOptOut", &1u32);
         }
         Ok(())
     }

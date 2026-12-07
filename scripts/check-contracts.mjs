@@ -21,6 +21,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  maskRustStrings,
   stripRustTestsAndComments,
   extractRustFnBodyByName,
   findDisallowedOutboundUrls,
@@ -371,20 +372,22 @@ const accountAuditRs = stripRustTests(
   fs.readFileSync(path.join(ROOT, "src-tauri/src/account_audit/mod.rs"), "utf8")
 );
 const cloudProbeFnBody = extractRustFnBodyByName(cloudProbeRs, "probe_session_key_readonly");
-if (!cloudProbeFnBody) {
+const cloudProbeFnMasked = cloudProbeFnBody ? maskRustStrings(cloudProbeFnBody) : null;
+if (!cloudProbeFnMasked) {
   errors.push(`[AntiNakedSk] 未能在 cloud_probe.rs 中提取 probe_session_key_readonly 函数体`);
 } else if (
-  !cloudProbeFnBody.includes("is_loopback_base_url") ||
-  !cloudProbeFnBody.includes("validated_proxy.is_none()")
+  !cloudProbeFnMasked.includes("is_loopback_base_url") ||
+  !cloudProbeFnMasked.includes("validated_proxy.is_none()")
 ) {
   errors.push(
     `[AntiNakedSk] cloud_probe.rs 的 probe_session_key_readonly 缺失 is_loopback_base_url 或 validated_proxy.is_none() 裸连拦截`
   );
 }
 const desktopVerifyBody = extractRustFnBodyByName(accountAuditRs, "run_desktop_cloud_verify");
-if (!desktopVerifyBody) {
+const desktopVerifyMasked = desktopVerifyBody ? maskRustStrings(desktopVerifyBody) : null;
+if (!desktopVerifyMasked) {
   errors.push(`[AntiNakedSk] 未能在 account_audit/mod.rs 中提取 run_desktop_cloud_verify 函数体`);
-} else if (!/if\s+proxy_url\.is_none\(\)/.test(desktopVerifyBody)) {
+} else if (!/if\s+proxy_url\.is_none\(\)/.test(desktopVerifyMasked)) {
   errors.push(
     `[AntiNakedSk] account_audit/mod.rs 的 run_desktop_cloud_verify 函数体缺失 proxy_url.is_none() 拦截`
   );
@@ -455,6 +458,7 @@ const ALLOWED_RUST_OUTBOUND_HOSTS = new Set([
   "cloudflare.com",
   "cp.cloudflare.com",
   "1.1.1.1",
+  "[2606:4700:4700::1111]",
   "8.8.8.8",
   // 节点双平台（Gemini / Google）只读连通性探测
   "www.google.com",
@@ -477,7 +481,7 @@ const killswitchRs = stripRustTests(
   fs.readFileSync(path.join(ROOT, "src-tauri/src/killswitch/mod.rs"), "utf8")
 );
 const nsisHooks = fs.readFileSync(path.join(ROOT, "src-tauri/nsis/hooks.nsh"), "utf8");
-for (const m of killswitchRs.matchAll(/(?:pub\s+)?const\s+(?:LEGACY_)?FIREWALL_(?:WAKE_|PROBE_)?RULE(?:_[A-Z0-9]+)*_NAME\s*:\s*&str\s*=\s*"([^"]+)"/g)) {
+for (const m of killswitchRs.matchAll(/(?:pub\s+)?const\s+(?:LEGACY_)?(?:FIREWALL_)?(?:WAKE_|PROBE_)?(?:HELPER_)?RULE(?:_[A-Z0-9]+)*_NAME\s*:\s*&str\s*=\s*"([^"]+)"/g)) {
   const ruleName = m[1];
   if (!nsisHooks.includes(`name="${ruleName}"`)) {
     errors.push(`[NsisUninstallFirewall] src-tauri/nsis/hooks.nsh 卸载钩子缺失防火墙规则清理: ${ruleName}`);
@@ -530,8 +534,14 @@ for (const cmd of registeredCmds) {
   const fnBody = extractRustFnBodyByName(libRsNoComments, cmd, true);
   if (fnBody === null) {
     errors.push(`[IpcWindowGuard] 未能在 src-tauri/src/lib.rs 精确提取受控命令 ${cmd} 函数体（或花括号失衡）`);
-  } else if (!/ensure_main_window_caller\s*\(|window\.label\(\)\s*!=\s*"main"/.test(fnBody)) {
-    errors.push(`[IpcWindowGuard] 受控命令 ${cmd} 缺失主窗口权限隔离守卫 (ensure_main_window_caller)`);
+  } else {
+    const fnMasked = maskRustStrings(fnBody);
+    const hasMainGuard =
+      /ensure_main_window_caller\s*\(/.test(fnMasked) ||
+      (/window\.label\(\)\s*!=/.test(fnMasked) && /window\.label\(\)\s*!=\s*"main"/.test(fnBody));
+    if (!hasMainGuard) {
+      errors.push(`[IpcWindowGuard] 受控命令 ${cmd} 缺失主窗口权限隔离守卫 (ensure_main_window_caller)`);
+    }
   }
 }
 
@@ -544,7 +554,7 @@ for (const f of rsFiles) {
     const start = Math.max(0, m.index - 320);
     const end = Math.min(prod.length, m.index + 320);
     const win = prod.slice(start, end);
-    if (/\.replace\(\s*'\\''\s*,\s*"''"\s*\)/.test(win)) {
+    if (/\.replace\(\s*(?:'\\''|"'" )\s*,\s*"''"\s*\)/.test(win) || /\.replace\(\s*"'"\s*,\s*"''"\s*\)/.test(win)) {
       errors.push(
         `[Ps51QuoteInjection] ${rel} 禁止用单引号替换向 Set-ItemProperty 拼接用户可控值（PS 5.1 弯引号可闭合注入），请改用原生 winreg 或 Base64 解码表达式`
       );
@@ -588,11 +598,13 @@ const cspStr = String(tauriConf?.app?.security?.csp || "");
 for (const issue of validateCspDirectives(cspStr)) {
   errors.push(`[ProdCsp] src-tauri/tauri.conf.json ${issue}`);
 }
-const aiGameHtmlPath = path.join(ROOT, "public/aitools-game/index.html");
-if (fs.existsSync(aiGameHtmlPath)) {
-  const aiGameHtml = fs.readFileSync(aiGameHtmlPath, "utf8");
-  for (const issue of findUnsafeInlineScriptsInHtml(aiGameHtml)) {
-    errors.push(`[ProdCsp] public/aitools-game/index.html ${issue}`);
+for (const relHtml of ["index.html", "hud.html", "public/aitools-game/index.html"]) {
+  const htmlPath = path.join(ROOT, relHtml);
+  if (fs.existsSync(htmlPath)) {
+    const htmlContent = fs.readFileSync(htmlPath, "utf8");
+    for (const issue of findUnsafeInlineScriptsInHtml(htmlContent)) {
+      errors.push(`[ProdCsp] ${relHtml} ${issue}`);
+    }
   }
 }
 

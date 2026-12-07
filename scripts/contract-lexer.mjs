@@ -164,17 +164,39 @@ export function extractRustBraceBlock(srcNoComments, openBraceIdx) {
 }
 
 /**
+ * 将已剥离注释的 Rust 源码中的所有字符串与字符字面量内容掩码为空格（严格保持字符长度与换行不变），
+ * 供锚点/关键字/函数签名扫描使用，彻底杜绝字符串字面量内伪造 `#[cfg(test)] mod`、函数签名或安全守卫调用逃逸。
+ */
+export function maskRustStrings(srcNoComments) {
+  const n = srcNoComments.length;
+  let out = "";
+  let i = 0;
+  while (i < n) {
+    const litEnd = skipRustLiteralAt(srcNoComments, i);
+    if (litEnd !== -1) {
+      out += srcNoComments.slice(i, litEnd).replace(/[^\n]/g, " ");
+      i = litEnd;
+      continue;
+    }
+    out += srcNoComments[i];
+    i++;
+  }
+  return out;
+}
+
+/**
  * 精准剔除 Rust 文件中的注释与全部 `#[cfg(test)] mod ... { ... }` / `#[cfg(test)] mod ...;` 测试段，
- * 保留所有后续生产代码与原始行号，杜绝注释或文件中部测试模块误截断生产代码。
+ * 保留所有后续生产代码与原始行号，杜绝注释、字符串字面量或文件中部测试模块误截断生产代码。
  */
 export function stripRustTestsAndComments(rawSrc) {
   const noComments = stripRustCommentsLexical(rawSrc);
+  const masked = maskRustStrings(noComments);
   const re =
     /#\[\s*cfg\s*\(\s*test\s*\)\s*\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*([;{])/g;
   let out = "";
   let cursor = 0;
   let m;
-  while ((m = re.exec(noComments)) !== null) {
+  while ((m = re.exec(masked)) !== null) {
     const start = m.index;
     if (start < cursor) continue;
     out += noComments.slice(cursor, start);
@@ -200,9 +222,10 @@ export function stripRustTestsAndComments(rawSrc) {
 
 /**
  * 按函数名在已剥离注释的 Rust 源码中精确提取目标函数体（含参数/泛型/where 子句跨行跳过）。
- * 若找不到函数或花括号失衡，返回 `null`（Fail-Closed）。
+ * 在字符串掩码副本上匹配签名，彻底杜绝前置字符串伪造函数劫持提取；若找不到函数或花括号失衡，返回 `null`（Fail-Closed）。
  */
 export function extractRustFnBodyByName(srcNoComments, fnName, requireTauriCommand = false) {
+  const masked = maskRustStrings(srcNoComments);
   const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const prefix = requireTauriCommand
     ? `#\\[tauri::command(?:\\([^)]*\\))?\\](?:\\s*#\\[[^\\]]*\\])*\\s*`
@@ -211,133 +234,247 @@ export function extractRustFnBodyByName(srcNoComments, fnName, requireTauriComma
     `${prefix}(?:pub(?:\\s*\\([^)]*\\))?\\s+)?(?:async\\s+)?fn\\s+${escaped}\\b`,
     "g"
   );
-  const m = re.exec(srcNoComments);
-  if (!m) return null;
-
   const n = srcNoComments.length;
-  let i = m.index + m[0].length;
+  let m;
+  while ((m = re.exec(masked)) !== null) {
+    let i = m.index + m[0].length;
 
-  // 1. 跳过可选泛型 <...> 并定位参数列表 '('
-  let angleDepth = 0;
-  while (i < n) {
-    const litEnd = skipRustLiteralAt(srcNoComments, i);
-    if (litEnd !== -1) {
-      i = litEnd;
-      continue;
-    }
-    const ch = srcNoComments[i];
-    if (ch === "<") angleDepth++;
-    else if (ch === ">" && angleDepth > 0) angleDepth--;
-    else if (ch === "(" && angleDepth === 0) break;
-    else if (ch === ";" && angleDepth === 0) return null;
-    i++;
-  }
-  if (i >= n || srcNoComments[i] !== "(") return null;
-
-  // 2. 配对参数列表 (...)
-  let parenDepth = 0;
-  while (i < n) {
-    const litEnd = skipRustLiteralAt(srcNoComments, i);
-    if (litEnd !== -1) {
-      i = litEnd;
-      continue;
-    }
-    const ch = srcNoComments[i];
-    if (ch === "(") parenDepth++;
-    else if (ch === ")") {
-      parenDepth--;
-      if (parenDepth === 0) {
-        i++;
+    // 1. 跳过可选泛型 <...> 并定位参数列表 '('
+    let angleDepth = 0;
+    let aborted = false;
+    while (i < n) {
+      const litEnd = skipRustLiteralAt(srcNoComments, i);
+      if (litEnd !== -1) {
+        i = litEnd;
+        continue;
+      }
+      const ch = srcNoComments[i];
+      if (ch === "<") angleDepth++;
+      else if (ch === ">" && angleDepth > 0) angleDepth--;
+      else if (ch === "(" && angleDepth === 0) break;
+      else if (ch === ";" && angleDepth === 0) {
+        aborted = true;
         break;
       }
+      i++;
     }
-    i++;
-  }
-  if (parenDepth !== 0) return null;
+    if (aborted || i >= n || srcNoComments[i] !== "(") continue;
 
-  // 3. 越过返回类型与 where 子句，定位函数体开括号 '{'
-  while (i < n) {
-    const litEnd = skipRustLiteralAt(srcNoComments, i);
-    if (litEnd !== -1) {
-      i = litEnd;
-      continue;
+    // 2. 配对参数列表 (...)
+    let parenDepth = 0;
+    while (i < n) {
+      const litEnd = skipRustLiteralAt(srcNoComments, i);
+      if (litEnd !== -1) {
+        i = litEnd;
+        continue;
+      }
+      const ch = srcNoComments[i];
+      if (ch === "(") parenDepth++;
+      else if (ch === ")") {
+        parenDepth--;
+        if (parenDepth === 0) {
+          i++;
+          break;
+        }
+      }
+      i++;
     }
-    const ch = srcNoComments[i];
-    if (ch === "{") {
-      const blk = extractRustBraceBlock(srcNoComments, i);
-      return blk ? blk.body : null;
+    if (parenDepth !== 0) return null;
+
+    // 3. 越过返回类型与 where 子句，定位函数体开括号 '{'
+    while (i < n) {
+      const litEnd = skipRustLiteralAt(srcNoComments, i);
+      if (litEnd !== -1) {
+        i = litEnd;
+        continue;
+      }
+      const ch = srcNoComments[i];
+      if (ch === "{") {
+        const blk = extractRustBraceBlock(srcNoComments, i);
+        return blk ? blk.body : null;
+      }
+      if (ch === ";") break;
+      i++;
     }
-    if (ch === ";") return null;
-    i++;
   }
   return null;
 }
 
+/** 解码普通 Rust 字符串字面量内容（处理行延续 \<newline>、\xNN、\u{...} 与常见转义） */
+function decodeRustNormalStringInner(inner) {
+  let out = "";
+  const n = inner.length;
+  let i = 0;
+  while (i < n) {
+    if (inner[i] !== "\\") {
+      out += inner[i++];
+      continue;
+    }
+    if (i + 1 >= n) break;
+    const esc = inner[i + 1];
+    // 行延续：反斜杠紧跟换行符，吃掉后续空白（Rust Reference 字符串行延续语义）
+    if (esc === "\n" || (esc === "\r" && inner[i + 2] === "\n")) {
+      i += esc === "\r" ? 3 : 2;
+      while (i < n && (inner[i] === " " || inner[i] === "\t" || inner[i] === "\n" || inner[i] === "\r")) {
+        i++;
+      }
+      continue;
+    }
+    if (esc === "x" && i + 3 < n && /^[0-9a-fA-F]{2}$/.test(inner.slice(i + 2, i + 4))) {
+      out += String.fromCharCode(parseInt(inner.slice(i + 2, i + 4), 16));
+      i += 4;
+      continue;
+    }
+    if (esc === "u" && inner[i + 2] === "{") {
+      const close = inner.indexOf("}", i + 3);
+      if (close !== -1) {
+        const hex = inner.slice(i + 3, close).replace(/_/g, "");
+        const cp = parseInt(hex, 16);
+        if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff) {
+          out += String.fromCodePoint(cp);
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+    const simpleMap = { n: "\n", r: "\r", t: "\t", "\\": "\\", '"': '"', "'": "'", "0": "\0" };
+    if (esc in simpleMap) {
+      out += simpleMap[esc];
+      i += 2;
+      continue;
+    }
+    out += esc;
+    i += 2;
+  }
+  return out;
+}
+
+/** 从已剥离注释的 Rust 源码中按词法提取所有字符串字面量及其解码文本与起始行号 */
+function extractDecodedRustStrings(srcNoComments) {
+  const items = [];
+  const n = srcNoComments.length;
+  let i = 0;
+  let line = 1;
+  while (i < n) {
+    const litEnd = skipRustLiteralAt(srcNoComments, i);
+    if (litEnd !== -1) {
+      const startLine = line;
+      const raw = srcNoComments.slice(i, litEnd);
+      for (let k = i; k < litEnd; k++) {
+        if (srcNoComments[k] === "\n") line++;
+      }
+      // 跳过单字符字面量 '...' / b'...'
+      if (!(raw.startsWith("'") || raw.startsWith("b'"))) {
+        const firstQuote = raw.indexOf('"');
+        const lastQuote = raw.lastIndexOf('"');
+        if (firstQuote !== -1 && lastQuote > firstQuote) {
+          const prefix = raw.slice(0, firstQuote);
+          const inner = raw.slice(firstQuote + 1, lastQuote);
+          const isRaw = prefix.includes("r");
+          const decoded = isRaw ? inner : decodeRustNormalStringInner(inner);
+          items.push({ line: startLine, text: decoded });
+        }
+      }
+      i = litEnd;
+      continue;
+    }
+    if (srcNoComments[i] === "\n") line++;
+    i++;
+  }
+  return items;
+}
+
 /**
  * 扫描已剥离注释与测试的 Rust 生产源码中的所有 http(s):// 外连 URL：
+ * - 词法解码全部 Rust 字符串字面量（封堵 \xNN / \u{...} / 行延续 \<newline> 绕过）+ 大小写不敏感 + 支持 [IPv6]；
  * - 精准剥离静态 XML 命名空间声明（不整行跳过）；
  * - 使用标准 WHATWG `new URL(...)` 解析真实 hostname，同时拒绝携带 userinfo (`user@host`) 的混淆 URL。
  */
 export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
   const violations = [];
-  const lines = prodNoComments.split("\n");
-  for (let idx = 0; idx < lines.length; idx++) {
-    // 仅替换精确的微软 XML 命名空间字面量，不跳过同一行的其他代码
-    const sanitizedLine = lines[idx].replace(
-      /xmlns\s*=\s*"http:\/\/schemas\.microsoft\.com\/[^"]*"/g,
+  const seen = new Set();
+
+  const scanText = (text, baseLine) => {
+    const sanitized = text.replace(
+      /xmlns\s*=\s*"http:\/\/schemas\.microsoft\.com\/[^"]*"/gi,
       ""
     );
-    const urlMatches = sanitizedLine.matchAll(/https?:\/\/[^\s"'`<>()[\]{}\\]+/g);
+    const urlMatches = sanitized.matchAll(
+      /https?:\/\/(?:\[[0-9a-fA-F:]+\]|[^\s"'`<>()[\]{}\\])+/gi
+    );
     for (const m of urlMatches) {
       const rawUrl = m[0].replace(/[.,;:]+$/, "");
-      // 仅含协议头或纯占位（如 "https://"）跳过
       if (/^https?:\/\/$/i.test(rawUrl)) continue;
-      // 1. 显式检测 authority 段是否含 '@'（防 https://github.com@evil.example 伪装白名单绕过）
+      const lineOffset = sanitized.slice(0, m.index).split("\n").length - 1;
+      const lineNo = baseLine + lineOffset;
+
       const afterScheme = rawUrl.replace(/^https?:\/\//i, "");
       const authority = afterScheme.split(/[/?#]/)[0];
       if (authority.includes("@")) {
         const realHostPort = authority.slice(authority.lastIndexOf("@") + 1);
         const realHost = realHostPort.replace(/:\d+$/, "").toLowerCase();
-        violations.push({
-          line: idx + 1,
-          host: realHost || rawUrl,
-          reason: `URL 含 userinfo '@'（真实目标 "${realHost}"），禁止在生产源码中硬编码凭据或混淆主机`,
-        });
+        const dedup = `${lineNo}:at:${realHost || rawUrl}`;
+        if (!seen.has(dedup)) {
+          seen.add(dedup);
+          violations.push({
+            line: lineNo,
+            host: realHost || rawUrl,
+            reason: `URL 含 userinfo '@'（真实目标 "${realHost}"），禁止在生产源码中硬编码凭据或混淆主机`,
+          });
+        }
         continue;
       }
-      // 2. 用标准 URL 解析提取真实 hostname（防各种边界解析漂移）
+
       let host = "";
       try {
         host = new URL(rawUrl).hostname.toLowerCase();
       } catch {
-        // 兼容形如 https://claude.ai/api/... 或带 Rust 插值前缀（已提前剔除 {）的常规 host
         host = authority.replace(/:\d+$/, "").toLowerCase();
       }
       if (!host) continue;
       if (!allowedHosts.has(host)) {
-        violations.push({
-          line: idx + 1,
-          host,
-          reason: `未登记在安全白名单的外连域名 "${host}"`,
-        });
+        const dedup = `${lineNo}:host:${host}`;
+        if (!seen.has(dedup)) {
+          seen.add(dedup);
+          violations.push({
+            line: lineNo,
+            host,
+            reason: `未登记在安全白名单的外连域名 "${host}"`,
+          });
+        }
       }
     }
+  };
+
+  // 1. 词法提取并解码全部 Rust 字符串字面量（精确拦截 \xNN / \u{...} / 行延续 / 原始串）
+  for (const item of extractDecodedRustStrings(prodNoComments)) {
+    scanText(item.text, item.line);
   }
+  // 2. 额外扫描掩码外的非字符串源码区（防止极端宏参数字面 URL 漏检）
+  scanText(maskRustStrings(prodNoComments), 1);
+
   return violations;
 }
 
-/** 校验 HTML 是否存在无独立 `src=` 属性的内联 `<script>`（严防 `data-src=` 绕过 `\bsrc=`）或内联 `on*=` 事件 */
+/** 校验 HTML 是否存在无独立 `src=` 属性的内联 `<script>`（严防 `data-src=` 或属性值内伪造 `src=` 绕过）或内联 `on*=` 事件（含 `<img/onerror=...>` 斜杠分隔形态） */
 export function findUnsafeInlineScriptsInHtml(html) {
   const issues = [];
   for (const m of html.matchAll(/<script\b([^>]*)>/gi)) {
     const attrs = m[1] || "";
-    if (!/(?:^|\s)src\s*=/i.test(attrs)) {
+    // 先将双/单引号属性值内部清空，确保 `title="foo src=bar"` 绝不会误判为存在真实 src 属性
+    const attrsNoQuotedVals = attrs.replace(/"[^"]*"|'[^']*'/g, '""');
+    if (!/(?:^|[\s/])src\s*=/i.test(attrsNoQuotedVals)) {
       issues.push("存在内联 <script>（生产 CSP script-src 'self' 下将被拦截）");
       break;
     }
   }
-  if (/(?:^|\s)on[a-z]+\s*=/i.test(html)) {
-    issues.push("存在内联 on*= 事件处理器（生产 CSP 下将被拦截）");
+  // 在所有 HTML 开始标签内检查独立/斜杠分隔的 on*= 事件处理器（剥离引号属性值防误报文本）
+  for (const m of html.matchAll(/<[a-z][a-z0-9-]*\b([^>]*)>/gi)) {
+    const attrs = (m[1] || "").replace(/"[^"]*"|'[^']*'/g, '""');
+    if (/(?:^|[\s/])on[a-z]+\s*=/i.test(attrs)) {
+      issues.push("存在内联 on*= 事件处理器（生产 CSP 下将被拦截）");
+      break;
+    }
   }
   return issues;
 }

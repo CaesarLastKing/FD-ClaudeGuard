@@ -465,20 +465,9 @@ pub struct LocalAccountAudit {
     pub all_observed_org_prefixes: Vec<String>,
 }
 
-/// 统一判断 URL 是否属于非官方 Anthropic API 端点
+/// 统一判断 URL 是否属于非官方 Anthropic API 端点（与 preflight 共用 `crate::config::is_non_official_anthropic_url` 唯一真源）
 pub fn is_non_official_anthropic_url(raw: &str) -> bool {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let host_port = trimmed
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("");
-    !matches!(host, "api.anthropic.com" | "claude.ai" | "api.claude.ai")
+    crate::config::is_non_official_anthropic_url(raw)
 }
 
 /// 提取 URL 脱敏 host（绝不泄露路径 Token 或代理账密）

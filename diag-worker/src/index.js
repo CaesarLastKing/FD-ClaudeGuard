@@ -69,14 +69,47 @@ function generateTicketId(now) {
   return `FD-${yyyy}${mm}${dd}-${hex}`;
 }
 
-/** 服务端兜底二次脱敏（防止旧版或异常客户端漏脱敏敏感串，同时兼容 JSON 双反斜杠与普通单反斜杠路径） */
+/** 服务端兜底二次脱敏（防止旧版或异常客户端漏脱敏敏感串；支持含空格 Windows 用户名与正/反斜杠路径） */
 function scrubSensitiveText(raw) {
   return String(raw || "")
     .replace(/sk-ant-[a-zA-Z0-9_-]{8,}/g, "<REDACTED:SK>")
     .replace(/eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}/g, "<REDACTED:JWT>")
-    .replace(/[A-Za-z]:\\\\Users\\\\[^\\\s"']+/gi, "<USER_HOME>")
-    .replace(/[A-Za-z]:\\Users\\[^\\\s"']+/gi, "<USER_HOME>")
-    .replace(/[A-Za-z]:\/Users\/[^/\s"']+/gi, "<USER_HOME>");
+    .replace(/[A-Za-z]:\\\\Users\\\\[^\\/\r\n"']+/gi, "<USER_HOME>")
+    .replace(/[A-Za-z]:\\Users\\[^\\/\r\n"']+/gi, "<USER_HOME>")
+    .replace(/[A-Za-z]:\/Users\/[^\\/\r\n"']+/gi, "<USER_HOME>");
+}
+
+/** 递归对已解析 JSON 对象树执行深度脱敏（在 JSON.parse 之后运行，彻底封堵 \uXXXX Unicode 转义绕过） */
+function scrubSensitiveValue(val, depth = 0) {
+  if (depth > 32) return val;
+  if (typeof val === "string") {
+    return scrubSensitiveText(val);
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => scrubSensitiveValue(item, depth + 1));
+  }
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      out[scrubSensitiveText(k)] = scrubSensitiveValue(v, depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+
+/** 只读检查指定限流桶当前是否已达上限（不递增计数，供失败熔断桶前置拦截） */
+async function isRateLimitExceeded(db, scope, rawKey, maxHits, salt = "") {
+  const now = Math.floor(Date.now() / 1000);
+  const bucketKey = await hashRateBucketKey(scope, rawKey, salt);
+  const row = await db
+    .prepare("SELECT hits, expires_at_unix FROM rate_limits WHERE bucket_key = ?")
+    .bind(bucketKey)
+    .first();
+  if (!row) return false;
+  if (Number(row.expires_at_unix || 0) <= now) return false;
+  return Number(row.hits || 0) >= maxHits;
 }
 
 /** 生成日轮换不可逆限流桶键（支持可选服务端盐 RATE_LIMIT_SALT，绝不在 D1 rate_limits 表落盘明文公网 IP） */
@@ -185,12 +218,14 @@ async function readJsonWithLimit(request, maxBytes) {
     return { error: "请求体为空", status: 400 };
   }
   try {
-    const cleaned = scrubSensitiveText(raw);
-    const parsed = JSON.parse(cleaned);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const rawParsed = JSON.parse(raw);
+    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
       return { error: "请求体必须为 JSON 对象", status: 400 };
     }
-    return { parsed, rawClean: cleaned, bytes };
+    // 必须在 JSON.parse 之后递归脱敏，杜绝 \uXXXX 转义绕过在落盘序列化时还原明文凭据
+    const parsed = scrubSensitiveValue(rawParsed);
+    const rawClean = JSON.stringify(parsed);
+    return { parsed, rawClean, bytes };
   } catch {
     return { error: "无效的 JSON 请求体", status: 400 };
   }
@@ -286,9 +321,15 @@ async function handleFetch(request, env) {
         return jsonResp({ ok: false, message: body.error }, body.status);
       }
 
-      const events = Array.isArray(body.parsed?.events) ? body.parsed.events : [];
-      if (events.length === 0 || events.length > MAX_EVENTS_PER_BATCH) {
+      const rawEvents = Array.isArray(body.parsed?.events) ? body.parsed.events : [];
+      if (rawEvents.length === 0 || rawEvents.length > MAX_EVENTS_PER_BATCH) {
         return jsonResp({ ok: false, message: "事件数组为空或超过单批上限" }, 400);
+      }
+      const events = rawEvents.filter(
+        (ev) => ev && typeof ev === "object" && !Array.isArray(ev)
+      );
+      if (events.length !== rawEvents.length) {
+        return jsonResp({ ok: false, message: "事件数组元素必须为 JSON 对象" }, 400);
       }
 
       const parsed = body.parsed || {};
@@ -503,17 +544,25 @@ async function handleFetch(request, env) {
       return jsonResp({ ok: true, server_unix: nowUnix });
     }
 
-    // 3. 作者私有查单接口（必须配置 wrangler secret ADMIN_QUERY_KEY，带每 IP 限流与恒定时间鉴权）
+    // 3. 作者私有查单接口（必须配置 wrangler secret ADMIN_QUERY_KEY，带每 IP 限流、失败熔断与恒定时间鉴权）
     if (request.method === "GET" && path === "/api/v1/admin/ticket") {
       const admAllowed = await checkRateLimit(env.DB, "adm", ip, 60, 3600, rlSalt);
       if (!admAllowed) {
         return jsonResp({ ok: false, message: "请求过于频繁，请稍后再试" }, 429);
       }
+      // 先检查失败防爆破熔断桶（同 IP 连续 10 次鉴权失败后 1 小时内直接 429 拒绝，不再参与鉴权）
+      const failBlocked = await isRateLimitExceeded(env.DB, "adm_fail", ip, 10, rlSalt);
+      if (failBlocked) {
+        return jsonResp({ ok: false, message: "鉴权失败次数过多，已临时限流" }, 429);
+      }
       const adminKey = env.ADMIN_QUERY_KEY;
       const auth = request.headers.get("Authorization") || "";
       const authed = await verifyBearerTokenConstantTime(auth, adminKey);
       if (!authed) {
-        await checkRateLimit(env.DB, "adm_fail", ip, 10, 3600, rlSalt);
+        const failWithinLimit = await checkRateLimit(env.DB, "adm_fail", ip, 10, 3600, rlSalt);
+        if (!failWithinLimit) {
+          return jsonResp({ ok: false, message: "鉴权失败次数过多，已临时限流" }, 429);
+        }
         return jsonResp({ ok: false, message: "Unauthorized" }, 401);
       }
 
@@ -527,9 +576,15 @@ async function handleFetch(request, env) {
         if (!row) {
           return jsonResp({ ok: false, message: "未找到该排障单号" }, 404);
         }
+        let parsedPayload = null;
+        try {
+          parsedPayload = JSON.parse(row.payload_json || "null");
+        } catch {
+          parsedPayload = { _corrupted_raw: String(row.payload_json || "").slice(0, 512) };
+        }
         return jsonResp({
           ok: true,
-          report: { ...row, payload: JSON.parse(row.payload_json), payload_json: undefined },
+          report: { ...row, payload: parsedPayload, payload_json: undefined },
         });
       }
 

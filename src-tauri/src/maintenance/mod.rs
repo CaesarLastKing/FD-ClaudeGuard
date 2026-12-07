@@ -1602,12 +1602,45 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// RAII 临时目录守卫：无论解压或写回成功与否，退出作用域必清理 `.restore-staging-*`
+/// RAII 临时目录守卫：无论解压或写回成功与否，退出作用域均安全清理 `.restore-staging-*`（绝不沿 NTFS Junction 递归删外部文件）
 struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Ok(meta) = fs::symlink_metadata(&self.0) {
+            if crate::config::is_reparse_or_symlink_meta(&meta) {
+                return;
+            }
+        }
+        let _ = crate::config::remove_dir_contents_safe(&self.0);
+        let _ = fs::remove_dir(&self.0);
     }
+}
+
+static RESTORE_STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 校验备份 ZIP 中的 MSIX / Claude-Data 包目录名：
+/// - 必须为单一安全普通目录名（拒绝 `.` / `..` / 路径分隔符 / `:` 等字符）；
+/// - 必须匹配 Claude / Anthropic 包名白名单（与 `discover_desktop_data_dirs` 同源，杜绝覆盖任意其他 UWP 应用目录）。
+pub(crate) fn is_allowed_claude_package_dir_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("claude_") || lower.contains("anthropic") || lower.contains("claude")
 }
 
 fn create_snapshot_zip_for_categories(
@@ -2240,13 +2273,24 @@ pub fn atomic_extract_and_swap_with_roots(
     roots: &ClaudeDataRoots,
     data_local_dir_for_msix: Option<&Path>,
 ) -> Result<usize, String> {
-    let ts = chrono::Local::now().format("%Y%m%d%H%M%S%3f");
-    let staging_root = zip_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".restore-staging-{ts}"));
-    fs::create_dir_all(&staging_root)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 创建临时还原目录失败: {e}"))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = RESTORE_STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging_parent = zip_path.parent().unwrap_or_else(|| Path::new("."));
+    let staging_root = staging_parent.join(format!(
+        ".restore-staging-{}-{}-{seq}",
+        std::process::id(),
+        nanos
+    ));
+    crate::config::ensure_no_reparse_point_in_path(
+        &staging_root,
+        &format!("[{FD_ERR_BACKUP_TX}] 校验临时还原目录路径失败"),
+    )?;
+    // 独占创建（若已存在同名目录或预置 Junction 直接报错拒绝）
+    fs::create_dir(&staging_root)
+        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 独占创建临时还原目录失败: {e}"))?;
     let _staging_guard = TempDirGuard(staging_root.clone());
 
     let file = File::open(zip_path)
@@ -2294,7 +2338,7 @@ pub fn atomic_extract_and_swap_with_roots(
             let mut parts = rest.splitn(3, '/');
             match (parts.next(), parts.next(), parts.next()) {
                 (Some(pkg), Some(kind @ ("roaming" | "local")), Some(rel))
-                    if !pkg.is_empty() && !rel.is_empty() =>
+                    if is_allowed_claude_package_dir_name(pkg) && !rel.is_empty() =>
                 {
                     msix_buckets.insert((pkg.to_string(), kind.to_string()));
                     Some(staging_root.join("msix").join(pkg).join(kind).join(rel))
@@ -2309,12 +2353,25 @@ pub fn atomic_extract_and_swap_with_roots(
                 None
             }
         } else if let Some(rest) = name.strip_prefix("claude-data/") {
-            // claude-data/<package_dir_name>/<rel>
+            // claude-data/<package_dir_name>/<rel>（对 `<pkg_dir>__<State>` 同样校验拆分后的 `pkg_dir` 属于 Claude/Anthropic 白名单且无 `..` 穿越）
             let mut parts = rest.splitn(2, '/');
             match (parts.next(), parts.next()) {
-                (Some(pkg), Some(rel)) if !pkg.is_empty() && !rel.is_empty() => {
-                    claude_data_buckets.insert(pkg.to_string());
-                    Some(staging_root.join("claude-data").join(pkg).join(rel))
+                (Some(pkg), Some(rel)) if !rel.is_empty() => {
+                    let pkg_valid = if let Some((pkg_dir, sub_state)) = pkg.rsplit_once("__") {
+                        if matches!(sub_state, "LocalState" | "RoamingState" | "TempState") {
+                            is_allowed_claude_package_dir_name(pkg_dir)
+                        } else {
+                            is_allowed_claude_package_dir_name(pkg)
+                        }
+                    } else {
+                        is_allowed_claude_package_dir_name(pkg)
+                    };
+                    if pkg_valid {
+                        claude_data_buckets.insert(pkg.to_string());
+                        Some(staging_root.join("claude-data").join(pkg).join(rel))
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             }
@@ -2435,6 +2492,9 @@ pub fn atomic_extract_and_swap_with_roots(
         }
     }
     for (pkg, kind) in msix_buckets {
+        if !is_allowed_claude_package_dir_name(&pkg) {
+            continue;
+        }
         let target_dest = roots
             .msix_roots
             .iter()
@@ -2461,16 +2521,16 @@ pub fn atomic_extract_and_swap_with_roots(
             .find(|m| m.package_dir_name == pkg)
             .map(|m| m.dir.clone())
             .or_else(|| {
-                data_local_dir_for_msix.map(|base| {
-                    // R2-P1-8：兼容 MSIX LocalState / RoamingState / TempState（命名规则 `<pkg>__<State>`）
+                data_local_dir_for_msix.and_then(|base| {
+                    // R2-P1-8：兼容 MSIX LocalState / RoamingState / TempState（命名规则 `<pkg>__<State>`），二次校验 pkg_dir 合法性与包名白名单
                     if let Some((pkg_dir, sub_state)) = pkg.rsplit_once("__") {
-                        if matches!(sub_state, "LocalState" | "RoamingState" | "TempState")
-                            && !pkg_dir.is_empty()
-                        {
-                            return base.join("Packages").join(pkg_dir).join(sub_state);
+                        if matches!(sub_state, "LocalState" | "RoamingState" | "TempState") {
+                            return is_allowed_claude_package_dir_name(pkg_dir)
+                                .then(|| base.join("Packages").join(pkg_dir).join(sub_state));
                         }
                     }
-                    base.join("Claude-Data").join(&pkg)
+                    is_allowed_claude_package_dir_name(&pkg)
+                        .then(|| base.join("Claude-Data").join(&pkg))
                 })
             });
         if let Some(dest) = target_dest {
@@ -3706,5 +3766,68 @@ mod tests {
         assert!(validate_safe_backup_zip_name("").is_err());
         assert!(validate_safe_backup_zip_name("ok.txt").is_err());
         assert!(validate_safe_backup_zip_name("manual-20261206-120000.zip").is_ok());
+    }
+
+    #[test]
+    fn redteam_backup_restore_blocks_double_underscore_traversal_and_non_claude_uwp() {
+        assert!(!is_allowed_claude_package_dir_name(".."));
+        assert!(!is_allowed_claude_package_dir_name("."));
+        assert!(!is_allowed_claude_package_dir_name("Microsoft.WindowsTerminal_8wekyb3d8bbwe"));
+        assert!(!is_allowed_claude_package_dir_name("claude/../evil"));
+        assert!(is_allowed_claude_package_dir_name("Claude_pzs8sxrjxfjjc"));
+        assert!(is_allowed_claude_package_dir_name("AnthropicPBC.Claude_12345"));
+
+        let tmp = tempdir().unwrap();
+        let zip_path = tmp.path().join("evil-restore.zip");
+        let fake_local = tmp.path().join("LocalAppData");
+        fs::create_dir_all(fake_local.join("Packages")).unwrap();
+
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            // 1. 试图通过 `..__LocalState` 二次拆分逃逸到 LocalAppData/LocalState
+            zw.start_file("claude-data/..__LocalState/escape.txt", opts).unwrap();
+            std::io::Write::write_all(&mut zw, b"pwn1").unwrap();
+            // 2. 试图覆写非 Claude 的任意 UWP 应用目录
+            zw.start_file(
+                "claude-data/Microsoft.WindowsTerminal_8wekyb3d8bbwe__LocalState/settings.json",
+                opts,
+            )
+            .unwrap();
+            std::io::Write::write_all(&mut zw, b"pwn2").unwrap();
+            zw.start_file(
+                "msix/Microsoft.WindowsTerminal_8wekyb3d8bbwe/roaming/evil.txt",
+                opts,
+            )
+            .unwrap();
+            std::io::Write::write_all(&mut zw, b"pwn3").unwrap();
+            // 3. 合法 Claude MSIX 条目应正常还原
+            zw.start_file("claude-data/Claude_pzs8sxrjxfjjc__LocalState/ok.txt", opts)
+                .unwrap();
+            std::io::Write::write_all(&mut zw, b"safe-ok").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let roots = ClaudeDataRoots::default();
+        let restored = atomic_extract_and_swap_with_roots(&zip_path, &roots, Some(&fake_local))
+            .expect("合法条目应成功还原，恶意条目应被静默拒绝");
+        assert_eq!(restored, 1, "仅允许 1 个合法 Claude 条目被解压还原");
+        assert!(!fake_local.join("LocalState").join("escape.txt").exists());
+        assert!(!fake_local
+            .join("Packages")
+            .join("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+            .exists());
+        assert_eq!(
+            fs::read_to_string(
+                fake_local
+                    .join("Packages")
+                    .join("Claude_pzs8sxrjxfjjc")
+                    .join("LocalState")
+                    .join("ok.txt")
+            )
+            .unwrap(),
+            "safe-ok"
+        );
     }
 }
