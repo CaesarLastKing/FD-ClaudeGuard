@@ -7,6 +7,22 @@
 
 ---
 
+## [0.4.31] - 2026-12-07
+
+### [7 轮红队终审收敛（0 P0 / 0 P1）+ 小时级精细时长展示 + 真机稳定性收口]
+- **真机启动稳定性修复**：
+  - `is_windows_explorer_running` 改用原生 `ProcessIdToSessionId` 同会话非 0 Session 校验替代 `GetShellWindow()`，既杜绝多用户/RDP 跨会话与 Session 0 提权，又彻底消除后台线程下误判导致无法安全拉起 Claude Desktop 或唤起 Clash Verge 的隐患。
+- **精细化小时级账号/订阅/连接时长展示与严格单号隔离**：
+  - 全链路升级 `accountAgeHours` / `subscriptionAgeHours` / `localDeviceAgeHours` 与 `formatDurationAge` 统一格式化原语（`<24h` 精确显示 `不足 1h` / `Xh`，`1–6 天` 显示 `X 天 Yh`，`≥7 天` 显示 `X 天`），消除「0 天」粗糙显示；同步升级节点实时连接超 24h、核验时间与 7d 重置倒计时精细格式；
+  - 后端抽离 `pick_age_pair` 按源成对锁源，阻断旧版缓存升级后 `days`/`hours` 跨源穿透及未核验异号串用 CLI 时间戳，Free 账号顶层强制清零订阅时长。
+- **Windows 系统层、NSIS 安装器与跨端纵深安全加固**：
+  - 加固 `is_safe_claude_config_dir`（拒相对路径/`.`/`..`/UNC/`\\.\`/8.3 短路径 + HKLM 权威系统目录黑名单）；`bring_clash_verge_to_front` 与 `launch_claude_desktop_unelevated` 锁定 `%SystemRoot%\explorer.exe` 绝对路径降权执行；
+  - 加固备份 ZIP 原子还原（`msix/` 与 `claude-data/<pkg>__<State>` 强制 Claude/Anthropic 包名白名单 + 独占 Staging + 非 Junction 安全清理）；
+  - 统一官方 API 端点防反代唯一真源 `config::is_non_official_anthropic_url`（强制 `https://`、拒 `@` userinfo、限空端口或 `:443`）；消除 `settings.json` 双基线写入；`statusLine` 手动关闭/撤回同步置位防重启回写；
+  - NSIS `hooks.nsh` 使用 `RegistryView::Registry64` 消除 32/64 位 WOW64 注册表视图分裂，确保手工双击新版升级绝不复活已禁用自启任务；被动卸载补齐 `$PassiveMode <> 1`；
+  - 修复/切节点/启动补发 `guard://preflight-updated` 防事件抢跑丢报告；`AccountAuditPage` 消费 `kycProbeOk: false` 消除假绿灯；`SettingsModal` 统一探测与撤回请求序号；
+  - `diag-worker` 修复 `adm_fail` 前置 10 次/小时熔断、`JSON.parse` 后递归脱敏并截断 >32 层嵌套、支持含空格 Windows 用户名与标量安全转换；`scripts/contract-lexer.mjs` 对齐 WHATWG §4.3 与 HTML5 §13.2.5 并接入 13 项安全负例门禁；精简已结案历史文档对齐真源。
+
 ## [0.4.30] - 2026-12-07
 
 ### [7 轮零记忆红队终审收敛至 0 P0 / 0 P1 纵深安全加固 + 小时级精细时长展示]
