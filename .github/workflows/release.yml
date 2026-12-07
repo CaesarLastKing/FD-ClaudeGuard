@@ -75,7 +75,13 @@ jobs:
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Verify Tag/Version alignment & extract release notes from CHANGELOG.md
-        run: node scripts/extract-release-notes.mjs
+        id: release_notes
+        run: |
+          node scripts/extract-release-notes.mjs
+          $eof = "FD_NOTES_EOF_" + [guid]::NewGuid().ToString("N")
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "body<<$eof" -Encoding utf8
+          Get-Content -Path .release-notes.md -Raw -Encoding utf8 | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value $eof -Encoding utf8
 
       - name: Build and publish signed Tauri release
         uses: tauri-apps/tauri-action@v0
@@ -86,7 +92,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "FD Claude Guard v__VERSION__"
-          releaseBodyPath: .release-notes.md
+          releaseBody: ${{ steps.release_notes.outputs.body }}
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
