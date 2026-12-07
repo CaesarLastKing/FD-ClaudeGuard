@@ -311,6 +311,10 @@ export function AccountAuditPage() {
 
   const focusCloudVerifyInput = () => {
     setGuideOpen(false);
+    // P2-3：若当前正在查看历史归档快照，先自动切回本机实时档案再展开重验输入，避免历史态下按钮点击无实效并留脏状态
+    if (viewingHistoryOrg) {
+      setViewingHistoryOrg(null);
+    }
     setSubTab("audit");
     setForceSkInputMode(true);
     setOpenGroupId("g-cloud");

@@ -1396,7 +1396,7 @@ pub fn strip_claude_from_clash_yaml_with_baseline(
             if parts.contains(&"Claude-Fixed") {
                 return false;
             }
-            // 修复 E1 + ND-05：同步精准剥离本工具注入的第 3 层第三方遥测与用户自定义 REJECT 规则，避免撤回后永久残留拦截
+            // 修复 E1 + ND-05 + P2-1：同步精准剥离本工具注入的第 3 层第三方遥测（兼容新版进程限定 AND 与旧版全局 DOMAIN-SUFFIX）及用户自定义 REJECT 规则
             if parts.len() >= 3
                 && parts[0].eq_ignore_ascii_case("DOMAIN-SUFFIX")
                 && parts[2].eq_ignore_ascii_case("REJECT")
@@ -1409,7 +1409,15 @@ pub fn strip_claude_from_clash_yaml_with_baseline(
             {
                 return false;
             }
-            true
+            let low = trimmed.to_ascii_lowercase();
+            !(low.starts_with("and,")
+                && (low.ends_with(",reject") || low.ends_with(",reject-drop"))
+                && (low.contains("(process-name,claude.exe)")
+                    || low.contains("(process-name,chrome-native-host.exe)")
+                    || low.contains("(process-name,cowork-svc.exe)"))
+                && crate::mihomo::TELEMETRY_REJECT_DOMAINS
+                    .iter()
+                    .any(|d| low.contains(&format!("(domain-suffix,{})", d.to_ascii_lowercase()))))
         });
         // v5 撤回对称：若首次基线中存在原 Google-Fixed 规则（合组时被并入 Claude-Fixed），撤回时无损补回原规则
         if let Some(bl) = baseline {
@@ -1848,7 +1856,8 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
                 actions.push("已恢复用户原有 Script.js".into());
             }
         } else if script_path.exists() {
-            let _ = fs::remove_file(&script_path);
+            fs::remove_file(&script_path)
+                .map_err(|e| format!("移除本工具写入的 Script.js 失败（请确认未被占用后重试）: {e}"))?;
             actions.push("已移除本工具写入的 Script.js".into());
         }
     } else if script_path.exists() {
@@ -1857,7 +1866,8 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
             .map(|s| s.contains("Claude-Fixed"))
             .unwrap_or(false)
         {
-            let _ = fs::remove_file(&script_path);
+            fs::remove_file(&script_path)
+                .map_err(|e| format!("移除含 Claude-Fixed 的全局 Script.js 失败: {e}"))?;
             actions.push("已移除含 Claude-Fixed 的全局 Script.js".into());
         }
     }

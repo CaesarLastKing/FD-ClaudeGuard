@@ -1424,28 +1424,28 @@ const HUD_STYLES = `
     color: var(--primary);
   }
 
+  .hud-hd-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    min-width: 0;
+  }
   .hud-ctrls {
-    position: absolute;
-    right: 0;
-    top: 50%;
-    transform: translateY(-50%) translateX(4px);
-    opacity: 0;
-    pointer-events: none;
     display: flex;
     align-items: center;
     gap: 3px;
-    transition: opacity 150ms var(--ease), transform 150ms var(--ease);
-  }
-  .hud-v3:hover .hud-status-pill,
-  .hud-v3:focus-within .hud-status-pill {
+    max-width: 0;
     opacity: 0;
-    transform: translateX(-4px);
+    overflow: hidden;
     pointer-events: none;
+    transition: opacity 150ms var(--ease), max-width 150ms var(--ease);
   }
+  /* P2-3：悬停/聚焦时状态胶囊保持可见可点击，右侧操作按钮平滑并列展开，绝不隐藏或覆盖状态胶囊 */
   .hud-v3:hover .hud-ctrls,
   .hud-v3:focus-within .hud-ctrls {
+    max-width: 44px;
     opacity: 1;
-    transform: translateY(-50%) translateX(0);
     pointer-events: auto;
   }
 

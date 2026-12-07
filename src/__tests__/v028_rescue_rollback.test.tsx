@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { NetworkRescueRollbackPanel } from "@/components/NetworkRescueRollbackPanel";
+import { SettingsModal } from "@/components/SettingsModal";
 import { DEFAULT_CONFIG, FALLBACK_SNAPSHOT, ipc } from "@/lib/ipc";
 import { useGuardStore } from "@/stores/guardStore";
 import type { NetworkRescueReport, RollbackOverview } from "@/types/guard";
@@ -46,6 +46,7 @@ describe("v0.2.8 无门槛网络急救与 6 项精准撤回中心回归", () => 
       snapshot: { ...FALLBACK_SNAPSHOT },
       riskModal: null,
       toasts: [],
+      rollbackOverview: null,
     });
   });
 
@@ -76,18 +77,18 @@ describe("v0.2.8 无门槛网络急救与 6 项精准撤回中心回归", () => 
       .mockResolvedValue(rescuePayload);
     vi.spyOn(useGuardStore.getState(), "refreshPreflight").mockResolvedValue();
 
-    render(<NetworkRescueRollbackPanel />);
+    render(<SettingsModal open initialTab="recovery" onClose={() => {}} />);
 
     // 开源无锁态不存在付费墙门禁
     expect(screen.queryByTestId("locked-gate-maintain")).toBeNull();
     // 同时网络急救与撤回中心必须可见
-    expect(screen.getByTestId("network-rescue-rollback-panel")).toBeTruthy();
+    expect(screen.getByTestId("btn-settings-network-rescue")).toBeTruthy();
 
     await waitFor(() => {
       expect(screen.getByText(/检测到死 DNS：以太网/)).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByTestId("btn-network-emergency-rescue"));
+    fireEvent.click(screen.getByTestId("btn-settings-network-rescue"));
 
     await waitFor(() => {
       expect(rescueSpy).toHaveBeenCalledTimes(1);
@@ -113,7 +114,7 @@ describe("v0.2.8 无门槛网络急救与 6 项精准撤回中心回归", () => 
     });
     vi.spyOn(useGuardStore.getState(), "refreshPreflight").mockResolvedValue();
 
-    render(<NetworkRescueRollbackPanel />);
+    render(<SettingsModal open initialTab="recovery" onClose={() => {}} />);
 
     const btn = await screen.findByTestId("btn-rollback-clash_rules");
     fireEvent.click(btn);
@@ -128,7 +129,7 @@ describe("v0.2.8 无门槛网络急救与 6 项精准撤回中心回归", () => 
 
     await waitFor(() => {
       expect(rollbackSpy).toHaveBeenCalledWith("clash_rules");
-      expect(screen.getByText("已记录改动 1 项")).toBeTruthy();
+      expect(screen.getByText("撤回全部 (1)")).toBeTruthy();
     });
   });
 });

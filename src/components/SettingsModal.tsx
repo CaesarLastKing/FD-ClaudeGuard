@@ -159,11 +159,8 @@ export function SettingsModal() {
   const [overviewError, setOverviewError] = useState<string | null>(null);
   const [rescueReport, setRescueReport] = useState<NetworkRescueReport | null>(null);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
-  const [rootsSummary, setRootsSummary] = useState<ClaudeDataRootsSummary>({
-    classicDetected: true,
-    msixPackages: [],
-    telemetryExists: true,
-  });
+  const [backupsError, setBackupsError] = useState<string | null>(null);
+  const [rootsSummary, setRootsSummary] = useState<ClaudeDataRootsSummary | null>(null);
   const [claudeDesktopInfo, setClaudeDesktopInfo] = useState<ClaudeDesktopInstallInfo | null>(null);
   const [claudeDesktopLoading, setClaudeDesktopLoading] = useState(false);
 
@@ -193,23 +190,30 @@ export function SettingsModal() {
       setOverviewLoading(true);
     }
     setOverviewError(null);
+    setBackupsError(null);
     try {
-      const [ov, baks, roots] = await Promise.all([
+      const [ovRes, baksRes, rootsRes] = await Promise.allSettled([
         ipc.inspectRollbackStatus(force),
-        ipc.listBackups().catch(() => [] as BackupInfo[]),
-        ipc.inspectClaudeDataRoots().catch(() => ({
-          classicDetected: true,
-          msixPackages: [],
-          telemetryExists: true,
-        })),
+        ipc.listBackups(),
+        ipc.inspectClaudeDataRoots(),
       ]);
       if (seq !== recoveryReqSeqRef.current) return;
-      syncOverviewAndAlert(ov);
-      setBackups(baks);
-      setRootsSummary(roots);
-    } catch (err) {
-      if (seq !== recoveryReqSeqRef.current) return;
-      setOverviewError(String(err));
+      if (ovRes.status === "fulfilled") {
+        syncOverviewAndAlert(ovRes.value);
+      } else {
+        setOverviewError(String(ovRes.reason));
+      }
+      if (baksRes.status === "fulfilled") {
+        setBackups(baksRes.value);
+      } else {
+        // P2-4：备份列表读取失败时保留明确报错态，绝不静默伪造空列表
+        setBackupsError(String(baksRes.reason));
+      }
+      if (rootsRes.status === "fulfilled") {
+        setRootsSummary(rootsRes.value);
+      } else {
+        setRootsSummary(null);
+      }
     } finally {
       if (seq === recoveryReqSeqRef.current) {
         setOverviewLoading(false);
@@ -461,8 +465,17 @@ export function SettingsModal() {
           action: {
             label: "复制单号",
             onClick: () => {
-              void navigator.clipboard?.writeText(res.ticketId).catch(() => {});
-              pushToast("已复制排障单号", res.ticketId, "ok");
+              void (async () => {
+                try {
+                  if (!navigator.clipboard?.writeText) {
+                    throw new Error("clipboard unavailable");
+                  }
+                  await navigator.clipboard.writeText(res.ticketId);
+                  pushToast("已复制排障单号", res.ticketId, "ok");
+                } catch {
+                  pushToast("复制单号失败", `请手动记录单号：${res.ticketId}`, "info");
+                }
+              })();
             },
           },
         }
@@ -495,11 +508,17 @@ export function SettingsModal() {
     setBusyKey("export_diag");
     try {
       const res = await ipc.exportAiDiagnosticBundle();
+      let promptCopied = false;
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(res.promptMarkdown).catch(() => {});
+        promptCopied = await navigator.clipboard
+          .writeText(res.promptMarkdown)
+          .then(() => true)
+          .catch(() => false);
       }
       pushToast(
-        "已导出脱敏诊断包并复制 AI 排障提示词",
+        promptCopied
+          ? "已导出脱敏诊断包并复制 AI 排障提示词"
+          : "已导出脱敏诊断包（剪贴板未写入，请从包内复制提示词）",
         `保存路径：${res.zipPath}`,
         "ok",
         {
@@ -1504,6 +1523,8 @@ export function SettingsModal() {
                           </span>
                         ) : hasResidualFw ? (
                           <span className="guard-chip guard-chip-fail">检测到残留防火墙规则</span>
+                        ) : snapshot.killSwitchActive ? (
+                          <span className="guard-chip guard-chip-warn">熔断防护生效中</span>
                         ) : (
                           <span className="guard-chip guard-chip-pass">网络正常</span>
                         )}
@@ -1577,6 +1598,7 @@ export function SettingsModal() {
 
                       {rescueReport && (
                         <div
+                          data-testid="network-rescue-result"
                           style={{
                             padding: "9px 12px",
                             borderRadius: 8,
@@ -1636,6 +1658,7 @@ export function SettingsModal() {
                         </div>
                       ) : overviewError && !overview ? (
                         <div
+                          data-testid="rollback-load-error"
                           style={{
                             padding: "12px 14px",
                             fontSize: 12,
@@ -1649,8 +1672,9 @@ export function SettingsModal() {
                           <span>读取撤回基线失败：{overviewError}</span>
                           <button
                             type="button"
+                            data-testid="btn-retry-rollback-overview"
                             className="guard-btn guard-btn-flat guard-btn-xs"
-                            onClick={() => void loadRecoveryData()}
+                            onClick={() => void loadRecoveryData(true)}
                           >
                             重试
                           </button>
@@ -1743,13 +1767,15 @@ export function SettingsModal() {
                             <span className="s-row-title">退出登录并清理本地污染目录</span>
                             {renderInfoBtn(
                               "退出登录并清理本地污染目录",
-                              `不碰项目代码与云端对话：先彻底结束 Claude 进程并自动打包备份至 ~/FDtools-Backups/，再清空经典安装目录（${
-                                rootsSummary.classicDetected ? "已识别" : "未检测到"
-                              }）、微软商店 MSIX（${
-                                rootsSummary.msixPackages.length > 0
-                                  ? `已识别 ${rootsSummary.msixPackages.length} 个实例`
-                                  : "未安装，后续自动纳入"
-                              }）的本地登录态 Cookie 与遥测目录。`
+                              rootsSummary
+                                ? `不碰项目代码与云端对话：先彻底结束 Claude 进程并自动打包备份至 ~/FDtools-Backups/，再清空经典安装目录（${
+                                    rootsSummary.classicDetected ? "已识别" : "未检测到"
+                                  }）、微软商店 MSIX（${
+                                    rootsSummary.msixPackages.length > 0
+                                      ? `已识别 ${rootsSummary.msixPackages.length} 个实例`
+                                      : "未安装，后续自动纳入"
+                                  }）的本地登录态 Cookie 与遥测目录。`
+                                : "不碰项目代码与云端对话：先彻底结束 Claude 进程并自动打包备份至 ~/FDtools-Backups/，再清空本机登录态 Cookie 与遥测目录（当前目录摘要探测未完成，点击顶部刷新可重扫）。"
                             )}
                           </div>
                           <div className="s-row-desc">先自动打包备份，再清空本机登录态与污染目录</div>
@@ -1809,7 +1835,29 @@ export function SettingsModal() {
                       )}
                     </div>
                     <div className="guard-card">
-                      {backups.length === 0 ? (
+                      {backupsError ? (
+                        <div
+                          data-testid="backups-load-error"
+                          style={{
+                            padding: "12px 14px",
+                            fontSize: 12,
+                            color: "var(--bad-fg)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 12,
+                          }}
+                        >
+                          <span>读取历史备份失败：{backupsError}</span>
+                          <button
+                            type="button"
+                            className="guard-btn guard-btn-flat guard-btn-xs"
+                            onClick={() => void loadRecoveryData(true)}
+                          >
+                            重试
+                          </button>
+                        </div>
+                      ) : backups.length === 0 ? (
                         <div style={{ padding: "14px", fontSize: 12, color: "var(--text-3)" }}>
                           暂无历史备份快照（执行清理或手动备份后将在此生成原子 ZIP 快照并支持一键还原）。
                         </div>

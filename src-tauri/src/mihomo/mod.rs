@@ -3764,6 +3764,60 @@ pub fn resolve_first_matching_rule_proxy(rules: &[Value], domain: &str) -> Optio
     None
 }
 
+/// 针对 Claude 进程模拟自上而下首命中代理组（P2-1：同时识别进程限定遥测规则 `AND,((DOMAIN-SUFFIX,<d>),(PROCESS-NAME,<claude_proc>)),REJECT` 与传统域名规则）
+fn resolve_first_matching_rule_proxy_for_claude_proc(
+    rules: &[Value],
+    domain: &str,
+) -> Option<String> {
+    let target = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    for r in rules {
+        let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
+        let payload = r
+            .get("payload")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let proxy = r.get("proxy").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if proxy.is_empty() {
+            continue;
+        }
+        let matched = match rtype.as_str() {
+            "domain" => payload == target,
+            "domainsuffix" => {
+                !payload.is_empty()
+                    && (target == payload || target.ends_with(&format!(".{payload}")))
+            }
+            "domainkeyword" => !payload.is_empty() && target.contains(&payload),
+            "domainwildcard" => match_domain_wildcard(&payload, &target),
+            "domainregex" => {
+                !payload.is_empty()
+                    && Regex::new(&payload)
+                        .map(|re| re.is_match(&target))
+                        .unwrap_or(false)
+            }
+            "and" => {
+                let dom_hit = payload.contains(&format!("domain-suffix,{target})"))
+                    || payload.contains(&format!("domain,{target})"));
+                let proc_hit = REQUIRED_CLAUDE_PROCESSES
+                    .iter()
+                    .any(|p| payload.contains(&format!("process-name,{})", p.to_ascii_lowercase())));
+                dom_hit && proc_hit
+            }
+            "geosite" | "ruleset" => {
+                opaque_ruleset_may_hijack_domain(&rtype, &payload, &target)
+            }
+            "match" => true,
+            _ => false,
+        };
+        if matched {
+            return Some(proxy.to_string());
+        }
+    }
+    None
+}
+
 /// 递归解包 Mihomo 策略组链，获得当前实际落地节点名称（最多 8 层防循环）
 pub fn resolve_final_proxy_node(proxies: &HashMap<String, Value>, target: &str) -> String {
     let mut cur = target.trim().to_string();
@@ -3873,9 +3927,9 @@ pub fn audit_claude_rules(
         }
     }
 
-    // 3. 校验第 3 层第三方遥测域首命中必须为 REJECT（抓出 browser-intake-datadoghq.com 等后缀逃逸）
+    // 3. 校验第 3 层第三方遥测域对 Claude 进程首命中必须为 REJECT（P2-1：支持进程限定 AND 规则防误伤浏览器，同时抓出后缀逃逸）
     for &domain in TELEMETRY_REJECT_DOMAINS {
-        let first = resolve_first_matching_rule_proxy(rules, domain);
+        let first = resolve_first_matching_rule_proxy_for_claude_proc(rules, domain);
         if !first.as_deref().map(is_reject_proxy).unwrap_or(false) {
             report.telemetry_escape_items.push((
                 domain.to_string(),

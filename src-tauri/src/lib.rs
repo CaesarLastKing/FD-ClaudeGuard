@@ -524,6 +524,10 @@ fn dispatch_killswitch_alert(
     let key = format!("ks:{reason_code}:{}", if active { 1 } else { 0 });
     let now = Instant::now();
     if let Ok(mut map) = state.alert_dedup.write() {
+        // P2-5：淘汰超过 10 分钟的过期去重项，避免长时运行无限增长
+        if map.len() > 64 {
+            map.retain(|_, ts| ts.elapsed() < Duration::from_secs(600));
+        }
         if let Some(prev) = map.get(&key) {
             if prev.elapsed() < Duration::from_secs(60) {
                 return;
@@ -764,7 +768,17 @@ pub(crate) fn validate_main_window_bounds(
 }
 
 fn persist_main_window_bounds_debounced(app: &AppHandle, win: &tauri::WebviewWindow) {
-    static BOUNDS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // P2-5：复用单任务防抖（拖拽 1000px 仅维持至多 1 个后台协程，静默合并为最终位置）
+    struct PendingBoundsState {
+        seq: u64,
+        maximized: bool,
+        pos_size: Option<(i32, i32, u32, u32)>,
+    }
+    static PENDING_BOUNDS: std::sync::OnceLock<std::sync::Mutex<PendingBoundsState>> =
+        std::sync::OnceLock::new();
+    static WORKER_ACTIVE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     if win.is_minimized().unwrap_or(false) || !win.is_visible().unwrap_or(false) {
         return;
     }
@@ -780,42 +794,83 @@ fn persist_main_window_bounds_debounced(app: &AppHandle, win: &tauri::WebviewWin
     if !maximized && pos_size.is_none() {
         return;
     }
-    let seq = BOUNDS_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+
+    let lock = PENDING_BOUNDS.get_or_init(|| {
+        std::sync::Mutex::new(PendingBoundsState {
+            seq: 0,
+            maximized: false,
+            pos_size: None,
+        })
+    });
+    if let Ok(mut st) = lock.lock() {
+        st.seq = st.seq.wrapping_add(1);
+        st.maximized = maximized;
+        st.pos_size = pos_size;
+    } else {
+        return;
+    }
+
+    if WORKER_ACTIVE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        if BOUNDS_SEQ.load(Ordering::SeqCst) != seq {
-            return;
-        }
-        let state = app_handle.state::<AppState>();
-        let cfg_path = state.config_path.clone();
-        let cfg_to_save = if let Ok(mut cfg) = state.config.write() {
-            let next_bounds = if let Some((x, y, width, height)) = pos_size {
-                MainWindowBounds {
-                    x,
-                    y,
-                    width,
-                    height,
-                    maximized: false,
-                }
-            } else if let Some(prev) = cfg.main_window_bounds {
-                MainWindowBounds {
-                    maximized: true,
-                    ..prev
-                }
-            } else {
-                return;
-            };
-            if cfg.main_window_bounds == Some(next_bounds) {
-                return;
+        struct ResetActive;
+        impl Drop for ResetActive {
+            fn drop(&mut self) {
+                WORKER_ACTIVE.store(false, Ordering::Release);
             }
-            cfg.main_window_bounds = Some(next_bounds);
-            Some(cfg.clone())
-        } else {
-            None
-        };
-        if let Some(cfg_snap) = cfg_to_save {
-            let _ = tokio::task::spawn_blocking(move || save_config(&cfg_path, &cfg_snap)).await;
+        }
+        let _reset = ResetActive;
+
+        loop {
+            let observed_seq = lock.lock().map(|s| s.seq).unwrap_or(0);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let (cur_seq, cur_pos_size) = match lock.lock() {
+                Ok(s) => (s.seq, s.pos_size),
+                Err(_) => return,
+            };
+            if cur_seq != observed_seq {
+                // 600ms 内仍有新的拖拽/缩放事件，继续防抖等待静止
+                continue;
+            }
+
+            let state = app_handle.state::<AppState>();
+            let cfg_path = state.config_path.clone();
+            let cfg_to_save = if let Ok(mut cfg) = state.config.write() {
+                let next_bounds = if let Some((x, y, width, height)) = cur_pos_size {
+                    MainWindowBounds {
+                        x,
+                        y,
+                        width,
+                        height,
+                        maximized: false,
+                    }
+                } else if let Some(prev) = cfg.main_window_bounds {
+                    MainWindowBounds {
+                        maximized: true,
+                        ..prev
+                    }
+                } else {
+                    break;
+                };
+                if cfg.main_window_bounds == Some(next_bounds) {
+                    break;
+                }
+                cfg.main_window_bounds = Some(next_bounds);
+                Some(cfg.clone())
+            } else {
+                None
+            };
+            if let Some(cfg_snap) = cfg_to_save {
+                let _ = tokio::task::spawn_blocking(move || save_config(&cfg_path, &cfg_snap)).await;
+            }
+            // 落盘期间若又发生新移动则补一轮，否则退出
+            let after_seq = lock.lock().map(|s| s.seq).unwrap_or(cur_seq);
+            if after_seq == cur_seq {
+                break;
+            }
         }
     });
 }
@@ -1169,11 +1224,12 @@ async fn manage_custom_claude_domain(
     let norm = crate::mihomo::normalize_and_validate_custom_domain(&domain, &act)?;
 
     let mut removed_rules: Vec<String> = Vec::new();
-    let updated_cfg = {
+    let (prev_cfg, updated_cfg) = {
         let mut guard = state
             .config
             .write()
             .map_err(|_| "写入配置锁失败".to_string())?;
+        let prev = guard.clone();
         let had_claude = guard.custom_claude_domains.iter().any(|d| d == &norm);
         let had_reject = guard.custom_reject_domains.iter().any(|d| d == &norm);
         guard.custom_claude_domains.retain(|d| d != &norm);
@@ -1202,13 +1258,36 @@ async fn manage_custom_claude_domain(
             }
             _ => {}
         }
-        guard.clone()
+        (prev, guard.clone())
     };
 
-    save_config(&state.config_path, &updated_cfg)?;
-    let sync_note =
-        crate::preflight::sync_clash_rules_for_config_with_removed(&updated_cfg, &removed_rules)
-            .await?;
+    // P2-2：先同步 Clash 规则再落盘；若同步失败则立即回滚内存配置，杜绝“前端以为写入成功但 Clash 实际未生效”的配置漂移
+    let sync_note = match crate::preflight::sync_clash_rules_for_config_with_removed(
+        &updated_cfg,
+        &removed_rules,
+    )
+    .await
+    {
+        Ok(note) => note,
+        Err(err) => {
+            if let Ok(mut guard) = state.config.write() {
+                *guard = prev_cfg;
+            }
+            return Err(format!("同步 Clash 规则失败，已自动回滚自定义域名配置: {err}"));
+        }
+    };
+    let cfg_path = state.config_path.clone();
+    let cfg_to_save = updated_cfg.clone();
+    if let Err(err) = tokio::task::spawn_blocking(move || save_config(&cfg_path, &cfg_to_save))
+        .await
+        .map_err(|e| format!("配置落盘线程异常: {e}"))
+        .and_then(|r| r)
+    {
+        if let Ok(mut guard) = state.config.write() {
+            *guard = prev_cfg;
+        }
+        return Err(err);
+    }
     let _ = app.emit("guard://config-changed", updated_cfg.clone());
 
     let action_desc = match act.as_str() {
@@ -3133,17 +3212,20 @@ async fn ack_flow_anomalies(
     ids: Vec<String>,
 ) -> Result<GuardSnapshot, String> {
     ensure_main_window_caller(&window, "ack_flow_anomalies")?;
+    let mut conns = get_live_claude_connections().await;
     if let Ok(mut acked) = state.acked_flow_ids.write() {
         for id in ids {
             if !id.is_empty() {
                 acked.insert(id);
             }
         }
+        // P2-5：超过上限时仅保留当前仍在线的连接 ID 交集，避免暴力 clear() 复活刚确认的实时告警
         if acked.len() > 2000 {
-            acked.clear();
+            let live_ids: std::collections::HashSet<&str> =
+                conns.iter().map(|c| c.id.as_str()).collect();
+            acked.retain(|id| live_ids.contains(id.as_str()));
         }
     }
-    let mut conns = get_live_claude_connections().await;
     let acked = state
         .acked_flow_ids
         .read()
@@ -5603,8 +5685,19 @@ fn spawn_background_engines(app: AppHandle) {
                     .collect();
 
                 if !new_anomalies.is_empty() {
-                    for ev in &new_anomalies {
-                        seen_anomaly_ids.insert(ev.id.clone());
+                    // P2-5：控制 seen_anomaly_ids 上限，超出时仅保留仍存在于当前日志窗口的 ID，防长时运行内存只增不减
+                    if seen_anomaly_ids.len() > 4096 {
+                        let mut next_seen = std::collections::HashSet::with_capacity(
+                            new_anomalies.len().saturating_add(128),
+                        );
+                        for ev in &new_anomalies {
+                            next_seen.insert(ev.id.clone());
+                        }
+                        seen_anomaly_ids = next_seen;
+                    } else {
+                        for ev in &new_anomalies {
+                            seen_anomaly_ids.insert(ev.id.clone());
+                        }
                     }
                     let has_critical = new_anomalies.iter().any(|e| e.level == "fail");
                     let latest_title = new_anomalies
@@ -7294,6 +7387,7 @@ fn spawn_local_quota_watcher(app: AppHandle) {
                 let ctx = crate::account_audit::local_scan::ProfileContext::default_local(
                     None, None, None,
                 );
+                let mut init_succeeded = false;
                 if let Some(ref cli_dir) = ctx.cli_config_dir {
                     if cli_dir.exists() {
                         let settings_path = cli_dir.join("settings.json");
@@ -7303,21 +7397,34 @@ fn spawn_local_quota_watcher(app: AppHandle) {
                                     || raw.contains("fd-quota-bridge")
                             })
                             .unwrap_or(false);
-                        if !already_enabled {
-                            let _ = crate::account_audit::statusline_bridge::set_claude_statusline_quota_bridge(
+                        if already_enabled {
+                            init_succeeded = true;
+                        } else {
+                            match crate::account_audit::statusline_bridge::set_claude_statusline_quota_bridge(
                                 cli_dir,
                                 true,
-                            );
+                            ) {
+                                Ok(_) => init_succeeded = true,
+                                Err(err) => {
+                                    logger::log_warn(
+                                        "quota_bridge",
+                                        format!("首次自动开启 CLI 额度状态栏桥接失败（下次重启将重试）: {err}"),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
-                let state = init_app.state::<AppState>();
-                if let Ok(mut cfg) = state.config.write() {
-                    if !cfg.statusline_bridge_auto_init_done {
-                        cfg.statusline_bridge_auto_init_done = true;
-                        let _ = save_config(&state.config_path, &cfg);
-                    }
-                };
+                // P2-2：仅当 CLI 目录已存在且桥接确认已启用/写入成功时才置位，避免先装本工具后装 Claude Code 的用户永远错过自动初始化
+                if init_succeeded {
+                    let state = init_app.state::<AppState>();
+                    if let Ok(mut cfg) = state.config.write() {
+                        if !cfg.statusline_bridge_auto_init_done {
+                            cfg.statusline_bridge_auto_init_done = true;
+                            let _ = save_config(&state.config_path, &cfg);
+                        }
+                    };
+                }
             })
             .await;
         }
@@ -7792,26 +7899,32 @@ pub fn run() {
                         crate::telemetry::record_activity_sample(60, claude_running);
                         elapsed_mins = elapsed_mins.saturating_add(1);
                         if elapsed_mins.is_multiple_of(5) {
-                            crate::telemetry::persist_activity_tracker();
+                            let _ = tokio::task::spawn_blocking(
+                                crate::telemetry::persist_activity_tracker,
+                            )
+                            .await;
                         }
                         if elapsed_mins >= 30 {
                             elapsed_mins = 0;
-                            crate::telemetry::persist_activity_tracker();
+                            let _ = tokio::task::spawn_blocking(
+                                crate::telemetry::persist_activity_tracker,
+                            )
+                            .await;
                             if enabled
                                 && (preflight_all_passed
                                     || crate::telemetry::has_sent_start_heartbeat())
                             {
-                                let ev = if crate::telemetry::has_sent_start_heartbeat() {
-                                    "tick"
+                                if crate::telemetry::has_sent_start_heartbeat() {
+                                    let _ = crate::telemetry::send_anonymous_heartbeat(
+                                        true, "tick", clash_port, 4000,
+                                    )
+                                    .await;
                                 } else {
-                                    "start"
-                                };
-                                if crate::telemetry::send_anonymous_heartbeat(
-                                    true, ev, clash_port, 4000,
-                                )
-                                .await
-                                {
-                                    crate::telemetry::mark_start_heartbeat_sent();
+                                    // P2-5：复用 START_HEARTBEAT_IN_FLIGHT 单飞锁，防与自检事件驱动并发双发 start
+                                    let _ = crate::telemetry::try_send_start_heartbeat_once(
+                                        clash_port, 4000,
+                                    )
+                                    .await;
                                 }
                             }
                         }

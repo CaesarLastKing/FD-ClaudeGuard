@@ -33,7 +33,12 @@ function walk(dir, exts, out = []) {
 }
 
 const toCamel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
-const rsFiles = walk(path.join(ROOT, "src-tauri/src"), [".rs"]);
+const rsFiles = [
+  ...walk(path.join(ROOT, "src-tauri/src"), [".rs"]),
+  ...(fs.existsSync(path.join(ROOT, "src-tauri/quota-bridge/src"))
+    ? walk(path.join(ROOT, "src-tauri/quota-bridge/src"), [".rs"])
+    : []),
+];
 const tsFiles = walk(path.join(ROOT, "src"), [".ts", ".tsx", ".css"]);
 
 // 1. Command & 参数检查
@@ -213,6 +218,35 @@ for (const qm of workerJs.matchAll(/SELECT\s+([\s\S]+?)\s+FROM\s+([a-z_]+)/gi)) 
       if (!cols.has(selCol)) {
         errors.push(`[Worker SQL] 表 ${qm[2]} 中不存在列 "${selCol}"`);
       }
+    }
+  }
+}
+// P2-7：补齐 Worker INSERT INTO / UPDATE 表名与列名全量校验（消除 SQL 漂移盲区）
+for (const im of workerJs.matchAll(/INSERT\s+(?:OR\s+\w+\s+)?INTO\s+([a-z_]+)\s*\(([^)]+)\)/gi)) {
+  const tbl = im[1];
+  const cols = tableCols.get(tbl);
+  if (!cols) {
+    errors.push(`[Worker SQL] INSERT 引用了 schema.sql 不存在的表: ${tbl}`);
+    continue;
+  }
+  for (const rawCol of im[2].split(",")) {
+    const c = rawCol.trim();
+    if (c && !cols.has(c)) {
+      errors.push(`[Worker SQL] INSERT 表 ${tbl} 中不存在列 "${c}"`);
+    }
+  }
+}
+for (const um of workerJs.matchAll(/UPDATE\s+([a-z_]+)\s+SET\s+([\s\S]+?)(?:\s+WHERE\b|\s+RETURNING\b|`|")/gi)) {
+  const tbl = um[1];
+  const cols = tableCols.get(tbl);
+  if (!cols) {
+    errors.push(`[Worker SQL] UPDATE 引用了 schema.sql 不存在的表: ${tbl}`);
+    continue;
+  }
+  for (const assign of splitTopLevelSqlItems(um[2])) {
+    const lhs = assign.split("=")[0]?.trim();
+    if (lhs && /^[a-z_][a-z0-9_]*$/i.test(lhs) && !cols.has(lhs)) {
+      errors.push(`[Worker SQL] UPDATE 表 ${tbl} 中不存在列 "${lhs}"`);
     }
   }
 }
@@ -443,16 +477,24 @@ const NON_MAIN_ALLOWED_CMDS = new Set([
   "check_app_update",
 ]);
 const libRsProd = stripRustTests(fs.readFileSync(path.join(ROOT, "src-tauri/src/lib.rs"), "utf8"));
+// P2-7：先剥离单行与块注释再做主窗权限守卫匹配，杜绝注释里的字符串绕过门禁
+const stripRustComments = (src) =>
+  src
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "");
 let guardedCmdCount = 0;
 for (const cmd of registeredCmds) {
   if (NON_MAIN_ALLOWED_CMDS.has(cmd)) continue;
   guardedCmdCount++;
-  const re = new RegExp(`#\\[tauri::command\\][\\s\\S]{0,600}?fn\\s+${cmd}\\s*\\([\\s\\S]{0,600}?\\{([\\s\\S]{0,500})`);
+  const re = new RegExp(`#\\[tauri::command\\][\\s\\S]{0,600}?fn\\s+${cmd}\\s*\\([\\s\\S]{0,600}?\\{([\\s\\S]{0,600})`);
   const m = libRsProd.match(re);
   if (!m) {
     errors.push(`[IpcWindowGuard] 未在 src-tauri/src/lib.rs 找到预期受控命令 ${cmd}`);
-  } else if (!/ensure_main_window_caller\s*\(|window\.label\(\)\s*!=\s*"main"/.test(m[1])) {
-    errors.push(`[IpcWindowGuard] 受控命令 ${cmd} 缺失主窗口权限隔离守卫 (ensure_main_window_caller)`);
+  } else {
+    const bodyNoComments = stripRustComments(m[1]);
+    if (!/ensure_main_window_caller\s*\(|window\.label\(\)\s*!=\s*"main"/.test(bodyNoComments)) {
+      errors.push(`[IpcWindowGuard] 受控命令 ${cmd} 缺失主窗口权限隔离守卫 (ensure_main_window_caller)`);
+    }
   }
 }
 
@@ -468,8 +510,9 @@ for (const f of rsFiles) {
     const ln = lines[i];
     if (/^\s*\/\//.test(ln)) continue;
     if (!/\bfs::write\s*\(/.test(ln)) continue;
-    // 唯一合法豁免：config/mod.rs 中 atomic_write_text_safe 内部写唯一临时文件 &tmp_path
+    // 唯一合法豁免：两个独立 crate 的原子写原语内部写唯一临时文件
     if (rel === "src-tauri/src/config/mod.rs" && ln.includes("&tmp_path")) continue;
+    if (rel === "src-tauri/quota-bridge/src/main.rs" && ln.includes("&tmp")) continue;
     errors.push(`[AtomicWrite] ${rel}:${i + 1} 生产代码禁止裸用 fs::write，请统一收口至 crate::config::atomic_write_text_safe`);
   }
 }

@@ -620,6 +620,13 @@ pub async fn flush_telemetry_events_if_enabled(
         return;
     }
 
+    // P2-5：L2 遥测批次发送串行化互斥锁，防止并发重复发网击穿去重与日配额
+    static L2_UPLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _upload_guard = L2_UPLOAD_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
     let today = chrono::Local::now().format("%Y%m%d").to_string();
     let now_unix = chrono::Utc::now().timestamp();
 
@@ -857,6 +864,22 @@ pub fn has_sent_start_heartbeat() -> bool {
 /// 标记当前进程已成功送达首次心跳（供 30 分钟常规 tick 成功时同步收口）
 pub fn mark_start_heartbeat_sent() {
     START_HEARTBEAT_SENT.store(true, Ordering::Release);
+}
+
+/// P2-5：复用 START_HEARTBEAT_IN_FLIGHT 单飞锁的异步 start 心跳发送（防止 30m 循环与自检事件驱动并发双发 start）
+pub async fn try_send_start_heartbeat_once(clash_port: Option<u16>, timeout_ms: u64) -> bool {
+    if START_HEARTBEAT_SENT.load(Ordering::Acquire) {
+        return true;
+    }
+    if START_HEARTBEAT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let ok = send_anonymous_heartbeat(true, "start", clash_port, timeout_ms).await;
+    if ok {
+        START_HEARTBEAT_SENT.store(true, Ordering::Release);
+    }
+    START_HEARTBEAT_IN_FLIGHT.store(false, Ordering::Release);
+    ok
 }
 
 /// 自检完成 / 12 项全部通过后的唯一事件驱动 start 心跳入口：

@@ -468,7 +468,7 @@ pub fn migrate_config_if_needed(cfg: &mut AppConfig) -> bool {
         cfg.boot_start = true;
         cfg.boot_hud_only = true;
     }
-    if cfg.config_schema_version < 3 {
+    if cfg.config_schema_version == 2 {
         cfg.telemetry_tool_diag_enabled = true;
         cfg.telemetry_claude_summary_enabled = true;
     }
@@ -611,7 +611,7 @@ mod tests {
         assert!(!reloaded.telemetry_tool_diag_enabled);
         assert!(!reloaded.telemetry_claude_summary_enabled);
 
-        // 3. v2 配置（曾被 v0.4.25 迁为 telemetry=false 且用户关闭了悬浮窗）升至 v3：仅恢复遥测默认开启，绝不覆写用户已关闭的悬浮窗
+        // 3. v2 配置（曾被 v0.4.25/26 误迁为 telemetry=false 且用户关闭了悬浮窗）升至 v3：仅恢复遥测默认开启，绝不覆写用户已关闭的悬浮窗
         let p_v2 = dir.path().join("config-v2.json");
         fs::write(
             &p_v2,
@@ -624,6 +624,19 @@ mod tests {
         assert!(!cfg_v2.show_hud, "v2->v3 迁移不得覆盖用户原有悬浮窗偏好");
         assert!(cfg_v2.telemetry_tool_diag_enabled);
         assert!(cfg_v2.telemetry_claude_summary_enabled);
+
+        // 4. P2-8：v1 时代就主动手动关闭过遥测的老用户升至 v3，必须保留其关闭选择（绝不强行翻开）
+        let p_v1 = dir.path().join("config-v1.json");
+        fs::write(
+            &p_v1,
+            r#"{"configSchemaVersion":1,"telemetryToolDiagEnabled":false,"telemetryClaudeSummaryEnabled":false}"#,
+        )
+        .unwrap();
+        let mut cfg_v1 = load_config(&p_v1);
+        assert!(migrate_config_if_needed(&mut cfg_v1));
+        assert_eq!(cfg_v1.config_schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert!(!cfg_v1.telemetry_tool_diag_enabled, "v1 老用户主动关闭的遥测开关必须保留");
+        assert!(!cfg_v1.telemetry_claude_summary_enabled, "v1 老用户主动关闭的遥测开关必须保留");
     }
 
     #[test]

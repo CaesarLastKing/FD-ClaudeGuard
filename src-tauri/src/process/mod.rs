@@ -1515,7 +1515,7 @@ pub fn launch_claude_desktop_unelevated(target: &ClaudeLaunchTarget) -> Result<S
             .spawn()
             .map_err(|e| format!("通过系统桌面外壳降权拉起 Claude Desktop 失败: {e}"))?;
 
-        // 异步委派后做短暂进程确认（最多 2.5s），确认 claude.exe 已实际拉起
+        // 异步委派后做短暂进程确认（最多 2.5s），确认 claude.exe 已实际拉起；P2-2：0 进程绝不假报成功
         let mut observed_procs = 0usize;
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(250));
@@ -1524,6 +1524,11 @@ pub fn launch_claude_desktop_unelevated(target: &ClaudeLaunchTarget) -> Result<S
                 observed_procs = procs.len();
                 break;
             }
+        }
+        if observed_procs == 0 {
+            return Err(
+                "已向 Windows 桌面外壳派发启动指令，但 2.5 秒内未观测到 Claude 进程启动；请检查 Claude Desktop 是否安装完整、是否正在更新或被安全软件拦截。".into(),
+            );
         }
         let desc = match target {
             ClaudeLaunchTarget::MsixAppUserModelId { aumid, .. } => {

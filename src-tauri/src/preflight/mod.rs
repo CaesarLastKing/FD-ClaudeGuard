@@ -3696,6 +3696,18 @@ async fn probe_local_ban_contamination(current_node: &str) -> (PreflightItem, bo
     )
 }
 
+fn read_file_tail_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len > max_bytes {
+        f.seek(SeekFrom::End(-(max_bytes as i64)))?;
+    }
+    let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
+    f.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 fn scan_claude_logs_for_ban() -> (usize, Vec<String>, Vec<String>, bool) {
     // 统一复用 watchdog 的目录发现（已覆盖 Classic + MSIX + Claude-Data），消除多套路径口径不一致
     let log_files = crate::watchdog::discover_claude_log_files();
@@ -3706,13 +3718,9 @@ fn scan_claude_logs_for_ban() -> (usize, Vec<String>, Vec<String>, bool) {
 
     for path in log_files {
         scanned += 1;
-        if let Ok(bytes) = fs::read(&path) {
-            let slice = if bytes.len() > 2 * 1024 * 1024 {
-                &bytes[bytes.len() - 2 * 1024 * 1024..]
-            } else {
-                &bytes
-            };
-            let text = String::from_utf8_lossy(slice);
+        // P2-4：按文件尾部流式 seek 最多读取 2MB，杜绝大日志整文件 fs::read 造成内存尖峰
+        if let Ok(bytes) = read_file_tail_bytes(&path, 2 * 1024 * 1024) {
+            let text = String::from_utf8_lossy(&bytes);
             if scan_text_for_kyc_or_perm_notice(&text) {
                 has_kyc_notice = true;
             }
@@ -5918,21 +5926,63 @@ const FD_CLAUDE_FIXED_RULES: &[&str] = &[
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,accounts.google.com)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,oauth2.googleapis.com)),REJECT",
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,appleid.apple.com)),REJECT",
-    // 第 3 层防回传：拦截第三方纯遥测上报域名（刻意不拦 statsig.anthropic.com）
-    "DOMAIN-SUFFIX,sentry.io,REJECT",
-    "DOMAIN-SUFFIX,datadoghq.com,REJECT",
-    "DOMAIN-SUFFIX,browser-intake-datadoghq.com,REJECT",
-    "DOMAIN-SUFFIX,datadoghq.eu,REJECT",
-    "DOMAIN-SUFFIX,statsigapi.net,REJECT",
-    "DOMAIN-SUFFIX,statsig.com,REJECT",
-    "DOMAIN-SUFFIX,statsigcdn.com,REJECT",
-    "DOMAIN-SUFFIX,featureassets.org,REJECT",
-    "DOMAIN-SUFFIX,prodregistryv2.org,REJECT",
-    "DOMAIN-SUFFIX,intercom.io,REJECT",
-    "DOMAIN-SUFFIX,intercomcdn.com,REJECT",
-    "DOMAIN-SUFFIX,segment.io,REJECT",
-    "DOMAIN-SUFFIX,api.segment.com,REJECT",
-    "DOMAIN-SUFFIX,honeycomb.io,REJECT",
+    // 第 3 层防回传（P2-1）：精准限定仅拦截 Claude 关联进程的第三方遥测域（绝不全局误伤浏览器 Sentry/Datadog/Intercom，亦不拦 statsig.anthropic.com）
+    "AND,((DOMAIN-SUFFIX,sentry.io),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,sentry.io),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,sentry.io),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,sentry.io),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,datadoghq.com),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,datadoghq.com),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,datadoghq.com),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,datadoghq.com),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,browser-intake-datadoghq.com),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,browser-intake-datadoghq.com),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,browser-intake-datadoghq.com),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,browser-intake-datadoghq.com),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,datadoghq.eu),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,datadoghq.eu),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,datadoghq.eu),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,datadoghq.eu),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsigapi.net),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsigapi.net),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsigapi.net),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsigapi.net),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsig.com),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsig.com),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsig.com),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsig.com),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsigcdn.com),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsigcdn.com),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsigcdn.com),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,statsigcdn.com),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,featureassets.org),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,featureassets.org),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,featureassets.org),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,featureassets.org),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,prodregistryv2.org),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,prodregistryv2.org),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,prodregistryv2.org),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,prodregistryv2.org),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,intercom.io),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,intercom.io),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,intercom.io),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,intercom.io),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,intercomcdn.com),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,intercomcdn.com),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,intercomcdn.com),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,intercomcdn.com),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,segment.io),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,segment.io),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,segment.io),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,segment.io),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,api.segment.com),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,api.segment.com),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,api.segment.com),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,api.segment.com),(PROCESS-NAME,cowork-svc.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,honeycomb.io),(PROCESS-NAME,Claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,honeycomb.io),(PROCESS-NAME,claude.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,honeycomb.io),(PROCESS-NAME,chrome-native-host.exe)),REJECT",
+    "AND,((DOMAIN-SUFFIX,honeycomb.io),(PROCESS-NAME,cowork-svc.exe)),REJECT",
     // Claude 官方全家桶 & KYC 核验域强制锁死 Claude-Fixed
     "DOMAIN-SUFFIX,anthropic.com,Claude-Fixed",
     "DOMAIN-SUFFIX,anthropic.ai,Claude-Fixed",
@@ -6117,7 +6167,16 @@ pub fn build_claude_fixed_rules_full(
         }
     }
     for &d in TELEMETRY_REJECT_DOMAINS {
-        push_unique(format!("DOMAIN-SUFFIX,{d},REJECT"));
+        for proc_name in [
+            "Claude.exe",
+            "claude.exe",
+            "chrome-native-host.exe",
+            "cowork-svc.exe",
+        ] {
+            push_unique(format!(
+                "AND,((DOMAIN-SUFFIX,{d}),(PROCESS-NAME,{proc_name})),REJECT"
+            ));
+        }
     }
     for d in custom_reject_domains {
         if let Ok(norm) = crate::mihomo::normalize_and_validate_custom_domain(d, "reject") {
@@ -9032,7 +9091,7 @@ rules:
             .filter_map(|r| r.as_str())
             .collect();
         assert_eq!(rules[0], QUIC_REJECT_RULES[0]);
-        assert!(rules.contains(&"DOMAIN-SUFFIX,sentry.io,REJECT"));
+        assert!(rules.contains(&"AND,((DOMAIN-SUFFIX,sentry.io),(PROCESS-NAME,Claude.exe)),REJECT"));
         let claude_rule_idx = rules
             .iter()
             .position(|r| *r == "DOMAIN-SUFFIX,claude.ai,Claude-Fixed")
@@ -9706,7 +9765,7 @@ rules:
         assert_eq!(doc["find-process-mode"].as_str(), Some("strict"));
         let rules_on: Vec<&str> = doc["rules"].as_sequence().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert!(rules_on.contains(&"DOMAIN-SUFFIX,challenges.cloudflare.com,Claude-Fixed"));
-        assert!(rules_on.contains(&"DOMAIN-SUFFIX,browser-intake-datadoghq.com,REJECT"));
+        assert!(rules_on.contains(&"AND,((DOMAIN-SUFFIX,browser-intake-datadoghq.com),(PROCESS-NAME,Claude.exe)),REJECT"));
 
         // 关闭 CF/Stripe 开关后再次注入：移除 Claude-Fixed 的 3 条可选规则，但保留机场原有规则
         inject_claude_fixed_into_yaml_value_with_options(&mut doc, false).unwrap();
@@ -9990,7 +10049,7 @@ dns:
         if let Some(rules_seq) = legacy_doc.get_mut("rules").and_then(|v| v.as_sequence_mut()) {
             rules_seq.retain(|r| {
                 let s = r.as_str().unwrap_or("");
-                !s.contains("browser-intake-datadoghq.com,REJECT")
+                !s.contains("browser-intake-datadoghq.com")
                     && !s.contains("withpersona.com,Claude-Fixed")
                     && !s.contains("challenges.cloudflare.com,Claude-Fixed")
                     && !s.contains("chrome-native-host.exe,Claude-Fixed")
@@ -10112,7 +10171,7 @@ dns:
         let yaml_after_rb = fs::read_to_string(&runtime_yaml_path).expect("read yaml after rollback");
         assert!(!yaml_after_rb.contains("Claude-Fixed"), "撤回后 clash-verge.yaml 不得残留 Claude-Fixed");
         assert!(
-            !yaml_after_rb.contains("browser-intake-datadoghq.com,REJECT"),
+            !yaml_after_rb.contains("browser-intake-datadoghq.com"),
             "E1 回归：撤回后 clash-verge.yaml 不得残留本工具注入的 REJECT 遥测规则"
         );
 

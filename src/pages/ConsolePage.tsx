@@ -960,25 +960,6 @@ export function ConsolePage() {
                   : `请先确认 ${Math.max(1, warnCount)} 项风险`}
               </span>
             </button>
-          ) : snapshot.bgClaudeProcs > 0 ? (
-            <button
-              type="button"
-              data-testid="btn-safe-exit-claude"
-              className="guard-btn guard-btn-danger-soft"
-              disabled={exitingClaude || checking || fixing}
-              onClick={() => void safeExitClaude()}
-            >
-              {exitingClaude ? (
-                <Loader2 size={13} strokeWidth={1.85} className="guard-spin" />
-              ) : (
-                <Power size={13} strokeWidth={1.55} />
-              )}
-              <span>
-                {exitingClaude
-                  ? "正在安全退出..."
-                  : `安全退出 Claude（${snapshot.bgClaudeProcs} 进程运行中）`}
-              </span>
-            </button>
           ) : (
             <button
               type="button"
@@ -1268,7 +1249,10 @@ export function ConsolePage() {
                   const copyEvidenceText = async () => {
                     const text = `[${selectedItem.title}] (${selectedItem.status})\n${selectedItem.summary}\n${selectedItem.evidence}`;
                     try {
-                      await navigator.clipboard?.writeText(text);
+                      if (!navigator.clipboard?.writeText) {
+                        throw new Error("clipboard unavailable");
+                      }
+                      await navigator.clipboard.writeText(text);
                       setCopiedEvidence(true);
                       pushToast("已复制实测诊断摘要", selectedItem.title, "ok");
                       window.setTimeout(() => setCopiedEvidence(false), 1800);

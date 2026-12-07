@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CleanConfirmModal } from "@/components/CleanConfirmModal";
-import { NetworkRescueRollbackPanel } from "@/components/NetworkRescueRollbackPanel";
+import { SettingsModal } from "@/components/SettingsModal";
 import { SettingsModal } from "@/components/SettingsModal";
 import { Sidebar } from "@/components/Sidebar";
 import { WindowChrome } from "@/components/WindowChrome";
@@ -134,7 +134,7 @@ describe("v0.2.9 真机回归：熔断与盯防联动、无锁文案清理与出
       items: [],
     });
 
-    render(<NetworkRescueRollbackPanel />);
+    render(<SettingsModal open initialTab="recovery" onClose={() => {}} />);
     await waitFor(() => {
       expect(screen.getByText(/熔断防护生效中/)).toBeInTheDocument();
     });
