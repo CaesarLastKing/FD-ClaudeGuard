@@ -88,31 +88,38 @@ fn now_epoch_ms_i64() -> i64 {
         .unwrap_or(0)
 }
 
-/// 将 Unix 秒/毫秒时间戳或 RFC3339 字符串统一规范化为 ISO-8601 UTC 字符串
-fn normalize_resets_at(val: Option<&Value>) -> Option<String> {
-    let v = val?;
+/// 严格将 Unix 秒/毫秒时间戳或 RFC3339 字符串规范化为 ISO-8601 UTC 字符串（Fail-Closed）：
+/// 仅缺省 / `null` / 空串返回 `Ok(None)`；非空畸形字符串、负数/0、溢出时间戳或非法类型返回 `Err(())` 整份拒收
+fn normalize_resets_at(val: Option<&Value>) -> Result<Option<String>, ()> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
     if let Some(s) = v.as_str() {
         let trimmed = s.trim();
         if trimmed.is_empty() {
-            return None;
+            return Ok(None);
         }
         if DateTime::parse_from_rfc3339(trimmed).is_ok() {
-            return Some(trimmed.to_string());
+            return Ok(Some(trimmed.to_string()));
         }
         if let Ok(num) = trimmed.parse::<i64>() {
-            return epoch_to_iso(num);
+            return epoch_to_iso(num).map(Some).ok_or(());
         }
-        return None;
+        return Err(());
     }
     if let Some(n) = v.as_i64() {
-        return epoch_to_iso(n);
+        return epoch_to_iso(n).map(Some).ok_or(());
     }
     if let Some(f) = v.as_f64() {
-        if f.is_finite() && f > 0.0 {
-            return epoch_to_iso(f.round() as i64);
+        if f.is_finite() && f > 0.0 && f <= (i64::MAX as f64) {
+            return epoch_to_iso(f.round() as i64).map(Some).ok_or(());
         }
+        return Err(());
     }
-    None
+    Err(())
 }
 
 fn epoch_to_iso(raw: i64) -> Option<String> {
@@ -129,9 +136,9 @@ fn epoch_to_iso(raw: i64) -> Option<String> {
 }
 
 /// 从 `rate_limits` 子对象中提取百分比（0..=100）与规范化重置时间
-fn extract_rate_bucket(bucket: Option<&Value>) -> (Option<f64>, Option<String>) {
+fn extract_rate_bucket(bucket: Option<&Value>) -> Result<(Option<f64>, Option<String>), ()> {
     let Some(obj) = bucket.and_then(|v| v.as_object()) else {
-        return (None, None);
+        return Ok((None, None));
     };
     let pct = obj
         .get("used_percentage")
@@ -141,8 +148,8 @@ fn extract_rate_bucket(bucket: Option<&Value>) -> (Option<f64>, Option<String>) 
         .and_then(|v| v.as_f64())
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(0.0, 100.0));
-    let resets = normalize_resets_at(obj.get("resets_at").or_else(|| obj.get("resetsAt")));
-    (pct, resets)
+    let resets = normalize_resets_at(obj.get("resets_at").or_else(|| obj.get("resetsAt")))?;
+    Ok((pct, resets))
 }
 
 /// 从本机受安全校验的 `CLAUDE_CONFIG_DIR/.claude.json` 或 `~/.claude.json` 快速读取当前 `oauthAccount.organizationUuid` 前 8 位（防多号串账）
@@ -172,9 +179,9 @@ pub fn parse_statusline_stdin_payload(
     let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let rl = val.get("rate_limits").or_else(|| val.get("rateLimits"))?;
     let (five_pct, five_resets) =
-        extract_rate_bucket(rl.get("five_hour").or_else(|| rl.get("fiveHour")));
+        extract_rate_bucket(rl.get("five_hour").or_else(|| rl.get("fiveHour"))).ok()?;
     let (seven_pct, seven_resets) =
-        extract_rate_bucket(rl.get("seven_day").or_else(|| rl.get("sevenDay")));
+        extract_rate_bucket(rl.get("seven_day").or_else(|| rl.get("sevenDay"))).ok()?;
     // 任一窗口重置时间超出物理上界（如 5h > 5h15m 或 7d > 7d1h）即判定整份载荷异常，整体拒收防污染
     if is_quota_reset_out_of_bounds(five_resets.as_deref(), now_ms, FIVE_HOUR_MAX_FUTURE_MS)
         || is_quota_reset_out_of_bounds(seven_resets.as_deref(), now_ms, SEVEN_DAY_MAX_FUTURE_MS)
@@ -210,10 +217,10 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
     if crate::rollback::is_current_process_elevated_fail_closed() {
         return;
     }
-    let Ok(raw_chain) = fs::read_to_string(chain_path) else {
+    let Ok(raw_chain) = crate::config::read_text_bounded_safe(chain_path, 256 * 1024) else {
         return;
     };
-    let Ok(cfg) = serde_json::from_str::<StatusLineChainConfig>(&raw_chain) else {
+    let Ok(cfg) = serde_json::from_str::<StatusLineChainConfig>(raw_chain.trim_start_matches('\u{feff}')) else {
         return;
     };
     let Some(orig_cmd) = cfg.original_command.as_deref().map(str::trim) else {
@@ -685,5 +692,17 @@ mod tests {
             parse_statusline_stdin_payload(poisoned_7d, now_ms, Some("a4722ea6".into())).is_none(),
             "7d 窗口超过 7d1h 的异常载荷必须整份拒收"
         );
+
+        for malformed in [
+            r#"{"rate_limits":{"five_hour":{"used_percentage":88.0,"resets_at":"not-a-date"}}}"#,
+            r#"{"rate_limits":{"five_hour":{"used_percentage":88.0,"resets_at":99999999999999999}}}"#,
+            r#"{"rate_limits":{"five_hour":{"used_percentage":88.0,"resets_at":-1}}}"#,
+            r#"{"rate_limits":{"five_hour":{"used_percentage":88.0,"resets_at":{}}}}"#,
+        ] {
+            assert!(
+                parse_statusline_stdin_payload(malformed, now_ms, Some("a4722ea6".into())).is_none(),
+                "非空畸形/溢出 resets_at 必须端到端整份拒收: {malformed}"
+            );
+        }
     }
 }

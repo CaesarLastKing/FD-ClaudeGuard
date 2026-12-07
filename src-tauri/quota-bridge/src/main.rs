@@ -123,14 +123,13 @@ fn is_safe_local_dir(dir: &Path) -> bool {
             }
         }
         if probe.exists() {
-            if let Ok(mut canon) = fs::canonicalize(&probe) {
-                for seg in tail.into_iter().rev() {
-                    canon.push(seg);
-                }
-                canon
-            } else {
-                dir.to_path_buf()
+            let Ok(mut canon) = fs::canonicalize(&probe) else {
+                return false;
+            };
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
             }
+            canon
         } else {
             dir.to_path_buf()
         }
@@ -225,35 +224,45 @@ fn epoch_to_iso(raw: i64) -> Option<String> {
     Some(dt.to_rfc3339())
 }
 
-fn normalize_resets_at(val: Option<&Value>) -> Option<String> {
-    let v = val?;
+/// 严格规范化 `resets_at`（Fail-Closed）：
+/// - 缺省、`null` 或纯空串返回 `Ok(None)`；
+/// - 合法 RFC3339 或有效正时间戳返回 `Ok(Some(iso))`；
+/// - 任意非空畸形字符串、负数/0、溢出时间戳或非法 JSON 类型一律返回 `Err(())` 整份拒收，杜绝静默降级为 `None` 绕过物理上界校验。
+fn normalize_resets_at(val: Option<&Value>) -> Result<Option<String>, ()> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
     if let Some(s) = v.as_str() {
         let trimmed = s.trim();
         if trimmed.is_empty() {
-            return None;
+            return Ok(None);
         }
         if DateTime::parse_from_rfc3339(trimmed).is_ok() {
-            return Some(trimmed.to_string());
+            return Ok(Some(trimmed.to_string()));
         }
         if let Ok(num) = trimmed.parse::<i64>() {
-            return epoch_to_iso(num);
+            return epoch_to_iso(num).map(Some).ok_or(());
         }
-        return None;
+        return Err(());
     }
     if let Some(n) = v.as_i64() {
-        return epoch_to_iso(n);
+        return epoch_to_iso(n).map(Some).ok_or(());
     }
     if let Some(f) = v.as_f64() {
-        if f.is_finite() && f > 0.0 {
-            return epoch_to_iso(f.round() as i64);
+        if f.is_finite() && f > 0.0 && f <= (i64::MAX as f64) {
+            return epoch_to_iso(f.round() as i64).map(Some).ok_or(());
         }
+        return Err(());
     }
-    None
+    Err(())
 }
 
-fn extract_rate_bucket(bucket: Option<&Value>) -> (Option<f64>, Option<String>) {
+fn extract_rate_bucket(bucket: Option<&Value>) -> Result<(Option<f64>, Option<String>), ()> {
     let Some(obj) = bucket.and_then(|v| v.as_object()) else {
-        return (None, None);
+        return Ok((None, None));
     };
     let pct = obj
         .get("used_percentage")
@@ -263,8 +272,8 @@ fn extract_rate_bucket(bucket: Option<&Value>) -> (Option<f64>, Option<String>) 
         .and_then(|v| v.as_f64())
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(0.0, 100.0));
-    let resets = normalize_resets_at(obj.get("resets_at").or_else(|| obj.get("resetsAt")));
-    (pct, resets)
+    let resets = normalize_resets_at(obj.get("resets_at").or_else(|| obj.get("resetsAt")))?;
+    Ok((pct, resets))
 }
 
 fn read_current_cli_org_prefix8() -> Option<String> {
@@ -314,9 +323,9 @@ fn parse_stdin_payload(raw: &str, now_ms: i64) -> Option<StatusLineQuotaFile> {
     let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let rl = val.get("rate_limits").or_else(|| val.get("rateLimits"))?;
     let (five_pct, five_resets) =
-        extract_rate_bucket(rl.get("five_hour").or_else(|| rl.get("fiveHour")));
+        extract_rate_bucket(rl.get("five_hour").or_else(|| rl.get("fiveHour"))).ok()?;
     let (seven_pct, seven_resets) =
-        extract_rate_bucket(rl.get("seven_day").or_else(|| rl.get("sevenDay")));
+        extract_rate_bucket(rl.get("seven_day").or_else(|| rl.get("sevenDay"))).ok()?;
     // 任一窗口重置时间超出物理上界（如 5h 窗口 > 5h15m 或 7d 窗口 > 7d1h）即判定整份载荷异常，整体拒收防污染
     if is_reset_out_of_bounds(five_resets.as_deref(), now_ms, FIVE_HOUR_MAX_FUTURE_MS)
         || is_reset_out_of_bounds(seven_resets.as_deref(), now_ms, SEVEN_DAY_MAX_FUTURE_MS)
@@ -521,8 +530,17 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Vec<u
     if is_current_process_elevated() {
         return None;
     }
-    let raw = fs::read_to_string(chain_path).ok()?;
-    let cfg: StatusLineChainConfig = serde_json::from_str(&raw).ok()?;
+    if is_reparse_or_symlink_path(chain_path) {
+        return None;
+    }
+    let file = fs::File::open(chain_path).ok()?;
+    let mut raw_bytes = Vec::new();
+    file.take(256 * 1024 + 1).read_to_end(&mut raw_bytes).ok()?;
+    if raw_bytes.len() > 256 * 1024 {
+        return None;
+    }
+    let raw = String::from_utf8(raw_bytes).ok()?;
+    let cfg: StatusLineChainConfig = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let orig_cmd = cfg.original_command?.trim().to_string();
     if orig_cmd.is_empty()
         || orig_cmd.contains("--statusline-bridge")
@@ -723,5 +741,19 @@ mod tests {
             is_reset_out_of_bounds(Some("not-a-timestamp"), 1_796_614_215_106, FIVE_HOUR_MAX_FUTURE_MS),
             "非空畸形 RFC3339 必须 Fail-Closed 拦截"
         );
+        // 端到端 parse_stdin_payload 必须整份拒收非空畸形、负数/0、超大溢出与非标类型 resets_at
+        let now_ms = 1_796_614_215_106i64;
+        for bad_payload in [
+            r#"{"rate_limits":{"five_hour":{"used_percentage":88.0,"resets_at":"not-a-date"}}}"#,
+            r#"{"rate_limits":{"five_hour":{"used_percentage":88.0,"resets_at":99999999999999999}}}"#,
+            r#"{"rate_limits":{"five_hour":{"used_percentage":88.0,"resets_at":-1}}}"#,
+            r#"{"rate_limits":{"five_hour":{"used_percentage":88.0,"resets_at":0}}}"#,
+            r#"{"rate_limits":{"five_hour":{"used_percentage":88.0,"resets_at":{}}}}"#,
+        ] {
+            assert!(
+                parse_stdin_payload(bad_payload, now_ms).is_none(),
+                "异常 resets_at 载荷必须端到端整份拒收: {bad_payload}"
+            );
+        }
     }
 }

@@ -320,14 +320,13 @@ pub(crate) fn is_safe_claude_config_dir(dir: &Path) -> bool {
             }
         }
         if probe.exists() {
-            if let Ok(mut canon) = fs::canonicalize(&probe) {
-                for seg in tail.into_iter().rev() {
-                    canon.push(seg);
-                }
-                canon
-            } else {
-                dir.to_path_buf()
+            let Ok(mut canon) = fs::canonicalize(&probe) else {
+                return false;
+            };
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
             }
+            canon
         } else {
             dir.to_path_buf()
         }
@@ -336,7 +335,13 @@ pub(crate) fn is_safe_claude_config_dir(dir: &Path) -> bool {
     let norm_of = |p: &Path| -> String {
         let s = p.to_string_lossy().replace('/', "\\");
         let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-        stripped.trim_end_matches('\\').to_ascii_lowercase()
+        stripped
+            .trim_end_matches('\\')
+            .split('\\')
+            .map(|seg| seg.trim_end_matches([' ', '.']))
+            .collect::<Vec<_>>()
+            .join("\\")
+            .to_ascii_lowercase()
     };
 
     let candidate_norms = [norm_of(dir), norm_of(&resolved_path)];
@@ -610,14 +615,14 @@ static CONFIG_WRITE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync:
 static CONFIG_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn load_config(path: &Path) -> AppConfig {
-    let mut cfg = match fs::read_to_string(path) {
+    let mut cfg = match read_text_bounded_safe(path, 4 * 1024 * 1024) {
         Ok(raw) => match serde_json::from_str::<AppConfig>(raw.trim_start_matches('\u{feff}')) {
             Ok(cfg) => cfg,
             Err(_) => {
-                // 损坏配置先备份留档，避免下次保存静默永久抹掉用户原配置
+                // 损坏配置走原子安全写入留档（拦截符号链接/重解析点），避免静默抹掉用户原配置
                 let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
                 let backup = path.with_extension(format!("json.corrupt-{ts}"));
-                let _ = fs::copy(path, backup);
+                let _ = atomic_write_text_safe(&backup, &raw, "备份损坏配置失败");
                 AppConfig::default()
             }
         },
