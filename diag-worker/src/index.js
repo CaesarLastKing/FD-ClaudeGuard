@@ -79,9 +79,9 @@ function scrubSensitiveText(raw) {
     .replace(/[A-Za-z]:\/Users\/[^\\/\r\n"']+/gi, "<USER_HOME>");
 }
 
-/** 递归对已解析 JSON 对象树执行深度脱敏（在 JSON.parse 之后运行，彻底封堵 \uXXXX Unicode 转义绕过） */
+/** 递归对已解析 JSON 对象树执行深度脱敏（在 JSON.parse 之后运行，彻底封堵 \uXXXX Unicode 转义与超深嵌套逃逸） */
 function scrubSensitiveValue(val, depth = 0) {
-  if (depth > 32) return val;
+  if (depth > 32) return "[TRUNCATED_DEPTH]";
   if (typeof val === "string") {
     return scrubSensitiveText(val);
   }
@@ -89,7 +89,7 @@ function scrubSensitiveValue(val, depth = 0) {
     return val.map((item) => scrubSensitiveValue(item, depth + 1));
   }
   if (val && typeof val === "object") {
-    const out = {};
+    const out = Object.create(null);
     for (const [k, v] of Object.entries(val)) {
       if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
       out[scrubSensitiveText(k)] = scrubSensitiveValue(v, depth + 1);

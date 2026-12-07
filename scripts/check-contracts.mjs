@@ -549,12 +549,12 @@ for (const cmd of registeredCmds) {
 for (const f of rsFiles) {
   const rel = path.relative(ROOT, f).replace(/\\/g, "/");
   const prod = stripRustTests(fs.readFileSync(f, "utf8"));
-  // 检测 Set-ItemProperty 前后 320 字符内任一方向出现单引号双写转义（防先转义再拼接与内联拼接两种绕过）
-  for (const m of prod.matchAll(/Set-ItemProperty/g)) {
+  // 检测 Set-ItemProperty 前后 320 字符内任一方向出现单引号双写转义（防先转义再拼接与内联拼接两种绕过，大小写不敏感）
+  for (const m of prod.matchAll(/Set-ItemProperty/gi)) {
     const start = Math.max(0, m.index - 320);
     const end = Math.min(prod.length, m.index + 320);
     const win = prod.slice(start, end);
-    if (/\.replace\(\s*(?:'\\''|"'" )\s*,\s*"''"\s*\)/.test(win) || /\.replace\(\s*"'"\s*,\s*"''"\s*\)/.test(win)) {
+    if (/\.replace\(\s*(?:'\\''|"'")\s*,\s*"''"\s*\)/.test(win)) {
       errors.push(
         `[Ps51QuoteInjection] ${rel} 禁止用单引号替换向 Set-ItemProperty 拼接用户可控值（PS 5.1 弯引号可闭合注入），请改用原生 winreg 或 Base64 解码表达式`
       );

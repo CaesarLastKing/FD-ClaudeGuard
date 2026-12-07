@@ -1428,7 +1428,53 @@ pub fn build_unelevated_explorer_arg(target: &ClaudeLaunchTarget) -> String {
     }
 }
 
-/// 检测 Windows 桌面外壳 `explorer.exe` 是否处于运行状态（Win32 Toolhelp 快照，零弹窗）
+/// 解析受系统 ACL 保护的 `%SystemRoot%\explorer.exe` 绝对路径（杜绝管理员进程因 CWD 搜索顺序命中恶意相对名 `explorer.exe`）
+pub fn resolve_system_explorer_exe() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+        use winreg::RegKey;
+
+        let mut roots: Vec<PathBuf> = Vec::with_capacity(3);
+        if let Ok(nt) = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", KEY_READ)
+        {
+            if let Ok(sr) = nt.get_value::<String, _>("SystemRoot") {
+                if !sr.trim().is_empty() {
+                    roots.push(PathBuf::from(sr.trim()));
+                }
+            }
+        }
+        if let Ok(sr) = std::env::var("SystemRoot") {
+            if !sr.trim().is_empty() {
+                roots.push(PathBuf::from(sr.trim()));
+            }
+        }
+        roots.push(PathBuf::from(r"C:\Windows"));
+
+        for root in roots {
+            let candidate = root.join("explorer.exe");
+            if candidate.is_file()
+                && crate::config::ensure_no_reparse_point_in_path(
+                    &candidate,
+                    "校验系统 explorer.exe 路径失败",
+                )
+                .is_ok()
+            {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 检测**当前登录会话**的 Windows 桌面外壳 `explorer.exe` 是否处于运行状态：
+/// - 必须通过 `GetShellWindow()` + `GetWindowThreadProcessId` 确认当前会话真实存在桌面外壳句柄，
+///   并在 Toolhelp 快照中核对该 PID 确为 `explorer.exe`（杜绝多用户/RDP 跨会话误判导致 High IL 提权启动）。
 pub fn is_windows_explorer_running() -> bool {
     #[cfg(windows)]
     {
@@ -1437,7 +1483,19 @@ pub fn is_windows_explorer_running() -> bool {
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
         };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetShellWindow, GetWindowThreadProcessId,
+        };
         unsafe {
+            let shell_hwnd = GetShellWindow();
+            if shell_hwnd.is_null() {
+                return false;
+            }
+            let mut shell_pid: u32 = 0;
+            GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+            if shell_pid == 0 {
+                return false;
+            }
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snapshot == INVALID_HANDLE_VALUE {
                 return false;
@@ -1447,14 +1505,16 @@ pub fn is_windows_explorer_running() -> bool {
             let mut alive = false;
             if Process32FirstW(snapshot, &mut entry) != 0 {
                 loop {
-                    let len = entry
-                        .szExeFile
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(entry.szExeFile.len());
-                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                    if name.eq_ignore_ascii_case("explorer.exe") {
-                        alive = true;
+                    if entry.th32ProcessID == shell_pid {
+                        let len = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                        if name.eq_ignore_ascii_case("explorer.exe") {
+                            alive = true;
+                        }
                         break;
                     }
                     if Process32NextW(snapshot, &mut entry) == 0 {
@@ -1472,8 +1532,8 @@ pub fn is_windows_explorer_running() -> bool {
     }
 }
 
-/// 通过桌面普通权限外壳 `explorer.exe` 降权启动 Claude Desktop：
-/// - 彻底杜绝管理员进程直接 `Command::new(claude.exe).spawn()` 继承 High IL 权限；
+/// 通过当前会话普通权限桌面外壳 `%SystemRoot%\explorer.exe` 降权启动 Claude Desktop：
+/// - 彻底杜绝管理员进程直接 `Command::new(claude.exe).spawn()` 继承 High IL 权限或 CWD 劫持；
 /// - 解决 Windows UIPI 拦截普通权限浏览器 `claude://` 授权回调与拖拽文件失效问题；
 /// - MSIX 版同时保留完整 AppX Package Identity。
 pub fn launch_claude_desktop_unelevated(target: &ClaudeLaunchTarget) -> Result<String, String> {
@@ -1481,11 +1541,14 @@ pub fn launch_claude_desktop_unelevated(target: &ClaudeLaunchTarget) -> Result<S
     {
         if !is_windows_explorer_running() {
             return Err(
-                "未检测到运行中的 Windows 桌面外壳（explorer.exe），无法安全降权拉起 Claude Desktop；请先恢复系统桌面或从开始菜单手动启动 Claude。".into(),
+                "未检测到当前桌面会话运行中的 Windows 桌面外壳（explorer.exe），无法安全降权拉起 Claude Desktop；请先恢复系统桌面或从开始菜单手动启动 Claude。".into(),
             );
         }
+        let explorer_exe = resolve_system_explorer_exe().ok_or_else(|| {
+            "无法定位受系统保护的 %SystemRoot%\\explorer.exe，已中止降权拉起 Claude Desktop。".to_string()
+        })?;
         let arg = build_unelevated_explorer_arg(target);
-        Command::new("explorer.exe")
+        Command::new(&explorer_exe)
             .arg(&arg)
             .spawn()
             .map_err(|e| format!("通过系统桌面外壳降权拉起 Claude Desktop 失败: {e}"))?;

@@ -400,16 +400,18 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
       ""
     );
     const urlMatches = sanitized.matchAll(
-      /https?:\/\/(?:\[[0-9a-fA-F:]+\]|[^\s"'`<>()[\]{}\\])+/gi
+      /https?:\/\/(?:\\*(?:\[[0-9a-fA-F:.%]+\]|[^\s"'`<>()[\]{}\\])+)/gi
     );
     for (const m of urlMatches) {
       const rawUrl = m[0].replace(/[.,;:]+$/, "");
-      if (/^https?:\/\/$/i.test(rawUrl)) continue;
+      if (/^https?:\/\/\\*$/i.test(rawUrl)) continue;
       const lineOffset = sanitized.slice(0, m.index).split("\n").length - 1;
       const lineNo = baseLine + lineOffset;
 
-      const afterScheme = rawUrl.replace(/^https?:\/\//i, "");
-      const authority = afterScheme.split(/[/?#]/)[0];
+      // WHATWG URL 与 Rust reqwest 会把 scheme 后的反斜杠等价视作 '/'（如 https://\evil.example -> evil.example）
+      const normalizedUrl = rawUrl.replace(/^(https?:\/\/)[\\/]+/i, "$1");
+      const afterScheme = normalizedUrl.replace(/^https?:\/\//i, "");
+      const authority = afterScheme.split(/[/?#\\]/)[0];
       if (authority.includes("@")) {
         const realHostPort = authority.slice(authority.lastIndexOf("@") + 1);
         const realHost = realHostPort.replace(/:\d+$/, "").toLowerCase();
@@ -456,24 +458,65 @@ export function findDisallowedOutboundUrls(prodNoComments, allowedHosts) {
   return violations;
 }
 
-/** 校验 HTML 是否存在无独立 `src=` 属性的内联 `<script>`（严防 `data-src=` 或属性值内伪造 `src=` 绕过）或内联 `on*=` 事件（含 `<img/onerror=...>` 斜杠分隔形态） */
+/** 词法提取所有 HTML 开始标签（正确跳过单/双引号属性值内部的 `>`，杜绝 `title="a>b" onerror=...` 提前截断绕过） */
+function extractHtmlStartTags(html) {
+  const tags = [];
+  const n = html.length;
+  let i = 0;
+  while (i < n) {
+    if (html[i] !== "<") {
+      i++;
+      continue;
+    }
+    // 跳过 HTML 注释 <!-- ... -->
+    if (html.startsWith("<!--", i)) {
+      const endComment = html.indexOf("-->", i + 4);
+      i = endComment === -1 ? n : endComment + 3;
+      continue;
+    }
+    const nameMatch = /^<([a-z][a-z0-9-]*)(?=[\s/>]|$)/i.exec(html.slice(i));
+    if (!nameMatch) {
+      i++;
+      continue;
+    }
+    const tagName = nameMatch[1].toLowerCase();
+    let j = i + nameMatch[0].length;
+    let quote = "";
+    while (j < n) {
+      const ch = html[j];
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === ">") {
+        break;
+      }
+      j++;
+    }
+    const attrs = html.slice(i + nameMatch[0].length, j);
+    tags.push({ tagName, attrs });
+    i = j + 1;
+  }
+  return tags;
+}
+
+/** 校验 HTML 是否存在无独立 `src=` 属性的内联 `<script>`（严防 `data-src=` 或属性值内伪造 `src=` 绕过）或内联 `on*=` 事件（含 `<img/onerror=...>`, `<img src="x"onerror=...>`, `<img title="a>b" onerror=...>`） */
 export function findUnsafeInlineScriptsInHtml(html) {
   const issues = [];
-  for (const m of html.matchAll(/<script\b([^>]*)>/gi)) {
-    const attrs = m[1] || "";
-    // 先将双/单引号属性值内部清空，确保 `title="foo src=bar"` 绝不会误判为存在真实 src 属性
-    const attrsNoQuotedVals = attrs.replace(/"[^"]*"|'[^']*'/g, '""');
-    if (!/(?:^|[\s/])src\s*=/i.test(attrsNoQuotedVals)) {
-      issues.push("存在内联 <script>（生产 CSP script-src 'self' 下将被拦截）");
-      break;
+  let hasInlineScript = false;
+  let hasInlineEvent = false;
+  for (const { tagName, attrs } of extractHtmlStartTags(html)) {
+    // 剥离引号属性值内容并在末尾补空格，确保紧邻闭合引号的下一属性（如 src="x"onerror=...）可被准确边界识别
+    const attrsClean = attrs.replace(/"[^"]*"|'[^']*'/g, '"" ');
+    if (tagName === "script" && !hasInlineScript) {
+      if (!/(?:^|[\s/])src\s*=/i.test(attrsClean)) {
+        hasInlineScript = true;
+        issues.push("存在内联 <script>（生产 CSP script-src 'self' 下将被拦截）");
+      }
     }
-  }
-  // 在所有 HTML 开始标签内检查独立/斜杠分隔的 on*= 事件处理器（剥离引号属性值防误报文本）
-  for (const m of html.matchAll(/<[a-z][a-z0-9-]*\b([^>]*)>/gi)) {
-    const attrs = (m[1] || "").replace(/"[^"]*"|'[^']*'/g, '""');
-    if (/(?:^|[\s/])on[a-z]+\s*=/i.test(attrs)) {
+    if (!hasInlineEvent && /(?:^|[\s/"'])on[a-z]+\s*=/i.test(attrsClean)) {
+      hasInlineEvent = true;
       issues.push("存在内联 on*= 事件处理器（生产 CSP 下将被拦截）");
-      break;
     }
   }
   return issues;

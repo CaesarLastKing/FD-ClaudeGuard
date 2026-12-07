@@ -2239,6 +2239,7 @@ async fn fix_preflight_item(
     if let Ok(mut snap) = state.snapshot.write() {
         *snap = result.snapshot.clone();
     }
+    let _ = app.emit("guard://preflight-updated", result.report.clone());
     let _ = app.emit("guard://snapshot", result.snapshot.clone());
     // L2 低频高价值遥测：仅在自动修复真实失败（!success）且非普通手动步骤引导时才上报故障卡点
     if !result.success && !result.requires_manual_step {
@@ -2298,6 +2299,7 @@ async fn one_click_fix_all(
     if let Ok(mut snap) = state.snapshot.write() {
         *snap = result.snapshot.clone();
     }
+    let _ = app.emit("guard://preflight-updated", result.report.clone());
     let _ = app.emit("guard://snapshot", result.snapshot.clone());
     // L2 低频高价值遥测：仅在一键修复后仍有可自动修复项失败（非纯人工操作项）时上报
     let auto_failed_id = result
@@ -2401,6 +2403,7 @@ async fn safe_launch_claude(
     if let Ok(mut snap) = state.snapshot.write() {
         *snap = bundle.snapshot.clone();
     }
+    let _ = app.emit("guard://preflight-updated", bundle.report.clone());
     let _ = app.emit("guard://snapshot", bundle.snapshot.clone());
 
     // 二次复核后再次确认未在复核期间转入熔断
@@ -2612,6 +2615,7 @@ async fn switch_locked_node(
     if let Ok(mut snap) = state.snapshot.write() {
         *snap = bundle.snapshot.clone();
     }
+    let _ = app.emit("guard://preflight-updated", bundle.report.clone());
     let _ = app.emit("guard://snapshot", bundle.snapshot.clone());
 
     Ok(SwitchNodeResult {

@@ -89,8 +89,8 @@
     ${If} $8 == "$PROGRAMFILES64\"
     ${OrIf} $R0 == "$PROGRAMFILES32\"
       ; 统一探测现有自启任务与用户关闭意图（0=全新首次安装可默认开启，1=已启用需刷新，2=已被用户禁用/曾主动关闭绝不复活）：
-      ; 即使手工双击新版安装包按默认「先卸载旧版」升级删除了旧计划任务，只要 HKLM AutoStartOptOut=1 或用户配置 boot_start=false，仍严禁复活！
-      nsExec::ExecToStack `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t) { if ($$t.State -ne 'Disabled') { exit 1 } else { exit 2 } }; $$opt = (Get-ItemProperty -Path 'HKLM:\Software\FD Claude Guard' -Name 'AutoStartOptOut' -ErrorAction SilentlyContinue).AutoStartOptOut; if ($$opt -eq 1) { exit 2 }; $$cfgPath = Join-Path $$env:USERPROFILE '.fd-claude-guard\config.json'; if (Test-Path $$cfgPath) { $$item = Get-Item -LiteralPath $$cfgPath -Force -ErrorAction SilentlyContinue; if ($$item -and -not $$item.LinkType) { try { $$cfg = Get-Content -LiteralPath $$cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json; if ($$cfg.boot_start -eq $$false) { exit 2 } } catch {} } }; exit 0"`
+      ; 必须显式打开 Registry64 视图读取 64 位 HKLM\Software\FD Claude Guard\AutoStartOptOut（消除 32 位 NSIS WoW64 重定向分裂）
+      nsExec::ExecToStack `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t) { if ($$t.State -ne 'Disabled') { exit 1 } else { exit 2 } }; try { $$rk = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey('Software\FD Claude Guard'); if ($$rk -and ($$rk.GetValue('AutoStartOptOut', 0) -eq 1)) { $$rk.Close(); exit 2 }; if ($$rk) { $$rk.Close() } } catch {}; $$cfgPath = Join-Path $$env:USERPROFILE '.fd-claude-guard\config.json'; if (Test-Path $$cfgPath) { $$item = Get-Item -LiteralPath $$cfgPath -Force -ErrorAction SilentlyContinue; if ($$item -and -not $$item.LinkType) { try { $$cfg = Get-Content -LiteralPath $$cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json; if ($$cfg.boot_start -eq $$false) { exit 2 } } catch {} } }; exit 0"`
       Pop $0
       Pop $1
       StrCpy $2 0
@@ -140,8 +140,8 @@
     ${If} $PassiveMode <> 1
       MessageBox MB_OK|MB_ICONINFORMATION "卸载提示：卸载 FD Claude 安全启动器将同步清空防火墙守护规则、还原 Claude Code 额度桥接与开机自启计划任务，确保卸载后网络与 CLI 状态栏恢复正常。" /SD IDOK
     ${EndIf}
-    ; 删除自启任务前先记录其是否已被用户手动设为 Disabled，防止手工双击新版安装包选择「安装前先卸载旧版」时丢失禁用意图而复活自启
-    nsExec::ExecToStack `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t -and $$t.State -eq 'Disabled') { New-Item -Path 'HKLM:\Software\FD Claude Guard' -Force | Out-Null; New-ItemProperty -Path 'HKLM:\Software\FD Claude Guard' -Name 'AutoStartOptOut' -PropertyType DWord -Value 1 -Force | Out-Null }"`
+    ; 删除自启任务前先通过 Registry64 视图记录其是否已被用户手动设为 Disabled，防止手工双击新版安装包选择「安装前先卸载旧版」时因 WoW64 视图分裂丢失禁用意图
+    nsExec::ExecToStack `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t -and $$t.State -eq 'Disabled') { try { $$base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64); $$sub = $$base.CreateSubKey('Software\FD Claude Guard'); $$sub.SetValue('AutoStartOptOut', 1, [Microsoft.Win32.RegistryValueKind]::DWord); $$sub.Close(); $$base.Close() } catch {} }"`
     Pop $0
     Pop $1
     ; 卸载删除 fd-quota-bridge.exe 前，若主程序位于受保护的 Program Files 目录，调用内置无窗 --uninstall-cleanup 安全还原 ~/.claude/settings.json 的 statusLine

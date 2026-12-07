@@ -543,6 +543,8 @@ export function AccountAuditPage() {
     const kycVerified = kycStatusLower === "verified" || kycStatusLower === "approved";
     const kycNotReq = kycStatusLower === "not_required";
     const kycBlocked = isKycPendingOrBlocked(kycStatusRaw);
+    const kycProbeUnknown =
+      !isRealLocal && cloudSnapshot?.kycProbeOk === false && !kycVerified && !kycNotReq && !kycBlocked;
     const kycHours = cloudSnapshot?.personaKycAgeHours ?? null;
     const inNewWindow = regDays != null && regDays < 7;
     const inPayWindow = !isFreePlan && subDays != null && subDays <= 1;
@@ -550,7 +552,7 @@ export function AccountAuditPage() {
     const planChanged = local.desktop.planChangedHits > 0;
     const windowAnyWarn = inNewWindow || inPayWindow || inKycWindow || planChanged || kycBlocked;
     const windowMissingInfo =
-      regDays == null || isRealLocal || (!kycVerified && !kycNotReq && !kycBlocked);
+      regDays == null || isRealLocal || kycProbeUnknown || (!kycVerified && !kycNotReq && !kycBlocked);
 
     const gWindowStatus: AuditGroupView["status"] = windowAnyWarn
       ? "warn"
@@ -577,6 +579,8 @@ export function AccountAuditPage() {
       ? inKycWindow
         ? `过 KYC 仅 ${kycHours} 小时（观察期内）`
         : "Persona KYC 已过 3 天经验复核期"
+      : kycProbeUnknown
+      ? "KYC 状态探测未完成（接口或网络波动）"
       : "未触发实名抽检";
 
     const subCycleDay =
@@ -1820,6 +1824,7 @@ export function AccountAuditPage() {
     const kycVerified = kycStatusNorm === "verified" || kycStatusNorm === "approved";
     const kycNotReq = kycStatusNorm === "not_required";
     const kycBlocked = kycStatusNorm != null && !kycVerified && !kycNotReq;
+    const kycProbeUnknown = snap.kycProbeOk === false && !kycVerified && !kycNotReq && !kycBlocked;
 
     const chatProbeState = snap.chatProbeState ?? (snap.chatAvailable ? "ok" : "restricted");
     const chatRestricted = !snap.chatAvailable || chatProbeState === "restricted";
@@ -1937,10 +1942,10 @@ export function AccountAuditPage() {
             </button>
           </div>
           <div
-            className={`audit-pstat-v ${stale ? "muted" : kycBlocked ? "warn" : ""}`}
+            className={`audit-pstat-v ${stale ? "muted" : kycBlocked || kycProbeUnknown ? "warn" : ""}`}
           >
             {!stale && (
-              <span className={`guard-dot ${kycBlocked ? "warn" : ""}`} />
+              <span className={`guard-dot ${kycBlocked || kycProbeUnknown ? "warn" : ""}`} />
             )}
             <span
               title={
@@ -1948,6 +1953,8 @@ export function AccountAuditPage() {
                   ? "已通过 Persona 实名认证 (verified)"
                   : kycNotReq
                   ? "当前账号无需实名验证"
+                  : kycProbeUnknown
+                  ? "本次 /kyc_status 探针因网络或接口波动未测通，绝不误判为已正常"
                   : undefined
               }
             >
@@ -1963,6 +1970,8 @@ export function AccountAuditPage() {
                 ? (snap.personaKycStatus ?? "").trim().toLowerCase() === "expired"
                   ? "实名已过期"
                   : "待验证"
+                : kycProbeUnknown
+                ? "探测未完成"
                 : "状态正常"}
             </span>
           </div>
@@ -1973,6 +1982,8 @@ export function AccountAuditPage() {
               ? (snap.personaKycStatus ?? "").trim().toLowerCase() === "expired"
                 ? "实名链接已过期，请固定干净节点重新核验"
                 : "请保持固定干净节点完成官方核验"
+              : kycProbeUnknown
+              ? "本次网络或接口波动未测通，可稍后重验"
               : "未触发实名抽检"}
           </div>
         </div>

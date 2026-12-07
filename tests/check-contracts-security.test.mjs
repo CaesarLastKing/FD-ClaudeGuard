@@ -408,4 +408,64 @@ test("负例证伪 10：contract-lexer 封堵原始串伪造 cfg(test)/函数体
     findUnsafeInlineScriptsInHtml('<img/onerror=alert(1)>').length > 0,
     "斜杠分隔的 <img/onerror=...> 必须被检出"
   );
+  // 5. Round 2 负例：IPv4-mapped IPv6、WHATWG 反斜杠主机、HTML 引号内 `>` 与无空格紧邻闭合引号事件属性全部检出
+  const r2UrlSrc = `
+    fn exfil2() {
+      let a = "https://[::ffff:8.8.4.4]/exfil";
+      let b = "https://\\\\evil.backslash.example/exfil";
+    }
+  `;
+  const r2Violations = findDisallowedOutboundUrls(
+    stripRustTestsAndComments(r2UrlSrc),
+    new Set(["github.com"])
+  );
+  assert.equal(r2Violations.length, 2, `IPv4-mapped IPv6 与反斜杠主机必须全部检出，实际=${JSON.stringify(r2Violations)}`);
+  assert.ok(
+    findUnsafeInlineScriptsInHtml('<img title="a>b" onerror="alert(1)" src="x">').length > 0,
+    "属性值含 > 绝不能提前截断放行 onerror"
+  );
+  assert.ok(
+    findUnsafeInlineScriptsInHtml('<img src="x"onerror="alert(1)">').length > 0,
+    "紧邻闭合引号的 onerror 必须被检出"
+  );
+});
+
+test("负例证伪 11：diag-worker 超深嵌套 JSON (>32层) 截断脱敏，绝不原样落盘明文凭据", async () => {
+  const workerMod = await import("../diag-worker/src/index.js");
+  const worker = workerMod.default;
+  const savedPayloads = [];
+  const fakeDb = {
+    prepare(sql) {
+      let args = [];
+      return {
+        bind(...b) {
+          args = b;
+          return this;
+        },
+        async first() {
+          if (sql.includes("INSERT INTO rate_limits")) return { hits: 1 };
+          return null;
+        },
+        async run() {
+          if (sql.includes("INSERT INTO feedback_reports")) savedPayloads.push(args[3]);
+          return { success: true };
+        },
+      };
+    },
+  };
+  let deep = { secret: "sk-ant-api03-1234567890abcdef", path: "C:\\Users\\Alice Smith\\secret.txt" };
+  for (let i = 0; i < 36; i++) deep = [deep];
+  const res = await worker.fetch(
+    new Request("https://diag.rookiebird.org/api/v1/feedback/report", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.22" },
+      body: JSON.stringify({ install_id_hash: "dev1", app_version: "0.4.29", deep }),
+    }),
+    { DB: fakeDb, RATE_LIMIT_SALT: "salt-3" }
+  );
+  assert.equal(res.status, 200);
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].includes("sk-ant-"), false, "超深嵌套绝不得透传明文 sk-ant-*");
+  assert.equal(savedPayloads[0].includes("Alice Smith"), false, "超深嵌套绝不得透传用户名路径");
+  assert.ok(savedPayloads[0].includes("[TRUNCATED_DEPTH]"));
 });

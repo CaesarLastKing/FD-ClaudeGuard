@@ -283,11 +283,16 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
                 stdout.trim()
             ));
         }
-        // 同步清除管理员侧「用户已主动关闭自启」意图标记（供 NSIS 覆盖/卸载升级识别）
+        // 同步清除管理员侧「用户已主动关闭自启」意图标记（同时顺手清理旧版 32 位 WOW6432Node 残留，避免视图分裂）
         if let Ok((reg_key, _)) =
             RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).create_subkey(r"Software\FD Claude Guard")
         {
             let _ = reg_key.set_value("AutoStartOptOut", &0u32);
+        }
+        if let Ok(wow_key) = RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+            .open_subkey_with_flags(r"Software\WOW6432Node\FD Claude Guard", KEY_WRITE)
+        {
+            let _ = wow_key.delete_value("AutoStartOptOut");
         }
         Ok(())
     } else {

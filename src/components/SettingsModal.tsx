@@ -167,11 +167,36 @@ export function SettingsModal() {
 
   const autoUpdateCheckedRef = useRef(false);
   const recoveryReqSeqRef = useRef(0);
+  const claudeDesktopReqSeqRef = useRef(0);
+
+  const probeClaudeDesktop = useCallback(() => {
+    const seq = ++claudeDesktopReqSeqRef.current;
+    setClaudeDesktopLoading(true);
+    setClaudeDesktopError(null);
+    void ipc
+      .inspectClaudeDesktopInstall()
+      .then((info) => {
+        if (seq !== claudeDesktopReqSeqRef.current) return;
+        setClaudeDesktopInfo(info);
+        setClaudeDesktopError(null);
+      })
+      .catch((err) => {
+        if (seq !== claudeDesktopReqSeqRef.current) return;
+        setClaudeDesktopInfo(null);
+        setClaudeDesktopError(String(err));
+      })
+      .finally(() => {
+        if (seq === claudeDesktopReqSeqRef.current) {
+          setClaudeDesktopLoading(false);
+        }
+      });
+  }, []);
 
   const syncOverviewAndAlert = useCallback(
     (ov: RollbackOverview) => {
       setOverview(ov);
       setCachedOverview(ov);
+      setOverviewError(null);
       const hasLoopbackDns = (ov.loopbackDnsAdapters?.length ?? 0) > 0;
       const hasResidualFw =
         Boolean(ov.activeFirewallRules) && !useGuardStore.getState().snapshot.killSwitchActive;
@@ -232,7 +257,7 @@ export function SettingsModal() {
     } else if (tab === "recovery") {
       const cached = useGuardStore.getState().rollbackOverview;
       if (cached) {
-        setOverview((prev) => prev ?? cached);
+        setOverview(cached);
       }
       void loadRecoveryData();
     } else if (tab === "update") {
@@ -240,29 +265,11 @@ export function SettingsModal() {
         autoUpdateCheckedRef.current = true;
         void checkForAppUpdate(true);
       }
-      // 打开版本更新页时按需探测本机 Claude Desktop 安装状态与版本（不扫描 CLI，带卸载/切页防竞态保护；报错如实提示不伪造未安装）
-      let cancelled = false;
-      setClaudeDesktopLoading(true);
-      setClaudeDesktopError(null);
-      void ipc
-        .inspectClaudeDesktopInstall()
-        .then((info) => {
-          if (!cancelled) {
-            setClaudeDesktopInfo(info);
-            setClaudeDesktopError(null);
-          }
-        })
-        .catch((err) => {
-          if (!cancelled) {
-            setClaudeDesktopInfo(null);
-            setClaudeDesktopError(String(err));
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setClaudeDesktopLoading(false);
-        });
+      // 打开版本更新页时按需探测本机 Claude Desktop 安装状态与版本（与重试按钮共用 reqSeq，切页/关闭自动作废在途请求）
+      probeClaudeDesktop();
       return () => {
-        cancelled = true;
+        claudeDesktopReqSeqRef.current += 1;
+        setClaudeDesktopLoading(false);
       };
     }
     // 仅在弹窗打开或切换 tab 时触发拉取，避免 overview 自身更新造成重入循环
@@ -634,6 +641,7 @@ export function SettingsModal() {
         setBusyKey(`one:${itemId}`);
         try {
           const rep = await ipc.rollbackSingleItem(itemId);
+          recoveryReqSeqRef.current += 1;
           syncOverviewAndAlert(rep.overview);
           pushToast(rep.ok ? "单项撤回完成" : "单项撤回未完成", rep.message, rep.ok ? "ok" : "danger");
           void refreshPreflight(true);
@@ -668,6 +676,7 @@ export function SettingsModal() {
         setBusyKey("all");
         try {
           const rep = await ipc.rollbackAllChanges();
+          recoveryReqSeqRef.current += 1;
           syncOverviewAndAlert(rep.overview);
           pushToast(rep.allOk ? "已还原全部改动" : "部分项目撤回需关注", rep.summary, rep.allOk ? "ok" : "info");
           void refreshPreflight(true);
@@ -2239,21 +2248,7 @@ export function SettingsModal() {
                                   type="button"
                                   data-testid="btn-settings-claude-retry"
                                   className="guard-btn guard-btn-flat s-update-btn"
-                                  onClick={() => {
-                                    setClaudeDesktopLoading(true);
-                                    setClaudeDesktopError(null);
-                                    void ipc
-                                      .inspectClaudeDesktopInstall()
-                                      .then((info) => {
-                                        setClaudeDesktopInfo(info);
-                                        setClaudeDesktopError(null);
-                                      })
-                                      .catch((err) => {
-                                        setClaudeDesktopInfo(null);
-                                        setClaudeDesktopError(String(err));
-                                      })
-                                      .finally(() => setClaudeDesktopLoading(false));
-                                  }}
+                                  onClick={probeClaudeDesktop}
                                 >
                                   <RefreshCw size={12.5} strokeWidth={1.7} />
                                   <span>重试探测</span>

@@ -122,4 +122,36 @@ describe("Claude 额度物理窗口上界防呆与显式来源标注回归单测
     expect(poisonedCard.textContent).not.toContain("20h");
     expect(poisonedCard.textContent).toContain("待同步");
   });
+
+  it("AccountAuditPage 在 kycProbeOk=false 时显式提示「探测未完成」，绝不亮假绿灯", async () => {
+    const base = await ipc.auditAccountLocal("default");
+    const reportWithFailedKycProbe: AccountAuditReport = {
+      ...base,
+      cloudVerified: true,
+      cloudStale: false,
+      cloudSnapshot: {
+        verifiedAtMs: Date.now(),
+        checkedAtIso: new Date().toISOString(),
+        plan: "Pro",
+        chatAvailable: true,
+        chatProbeState: "ok",
+        isBanned: false,
+        appealsRedirectEnabled: false,
+        hasMonitoringNotice: false,
+        activeFlagTypes: [],
+        personaKycStatus: null,
+        kycProbeOk: false,
+        portalHold: false,
+        portalState: "clear",
+        warnings: [],
+      },
+    };
+    vi.spyOn(ipc, "auditAccountLocal").mockResolvedValue(reportWithFailedKycProbe);
+
+    render(<AccountAuditPage />);
+    await waitFor(() => {
+      expect(screen.getByText("探测未完成")).toBeInTheDocument();
+    });
+    expect(screen.getByText("本次网络或接口波动未测通，可稍后重验")).toBeInTheDocument();
+  });
 });

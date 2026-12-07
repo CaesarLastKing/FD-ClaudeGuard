@@ -8708,6 +8708,9 @@ fn bring_clash_verge_to_front() -> bool {
         if !crate::process::is_windows_explorer_running() {
             return false;
         }
+        let Some(explorer_exe) = crate::process::resolve_system_explorer_exe() else {
+            return false;
+        };
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(pf) = std::env::var("ProgramFiles") {
             candidates.push(PathBuf::from(pf).join(r"Clash Verge\clash-verge.exe"));
@@ -8729,8 +8732,8 @@ fn bring_clash_verge_to_front() -> bool {
             {
                 continue;
             }
-            // 通过桌面普通权限外壳 explorer.exe 委派执行，彻底杜绝管理员令牌继承（LPE）
-            if Command::new("explorer.exe").arg(&path).spawn().is_ok() {
+            // 通过当前会话受保护的 %SystemRoot%\explorer.exe 委派执行，彻底杜绝 High IL 继承与 CWD 劫持
+            if Command::new(&explorer_exe).arg(&path).spawn().is_ok() {
                 return true;
             }
         }
