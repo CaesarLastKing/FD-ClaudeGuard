@@ -50,7 +50,106 @@ pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// 同步 Windows 管理员高权限登录自启计划任务（并顺手清理无效的旧 HKCU\Run 项）
+/// 转义 XML 文本节点特殊字符，防止路径包含 `&`/`<`/`>`/`"` 导致计划任务 XML 注入或解析失败
+fn xml_escape_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// 生成标准的 Windows 高权限登录自启计划任务 XML（显式关闭电池禁启/拔电强杀与 72h 超时终止）
+pub fn build_autostart_task_xml(exe_path: &str) -> String {
+    let escaped_cmd = xml_escape_text(&format!("\"{exe_path}\""));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>FD Claude Guard 管理员开机防封护航自启任务（支持电池模式与全天候长运行）</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escaped_cmd}</Command>
+      <Arguments>--autostart</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+/// 判断现有自启计划任务 XML 是否存在电池禁启/拔电强杀或 72h 默认超时缺陷，需要自动升级校准
+pub fn autostart_task_xml_needs_power_repair(xml: &str) -> bool {
+    let compact: String = xml
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    compact.contains("<disallowstartifonbatteries>true</disallowstartifonbatteries>")
+        || compact.contains("<stopifgoingonbatteries>true</stopifgoingonbatteries>")
+        || !compact.contains("<executiontimelimit>pt0s</executiontimelimit>")
+}
+
+/// 启动期幂等校准存量 `FDClaudeGuard_AutoStart` 计划任务电源与超时策略（防止笔记本拔电被系统强杀）
+#[cfg(windows)]
+pub fn repair_autostart_task_power_settings_if_needed() -> Result<bool, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let out = Command::new("schtasks")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"])
+        .output()
+        .map_err(|e| format!("查询开机自启任务 XML 失败: {e}"))?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let xml = decode_windows_cmd_output(&out.stdout);
+    if !autostart_task_xml_needs_power_repair(&xml) {
+        return Ok(false);
+    }
+    sync_windows_autostart_task(true)?;
+    Ok(true)
+}
+
+#[cfg(not(windows))]
+pub fn repair_autostart_task_power_settings_if_needed() -> Result<bool, String> {
+    Ok(false)
+}
+
+/// 同步 Windows 管理员高权限登录自启计划任务（采用显式 XML 禁止电池拦截/拔电强杀与 72h 超时，并顺手清理无效的旧 HKCU\Run 项）
 #[cfg(windows)]
 pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -77,23 +176,45 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
                     .to_string(),
             );
         }
-        let tr = format!("\"{exe_str}\" --autostart");
+        let xml_body = build_autostart_task_xml(&exe_str);
+        // UTF-16LE BOM 落盘临时 XML，确保中文路径与 Windows schtasks /XML 100% 兼容，用完即删零残留
+        let tmp_xml = std::env::temp_dir().join(format!(
+            "fd-autostart-task-{}-{}.xml",
+            std::process::id(),
+            crate::state::now_epoch_ms()
+        ));
+        let mut utf16_bytes = Vec::with_capacity(2 + xml_body.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for u in xml_body.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        crate::config::ensure_no_reparse_point_in_path(&tmp_xml, "写入开机自启临时 XML 失败")?;
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_xml)
+                .map_err(|e| format!("创建开机自启临时 XML 失败: {e}"))?;
+            f.write_all(&utf16_bytes)
+                .map_err(|e| format!("写入开机自启临时 XML 失败: {e}"))?;
+            let _ = f.sync_all();
+        }
+
+        let tmp_xml_str = tmp_xml.to_string_lossy().to_string();
         let out = Command::new("schtasks")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "/Create",
                 "/F",
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
                 "/TN",
                 AUTOSTART_TASK_NAME,
-                "/TR",
-                &tr,
+                "/XML",
+                &tmp_xml_str,
             ])
-            .output()
-            .map_err(|e| format!("调用 schtasks 注册开机自启失败: {e}"))?;
+            .output();
+        let _ = fs::remove_file(&tmp_xml);
+        let out = out.map_err(|e| format!("调用 schtasks 注册开机自启失败: {e}"))?;
         if !out.status.success() {
             let stderr = decode_windows_cmd_output(&out.stderr);
             let stdout = decode_windows_cmd_output(&out.stdout);
@@ -543,5 +664,22 @@ mod tests {
 
         let no_boot_trig_xml = r#"<Task><Triggers><TimeTrigger><Enabled>true</Enabled></TimeTrigger></Triggers><Settings><Enabled>true</Enabled></Settings></Task>"#;
         assert!(!parse_schtasks_xml_autostart_enabled(no_boot_trig_xml));
+    }
+
+    #[test]
+    fn v0427_autostart_task_xml_disables_battery_kill_and_72h_timeout() {
+        let xml = build_autostart_task_xml(r"C:\Program Files\FD Claude Guard\fd-claude-guard.exe");
+        assert!(parse_schtasks_xml_autostart_enabled(&xml));
+        assert!(!autostart_task_xml_needs_power_repair(&xml));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+
+        let legacy_bad = r#"<Task><Settings><DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>true</StopIfGoingOnBatteries></Settings></Task>"#;
+        assert!(autostart_task_xml_needs_power_repair(legacy_bad));
+
+        let escaped = build_autostart_task_xml(r"C:\Program Files\A&B\app.exe");
+        assert!(escaped.contains("A&amp;B"));
     }
 }

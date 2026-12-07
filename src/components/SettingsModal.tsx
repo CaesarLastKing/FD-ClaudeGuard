@@ -299,7 +299,7 @@ export function SettingsModal() {
 
   const busy = busyKey !== null;
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.26";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.27";
 
   const showPopover = (el: HTMLElement, title: string, body: string) => {
     const rect = el.getBoundingClientRect();
@@ -1345,8 +1345,8 @@ export function SettingsModal() {
                       )}
                       {renderBuiltinRow(
                         "防裸奔自动接管",
-                        "环境没全绿直接双击 Claude 时自动拦下并切回控制台",
-                        "系统内置入口防护（不可关闭）：检测到你在启动前必须项未全绿时直接双击桌面原生 Claude 图标，500ms 内自动写入防火墙出站拦截并唤起控制台提示修复，彻底杜绝误点导致真实 IP 暴露。"
+                        "代理离线、禁区直连、多号混登等致命红灯时自动拦截；普通待确认黄灯仅提醒不误杀",
+                        "系统内置入口防护（不可关闭）：检测到代理离线、禁区/直连、多账号混登或封号污染等致命红灯风险下启动 Claude 时，500ms 内自动写入防火墙拦截并唤起控制台；若仅存在单号待确认、脚本建议升级等软性黄灯提醒，则仅温和提示绝不误杀你的正常 Claude 会话。"
                       )}
                       {renderBuiltinRow(
                         "休眠唤醒 / 切网 15 秒预阻断",

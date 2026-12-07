@@ -3993,8 +3993,8 @@ pub fn evaluate_single_account_lock(
     )
 }
 
-/// 扫描当前唯一活跃账号内部键，供控制台点击「确认继续使用当前号」校验与写入会话确认
-pub fn confirm_single_current_account_from_disk() -> Result<String, String> {
+/// 扫描当前唯一活跃账号内部键，供控制台点击「确认继续使用当前号」校验、写入会话确认并返回 `(org_key, display_message)` 持久化
+pub fn confirm_single_current_account_from_disk() -> Result<(String, String), String> {
     let audit = crate::watchdog::audit_claude_logs_for_accounts();
     let ctx = crate::account_audit::local_scan::ProfileContext::default_local(None, None, None);
     let local_audit = crate::account_audit::local_scan::scan_local_profile(&ctx);
@@ -4016,7 +4016,10 @@ pub fn confirm_single_current_account_from_disk() -> Result<String, String> {
         &known,
     );
     let _ = item;
-    Ok(format!("已确认继续使用当前号（{label}）。"))
+    Ok((
+        org_key.trim().to_ascii_lowercase(),
+        format!("已确认继续使用当前号（{label}）。"),
+    ))
 }
 
 /// 增量 16：单号卫生锁（防多号混登；0 号绿 / 1 号未确认黄需确认 / ≥2 号红需清理）
@@ -4352,15 +4355,19 @@ fn query_sntp_drift() -> Result<(f64, &'static str), String> {
     Err("所有 NTP 服务器均超时未响应".into())
 }
 
-/// 增量 16 & 问题 10：防火墙 Kill Switch 权限就绪（检测免 UAC 守护计划任务 + FDClaudeGuard_KillSwitch_* 规则读写闭环）
+/// 增量 16 & 问题 10：防火墙 Kill Switch 权限就绪（检测免 UAC 守护计划任务 + FDClaudeGuard_KillSwitch_* 规则读写闭环 + 残留阻断态检测）
 async fn probe_firewall_ready() -> PreflightItem {
-    let (task_installed, probe_writable, detail) =
-        tokio::task::spawn_blocking(crate::killswitch::check_firewall_helper_ready)
-            .await
-            .unwrap_or_else(|_| (false, false, "Probe error".into()));
+    let (task_installed, probe_writable, detail, active_block_rules) =
+        tokio::task::spawn_blocking(|| {
+            let (t, w, d) = crate::killswitch::check_firewall_helper_ready();
+            let active = crate::killswitch::has_active_guard_firewall_rules();
+            (t, w, d, active)
+        })
+        .await
+        .unwrap_or_else(|_| (false, false, "Probe error".into(), false));
 
-    // 必须实测当前进程真能写入 Defender 防火墙规则才报绿，绝不因历史计划任务存在而假绿
-    let ready = probe_writable;
+    // 必须实测当前进程真能写入 Defender 防火墙规则且不存在未解除的阻断规则才报绿，杜绝升级重启后残留 BlockOut 规则假绿死锁
+    let ready = probe_writable && !active_block_rules;
 
     PreflightItem {
         id: "opt_fw".into(),
@@ -4374,20 +4381,28 @@ async fn probe_firewall_ready() -> PreflightItem {
         } else {
             CheckStatus::Warn
         },
-        summary: if ready {
+        summary: if active_block_rules {
+            "检测到 Windows 防火墙仍生效本工具 Claude 阻断规则，请先点击「解除熔断并放行出站」".into()
+        } else if ready {
             "全系路径已追踪 · 实测可无感读写 FDClaudeGuard_KillSwitch_* 规则".into()
         } else if task_installed {
             "当前为普通权限无法直写防火墙（紧急熔断仅强杀+掐流）；建议以管理员身份运行启用防火墙锁".into()
         } else {
             "尚未获取管理员防火墙写权限，紧急熔断将仅执行强杀+掐流".into()
         },
-        evidence: detail,
-        guide: if ready {
+        evidence: if active_block_rules {
+            format!("防火墙阻断态: 检测到活跃 FDClaudeGuard_KillSwitch_BlockOut* 出站阻断规则\n{detail}")
+        } else {
+            detail
+        },
+        guide: if active_block_rules {
+            "上次熔断或升级重启前写入的防火墙出站阻断规则仍在生效，已自动同步为熔断态；确认网络健康后点击控制台顶部「解除熔断并放行出站」即可立即清空放行。".into()
+        } else if ready {
             "防火墙无感守护权限已就绪；卸载本工具或点击「防自锁救援」时会自动清空全部 FDClaudeGuard_KillSwitch_* 规则。".into()
         } else {
             "点击下方安装本地免 UAC 守护计划任务并实测读写一条探针规则，确保紧急断流可毫秒级无感封死出站；卸载软件时自动清空全部规则。".into()
         },
-        fix_label: if ready {
+        fix_label: if ready || active_block_rules {
             None
         } else {
             Some("安装免 UAC 守护权限并实测".into())
@@ -5231,6 +5246,7 @@ pub async fn execute_fix_item(
                     &cfg.custom_claude_domains,
                     &cfg.custom_reject_domains,
                     &[],
+                    cfg.locked_node_for_ip.as_deref(),
                 )
                 .await
                 {
@@ -7514,8 +7530,15 @@ async fn apply_clash_rules_directly_and_reload_with_options(
     endpoint: &MihomoEndpoint,
     lock_cf_and_stripe: bool,
 ) -> Result<String, String> {
-    apply_clash_rules_directly_and_reload_with_custom(endpoint, lock_cf_and_stripe, &[], &[], &[])
-        .await
+    apply_clash_rules_directly_and_reload_with_custom(
+        endpoint,
+        lock_cf_and_stripe,
+        &[],
+        &[],
+        &[],
+        None,
+    )
+    .await
 }
 
 async fn apply_clash_rules_directly_and_reload_with_custom(
@@ -7524,6 +7547,7 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
     custom_claude_domains: &[String],
     custom_reject_domains: &[String],
     removed_rules: &[String],
+    preferred_locked_node: Option<&str>,
 ) -> Result<String, String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
@@ -7538,16 +7562,23 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
     // 2. 自动排查并修复当前订阅损坏的空扩展脚本（如缺 return config 的脚本会吞掉全局 Script.js）
     let (repaired_note, saved_profile_node) = repair_broken_active_profile_script(&dir);
 
-    // 3. 仅当已存在 Claude-Fixed 历史合规节点时才保留；首次建组绝不盲抄其他策略组节点，统一走最佳合规节点算法
+    // 3. 优先采用持久化锁定的合规节点（防止后台深测临时切节点时被误抓成主选节点并污染主策略组）；
+    // 其次才保留已存在 Claude-Fixed 的当前合规节点；首次建组绝不盲抄其他策略组节点，统一走最佳合规节点算法
     let proxies_before = fetch_proxies_raw(endpoint).await.ok();
-    let preferred_node = proxies_before
-        .as_ref()
-        .and_then(|pm| {
+    let locked_candidate = preferred_locked_node
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && !is_blocked_node_name(n))
+        .map(|s| s.to_string());
+    let live_candidate = if crate::mihomo::is_deep_audit_running() {
+        None
+    } else {
+        proxies_before.as_ref().and_then(|pm| {
             extract_proxy_group(pm, "Claude-Fixed")
                 .map(|g| g.now)
                 .filter(|n| !n.is_empty() && !is_blocked_node_name(n))
         })
-        .or(saved_profile_node);
+    };
+    let preferred_node = locked_candidate.or(live_candidate).or(saved_profile_node);
 
     // 4. 直接读取并合并写入 clash-verge.yaml（事务性热重载：带 GEOSITE 失败自动剥离降级重试，仍失败则无条件回滚原磁盘文件）
     let runtime_yaml = dir.join("clash-verge.yaml");
@@ -7684,6 +7715,7 @@ pub async fn sync_clash_rules_for_config_with_removed(
                     &cfg.custom_claude_domains,
                     &cfg.custom_reject_domains,
                     removed_rules,
+                    cfg.locked_node_for_ip.as_deref(),
                 )
                 .await?;
                 return Ok(Some(msg));
@@ -8358,6 +8390,7 @@ async fn ensure_claude_group_locked_after_restart(preferred_node: Option<&str>) 
             &saved_cfg.custom_claude_domains,
             &saved_cfg.custom_reject_domains,
             &[],
+            preferred_node.or(saved_cfg.locked_node_for_ip.as_deref()),
         )
         .await
         .is_ok()

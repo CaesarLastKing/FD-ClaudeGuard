@@ -7,6 +7,19 @@
 
 ---
 
+## [0.4.27] - 2026-12-06
+
+### [实机红队对抗深度根治] 防裸奔分级去误杀、单号安全持久化确认、残留防火墙零失忆同步、深测并发互斥与笔记本自启电源修复
+- **根治「重启后拉起 Claude 会话反复被误熔断」（架构正本清源）**：
+  - **防裸奔入口分级原语 `evaluate_anti_naked_launch_action`**：彻底摒弃一刀切 `must_passed < must_total` 误杀策略，精准区分为「致命红灯（代理离线 / 任意必须项 Fail / 核心代理出口命中禁区·DIRECT·GLOBAL·DRIFT）」与「软性黄灯（单号待确认 / 旧版 Script.js 建议升级 / 隐私变量软提醒）」；仅致命红灯触发 4 层热熔断强杀，软性黄灯温和提醒并放行正常 Claude 会话（如 Orca / 终端创建 Claude Code 会话）。
+  - **单号卫生锁安全持久化记忆（`confirmedSingleAccountKey`）**：用户确认当前唯一健康单号后持久化记忆，重启电脑或升级版本后只要本机依然为同一唯一健康单号且 0 混登 0 封号，直接绿灯免重复黄灯；换号、多账号混登或清理登录态时立即失效拦截。
+- **P0 根治：跨重启/在线升级残留防火墙规则零失忆（杜绝「12/12 全绿却启动死锁」）**：
+  - 冷启动与首轮预检新增 `sync_residual_killswitch_firewall_if_present`，一旦检测到 Windows 防火墙仍生效本工具 `FDClaudeGuard_KillSwitch_BlockOut*` 阻断规则，立即将内存熔断态同步还原为 `active = true` 并广播熔断横幅与「解除熔断并放行出站」按钮；`opt_fw` 探针同步在残留阻断态下禁报假绿。
+- **P1 根治：Mihomo 写操作与后台静默节点深测全仓统一互斥（杜绝主策略组被切偏）**：
+  - 抽取全仓唯一 `cancel_and_wait_deep_audit_idle()` 原语接入 `switch_claude_node`、`fix_preflight_item`、`one_click_fix_all`、`rollback_*` 与 `run_network_emergency_rescue`；`apply_clash_rules_directly_and_reload_with_custom` 优先采用持久化锁定合规节点 `locked_node_for_ip`，彻底根治点击规则修复时误读后台深测临时节点并把主策略组切到超时/限区节点的竞态问题。
+- **P1 根治：Windows 开机自启计划任务禁用电池拦截、拔电强杀与 72h 超时终止**：
+  - `startup_audit` 改用显式 Task Scheduler 1.2 XML（`DisallowStartIfOnBatteries=false`、`StopIfGoingOnBatteries=false`、`ExecutionTimeLimit=PT0S`），启动期自动静默校准存量旧任务；NSIS `hooks.nsh` 全新安装同步应用相同电源与超时策略。
+
 ## [0.4.26] - 2026-12-06
 
 ### [发版终审收口] v0.4.24 存量 `Script.js` 漂移检测补盲、Schema v2 迁移日志精准化与 NSIS 路径规范化加固

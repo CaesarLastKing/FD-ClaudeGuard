@@ -31,6 +31,7 @@ export interface AppConfig {
   lockedNodeForIp?: string | null;
   lockedLandingIp?: string | null;
   boundPrimaryOrgId?: string | null;
+  confirmedSingleAccountKey?: string | null;
   killHoldSeconds?: number;
   ackedLogIds?: string[];
   telemetryToolDiagEnabled?: boolean;

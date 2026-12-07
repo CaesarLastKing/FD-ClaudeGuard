@@ -75,6 +75,9 @@ pub struct AppConfig {
     pub locked_landing_ip: Option<String>,
     /// 增量 16：单号卫生锁绑定的主号 orgId 前缀
     pub bound_primary_org_id: Option<String>,
+    /// v0.4.27：持久化记住用户已确认继续使用的唯一健康单号内部键（仅在重启后依然是同一唯一健康无冲突账号时免重复黄灯；换号/多号/清理登录态时立即失效）
+    #[serde(default)]
+    pub confirmed_single_account_key: Option<String>,
     /// 增量 17：强杀防复活持续盯防锁时长（秒，允许 30 / 45 / 60，默认 45）
     pub kill_hold_seconds: u32,
     /// T-202：已读日志事件 ID 集合（持久化游标，防止标为已读后悬浮窗不消或重启复发，滚动保留最近 300 条）
@@ -130,6 +133,7 @@ impl Default for AppConfig {
             locked_node_for_ip: None,
             locked_landing_ip: None,
             bound_primary_org_id: None,
+            confirmed_single_account_key: None,
             kill_hold_seconds: 45,
             acked_log_ids: Vec::new(),
             telemetry_tool_diag_enabled: false,

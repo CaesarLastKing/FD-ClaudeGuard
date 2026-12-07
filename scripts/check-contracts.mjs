@@ -524,6 +524,8 @@ for (const f of rsFiles) {
     const trimmed = lines[i].trim();
     // 跳过纯注释行（文档说明中的示例 URL 如 https://xxx / http://user:pass@...）
     if (trimmed.startsWith("//")) continue;
+    // 跳过静态 XML 命名空间声明（xmlns="http://schemas.microsoft.com/..." 不会发出任何网络请求）
+    if (trimmed.includes('xmlns="http://schemas.microsoft.com/')) continue;
     // 仅扫描代码部分（去除行尾 // 注释）
     const codePart = lines[i].replace(/(?<!:)\/\/.*$/, "");
     const urlMatches = codePart.matchAll(/https?:\/\/([a-zA-Z0-9._-]+(?::\d+)?)/g);

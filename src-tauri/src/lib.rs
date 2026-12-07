@@ -57,7 +57,8 @@ use crate::rollback::{
     RollbackOverview,
 };
 use crate::startup_audit::{
-    audit_windows_startup_items, is_windows_autostart_task_enabled, sync_windows_autostart_task,
+    audit_windows_startup_items, is_windows_autostart_task_enabled,
+    repair_autostart_task_power_settings_if_needed, sync_windows_autostart_task,
 };
 use crate::state::{
     AppState, CheckPart, CheckStatus, GuardSnapshot, HudEventLine, NavigatePayload,
@@ -216,6 +217,167 @@ fn is_recent_intentional_node_switch(node_name: &str) -> bool {
         }
     }
     false
+}
+
+/// v0.4.27：防裸奔入口分级决策原语（区分「真实裸奔致命红灯」与「单号待确认/脚本升级等软性黄灯」，杜绝重启后误杀正常 Claude 会话）
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AntiNakedLaunchAction {
+    /// 全部必须项通过且代理在线，静默放行
+    Allow,
+    /// 仅存在软性提醒/待确认（无任何 Fail 且代理/TUN/规则/安全出口均健康），仅发温和预警提醒，绝不强杀或写防火墙封网
+    WarnOnly(String),
+    /// 存在真实裸奔致命风险（代理离线、任意必须项 Fail、或关键代理/出口命中直连/禁区/漂移），立即 4 层热熔断强杀
+    HotKillSwitch(String),
+}
+
+fn evaluate_anti_naked_launch_action(
+    report: Option<&PreflightReport>,
+    snapshot: &GuardSnapshot,
+) -> AntiNakedLaunchAction {
+    if !snapshot.clash_online {
+        return AntiNakedLaunchAction::HotKillSwitch("Clash 代理未在线".to_string());
+    }
+    let Some(rep) = report else {
+        return if snapshot.must_passed < snapshot.must_total {
+            AntiNakedLaunchAction::HotKillSwitch("首轮体检快照尚未就绪".to_string())
+        } else {
+            AntiNakedLaunchAction::Allow
+        };
+    };
+
+    let mut fatal_reasons: Vec<String> = Vec::new();
+    let mut soft_reasons: Vec<String> = Vec::new();
+
+    for item in &rep.items {
+        if item.part != CheckPart::Must || item.status == CheckStatus::Ok {
+            continue;
+        }
+        if item.status == CheckStatus::Fail {
+            fatal_reasons.push(format!("{}（红灯）", item.title));
+            continue;
+        }
+        // CheckStatus::Warn：只有当核心代理/路由/出口项命中明确裸连、禁区或静默漂移时才升级为致命拦截；
+        // 其余如「单号卫生锁待确认 (claude_acct)」「持久化 Script.js 建议升级 (node_group)」「隐私变量未齐 (claude_tel)」均属软提醒，绝不误杀
+        let is_core_net = matches!(
+            item.id.as_str(),
+            "node_proxy" | "node_group" | "node_tun" | "node_dns" | "node_geo"
+        );
+        let combined = format!("{} {}", item.summary, item.evidence);
+        let hits_direct_or_banned = combined.contains("DRIFT DETECTED")
+            || combined.contains("禁区")
+            || combined.contains("GLOBAL")
+            || combined.contains("DIRECT")
+            || combined.contains("未连接")
+            || combined.contains("离线")
+            || combined.contains("不可达");
+        if is_core_net && hits_direct_or_banned {
+            fatal_reasons.push(format!("{}（{}）", item.title, item.summary));
+        } else {
+            soft_reasons.push(item.title.clone());
+        }
+    }
+
+    if !fatal_reasons.is_empty() {
+        AntiNakedLaunchAction::HotKillSwitch(fatal_reasons.join("、"))
+    } else if !soft_reasons.is_empty() {
+        AntiNakedLaunchAction::WarnOnly(soft_reasons.join("、"))
+    } else {
+        AntiNakedLaunchAction::Allow
+    }
+}
+
+/// v0.4.27：全仓唯一 Mihomo 写操作互斥原语——在任何改写策略组、切节点、热重载、急救或撤回前先取消并等待后台静默深测归位，
+/// 彻底杜绝深测临时节点污染主策略组（如把「天悦云」误切到超时/限区探测节点）
+async fn cancel_and_wait_deep_audit_idle() {
+    MANUAL_NODE_SWITCH_GEN.fetch_add(1, Ordering::SeqCst);
+    if is_deep_audit_running() {
+        request_cancel_deep_audit();
+        for _ in 0..20 {
+            if !is_deep_audit_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+}
+
+/// v0.4.27：构造冷启动检测到残留防火墙阻断规则时的同步熔断态（彻底消除「升级/重启后系统封着网、UI 却显示 12/12 全绿死锁」）
+fn build_residual_firewall_killswitch_state() -> KillSwitchState {
+    KillSwitchState {
+        active: true,
+        rule_name: crate::killswitch::FIREWALL_RULE_NAME.to_string(),
+        target_exe: None,
+        firewall_applied: true,
+        claude_connections_closed: 0,
+        killed_processes: 0,
+        telemetry_cleared_bytes: 0,
+        reason: "检测到上次熔断或升级重启前残留的 Windows 防火墙出站阻断规则仍在生效，已自动同步熔断态；确认网络健康后请点击「解除熔断并放行出站」。".to_string(),
+        updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+    }
+}
+
+/// 若系统 Windows Defender 防火墙仍存在本工具活跃阻断规则但内存熔断态为 false，立即同步为熔断态并广播至前端
+async fn sync_residual_killswitch_firewall_if_present(app: &AppHandle, state: &AppState) -> bool {
+    let already_active = state
+        .killswitch
+        .read()
+        .map(|k| k.active)
+        .unwrap_or(false);
+    if already_active {
+        return true;
+    }
+    let has_residual = tokio::task::spawn_blocking(has_active_guard_firewall_rules)
+        .await
+        .unwrap_or(false);
+    if !has_residual {
+        return false;
+    }
+    let ks = build_residual_firewall_killswitch_state();
+    logger::log_warn(
+        "killswitch",
+        "冷启动检测到 Windows 防火墙仍存在残留 FDClaudeGuard_KillSwitch_BlockOut* 阻断规则，已自动拉齐为熔断态以提供「解除熔断并放行出站」入口",
+    );
+    if let Ok(mut guard) = state.killswitch.write() {
+        *guard = ks.clone();
+    }
+    let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+        snap.kill_switch_active = true;
+        snap.health_level = "danger".into();
+        snap.status_label = "防火墙阻断生效中".into();
+        snap.hud_events.insert(
+            0,
+            HudEventLine {
+                message: "检测到残留防火墙阻断规则，请点「解除熔断」放行 Claude".into(),
+                time: chrono::Local::now().format("%H:%M").to_string(),
+                level: "danger".into(),
+                target_tab: "console".into(),
+            },
+        );
+        snap.hud_events.truncate(4);
+        Some(snap.clone())
+    } else {
+        None
+    };
+    if let Some(ref s) = snap_emit {
+        emit_killswitch_and_snapshot(app, &ks, s);
+    } else {
+        let _ = app.emit("guard://killswitch", ks);
+    }
+    true
+}
+
+/// 持久化更新单号卫生锁已确认的唯一健康账号内部键（传入 None 即清空）
+fn persist_confirmed_single_account_key(app: &AppHandle, state: &AppState, key: Option<String>) {
+    let normalized = key
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Ok(mut cfg) = state.config.write() {
+        if cfg.confirmed_single_account_key != normalized {
+            cfg.confirmed_single_account_key = normalized;
+            let _ = save_config(&state.config_path, &cfg);
+            let _ = app.emit("guard://config-changed", cfg.clone());
+        }
+    }
 }
 
 /// ND-03：日志网络断连突发滑窗追踪器（15 秒窗口内累计 >=2 次新增断连且满足 45 秒冷却即触发即时节点探活）
@@ -1901,6 +2063,12 @@ async fn fix_preflight_item(
 ) -> Result<FixResult, String> {
     ensure_main_window_caller(&window, "fix_preflight_item")?;
     let _gate = state.preflight_gate.lock().await;
+    if matches!(
+        item_id.as_str(),
+        "node_group" | "node_tun" | "node_dns" | "node_proxy" | "node_geo"
+    ) {
+        cancel_and_wait_deep_audit_idle().await;
+    }
     logger::log_info("fix", format!("开始执行单项修复: item_id={item_id}"));
     let cfg = state
         .config
@@ -1959,6 +2127,7 @@ async fn one_click_fix_all(
 ) -> Result<BatchFixResult, String> {
     ensure_main_window_caller(&window, "one_click_fix_all")?;
     let _gate = state.preflight_gate.lock().await;
+    cancel_and_wait_deep_audit_idle().await;
     logger::log_info("fix", "开始执行一键处理全部问题");
     let cfg = state
         .config
@@ -2211,19 +2380,8 @@ async fn switch_locked_node(
         report_before.group_name
     };
 
-    // P0-5：递增手动切节点代际号，确保后台旧深度核验即便晚于超时才退出，也绝不会把节点回切覆盖用户的最新选择
-    MANUAL_NODE_SWITCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-    // 若后台正在深度核验备选节点，先通知其停止并稍候归位，避免并发切换 Claude-Fixed
-    if is_deep_audit_running() {
-        request_cancel_deep_audit();
-        for _ in 0..20 {
-            if !is_deep_audit_running() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(120)).await;
-        }
-    }
+    // P0-5 + v0.4.27：统一经 cancel_and_wait_deep_audit_idle 递增代际号并等待后台深测归位，杜绝并发切换 Claude-Fixed
+    cancel_and_wait_deep_audit_idle().await;
 
     // 增量 17：仅在 0 进程正常切换时启用事务级防复活锁定；若用户已明确选择保留运行中 Claude（force_ignore_risk=true 且 bg_procs>0），
     // 则不触发 Kill-Hold 强杀用户保留的进程
@@ -3828,11 +3986,12 @@ async fn confirm_current_account(
 ) -> Result<PreflightReport, String> {
     ensure_main_window_caller(&window, "confirm_current_account")?;
     let _gate = state.preflight_gate.lock().await;
-    let confirm_msg = tokio::task::spawn_blocking(
+    let (confirmed_org_key, confirm_msg) = tokio::task::spawn_blocking(
         crate::preflight::confirm_single_current_account_from_disk,
     )
     .await
     .map_err(|e| format!("确认当前账号调度失败: {e}"))??;
+    persist_confirmed_single_account_key(&app, &state, Some(confirmed_org_key));
     logger::log_event(
         "INFO",
         "preflight",
@@ -3994,7 +4153,7 @@ async fn backup_and_clean_claude(
     // T-031：清理事务完成后立即释放事务锁，不再强挂 45 秒长盯防拦用户重新打开 Claude 登录
     release_kill_hold_tx(&app, &state, None);
     let info = res?;
-    // T-046：勾选清理登录态或日志后，自动重置会话确认态与云端主档案缓存
+    // T-046：勾选清理登录态或日志后，自动重置会话确认态、持久化单号确认记忆与云端主档案缓存
     if should_reset_primary_org {
         crate::preflight::reset_console_session_on_cleanup();
         crate::account_audit::invalidate_profile_cloud_cache(
@@ -4002,8 +4161,9 @@ async fn backup_and_clean_claude(
             "default",
         );
         if let Ok(mut cfg) = state.config.write() {
-            if cfg.bound_primary_org_id.is_some() {
+            if cfg.bound_primary_org_id.is_some() || cfg.confirmed_single_account_key.is_some() {
                 cfg.bound_primary_org_id = None;
+                cfg.confirmed_single_account_key = None;
                 let _ = save_config(&state.config_path, &cfg);
                 let _ = app.emit("guard://config-changed", cfg.clone());
                 logger::log_info("maintenance", "清理登录态/日志后已自动重置旧会话确认态与缓存");
@@ -6078,100 +6238,127 @@ fn spawn_background_engines(app: AppHandle) {
                 .map(|c| (c.anti_naked_guard, c.auto_kill_switch, c.anti_upload_flush))
                 .unwrap_or((true, true, true));
 
-            // BUG-P1-02：防裸奔就绪标志与 6s 缓存 TTL 解耦，撤回/急救清空 last_preflight_at 后绝不失明
+            // BUG-P1-02 + v0.4.27：防裸奔就绪标志与 6s 缓存 TTL 解耦，并按「致命裸奔红灯 vs 软性黄灯提醒」精准分级，
+            // 仅在代理离线、禁区直连、多号混登、封号污染等致命红灯风险下强杀拦截；普通待确认黄灯绝不误杀正常 Claude 会话
             let preflight_ready = state.initial_preflight_done.load(Ordering::Acquire);
-            let env_not_ready = state
-                .snapshot
-                .read()
-                .map(|s| s.must_passed < s.must_total || !s.clash_online)
-                .unwrap_or(true);
-
-            // 仅在冷启动首轮真实体检完成后才执行防裸奔自动拦截，彻底杜绝冷启动前 3 秒误杀 Claude
-            if last_count == 0 && count > 0 && anti_naked && preflight_ready && env_not_ready {
-                let in_kill_hold = state
-                    .kill_hold
-                    .read()
-                    .map(|kh| kh.is_active_at(Instant::now()))
-                    .unwrap_or(false);
-                if in_kill_hold {
-                    // Kill-Hold 250ms 押运协程正在强杀拦截，无需重复弹出防裸奔接管
-                    last_count = count;
-                    continue;
+            let launch_action = if last_count == 0 && count > 0 && anti_naked && preflight_ready {
+                let snap_now = state.snapshot.read().ok().map(|s| s.clone());
+                let rep_now = state.last_report.read().ok().map(|r| r.clone());
+                match snap_now {
+                    Some(ref s) => evaluate_anti_naked_launch_action(rep_now.as_ref(), s),
+                    None => AntiNakedLaunchAction::Allow,
                 }
-                logger::log_warn(
-                    "radar",
-                    format!("[{FD_ERR_KILL_SWITCH}] 防裸奔自动接管触发：未通过必须项直接启动 Claude"),
-                );
-                if auto_ks {
-                    if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
-                        let already = state.killswitch.read().map(|k| k.active).unwrap_or(false);
-                        if !already {
-                            let ks = trigger_four_layer_killswitch(
-                                "防裸奔自动接管：检测到未通过必须项即直接启动 Claude",
-                                anti_flush,
-                            )
-                            .await;
-                            acquire_killswitch_tx_once(&app_proc_radar, &state, "防裸奔熔断事务锁定");
-                            if let Ok(mut guard) = state.killswitch.write() {
-                                *guard = ks.clone();
-                            }
-                            let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
-                                snap.kill_switch_active = true;
-                                snap.health_level = "danger".into();
-                                snap.status_label = "已自动熔断".into();
-                                snap.bg_claude_procs = 0;
-                                snap.kill_hold_active = true;
-                                snap.kill_hold_tx_locked = true;
-                                snap.hud_events.insert(
-                                    0,
-                                    HudEventLine {
-                                        message: "防裸奔自动接管：未全绿启动 Claude，已 4 层熔断并强杀".into(),
-                                        time: chrono::Local::now().format("%H:%M").to_string(),
-                                        level: "danger".into(),
-                                        target_tab: "console".into(),
-                                    },
+            } else {
+                AntiNakedLaunchAction::Allow
+            };
+
+            // 仅在冷启动首轮真实体检完成后才执行防裸奔自动分级接管，彻底杜绝冷启动前 3 秒误杀与软性黄灯误杀
+            match launch_action {
+                AntiNakedLaunchAction::HotKillSwitch(fatal_reason) => {
+                    let in_kill_hold = state
+                        .kill_hold
+                        .read()
+                        .map(|kh| kh.is_active_at(Instant::now()))
+                        .unwrap_or(false);
+                    if in_kill_hold {
+                        // Kill-Hold 250ms 押运协程正在强杀拦截，无需重复弹出防裸奔接管
+                        last_count = count;
+                        continue;
+                    }
+                    logger::log_warn(
+                        "radar",
+                        format!(
+                            "[{FD_ERR_KILL_SWITCH}] 防裸奔自动接管触发（致命项：{fatal_reason}）"
+                        ),
+                    );
+                    if auto_ks {
+                        if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
+                            let already = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+                            if !already {
+                                let ks_reason = format!(
+                                    "防裸奔自动接管：检测到致命未就绪项（{fatal_reason}）下直接启动 Claude"
                                 );
-                                snap.hud_events.truncate(4);
-                                Some(snap.clone())
-                            } else {
-                                None
-                            };
-                            if let Some(ref s) = snap_emit {
-                                emit_killswitch_and_snapshot(&app_proc_radar, &ks, s);
-                            } else {
-                                let _ = app_proc_radar.emit("guard://killswitch", ks);
+                                let ks = trigger_four_layer_killswitch(&ks_reason, anti_flush).await;
+                                acquire_killswitch_tx_once(&app_proc_radar, &state, "防裸奔熔断事务锁定");
+                                if let Ok(mut guard) = state.killswitch.write() {
+                                    *guard = ks.clone();
+                                }
+                                let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+                                    snap.kill_switch_active = true;
+                                    snap.health_level = "danger".into();
+                                    snap.status_label = "已自动熔断".into();
+                                    snap.bg_claude_procs = 0;
+                                    snap.kill_hold_active = true;
+                                    snap.kill_hold_tx_locked = true;
+                                    snap.hud_events.insert(
+                                        0,
+                                        HudEventLine {
+                                            message: format!("防裸奔拦截：{fatal_reason}，已 4 层熔断"),
+                                            time: chrono::Local::now().format("%H:%M").to_string(),
+                                            level: "danger".into(),
+                                            target_tab: "console".into(),
+                                        },
+                                    );
+                                    snap.hud_events.truncate(4);
+                                    Some(snap.clone())
+                                } else {
+                                    None
+                                };
+                                if let Some(ref s) = snap_emit {
+                                    emit_killswitch_and_snapshot(&app_proc_radar, &ks, s);
+                                } else {
+                                    let _ = app_proc_radar.emit("guard://killswitch", ks);
+                                }
                             }
                         }
                     }
+                    let alert_body = if auto_ks {
+                        format!("检测到致命风险（{fatal_reason}）下启动 Claude，已自动触发 4 层熔断并唤起控制台。")
+                    } else {
+                        format!("检测到致命风险（{fatal_reason}）下启动 Claude（因已关闭自动熔断未强杀），已唤起控制台请立即处理。")
+                    };
+                    dispatch_killswitch_alert(
+                        &app_proc_radar,
+                        &state,
+                        "naked_launch",
+                        auto_ks,
+                        if auto_ks {
+                            "FD Claude Guard 防裸奔拦截"
+                        } else {
+                            "FD Claude Guard 裸奔风险告警"
+                        },
+                        &alert_body,
+                    );
+                    let _ = show_main_window(
+                        app_proc_radar.clone(),
+                        Some("console".into()),
+                        None,
+                        Some("__first_fail__".into()),
+                        None,
+                    );
+                    let _ = app_proc_radar.emit("guard://naked-launch-intercepted", count);
+                    last_count = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+                        .await
+                        .unwrap_or(0);
+                    continue;
                 }
-                dispatch_killswitch_alert(
-                    &app_proc_radar,
-                    &state,
-                    "naked_launch",
-                    auto_ks,
-                    if auto_ks {
-                        "FD Claude Guard 防裸奔拦截"
-                    } else {
-                        "FD Claude Guard 裸奔风险告警"
-                    },
-                    if auto_ks {
-                        "检测到环境未全绿即启动 Claude，已自动触发 4 层熔断并唤起控制台。"
-                    } else {
-                        "检测到环境未全绿即启动 Claude（因已关闭自动熔断未强杀），已唤起控制台请立即处理。"
-                    },
-                );
-                let _ = show_main_window(
-                    app_proc_radar.clone(),
-                    Some("console".into()),
-                    None,
-                    Some("__first_fail__".into()),
-                    None,
-                );
-                let _ = app_proc_radar.emit("guard://naked-launch-intercepted", count);
-                last_count = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
-                    .await
-                    .unwrap_or(0);
-                continue;
+                AntiNakedLaunchAction::WarnOnly(soft_reason) => {
+                    logger::log_info(
+                        "radar",
+                        format!(
+                            "检测到外部拉起 Claude（代理与防封链路健康，仅存在待确认/建议项：{soft_reason}），已按分级策略放行会话且不触发熔断"
+                        ),
+                    );
+                    dispatch_killswitch_alert(
+                        &app_proc_radar,
+                        &state,
+                        "naked_launch_soft_warn",
+                        false,
+                        "FD Claude Guard 护航提醒（已放行会话）",
+                        &format!("代理与防封链路正常，未中断你的 Claude 会话；另有待确认/建议项：{soft_reason}，方便时可在控制台确认。"),
+                    );
+                }
+                AntiNakedLaunchAction::Allow => {}
             }
 
             let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
@@ -6575,6 +6762,7 @@ async fn verify_account_cloud_with_sk(
     {
         if let Some(ref org) = report.org_id_prefix8 {
             crate::preflight::confirm_current_account_in_session(org);
+            persist_confirmed_single_account_key(&app, &state, Some(org.clone()));
         }
     }
 
@@ -6709,8 +6897,9 @@ async fn clean_claude_cli_credentials_with_backup(
         profile_id.as_deref().unwrap_or("default"),
     );
     if let Ok(mut cfg) = state.config.write() {
-        if cfg.bound_primary_org_id.is_some() {
+        if cfg.bound_primary_org_id.is_some() || cfg.confirmed_single_account_key.is_some() {
             cfg.bound_primary_org_id = None;
+            cfg.confirmed_single_account_key = None;
             let _ = save_config(&state.config_path, &cfg);
             let _ = app.emit("guard://config-changed", cfg.clone());
         }
@@ -6764,6 +6953,9 @@ async fn rollback_single_item_cmd(
             .await
             .map_err(|e| format!("进程门禁检查异常: {e}"))??;
     }
+    if item_id == "clash_rules" {
+        cancel_and_wait_deep_audit_idle().await;
+    }
     let report = rollback_single_item(&item_id).await;
     if item_id == "firewall" {
         sync_killswitch_cleared_if_firewall_gone(
@@ -6792,6 +6984,7 @@ async fn rollback_all_changes_cmd(
     tokio::task::spawn_blocking(|| ensure_no_running_claude_for_rollback("全量撤回系统防护"))
         .await
         .map_err(|e| format!("进程门禁检查异常: {e}"))??;
+    cancel_and_wait_deep_audit_idle().await;
     let report = rollback_all_changes().await;
     sync_killswitch_cleared_if_firewall_gone(
         &app,
@@ -6818,6 +7011,7 @@ async fn run_network_emergency_rescue_cmd(
     tokio::task::spawn_blocking(|| ensure_no_running_claude_for_rollback("一键网络急救"))
         .await
         .map_err(|e| format!("进程门禁检查异常: {e}"))??;
+    cancel_and_wait_deep_audit_idle().await;
     let report = run_network_emergency_rescue().await;
     sync_killswitch_cleared_if_firewall_gone(
         &app,
@@ -7066,6 +7260,10 @@ pub fn run() {
         }
     }
 
+    if let Some(ref key) = initial_cfg.confirmed_single_account_key {
+        crate::preflight::confirm_current_account_in_session(key);
+    }
+
     let args: Vec<String> = std::env::args().collect();
     let start_hud_only = should_start_hud_only(&args, &initial_cfg);
     logger::log_info(
@@ -7101,11 +7299,12 @@ pub fn run() {
                 }
             }
 
-            // 持有单飞锁执行冷启动首轮真实探针，彻底消除 bootstrap 并发双跑
+            // 持有单飞锁执行冷启动首轮真实探针，彻底消除 bootstrap 并发双跑；并先同步系统残留防火墙熔断规则杜绝「假绿死锁」
             let bg_handle = handle.clone();
             let bg_cfg = initial_cfg.clone();
             tauri::async_runtime::spawn(async move {
                 if let Some(st) = bg_handle.try_state::<AppState>() {
+                    let _ = sync_residual_killswitch_firewall_if_present(&bg_handle, &st).await;
                     let _gate = st.preflight_gate.lock().await;
                     let bg_procs = list_claude_processes().len() as u32;
                     let mut bundle = run_all_preflight_checks(&bg_cfg, bg_procs).await;
@@ -7115,6 +7314,7 @@ pub fn run() {
                         bundle.detected_landing_sig.as_deref(),
                         bundle.detected_org_id.as_deref(),
                     );
+                    let _ = sync_residual_killswitch_firewall_if_present(&bg_handle, &st).await;
                     merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
                     apply_post_preflight_runtime_risk(
                         &bg_handle,
@@ -7140,7 +7340,7 @@ pub fn run() {
                 }
             });
 
-            // B1 修复：启动时在后台线程幂等对齐 boot_start 配置与真实 Windows 计划任务，消灭开关与检查割裂
+            // B1 + v0.4.27 修复：启动时在后台线程幂等对齐 boot_start 配置与真实 Windows 计划任务，并自动校准旧任务的电池/超时限制
             {
                 let autostart_handle = handle.clone();
                 let desired_boot = initial_cfg.boot_start;
@@ -7158,6 +7358,22 @@ pub fn run() {
                                 logger::log_warn(
                                     "autostart",
                                     format!("启动期同步 Windows 开机自启计划任务失败（不假绿）: {err}"),
+                                );
+                            }
+                        }
+                    } else if desired_boot {
+                        match repair_autostart_task_power_settings_if_needed() {
+                            Ok(true) => {
+                                logger::log_info(
+                                    "autostart",
+                                    "启动期已自动校准存量 Windows 开机自启计划任务（关闭电池禁启/拔电强杀与 72h 超时限制）",
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                logger::log_warn(
+                                    "autostart",
+                                    format!("启动期校准开机自启计划任务电源策略失败: {err}"),
                                 );
                             }
                         }
@@ -7950,5 +8166,94 @@ mod window_size_tests {
         assert!(!tracker.record_and_should_probe(3, t0 + std::time::Duration::from_secs(20)));
         // 超过 45 秒冷却后再次 2 连断连恢复触发
         assert!(tracker.record_and_should_probe(2, t0 + std::time::Duration::from_secs(55)));
+    }
+
+    #[test]
+    fn v0427_anti_naked_launch_action_distinguishes_fatal_vs_soft_warn() {
+        use super::{evaluate_anti_naked_launch_action, AntiNakedLaunchAction};
+        use crate::state::{CheckPart, CheckStatus, PreflightItem, PreflightReport};
+
+        let make_item = |id: &str, title: &str, status: CheckStatus, summary: &str| PreflightItem {
+            id: id.into(),
+            part: CheckPart::Must,
+            cat: "test".into(),
+            icon: "shield".into(),
+            mode: "auto".into(),
+            title: title.into(),
+            status,
+            summary: summary.into(),
+            evidence: String::new(),
+            guide: String::new(),
+            fix_label: None,
+            is_kill_item: false,
+            is_failover: false,
+        };
+
+        let make_report = |items: Vec<PreflightItem>| PreflightReport {
+            checked_at: "2026-12-06 17:00:00".into(),
+            stage: "v0.4.27".into(),
+            items,
+        };
+
+        let mut snap = crate::state::build_initial_snapshot(&crate::config::AppConfig::default());
+        snap.clash_online = true;
+        snap.must_total = 12;
+        snap.must_passed = 11;
+
+        // 1. 仅存在重启后单号待确认 Warn + 旧 Script.js 建议升级 Warn -> 绝不误杀，仅返回 WarnOnly
+        let rep_soft = make_report(vec![
+            make_item("node_proxy", "代理在线", CheckStatus::Ok, "ok"),
+            make_item("node_group", "策略组与规则", CheckStatus::Warn, "持久化 Script.js 为旧版，建议一键升级"),
+            make_item("claude_acct", "单号卫生锁", CheckStatus::Warn, "已检出当前号，请确认是否继续使用"),
+        ]);
+        assert!(matches!(
+            evaluate_anti_naked_launch_action(Some(&rep_soft), &snap),
+            AntiNakedLaunchAction::WarnOnly(_)
+        ));
+
+        // 2. 存在多账号混登 Fail -> 立即 HotKillSwitch
+        let rep_multi_fail = make_report(vec![
+            make_item("claude_acct", "单号卫生锁", CheckStatus::Fail, "检出多个账号遗留"),
+        ]);
+        assert!(matches!(
+            evaluate_anti_naked_launch_action(Some(&rep_multi_fail), &snap),
+            AntiNakedLaunchAction::HotKillSwitch(_)
+        ));
+
+        // 3. 出口节点漂移/禁区 Warn -> 升级 HotKillSwitch
+        let rep_drift = make_report(vec![
+            make_item("node_geo", "出口合规", CheckStatus::Warn, "DRIFT DETECTED 命中禁区"),
+        ]);
+        assert!(matches!(
+            evaluate_anti_naked_launch_action(Some(&rep_drift), &snap),
+            AntiNakedLaunchAction::HotKillSwitch(_)
+        ));
+
+        // 4. Clash 代理离线 -> 立即 HotKillSwitch
+        snap.clash_online = false;
+        assert!(matches!(
+            evaluate_anti_naked_launch_action(Some(&rep_soft), &snap),
+            AntiNakedLaunchAction::HotKillSwitch(_)
+        ));
+
+        // 5. 全绿 12/12 -> Allow
+        snap.clash_online = true;
+        snap.must_passed = 12;
+        let rep_ok = make_report(vec![
+            make_item("claude_acct", "单号卫生锁", CheckStatus::Ok, "单号纯净"),
+        ]);
+        assert_eq!(
+            evaluate_anti_naked_launch_action(Some(&rep_ok), &snap),
+            AntiNakedLaunchAction::Allow
+        );
+    }
+
+    #[test]
+    fn v0427_residual_firewall_killswitch_state_marks_active_and_applied() {
+        let ks = super::build_residual_firewall_killswitch_state();
+        assert!(ks.active);
+        assert!(ks.firewall_applied);
+        assert_eq!(ks.rule_name, crate::killswitch::FIREWALL_RULE_NAME);
+        assert!(ks.reason.contains("解除熔断并放行出站"));
     }
 }
