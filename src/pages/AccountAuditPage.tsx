@@ -678,19 +678,34 @@ export function AccountAuditPage() {
       isViewingHistory,
     );
     const kycAgeText = formatDurationAge(kycHours, null);
-    // R2-FE-P1-2 + R3-P1-3：历史态冻结采用后端布尔真源；实时态下综合 inferredPaidUpgradeAtMs 与 detectedPlanAtMs（及推进后 subHours）联动窗口判定，彻底杜绝跨 24h/72h/7d 边界自相矛盾文案
-    const inferredUpgradeTs =
-      local.desktop.inferredPaidUpgradeAtMs ?? local.desktop.detectedPlanAtMs;
+    // R2-FE-P1-2 + R4 终审收口：
+    // 1. 历史态冻结采用后端布尔真源；
+    // 2. 实时态合取 `subHours == null || subHours < 24`，彻底杜绝 `1 天 Xh` 与 `24h 敏感期` 自相矛盾；
+    // 3. 严格遵守同号隔离（排除跨端 CLI 主号误读桌面副号）并在有效正时间戳中取最新值，避免旧跃迁遮蔽新升级。
+    const desktopUpgradeMatchesPrimary =
+      !(local.crossClientOrgMismatch && cur.primarySource === "cli") &&
+      (!cur.orgIdPrefix8 ||
+        !local.desktop.inferredUpgradeOrgPrefix8 ||
+        cur.orgIdPrefix8.trim().toLowerCase() ===
+          local.desktop.inferredUpgradeOrgPrefix8.trim().toLowerCase());
+    const validDesktopUpgradeTsList = desktopUpgradeMatchesPrimary
+      ? [local.desktop.inferredPaidUpgradeAtMs, local.desktop.detectedPlanAtMs].filter(
+          (ts): ts is number =>
+            typeof ts === "number" && Number.isFinite(ts) && ts > 0 && ts <= nowRefMs + 300_000,
+        )
+      : [];
+    const latestDesktopUpgradeTs =
+      validDesktopUpgradeTsList.length > 0 ? Math.max(...validDesktopUpgradeTsList) : null;
+    const withinSub24h = subHours == null || subHours < 24;
+    const withinDesktop24h =
+      latestDesktopUpgradeTs != null
+        ? nowRefMs - latestDesktopUpgradeTs < 86_400_000
+        : cur.auditedAtMs > 0
+        ? nowRefMs - cur.auditedAtMs < 86_400_000
+        : true;
     const liveRecentLocalUpgrade24h =
       Boolean(cur.recentLocalUpgrade24h) &&
-      (isViewingHistory ||
-        (inferredUpgradeTs != null
-          ? inferredUpgradeTs > 0 &&
-            nowRefMs >= inferredUpgradeTs &&
-            nowRefMs - inferredUpgradeTs < 86_400_000
-          : subHours != null
-          ? subHours < 24
-          : true));
+      (isViewingHistory || (withinSub24h && withinDesktop24h));
     const recentLocalUpgrade24h = liveRecentLocalUpgrade24h;
     const inNewWindow = isViewingHistory && typeof cur.inNewAcctWindow === "boolean"
       ? cur.inNewAcctWindow
