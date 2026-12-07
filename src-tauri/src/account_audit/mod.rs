@@ -1738,8 +1738,172 @@ fn format_short_age(ts_ms: i64, now_ms: i64) -> String {
     }
 }
 
+/// 计算指定公历年月的真实天数（精确处理 28/29/30/31 与闰年）
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => 28,
+    }
+}
+
+/// 有效当前订阅周期起点的胜出真源（确保订阅时长与预计续费日永远同源，杜绝同页分裂）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionAnchorSource {
+    Cli,
+    Cloud,
+    /// 明确实证晚于旧周期的本地复购（覆盖旧 Free / 严格晚于已知 created_at / 晚于缺 created_at 的旧云端核验）
+    InferredReupgrade,
+    /// 仅在完全无其他日期真源时的保守兜底（不覆盖云端既有 subscription_age_days 老号缓存）
+    InferredFallback,
+}
+
+/// 统一「有效当前订阅周期起点」解析原语（P1-4 + R3-P1-1/P1-2 + R4-P1-1 单一真源）：
+/// 同步驱动 `subscription_age_days/hours` 与 `estimate_next_renew_mmdd`，消除同页口径分裂。
+fn resolve_effective_subscription_anchor_iso(
+    cli_sub_created_iso: Option<&str>,
+    cloud_sub_created_iso: Option<&str>,
+    cloud_verified_at_ms: Option<i64>,
+    inferred_upgrade_at_ms: Option<i64>,
+    allow_cli_ages: bool,
+    prefer_inferred_upgrade: bool,
+    now_ms: i64,
+) -> (Option<String>, Option<SubscriptionAnchorSource>) {
+    let valid_inferred_ms = inferred_upgrade_at_ms
+        .filter(|&ts| ts > 0 && crate::config::elapsed_ms_checked(ts, now_ms).is_some());
+    let inferred_iso = valid_inferred_ms
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .map(|dt| dt.to_rfc3339());
+
+    if prefer_inferred_upgrade && inferred_iso.is_some() {
+        return (inferred_iso, Some(SubscriptionAnchorSource::InferredReupgrade));
+    }
+
+    let scoped_cli_iso = if allow_cli_ages {
+        cli_sub_created_iso
+    } else {
+        None
+    };
+
+    let parsed_cli = scoped_cli_iso.and_then(|iso| {
+        DateTime::parse_from_rfc3339(iso)
+            .ok()
+            .filter(|dt| crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms).is_some())
+            .map(|dt| (dt.timestamp_millis(), iso, SubscriptionAnchorSource::Cli))
+    });
+    let parsed_cloud = cloud_sub_created_iso.and_then(|iso| {
+        DateTime::parse_from_rfc3339(iso)
+            .ok()
+            .filter(|dt| crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms).is_some())
+            .map(|dt| (dt.timestamp_millis(), iso, SubscriptionAnchorSource::Cloud))
+    });
+    let latest_known = match (parsed_cli, parsed_cloud) {
+        (Some(a), Some(b)) => Some(if b.0 >= a.0 { b } else { a }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    if let Some(inf_ms) = valid_inferred_ms {
+        match latest_known {
+            Some((base_ms, _, _)) if inf_ms > base_ms => {
+                return (inferred_iso, Some(SubscriptionAnchorSource::InferredReupgrade));
+            }
+            None => {
+                // R3-P1-2：历史云端 Pro 快照缺少 subscription_created_at 时，若复购严格晚于上次云端核验时间，仍判为新周期复购
+                if cloud_verified_at_ms.is_some_and(|v_ms| inf_ms > v_ms) {
+                    return (inferred_iso, Some(SubscriptionAnchorSource::InferredReupgrade));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some((_, iso, src)) = latest_known {
+        return (Some(iso.to_string()), Some(src));
+    }
+    if let Some(inf) = inferred_iso {
+        return (Some(inf), Some(SubscriptionAnchorSource::InferredFallback));
+    }
+    (None, None)
+}
+
+/// R2-P1 + R3-P1-2 纯函数：判定云端缓存的 `subscription_ends_at` 是否仍属于当前有效付费周期
+fn should_trust_cloud_subscription_ends_at(
+    local_paid_overrides_cloud_free: bool,
+    anchor_source: Option<SubscriptionAnchorSource>,
+    cloud_verified_at_ms: i64,
+    inferred_upgrade_at_ms: Option<i64>,
+) -> bool {
+    if local_paid_overrides_cloud_free {
+        return false;
+    }
+    if anchor_source == Some(SubscriptionAnchorSource::InferredReupgrade) {
+        if let Some(inf_ms) = inferred_upgrade_at_ms {
+            if cloud_verified_at_ms < inf_ms {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// 安全红队 P0-6 + R4-P0-1 + R5-P0-1 纯函数：校验实时 Mihomo 状态是否允许携带明文 `sessionKey` 发起云端只读核验
+/// 强制 Fail-Closed：严禁 `DIRECT`/`COMPATIBLE`/`PASS`/`REJECT-DROP`/禁区节点、严禁 `Rule` 模式缺失 `claude.ai -> Claude-Fixed` 首命中
+fn validate_clash_route_for_cloud_sk_probe(
+    clash_mode: &str,
+    global_terminal_node: Option<&str>,
+    claude_fixed_terminal_node: Option<&str>,
+    claude_ai_rule_target: Option<&str>,
+) -> Result<(), String> {
+    let mode = clash_mode.trim().to_ascii_lowercase();
+    if mode == "direct" {
+        return Err("已拦截本次 sk 云端核验：当前 Clash Verge 处于 DIRECT 全局直连模式，直接发送 sessionKey 会暴露本机真实公网 IP。请切回 Rule 模式并锁定合规海外节点后再重试。".into());
+    }
+    if mode == "global" {
+        let g = global_terminal_node.map(str::trim).unwrap_or("");
+        if crate::mihomo::is_unsafe_mihomo_terminal_node(g) {
+            return Err(format!(
+                "已拦截本次 sk 云端核验：当前 Clash GLOBAL 模式最终出口不安全（{}），存在暴露真实 IP 或命中禁区风险。请切回 Rule 模式并锁定 Claude-Fixed 合规海外节点后再重试。",
+                if g.is_empty() { "未知/未解析叶子节点" } else { g }
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(target) = claude_ai_rule_target {
+        if !target.trim().eq_ignore_ascii_case("Claude-Fixed") {
+            return Err(format!(
+                "已拦截本次 sk 云端核验：当前 claude.ai 首命中规则指向「{}」而非 Claude-Fixed，存在直连或串线风险。请先在控制台一键注入 Claude 安全规则后再重试。",
+                target.trim()
+            ));
+        }
+    } else {
+        return Err("已拦截本次 sk 云端核验：未在 Mihomo 规则表中检测到 claude.ai -> Claude-Fixed 路由规则，为防止泄露已终止发送。".into());
+    }
+    let Some(node) = claude_fixed_terminal_node
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("已拦截本次 sk 云端核验：未检测到 Claude-Fixed 有效最终叶子节点（可能为缺失、空组或负载均衡聚合组），无法保证 sessionKey 经合规固定海外节点出口。".into());
+    };
+    if crate::mihomo::is_unsafe_mihomo_terminal_node(node) {
+        return Err(format!(
+            "已拦截本次 sk 云端核验：当前 Claude-Fixed 最终落地节点「{node}」属于禁区或非代理出口，已阻断发网防止触发封号。请切换合规海外节点后再重试。"
+        ));
+    }
+    Ok(())
+}
+
 fn estimate_next_renew_mmdd(sub_created_iso: Option<&str>, now_ms: i64) -> Option<String> {
-    let dt = DateTime::parse_from_rfc3339(sub_created_iso?).ok()?;
+    let dt = DateTime::parse_from_rfc3339(sub_created_iso?)
+        .ok()?
+        .with_timezone(&Utc);
+    // P2-3 修复：拒绝未来/时钟倒拨时间戳，防止算出早于订阅创建日的荒谬续费日
+    crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms)?;
     let day = dt.format("%d").to_string().parse::<u32>().ok()?;
     let now = DateTime::<Utc>::from_timestamp_millis(now_ms)?;
     let (mut y, mut m) = (
@@ -1747,15 +1911,16 @@ fn estimate_next_renew_mmdd(sub_created_iso: Option<&str>, now_ms: i64) -> Optio
         now.format("%m").to_string().parse::<u32>().ok()?,
     );
     let cur_day = now.format("%d").to_string().parse::<u32>().ok()?;
-    if cur_day >= day {
+    // P1-5 修复：先按当月真实天数夹逼出当月账单日再比较翻页，防止 31 日订阅在 2 月 28 日或小月 30 日当天卡死不翻月
+    let due_day_this_month = day.min(days_in_month(y, m));
+    if cur_day >= due_day_this_month {
         m += 1;
         if m > 12 {
             m = 1;
             y += 1;
         }
     }
-    let _ = y;
-    let clamped_day = day.min(28);
+    let clamped_day = day.min(days_in_month(y, m));
     Some(format!("预计续费 ~{:02}-{:02}", m, clamped_day))
 }
 
@@ -2274,11 +2439,33 @@ pub fn build_account_audit_report_with_known(
             .and_then(|ts| crate::config::elapsed_ms_checked(ts, now_ms))
             .map(|elapsed| elapsed < 86_400_000)
             .unwrap_or(false);
-    let (subscription_age_days, subscription_age_hours) = if plan.eq_ignore_ascii_case("Free") {
+    let primary_is_free = plan.eq_ignore_ascii_case("Free");
+    let prefer_inferred_upgrade =
+        local_paid_overrides_cloud_free || (!cloud_verified && has_recent_inferred_upgrade_24h);
+    let (effective_sub_anchor_iso, anchor_source) = if primary_is_free {
+        (None, None)
+    } else {
+        resolve_effective_subscription_anchor_iso(
+            local.claude_json.subscription_created_at.as_deref(),
+            cloud_snap
+                .as_ref()
+                .and_then(|s| s.subscription_created_at.as_deref()),
+            cloud_snap.as_ref().map(|s| s.verified_at_ms),
+            inferred_local_upgrade_at_ms,
+            allow_cli_ages,
+            prefer_inferred_upgrade,
+            now_ms,
+        )
+    };
+    let (subscription_age_days, subscription_age_hours) = if primary_is_free {
         // Free 账号顶层强制清零订阅时长，避免降级/残留 ~/.claude.json 泄漏旧付费订阅时长
         (None, None)
-    } else if local_paid_overrides_cloud_free || (!cloud_verified && has_recent_inferred_upgrade_24h) {
+    } else if anchor_source == Some(SubscriptionAnchorSource::InferredReupgrade) {
+        // R4-P1-1：实证复购胜出时，无论之后云端是否再次核验（且缺新 created_at），订阅时长均同步采用新复购起点
         inferred_sub_pair
+    } else if anchor_source == Some(SubscriptionAnchorSource::Cloud) {
+        // R3-P1-1：当云端新周期胜出旧 CLI 首次订阅时，订阅时长必须与预计续费日同步采用云端新周期
+        pick_age_pair(&[cloud_sub_pair, cli_sub_pair, inferred_sub_pair])
     } else {
         pick_age_pair(&[cli_sub_pair, cloud_sub_pair, inferred_sub_pair])
     };
@@ -2374,35 +2561,27 @@ pub fn build_account_audit_report_with_known(
         push_org_badge(&b.org_prefix);
     }
 
-    // BUG-P1-16：仅当主档案非 Free 且与 CLI 属同一组织（或本身以 CLI 为主）时才允许回退 CLI 的 subscription_created_at 推算续费日
-    let primary_is_free = plan.eq_ignore_ascii_case("Free");
+    // BUG-P1-16 + v0.4.35 + P1-4 + R2-P1：预计续费与订阅时长共用前置唯一 `effective_sub_anchor_iso`；
+    // 若本地复购覆盖旧 Free 快照或云端快照核验时间早于新复购时间，绝不展示旧周期过期的 `subscription_ends_at`
     let (subscription_renew_label, subscription_renew_is_estimated) = if primary_is_free {
         ("Free 无订阅".into(), false)
     } else {
-        match cloud_snap
-            .as_ref()
-            .and_then(|s| s.subscription_ends_at.as_deref())
-        {
+        let trusted_cloud_ends = cloud_snap.as_ref().and_then(|s| {
+            let ends = s.subscription_ends_at.as_deref()?;
+            should_trust_cloud_subscription_ends_at(
+                local_paid_overrides_cloud_free,
+                anchor_source,
+                s.verified_at_ms,
+                inferred_local_upgrade_at_ms,
+            )
+            .then_some(ends)
+        });
+        match trusted_cloud_ends {
             Some(ends) => (format!("到期 {ends}"), false),
-            None => {
-                let inferred_iso = inferred_local_upgrade_at_ms
-                    .filter(|&ts| ts > 0)
-                    .and_then(DateTime::<Utc>::from_timestamp_millis)
-                    .map(|dt| dt.to_rfc3339());
-                let fallback_sub_iso = if primary_matches_cli {
-                    local
-                        .claude_json
-                        .subscription_created_at
-                        .as_deref()
-                        .or(inferred_iso.as_deref())
-                } else {
-                    inferred_iso.as_deref()
-                };
-                match estimate_next_renew_mmdd(fallback_sub_iso, now_ms) {
-                    Some(est) => (est, true),
-                    None => ("预计续费 未知".into(), true),
-                }
-            }
+            None => match estimate_next_renew_mmdd(effective_sub_anchor_iso.as_deref(), now_ms) {
+                Some(est) => (est, true),
+                None => ("预计续费 未知".into(), true),
+            },
         }
     };
 
@@ -3789,6 +3968,57 @@ pub async fn run_desktop_cloud_verify(
             message: "未检测到在线的 Clash Verge 本机代理端口，已拦截本次 sk 云端核验以防暴露本机真实公网 IP。请先启动 Clash Verge 并确保代理在线后再重试。".into(),
             retry_after_secs: None,
         });
+    }
+
+    // 安全红队 P0-6 + R4-P0-1 修复：生产态无条件实时核验 Mihomo 路由（绝不因 bound_proxy_port 跳过），
+    // 递归展开嵌套策略组并校验 /rules 中 claude.ai 首命中 Claude-Fixed
+    #[cfg(not(test))]
+    {
+        let ep = crate::mihomo::discover_endpoint().await.ok_or_else(|| CloudProbeError {
+            code: CloudProbeErrorCode::InvalidSkOrProxy,
+            http_status: 400,
+            message: "已拦截本次 sk 云端核验：无法连接 Clash Verge 控制接口校验出口合规性，请确保 Clash Verge 正在运行后再重试。".into(),
+            retry_after_secs: None,
+        })?;
+        let m_cfg = crate::mihomo::fetch_configs(&ep).await.map_err(|_| CloudProbeError {
+            code: CloudProbeErrorCode::InvalidSkOrProxy,
+            http_status: 400,
+            message: "已拦截本次 sk 云端核验：读取 Clash 实时路由模式失败，为防止直连泄露已终止发送。".into(),
+            retry_after_secs: None,
+        })?;
+        let proxies = crate::mihomo::fetch_proxies_raw(&ep).await.map_err(|_| CloudProbeError {
+            code: CloudProbeErrorCode::InvalidSkOrProxy,
+            http_status: 400,
+            message: "已拦截本次 sk 云端核验：读取 Clash 策略组失败，无法确认出口合规性，已终止发送。".into(),
+            retry_after_secs: None,
+        })?;
+        let global_terminal = crate::mihomo::resolve_terminal_proxy_node(&proxies, "GLOBAL");
+        let claude_fixed_terminal =
+            crate::mihomo::resolve_terminal_proxy_node(&proxies, "Claude-Fixed");
+        let claude_ai_rule_target = if m_cfg.mode.eq_ignore_ascii_case("rule") {
+            let rules = crate::mihomo::fetch_rules_raw(&ep).await.map_err(|_| CloudProbeError {
+                code: CloudProbeErrorCode::InvalidSkOrProxy,
+                http_status: 400,
+                message: "已拦截本次 sk 云端核验：读取 Mihomo 规则表失败，无法确认 claude.ai 命中 Claude-Fixed，已终止发送。".into(),
+                retry_after_secs: None,
+            })?;
+            crate::mihomo::resolve_first_matching_rule_proxy(&rules, "claude.ai")
+        } else {
+            None
+        };
+        if let Err(msg) = validate_clash_route_for_cloud_sk_probe(
+            &m_cfg.mode,
+            global_terminal.as_deref(),
+            claude_fixed_terminal.as_deref(),
+            claude_ai_rule_target.as_deref(),
+        ) {
+            return Err(CloudProbeError {
+                code: CloudProbeErrorCode::InvalidSkOrProxy,
+                http_status: 400,
+                message: msg,
+                retry_after_secs: None,
+            });
+        }
     }
 
     // 先完成只读探测，以便获取云端脱敏邮箱与套餐，不再盲目用 CLI orgId 拦死桌面端/网页端用户
@@ -6677,5 +6907,455 @@ mod tests {
             Some("abcd1234"),
         );
         assert_eq!(hud_q.five_hour_pct, Some(28), "异号 CLI Free 绝不得清零桌面付费主号 HUD 额度");
+    }
+
+    #[test]
+    fn v0435_renew_estimate_prefers_recent_reupgrade_over_stale_first_sub_date() {
+        // 复现真实断订复购场景：
+        // - .claude.json 残留历史首次订阅时间 2026-10-18T00:34:53Z
+        // - 8 天前（2026-11-29）云端快照为 Free
+        // - 本机桌面端检测到 2026-12-06T06:21:06Z 复购 Pro，当前为 2026-12-07T14:07:00Z
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-07T14:07:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let reupgrade_ms = DateTime::parse_from_rfc3339("2026-12-06T06:21:06Z")
+            .unwrap()
+            .timestamp_millis();
+        let old_cloud_verified_ms = DateTime::parse_from_rfc3339("2026-11-29T11:52:17Z")
+            .unwrap()
+            .timestamp_millis();
+
+        let mut local = local_scan::LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
+        local.claude_json.exists = true;
+        local.claude_json.org_uuid_prefix8 = Some("a4722ea6".into());
+        local.claude_json.billing_type = Some("apple_subscription".into());
+        local.claude_json.subscription_created_at = Some("2026-10-18T00:34:53.135874Z".into());
+        local.claude_json.subscription_age_days = Some(50);
+        local.claude_json.subscription_age_hours = Some(1213);
+        local.desktop.latest_active_org_prefix = Some("a4722ea6".into());
+        local.desktop.org_id_prefixes = vec!["a4722ea6".into()];
+        local.desktop.detected_plan = Some("Pro".into());
+        local.desktop.detected_plan_at_ms = Some(now_ms - 5 * 3_600_000);
+        local.desktop.inferred_paid_upgrade_at_ms = Some(reupgrade_ms);
+        local.desktop.inferred_upgrade_org_prefix8 = Some("a4722ea6".into());
+
+        let make_snap = |verified_at_ms: i64,
+                         checked_at_iso: &str,
+                         plan: &str,
+                         subscription_ends_at: Option<&str>| CloudProbeSnapshot {
+            verified_at_ms,
+            checked_at_iso: checked_at_iso.into(),
+            email_masked: Some("jaso***11@gmail.com".into()),
+            org_id_prefix8: Some("a4722ea6".into()),
+            plan: plan.into(),
+            merchant_channel: Some("Apple 内购".into()),
+            workspace_geo: Some("US".into()),
+            edge_country: Some("US".into()),
+            edge_colo: Some("SJC".into()),
+            account_age_days: Some(96),
+            account_age_hours: None,
+            account_created_at: Some("2026-09-01T21:32:11.141256Z".into()),
+            subscription_age_days: None,
+            subscription_age_hours: None,
+            subscription_created_at: None,
+            subscription_ends_at: subscription_ends_at.map(str::to_string),
+            chat_available: true,
+            chat_probe_state: "ok".into(),
+            is_banned: false,
+            appeals_redirect_enabled: false,
+            has_monitoring_notice: false,
+            active_flag_types: Vec::new(),
+            warning_summary_zh: None,
+            persona_kyc_status: Some("verified".into()),
+            kyc_probe_ok: true,
+            persona_kyc_completed_at: None,
+            persona_kyc_age_hours: Some(200),
+            portal_hold: false,
+            portal_state: "clear".into(),
+            five_hour_pct: None,
+            five_hour_resets_at: None,
+            seven_day_pct: None,
+            seven_day_resets_at: None,
+            warnings: Vec::new(),
+        };
+
+        let old_free_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("a4722ea6".into()),
+            verify_count: 1,
+            last_verified_at_ms: Some(old_cloud_verified_ms),
+            last_snapshot: Some(make_snap(
+                old_cloud_verified_ms,
+                "2026-11-29T11:52:17Z",
+                "Free",
+                None,
+            )),
+        };
+        let runtime = RuntimeGuardContext {
+            exit_country: Some("US".into()),
+            exit_colo: Some("SJC".into()),
+            ..Default::default()
+        };
+        let known_map = HashMap::new();
+
+        let report = build_account_audit_report_with_known(
+            local.clone(),
+            Some(&old_free_cache),
+            &runtime,
+            &known_map,
+        );
+        assert_eq!(report.plan, "Pro");
+        assert_eq!(report.subscription_age_days, Some(1));
+        assert_eq!(
+            report.subscription_renew_label, "预计续费 ~01-06",
+            "断订复购场景必须按最新复购日 12-06 推算 ~01-06，绝不可被历史首次订阅 10-18 污染成 ~12-18"
+        );
+        assert!(report.subscription_renew_is_estimated);
+
+        // 校验当月真实月末天数夹逼：30 日订阅在 12 月保留 30 日，在平年 2 月夹逼为 28 日，闰年 2 月夹逼为 29 日
+        let dec_now = DateTime::parse_from_rfc3339("2026-12-05T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            estimate_next_renew_mmdd(Some("2026-10-30T10:00:00Z"), dec_now).as_deref(),
+            Some("预计续费 ~12-30")
+        );
+        let feb_common_now = DateTime::parse_from_rfc3339("2027-02-05T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            estimate_next_renew_mmdd(Some("2026-10-30T10:00:00Z"), feb_common_now).as_deref(),
+            Some("预计续费 ~02-28")
+        );
+        let feb_leap_now = DateTime::parse_from_rfc3339("2028-02-05T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            estimate_next_renew_mmdd(Some("2027-10-30T10:00:00Z"), feb_leap_now).as_deref(),
+            Some("预计续费 ~02-29")
+        );
+
+        // 若云端核验已给出明确 subscription_ends_at，必须优先精确展示而非估算
+        let verified_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("a4722ea6".into()),
+            verify_count: 2,
+            last_verified_at_ms: Some(now_ms - 60_000),
+            last_snapshot: Some(make_snap(
+                now_ms - 60_000,
+                "2026-12-07T14:06:00Z",
+                "Pro",
+                Some("2027-01-05"),
+            )),
+        };
+        let verified_report = build_account_audit_report_with_known(
+            local,
+            Some(&verified_cache),
+            &runtime,
+            &known_map,
+        );
+        assert_eq!(verified_report.subscription_renew_label, "到期 2027-01-05");
+        assert!(!verified_report.subscription_renew_is_estimated);
+
+        // 红队负例 P1-5：31 日订阅在 2 月 28 日及小月 4 月 30 日当天必须翻到下月，绝不卡死在今天
+        let feb_28_now = DateTime::parse_from_rfc3339("2026-02-28T18:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            estimate_next_renew_mmdd(Some("2026-01-31T10:00:00Z"), feb_28_now).as_deref(),
+            Some("预计续费 ~03-31")
+        );
+        let apr_30_now = DateTime::parse_from_rfc3339("2026-04-30T18:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            estimate_next_renew_mmdd(Some("2026-01-31T10:00:00Z"), apr_30_now).as_deref(),
+            Some("预计续费 ~05-31")
+        );
+
+        // 红队负例 P2-3：未来/时钟倒拨时间戳必须返回 None
+        assert_eq!(
+            estimate_next_renew_mmdd(Some("2026-12-20T00:00:00Z"), now_ms),
+            None
+        );
+
+        // 红队负例 P1-4：
+        // (A) 断订复购超 24h 且无云端快照时，subscription_age_days 与预计续费日必须同步采用新复购起点（绝不出现 50天 + ~01-06 分裂）
+        let mut local_reup_48h = local_scan::LocalAccountAudit {
+            scanned_at_ms: now_ms + 86_400_000, // 复购后 2 天（>24h）
+            ..Default::default()
+        };
+        local_reup_48h.claude_json.exists = true;
+        local_reup_48h.claude_json.org_uuid_prefix8 = Some("a4722ea6".into());
+        local_reup_48h.claude_json.subscription_created_at =
+            Some("2026-10-18T00:34:53.135874Z".into());
+        local_reup_48h.claude_json.subscription_age_days = Some(51);
+        local_reup_48h.claude_json.subscription_age_hours = Some(1237);
+        local_reup_48h.desktop.latest_active_org_prefix = Some("a4722ea6".into());
+        local_reup_48h.desktop.org_id_prefixes = vec!["a4722ea6".into()];
+        local_reup_48h.desktop.detected_plan = Some("Pro".into());
+        local_reup_48h.desktop.inferred_paid_upgrade_at_ms = Some(reupgrade_ms);
+        local_reup_48h.desktop.inferred_upgrade_org_prefix8 = Some("a4722ea6".into());
+        let rep_48h = build_account_audit_report_with_known(
+            local_reup_48h,
+            None,
+            &runtime,
+            &known_map,
+        );
+        assert_eq!(rep_48h.subscription_age_days, Some(2));
+        assert_eq!(rep_48h.subscription_renew_label, "预计续费 ~01-06");
+
+        // (B) 纯桌面端云端已核验且带 subscription_created_at 但无 subscription_ends_at 时，应回退云端订阅起点而非「未知」
+        let mut local_desktop_only = local_scan::LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
+        local_desktop_only.desktop.latest_active_org_prefix = Some("dddd4444".into());
+        local_desktop_only.desktop.org_id_prefixes = vec!["dddd4444".into()];
+        let mut cloud_only_snap = make_snap(
+            now_ms - 60_000,
+            "2026-12-07T14:06:00Z",
+            "Pro",
+            None,
+        );
+        cloud_only_snap.org_id_prefix8 = Some("dddd4444".into());
+        cloud_only_snap.subscription_age_days = Some(15);
+        cloud_only_snap.subscription_created_at = Some("2026-11-22T08:00:00Z".into());
+        let cloud_only_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("dddd4444".into()),
+            verify_count: 1,
+            last_verified_at_ms: Some(now_ms - 60_000),
+            last_snapshot: Some(cloud_only_snap),
+        };
+        let rep_cloud_only = build_account_audit_report_with_known(
+            local_desktop_only,
+            Some(&cloud_only_cache),
+            &runtime,
+            &known_map,
+        );
+        assert_eq!(rep_cloud_only.subscription_renew_label, "预计续费 ~12-22");
+
+        // 红队负例 R2-P1：7 天缓存期内「旧 Pro(12-01 核验, 到期 12-02) -> 到期 Free -> 12-06 本地复购 Pro」，
+        // 绝不得把过时的旧周期「到期 2026-12-02」盖在新复购估算上，必须统一按 12-06 推算 ~01-06
+        let mut local_stale_pro_reup = local_scan::LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
+        local_stale_pro_reup.desktop.latest_active_org_prefix = Some("eeee5555".into());
+        local_stale_pro_reup.desktop.org_id_prefixes = vec!["eeee5555".into()];
+        local_stale_pro_reup.desktop.detected_plan = Some("Pro".into());
+        local_stale_pro_reup.desktop.inferred_paid_upgrade_at_ms = Some(reupgrade_ms);
+        local_stale_pro_reup.desktop.inferred_upgrade_org_prefix8 = Some("eeee5555".into());
+        let dec01_ms = DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let mut stale_pro_snap = make_snap(
+            dec01_ms,
+            "2026-12-01T10:00:00Z",
+            "Pro",
+            Some("2026-12-02"),
+        );
+        stale_pro_snap.org_id_prefix8 = Some("eeee5555".into());
+        stale_pro_snap.subscription_created_at = Some("2026-11-02T00:00:00Z".into());
+        stale_pro_snap.subscription_age_days = Some(29);
+        let stale_pro_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("eeee5555".into()),
+            verify_count: 1,
+            last_verified_at_ms: Some(dec01_ms),
+            last_snapshot: Some(stale_pro_snap),
+        };
+        let rep_stale_pro_reup = build_account_audit_report_with_known(
+            local_stale_pro_reup,
+            Some(&stale_pro_cache),
+            &runtime,
+            &known_map,
+        );
+        assert_eq!(rep_stale_pro_reup.subscription_age_days, Some(1));
+        assert_eq!(
+            rep_stale_pro_reup.subscription_renew_label, "预计续费 ~01-06",
+            "早于复购时间的旧周期 subscription_ends_at 绝不可覆盖新复购推算"
+        );
+        assert!(rep_stale_pro_reup.subscription_renew_is_estimated);
+
+        // 红队负例 R2-P2-3 + R3-P1-1：当云端返回更新的新周期 subscription_created_at(2027-01-06)，
+        // 旧 .claude.json(2026-10-18) 与旧本地复购(2026-12-06)绝不得反向覆盖云端新周期，
+        // 且完整报告中的 subscription_age_days 与 subscription_renew_label 必须同步采用云端新周期（绝不出现 84 天 + ~02-06 分裂）
+        let jan10_now = DateTime::parse_from_rfc3339("2027-01-10T10:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let (anchor_new, anchor_src) = resolve_effective_subscription_anchor_iso(
+            Some("2026-10-18T00:34:53Z"),
+            Some("2027-01-06T08:00:00Z"),
+            Some(jan10_now - 60_000),
+            Some(reupgrade_ms),
+            true,
+            false,
+            jan10_now,
+        );
+        assert_eq!(anchor_new.as_deref(), Some("2027-01-06T08:00:00Z"));
+        assert_eq!(anchor_src, Some(SubscriptionAnchorSource::Cloud));
+
+        let mut local_cloud_wins = local_scan::LocalAccountAudit {
+            scanned_at_ms: jan10_now,
+            ..Default::default()
+        };
+        local_cloud_wins.claude_json.exists = true;
+        local_cloud_wins.claude_json.org_uuid_prefix8 = Some("a4722ea6".into());
+        local_cloud_wins.claude_json.subscription_created_at =
+            Some("2026-10-18T00:34:53Z".into());
+        local_cloud_wins.claude_json.subscription_age_days = Some(84);
+        local_cloud_wins.claude_json.subscription_age_hours = Some(2016);
+        local_cloud_wins.desktop.latest_active_org_prefix = Some("a4722ea6".into());
+        local_cloud_wins.desktop.org_id_prefixes = vec!["a4722ea6".into()];
+        local_cloud_wins.desktop.detected_plan = Some("Pro".into());
+        local_cloud_wins.desktop.inferred_paid_upgrade_at_ms = Some(reupgrade_ms);
+        local_cloud_wins.desktop.inferred_upgrade_org_prefix8 = Some("a4722ea6".into());
+        let mut cloud_new_cycle = make_snap(
+            jan10_now - 60_000,
+            "2027-01-10T09:59:00Z",
+            "Pro",
+            None,
+        );
+        cloud_new_cycle.subscription_created_at = Some("2027-01-06T08:00:00Z".into());
+        cloud_new_cycle.subscription_age_days = Some(4);
+        cloud_new_cycle.subscription_age_hours = Some(98);
+        let cloud_new_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("a4722ea6".into()),
+            verify_count: 2,
+            last_verified_at_ms: Some(jan10_now - 60_000),
+            last_snapshot: Some(cloud_new_cycle),
+        };
+        let rep_cloud_wins = build_account_audit_report_with_known(
+            local_cloud_wins,
+            Some(&cloud_new_cache),
+            &runtime,
+            &known_map,
+        );
+        assert_eq!(rep_cloud_wins.subscription_age_days, Some(4));
+        assert_eq!(rep_cloud_wins.subscription_renew_label, "预计续费 ~02-06");
+
+        // 红队负例 R3-P1-2：旧云端 Pro 快照缺失 subscription_created_at 但带过期 ends_at(12-02) 时，
+        // 本地 12-06 复购仍必须压过旧缓存 ends_at 与旧 age_days
+        let mut local_no_created = local_scan::LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
+        local_no_created.desktop.latest_active_org_prefix = Some("ffff6666".into());
+        local_no_created.desktop.org_id_prefixes = vec!["ffff6666".into()];
+        local_no_created.desktop.detected_plan = Some("Pro".into());
+        local_no_created.desktop.inferred_paid_upgrade_at_ms = Some(reupgrade_ms);
+        local_no_created.desktop.inferred_upgrade_org_prefix8 = Some("ffff6666".into());
+        let mut legacy_no_created_snap = make_snap(
+            dec01_ms,
+            "2026-12-01T10:00:00Z",
+            "Pro",
+            Some("2026-12-02"),
+        );
+        legacy_no_created_snap.org_id_prefix8 = Some("ffff6666".into());
+        legacy_no_created_snap.subscription_created_at = None;
+        legacy_no_created_snap.subscription_age_days = Some(29);
+        let legacy_no_created_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("ffff6666".into()),
+            verify_count: 1,
+            last_verified_at_ms: Some(dec01_ms),
+            last_snapshot: Some(legacy_no_created_snap),
+        };
+        let rep_no_created = build_account_audit_report_with_known(
+            local_no_created,
+            Some(&legacy_no_created_cache),
+            &runtime,
+            &known_map,
+        );
+        assert_eq!(rep_no_created.subscription_age_days, Some(1));
+        assert_eq!(rep_no_created.subscription_renew_label, "预计续费 ~01-06");
+        assert!(rep_no_created.subscription_renew_is_estimated);
+
+        // 红队负例 R3-P1-2 附带：损坏/未来 CLI 时间戳绝不可覆盖合法的 inferred_iso
+        let (clean_anchor, clean_src) = resolve_effective_subscription_anchor_iso(
+            Some("2099-01-01T00:00:00Z"),
+            None,
+            None,
+            Some(reupgrade_ms),
+            true,
+            false,
+            now_ms,
+        );
+        assert_eq!(clean_src, Some(SubscriptionAnchorSource::InferredFallback));
+        assert!(clean_anchor.is_some());
+
+        // 红队负例 R4-P1-1：复购(12-06)后做了云端核验(12-07)，但云端响应缺失新周期 subscription_created_at，
+        // 报告中的 subscription_age_days 与 subscription_renew_label 仍必须同步采用 12-06（绝不出现 50天 + ~01-06 分裂）
+        let mut local_post_reup_verified = local_scan::LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
+        local_post_reup_verified.claude_json.exists = true;
+        local_post_reup_verified.claude_json.org_uuid_prefix8 = Some("a4722ea6".into());
+        local_post_reup_verified.claude_json.subscription_created_at =
+            Some("2026-10-18T00:34:53Z".into());
+        local_post_reup_verified.claude_json.subscription_age_days = Some(50);
+        local_post_reup_verified.claude_json.subscription_age_hours = Some(1213);
+        local_post_reup_verified.desktop.latest_active_org_prefix = Some("a4722ea6".into());
+        local_post_reup_verified.desktop.org_id_prefixes = vec!["a4722ea6".into()];
+        local_post_reup_verified.desktop.detected_plan = Some("Pro".into());
+        local_post_reup_verified.desktop.inferred_paid_upgrade_at_ms = Some(reupgrade_ms);
+        local_post_reup_verified.desktop.inferred_upgrade_org_prefix8 = Some("a4722ea6".into());
+        let post_reup_cloud_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("a4722ea6".into()),
+            verify_count: 2,
+            last_verified_at_ms: Some(now_ms - 60_000),
+            last_snapshot: Some(make_snap(
+                now_ms - 60_000,
+                "2026-12-07T14:06:00Z",
+                "Pro",
+                None,
+            )),
+        };
+        let rep_post_reup = build_account_audit_report_with_known(
+            local_post_reup_verified,
+            Some(&post_reup_cloud_cache),
+            &runtime,
+            &known_map,
+        );
+        assert_eq!(rep_post_reup.subscription_age_days, Some(1));
+        assert_eq!(rep_post_reup.subscription_renew_label, "预计续费 ~01-06");
+
+        // 安全红队 P0-6 + R4-P0-1 + R5-P0-1：sk 云端核验路由前置门禁 + 严格 Fail-Closed 嵌套策略组递归展开
+        let mut nested_proxies = HashMap::new();
+        nested_proxies.insert("GLOBAL".into(), serde_json::json!({ "now": "🚀 节点选择" }));
+        nested_proxies.insert("🚀 节点选择".into(), serde_json::json!({ "now": "深港IEPL 01" }));
+        nested_proxies.insert("Claude-Fixed".into(), serde_json::json!({ "now": "子组A" }));
+        nested_proxies.insert("子组A".into(), serde_json::json!({ "now": "🇺🇸美国1" }));
+        let g_term = crate::mihomo::resolve_terminal_proxy_node(&nested_proxies, "GLOBAL");
+        let cf_term = crate::mihomo::resolve_terminal_proxy_node(&nested_proxies, "Claude-Fixed");
+        assert_eq!(g_term.as_deref(), Some("深港IEPL 01"));
+        assert_eq!(cf_term.as_deref(), Some("🇺🇸美国1"));
+
+        assert!(validate_clash_route_for_cloud_sk_probe("direct", None, Some("🇺🇸美国1"), Some("Claude-Fixed")).is_err());
+        assert!(validate_clash_route_for_cloud_sk_probe("global", g_term.as_deref(), cf_term.as_deref(), None).is_err());
+        assert!(validate_clash_route_for_cloud_sk_probe("global", Some("DIRECT"), cf_term.as_deref(), None).is_err());
+        assert!(validate_clash_route_for_cloud_sk_probe("global", Some("COMPATIBLE"), cf_term.as_deref(), None).is_err());
+        assert!(validate_clash_route_for_cloud_sk_probe("rule", None, cf_term.as_deref(), None).is_err());
+        assert!(validate_clash_route_for_cloud_sk_probe("rule", None, cf_term.as_deref(), Some("PROXY")).is_err());
+        assert!(validate_clash_route_for_cloud_sk_probe("rule", None, Some("COMPATIBLE"), Some("Claude-Fixed")).is_err());
+        assert!(validate_clash_route_for_cloud_sk_probe("rule", None, Some("PASS"), Some("Claude-Fixed")).is_err());
+        assert!(validate_clash_route_for_cloud_sk_probe("rule", None, Some("REJECT-DROP"), Some("Claude-Fixed")).is_err());
+        assert!(validate_clash_route_for_cloud_sk_probe("rule", None, Some("深港IEPL 01"), Some("Claude-Fixed")).is_err());
+        assert!(validate_clash_route_for_cloud_sk_probe("rule", None, cf_term.as_deref(), Some("Claude-Fixed")).is_ok());
     }
 }

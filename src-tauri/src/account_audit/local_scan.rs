@@ -1951,12 +1951,18 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
             let mut last_ts = String::new();
             let mut last_ts_ms: Option<i64> = None;
             let mut lines_since_ts: usize = 0;
+            let mut preview_tracker = crate::watchdog::LocalPreviewBlockTracker::default();
+            // 暂存 `[remote-tools-device] socket closed: 1006`，若 30s 内出现 authenticated 且期间无 403 则自动降级不计入 disconnect_hits
+            let mut pending_ws_1006: Vec<(Option<i64>, String, usize, String, bool)> = Vec::new();
             for (idx, line) in text.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some((disp, ms)) = extract_log_line_timestamp(trimmed) {
+                let lower = trimmed.to_ascii_lowercase();
+                let extracted_ts = extract_log_line_timestamp(trimmed);
+                let has_line_ts = extracted_ts.is_some();
+                if let Some((disp, ms)) = extracted_ts {
                     last_ts = disp;
                     last_ts_ms = ms;
                     lines_since_ts = 0;
@@ -1967,7 +1973,8 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                         last_ts_ms = None;
                     }
                 }
-                let lower = trimmed.to_ascii_lowercase();
+                let in_local_preview_ctx =
+                    preview_tracker.observe_line(trimmed, &lower, has_line_ts);
                 let line_no = idx + 1;
 
                 // P1-C4：第三方 MCP 插件日志严格隔离，只统计 mcp_error_hits，绝不污染主账号封禁/Portal/403/429 判定
@@ -2086,10 +2093,16 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                 if crate::account_audit::disambiguate::is_credentialed_403_log_line(&lower)
                     && !lower.contains("credential: none")
                 {
+                    for item in &mut pending_ws_1006 {
+                        item.4 = true;
+                    }
                     summary.cookie_403_hits += 1;
                     push_sample("cookie_403", trimmed);
                 }
                 if lower.contains("navigation to https://claude.ai/ failed with status code 403") {
+                    for item in &mut pending_ws_1006 {
+                        item.4 = true;
+                    }
                     summary.cf_shield_403_hits += 1;
                     push_sample("cf_403", trimmed);
                 }
@@ -2117,12 +2130,46 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                 if lower.contains("5-hour limit") || lower.contains("hit your 5-hour") {
                     summary.five_hour_soft_lock_hits += 1;
                 }
-                if lower.contains("err_connection_closed")
+                if crate::watchdog::is_remote_tools_ws_authenticated_line(&lower) {
+                    if let Some(rec_ms) = last_ts_ms {
+                        pending_ws_1006.retain(|(prev_ms, _, _, _, had_403)| {
+                            if *had_403 {
+                                return true;
+                            }
+                            match prev_ms {
+                                Some(p_ms) => {
+                                    let delta = rec_ms - *p_ms;
+                                    !(0..=30_000).contains(&delta)
+                                }
+                                None => true,
+                            }
+                        });
+                    }
+                }
+                if (lower.contains("err_connection_closed")
                     || lower.contains("err_connection_reset")
-                    || lower.contains("socket closed: 1006")
+                    || lower.contains("socket closed: 1006"))
+                    && !crate::watchdog::is_local_preview_disconnect_line(
+                        &lower,
+                        in_local_preview_ctx,
+                    )
                 {
-                    summary.disconnect_hits += 1;
-                    push_sample("disconnect", trimmed);
+                    if crate::watchdog::is_remote_tools_ws_1006_line(&lower) {
+                        pending_ws_1006.push((
+                            last_ts_ms,
+                            if last_ts.is_empty() {
+                                "近期".into()
+                            } else {
+                                last_ts.clone()
+                            },
+                            line_no,
+                            trimmed.to_string(),
+                            false,
+                        ));
+                    } else {
+                        summary.disconnect_hits += 1;
+                        push_sample("disconnect", trimmed);
+                    }
                 }
                 if let Some(caps) = re_side.captures(&lower) {
                     if let Some(n) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
@@ -2137,6 +2184,24 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                 if is_mcp_log && (lower.contains("[error]") || lower.contains("error:")) {
                     summary.mcp_error_hits += 1;
                 }
+            }
+            // 将本文件中未在 30s 内自愈（或伴随 403）的 1006 断连回写进 disconnect_hits 与样本，绝不漏报真实未恢复断连
+            for (_, disp_ts, ln, raw_line, _) in pending_ws_1006 {
+                summary.disconnect_hits += 1;
+                let key = format!("disconnect:{fname}");
+                let sanitized = crate::maintenance::sanitize_sensitive_text(&raw_line);
+                let entry = sample_map.entry(key).or_insert(LocalLogSample {
+                    id: format!("audit-sample-disconnect-{fname}"),
+                    category: "disconnect".into(),
+                    time: disp_ts.clone(),
+                    file_ref: format!("{fname}:{ln}"),
+                    raw_sanitized: sanitized.clone(),
+                    count: 0,
+                });
+                entry.count += 1;
+                entry.raw_sanitized = sanitized;
+                entry.time = disp_ts;
+                entry.file_ref = format!("{fname}:{ln}");
             }
         }
     }
@@ -2443,5 +2508,56 @@ mod tests {
         }]);
         assert_eq!(summary.account_banned_hits, 0, "MCP 插件日志绝不误杀主号永封");
         assert_eq!(summary.mcp_error_hits, 1);
+
+        // v0.4.35 + 红队负例：PreviewContext 本地重置不计入 disconnect_hits，但真实 1006 与 127.0.0.1:7897 本地代理重置必须保留
+        fs::write(
+            logs.join("main.log"),
+            "\
+2026-12-07 06:02:56 [warn] [PreviewContext] Load failed, retry {
+  serverId: 'preview-local_0af26fca-3c96-4ed8-8b49-ed76c1988df7',
+  tabId: 'tab-7',
+  errorCode: -101,
+  errorDescription: 'ERR_CONNECTION_RESET',
+  attempt: 1,
+  maxRetries: 5,
+  heldRetries: 0
+}
+2026-12-07 06:03:00 [info] [PreviewContext] Server stopped
+  Error: net::ERR_CONNECTION_RESET
+2026-12-07 06:03:05 [error] request via http://127.0.0.1:7897 failed: ERR_CONNECTION_RESET
+2026-12-07 04:13:47 [info] [remote-tools-device] socket closed: 1006
+",
+        )
+        .unwrap();
+        let summary2 = scan_desktop_logs(&[DesktopDataRoot {
+            kind: "Test".into(),
+            dir: tmp.path().to_path_buf(),
+        }]);
+        assert_eq!(
+            summary2.disconnect_hits, 3,
+            "应保留 1006、127.0.0.1:7897 代理重置与单行 PreviewContext 后的无时间戳 ERR_CONNECTION_RESET 共 3 条，仅降噪多行 PreviewContext 块内的 1 条"
+        );
+
+        // v0.4.33：30s 内 authenticated 自愈且无 403 的 1006 自动降级不计入 disconnect_hits；伴随 403 的 1006 必须保留
+        fs::write(
+            logs.join("main.log"),
+            "\
+2026-12-07 08:19:28 [info] [remote-tools-device] socket closed: 1006
+2026-12-07 08:19:32 [info] [remote-tools-device] authenticated
+2026-12-07 08:25:00 [info] [remote-tools-device] socket closed: 1006
+2026-12-07 08:25:02 [error] POST /api/event returned 403 credential: cookie withheld (182 chars)
+2026-12-07 08:25:05 [info] [remote-tools-device] authenticated
+",
+        )
+        .unwrap();
+        let summary3 = scan_desktop_logs(&[DesktopDataRoot {
+            kind: "Test".into(),
+            dir: tmp.path().to_path_buf(),
+        }]);
+        assert_eq!(
+            summary3.disconnect_hits, 1,
+            "08:19:28 自愈无 403 的 1006 应自动降级，仅保留 08:25:00 伴随 403 的 1 条"
+        );
+        assert_eq!(summary3.cookie_403_hits, 1);
     }
 }

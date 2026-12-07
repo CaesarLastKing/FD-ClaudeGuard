@@ -1262,28 +1262,32 @@ fn remember_dynamic_guard_rule(rule_name: &str) {
     }
 }
 
+fn slot_base_rule_name(slot: &str, is_wake: bool) -> String {
+    if is_wake {
+        match slot {
+            "native_host" => FIREWALL_WAKE_RULE_NATIVE_HOST_NAME.to_string(),
+            "cli" => FIREWALL_WAKE_RULE_CLI_NAME.to_string(),
+            "cowork_svc" => FIREWALL_WAKE_RULE_COWORK_SVC_NAME.to_string(),
+            "helper" => FIREWALL_WAKE_RULE_HELPER_NAME.to_string(),
+            _ => FIREWALL_WAKE_RULE_NAME.to_string(),
+        }
+    } else {
+        match slot {
+            "native_host" => FIREWALL_RULE_NATIVE_HOST_NAME.to_string(),
+            "cli" => FIREWALL_RULE_CLI_NAME.to_string(),
+            "cowork_svc" => FIREWALL_RULE_COWORK_SVC_NAME.to_string(),
+            "helper" => FIREWALL_RULE_HELPER_NAME.to_string(),
+            _ => FIREWALL_RULE_NAME.to_string(),
+        }
+    }
+}
+
 /// 为每个 `(slot, path)` 分配唯一且稳定的防火墙规则名（同槽位首个复用标准规则名兼容卸载钩子，其余追加路径哈希防覆盖）
 fn allocate_block_rule_names(targets: &[(String, std::path::PathBuf)], is_wake: bool) -> Vec<(String, String)> {
     let mut used_base = std::collections::HashSet::<String>::new();
     let mut out = Vec::with_capacity(targets.len());
     for (slot, path) in targets {
-        let base = if is_wake {
-            match slot.as_str() {
-                "native_host" => FIREWALL_WAKE_RULE_NATIVE_HOST_NAME.to_string(),
-                "cli" => FIREWALL_WAKE_RULE_CLI_NAME.to_string(),
-                "cowork_svc" => FIREWALL_WAKE_RULE_COWORK_SVC_NAME.to_string(),
-                "helper" => FIREWALL_WAKE_RULE_HELPER_NAME.to_string(),
-                _ => FIREWALL_WAKE_RULE_NAME.to_string(),
-            }
-        } else {
-            match slot.as_str() {
-                "native_host" => FIREWALL_RULE_NATIVE_HOST_NAME.to_string(),
-                "cli" => FIREWALL_RULE_CLI_NAME.to_string(),
-                "cowork_svc" => FIREWALL_RULE_COWORK_SVC_NAME.to_string(),
-                "helper" => FIREWALL_RULE_HELPER_NAME.to_string(),
-                _ => FIREWALL_RULE_NAME.to_string(),
-            }
-        };
+        let base = slot_base_rule_name(slot, is_wake);
         let p_str = path.to_string_lossy().to_string();
         let rule_name = if used_base.insert(base.clone()) {
             base
@@ -1294,6 +1298,49 @@ fn allocate_block_rule_names(targets: &[(String, std::path::PathBuf)], is_wake: 
         out.push((rule_name, p_str));
     }
     out
+}
+
+type FirewallRuleAlloc = Vec<(String, String)>;
+
+/// R4-P0-2 唯一增量分配原语：两阶段立墙（先快路径、后全量补齐）共用同一套 `used_base` 与 `seen_paths`，
+/// 保证第 2 轮增量路径即使在 `all_targets` 中排在同槽位前面，也绝不会抢占第 1 轮已立好的基础规则名造成反向删除覆写。
+fn allocate_incremental_block_rule_names(
+    initial_targets: &[(String, std::path::PathBuf)],
+    all_targets: &[(String, std::path::PathBuf)],
+    is_wake: bool,
+) -> (FirewallRuleAlloc, FirewallRuleAlloc) {
+    let mut used_base = std::collections::HashSet::<String>::new();
+    let mut seen_paths_lower = std::collections::HashSet::<String>::new();
+
+    let mut alloc_one = |slot: &str, path: &std::path::Path| -> Option<(String, String)> {
+        let p_str = path.to_string_lossy().to_string();
+        let norm = p_str.trim().replace('/', "\\").to_ascii_lowercase();
+        if norm.is_empty() || !seen_paths_lower.insert(norm) {
+            return None;
+        }
+        let base = slot_base_rule_name(slot, is_wake);
+        let rule_name = if used_base.insert(base.clone()) {
+            base
+        } else {
+            format!("{base}_{}", short_path_hash8(&p_str))
+        };
+        remember_dynamic_guard_rule(&rule_name);
+        Some((rule_name, p_str))
+    };
+
+    let mut phase1 = Vec::with_capacity(initial_targets.len());
+    for (slot, path) in initial_targets {
+        if let Some(pair) = alloc_one(slot, path) {
+            phase1.push(pair);
+        }
+    }
+    let mut phase2 = Vec::new();
+    for (slot, path) in all_targets {
+        if let Some(pair) = alloc_one(slot, path) {
+            phase2.push(pair);
+        }
+    }
+    (phase1, phase2)
 }
 
 /// 执行 4 层紧急防回传与熔断（NET-P1-1：先 Win32 <2ms 急杀完整进程树 + 停 Cowork 服务 → 再并行掐流与全量多路径防火墙封锁 → 最后复查清遥测）
@@ -1349,6 +1396,20 @@ pub async fn trigger_four_layer_killswitch(
     };
 
     let apply_fw_fut = tokio::task::spawn_blocking(|| {
+        // 安全红队 P0-3 + R4-P0-2 修复：先用零 PowerShell 的内存预热缓存毫秒级立即立墙，
+        // 再复用同一份 used_base / seen_paths 增量补齐新路径，彻底杜绝两轮独立命名冲突覆写已立规则
+        let fast_targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
+        let mut firewall_applied = false;
+        let mut applied_rule_count = 0usize;
+        let (phase1_rules, _) =
+            allocate_incremental_block_rule_names(&fast_targets, &[], false);
+        for (rule_name, p_str) in &phase1_rules {
+            if apply_defender_block_rule(rule_name, Some(p_str.as_str())) {
+                firewall_applied = true;
+                applied_rule_count += 1;
+            }
+        }
+
         let all_targets = resolve_all_claude_firewall_targets();
         let target_exe = all_targets
             .iter()
@@ -1356,15 +1417,15 @@ pub async fn trigger_four_layer_killswitch(
             .or_else(|| all_targets.first())
             .map(|(_, p)| p.to_string_lossy().to_string())
             .or_else(|| resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string()));
-        let mut firewall_applied = false;
-        let mut applied_rule_count = 0usize;
-        if all_targets.is_empty() {
+        if all_targets.is_empty() && !firewall_applied {
             firewall_applied = apply_defender_block_rule(FIREWALL_RULE_NAME, target_exe.as_deref());
             if firewall_applied {
                 applied_rule_count = 1;
             }
         } else {
-            for (rule_name, p_str) in allocate_block_rule_names(&all_targets, false) {
+            let (_, phase2_rules) =
+                allocate_incremental_block_rule_names(&fast_targets, &all_targets, false);
+            for (rule_name, p_str) in phase2_rules {
                 if apply_defender_block_rule(&rule_name, Some(p_str.as_str())) {
                     firewall_applied = true;
                     applied_rule_count += 1;
@@ -1469,17 +1530,24 @@ pub fn is_wake_suspend_lock_complete() -> bool {
     WAKE_SUSPEND_ALL_APPLIED.load(std::sync::atomic::Ordering::Acquire) && has_active_wake_rules()
 }
 
-/// R2-P0-3：供 `PBT_APMSUSPEND` 2 秒窗口使用的极速挂锁（只读内存缓存不拉 PowerShell，且每条写入前校验世代号）
+static WAKE_PHASE1_TARGETS: std::sync::OnceLock<
+    std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
+> = std::sync::OnceLock::new();
+
+/// R2-P0-3 + R5-P1-1 + R6-P1-1：供 `PBT_APMSUSPEND` 2 秒窗口使用的极速挂锁（只读内存缓存不拉 PowerShell，且在锁内记录阶段 1 目标防并发清空竞态）
 pub fn set_wake_preblock_rule_fast_for_suspend() -> bool {
     WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
     let my_gen = bump_wake_rule_generation();
     let targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
     let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(my_gen), false);
-    WAKE_SUSPEND_ALL_APPLIED.store(all_ok, std::sync::atomic::Ordering::Release);
+    // 安全红队 P0-4 修复：仅当世代号仍属于本次睡前操作时才写入，绝不覆写新一轮唤醒已设定的完整锁状态
+    if current_wake_rule_generation() == my_gen {
+        WAKE_SUSPEND_ALL_APPLIED.store(all_ok, std::sync::atomic::Ordering::Release);
+    }
     any_ok
 }
 
-/// 唤醒后幂等补齐全部目标的唤醒预锁（绑定调用方 `expected_gen`，仅对尚不存在的规则补写，绝不删除已有规则撕开裸连窗）
+/// 唤醒后幂等补齐全部目标的唤醒预锁（绑定调用方 `expected_gen`，在 `WAKE_RULE_OP_LOCK` 锁内读取阶段 1 目标复用增量规则名原语）
 pub fn ensure_wake_preblock_rules_all_targets_for_gen(expected_gen: u64) -> bool {
     let targets = resolve_all_claude_firewall_targets();
     let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(expected_gen), true);
@@ -1508,7 +1576,17 @@ fn apply_wake_preblock_rules_for_targets(
     if gen_aborted() {
         return (false, false);
     }
-    if targets.is_empty() {
+    // R6-P1-1：WAKE_PHASE1_TARGETS 的读/写/清全部严格收口在 WAKE_RULE_OP_LOCK 临界区内，杜绝锁外读写与旧释放清空竞态
+    let phase1_lock = WAKE_PHASE1_TARGETS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let prior_phase1_targets = if skip_existing {
+        phase1_lock.lock().map(|g| g.clone()).unwrap_or_default()
+    } else {
+        if let Ok(mut g) = phase1_lock.lock() {
+            *g = targets.to_vec();
+        }
+        Vec::new()
+    };
+    if targets.is_empty() && prior_phase1_targets.is_empty() {
         // 睡前 2 秒硬超时窗口内（expected_gen.is_some() && !skip_existing）严禁同步调用含 PowerShell 的 resolve_claude_exe_path
         if expected_gen.is_some() && !skip_existing {
             return (false, false);
@@ -1525,9 +1603,19 @@ fn apply_wake_preblock_rules_for_targets(
     } else {
         std::collections::HashSet::new()
     };
+    // R5-P1-1：若存在睡前阶段 1 快路径目标，统一用增量规则名原语，确保阶段 2 新增路径（即便排在同槽位首位）分配独立规则名不被 skip_existing 误跳过
+    let allocated = if prior_phase1_targets.is_empty() {
+        allocate_block_rule_names(targets, true)
+    } else {
+        let (p1, p2) = allocate_incremental_block_rule_names(&prior_phase1_targets, targets, true);
+        let mut combined = Vec::with_capacity(p1.len() + p2.len());
+        combined.extend(p1);
+        combined.extend(p2);
+        combined
+    };
     let mut any_ok = false;
     let mut all_ok = true;
-    for (rule_name, p_str) in allocate_block_rule_names(targets, true) {
+    for (rule_name, p_str) in allocated {
         if gen_aborted() {
             return (any_ok, false);
         }
@@ -1652,7 +1740,19 @@ fn set_wake_preblock_rule_inner_release(expected_gen: Option<u64>) -> bool {
             ])
             .output();
     }
-    WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
+    // R6-P1-1：仅当仍处于调用方预期世代内才清空阶段 1 缓存（已在 WAKE_RULE_OP_LOCK 临界区内）
+    let still_my_gen = expected_gen
+        .map(|g| WAKE_RULE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == g)
+        .unwrap_or(true);
+    if still_my_gen {
+        WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
+        if let Ok(mut guard) = WAKE_PHASE1_TARGETS
+            .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+            .lock()
+        {
+            guard.clear();
+        }
+    }
     !has_active_wake_rules()
 }
 
@@ -1661,8 +1761,11 @@ pub fn set_wake_preblock_rule(enable: bool) -> bool {
     if enable {
         let my_gen = current_wake_rule_generation();
         let targets = resolve_all_claude_firewall_targets();
-        let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(my_gen), false);
-        WAKE_SUSPEND_ALL_APPLIED.store(all_ok, std::sync::atomic::Ordering::Release);
+        let (any_ok, all_ok) =
+            apply_wake_preblock_rules_for_targets(&targets, Some(my_gen), false);
+        if current_wake_rule_generation() == my_gen {
+            WAKE_SUSPEND_ALL_APPLIED.store(all_ok, std::sync::atomic::Ordering::Release);
+        }
         any_ok
     } else {
         set_wake_preblock_rule_inner_release(None)
@@ -2833,5 +2936,37 @@ mod tests {
             conns
         );
         assert!(conns.iter().any(|c| c.id == "c-real-leak" && c.severe_leak));
+    }
+
+    #[test]
+    fn v0435_incremental_firewall_allocation_never_collides_or_evicts_fast_targets() {
+        // 复现 R4-P0-2：fast_targets 先拿到 Path_A，随后 all_targets 同槽位前插了 Path_B
+        let path_a = std::path::PathBuf::from(r"C:\Apps\Claude\app-old\claude.exe");
+        let path_b = std::path::PathBuf::from(r"C:\Apps\Claude\app-new\claude.exe");
+        let fast_targets = vec![("main".to_string(), path_a.clone())];
+        let all_targets = vec![
+            ("main".to_string(), path_b.clone()),
+            ("main".to_string(), path_a.clone()),
+        ];
+
+        let (phase1, phase2) =
+            allocate_incremental_block_rule_names(&fast_targets, &all_targets, false);
+        assert_eq!(phase1.len(), 1);
+        assert_eq!(phase2.len(), 1);
+        assert_eq!(phase1[0].0, FIREWALL_RULE_NAME);
+        assert_eq!(phase1[0].1, path_a.to_string_lossy());
+        assert_ne!(
+            phase2[0].0, phase1[0].0,
+            "第 2 轮前插新路径绝不可抢占第 1 轮已分配的基础规则名造成反向删除"
+        );
+        assert!(phase2[0].0.starts_with(&format!("{FIREWALL_RULE_NAME}_")));
+        assert_eq!(phase2[0].1, path_b.to_string_lossy());
+
+        // 复现 R5-P1-1：唤醒两阶段预锁（is_wake=true）同样确保前插新版主程序分配独立唤醒规则名，不被 skip_existing 跳过
+        let (wake_p1, wake_p2) =
+            allocate_incremental_block_rule_names(&fast_targets, &all_targets, true);
+        assert_eq!(wake_p1[0].0, FIREWALL_WAKE_RULE_NAME);
+        assert_ne!(wake_p2[0].0, wake_p1[0].0);
+        assert!(wake_p2[0].0.starts_with(&format!("{FIREWALL_WAKE_RULE_NAME}_")));
     }
 }

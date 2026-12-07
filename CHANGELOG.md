@@ -7,6 +7,24 @@
 
 ---
 
+## [0.4.34] - 2026-12-07
+
+### [重要][安全] 方案 A+ 毫秒级代理失守热熔断 + 全链路防封红队加固（7 轮零记忆收敛 0 P0 / 0 P1）+ 订阅续费真源与日志降噪
+- **方案 A+ 代理失守极速热熔断与防泄露防线升级**：
+  - 新增 Windows 原生进程退出内核事件守望线程（`OpenProcess(PROCESS_SYNCHRONIZE)` + `WaitForMultipleObjects`，内核进程前置置顶 + 64 句柄上限 + `HandleGuard` RAII 零泄漏 + Service Mode `SYSTEM` 内核 `ERROR_ACCESS_DENIED` 250ms PID 差集快检），退出/崩溃 Clash Verge 或 Mihomo 内核时 `<1ms` 唤醒雷达；
+  - 死内核 + 无管道时 0ms 直接短路跳过已关闭 Loopback 端口探测，同时将 `discover_endpoint()` 的 HTTP 候选探测改为并发 350ms 短超时，彻底消除 Windows TCP Loopback SYN 重传硬卡 `4.2s+` 的真空窗口；已知 Mihomo 内核全部消失时跳过 800ms 复核直接 0ms 触发 4 层热熔断（未知非白名单客户端与重载订阅保留防误杀复核）；
+  - Claude 运行且代理在线时超轻量配置哨兵提频至 300ms（日志扫盘与连接流巡检继续按 `≥950ms` 节流不增耗）；修复 Windows 冷开机 `<2s` 下 `Instant` 减法 Panic。
+- **全链路防 Claude 封号安全红队高危加固**：
+  - 云端 `sessionKey` 核验前置无条件实时 Mihomo 路由门禁（Fail-Closed 递归展开嵌套策略组，拦截 `DIRECT`、`REJECT`、`REJECT-DROP`、`COMPATIBLE`、`PASS`、禁区节点、空组、`LoadBalance` 无 `now` 聚合组与缺失 `claude.ai -> Claude-Fixed` 规则）；
+  - 禁区节点过滤三端 1:1 同步加固（覆盖 `HKG`/`MFM`/`CHN`/`PRC`/`RUS`/`BLR`/`PRK`/`DPRK`/`IRN`/`SYR`/`CUB` 与 `深港`/`广港`/`沪港`/`粤港`/`京港`/`港\d`/`澳\d`/`俄\d`/大陆实体城市并入 `proxy-providers`，保护 `🇨🇳台湾` 与合规海外专线），双端同步补齐 `sniffer.skip-domain` 通配与 `geosite:`/`rule-set:` 清洗；
+  - 休眠唤醒 15 秒预阻断安全窗升级为「2 秒沉降 + 真实叶子节点 204 数据面探活 + 整轮 `15s` 总墙钟硬截止」；热熔断与唤醒两阶段立墙统一复用 `allocate_incremental_block_rule_names` + `WAKE_RULE_OP_LOCK` 临界区与世代号保护，消除规则名碰撞反向删墙与并发清空漏锁。
+- **订阅续费单一真源与日志静默降噪体验优化**：
+  - 统一 `SubscriptionAnchorSource`（`Cli / Cloud / InferredReupgrade / InferredFallback`），修复断订复购场景下历史首次订阅时间或过期旧周期 `subscription_ends_at` 覆盖新复购估算导致的「订阅时长 vs 预计续费」分裂，修复 31 日订阅在 2 月/小月月末当天不翻页及未来时钟保护；
+  - 新增共用 `LocalPreviewBlockTracker` 精确降噪 `[PreviewContext]` 本地预览连接重置（严格保护 `127.0.0.1:7897` 等本地代理端口断连不被误吞）；
+  - 30 秒内自动重连 `authenticated` 且 0 次 403 的 `[remote-tools-device] socket closed: 1006` 同步自动降级归档（含 72h 归因快照、统计卡与账户审计），并停止推送普通 `warn` 日志的打扰型系统原生通知（高危 `fail`、24h 冷静期、ND-03 真断流与方案 A+ 热熔断继续 100% 强告警）；未知 HTTP 403 保守保留 `Warn` 不降级，噪音表顶部接入唯一封号/带凭证 403 真源。
+
+---
+
 ## [0.4.32] - 2026-12-07
 
 ### [重要][安全] 多轮零记忆红队收敛（0 P0 / 0 P1）+ 系统命令绝对路径锁死 + 跨端观察窗与状态机全闭环

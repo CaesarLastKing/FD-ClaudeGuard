@@ -318,8 +318,8 @@ pub fn disambiguate_403(input: &Log403Input<'_>, facts: &AccountFacts) -> Disamb
         };
     }
 
-    // 4. 会话过期 / 登出失效 403/401（非 account_banned）
-    let session_expired = matches!(input.status_code, Some(401) | Some(403))
+    // 4. 会话过期 / 登出失效 401/403（安全红队 P1-2 修复：绝不凭裸 Some(403) 就降级为 Low 会话过期，必须命中 401 或明确会话过期语义）
+    let session_expired = matches!(input.status_code, Some(401))
         || lower.contains("invalid authorization")
         || lower.contains("authentication_error")
         || lower.contains("session_stale_relogin")
@@ -332,6 +332,19 @@ pub fn disambiguate_403(input: &Log403Input<'_>, facts: &AccountFacts) -> Disamb
             chip_label: "403 消歧 · 会话过期".into(),
             title: "会话凭据过期或已登出（非封号）".into(),
             explanation: "当前会话凭据失效且未命中 account_banned，重新登录即可，未必代表账号被封。".into(),
+            basis_source: DataSource::LocalConfig,
+        };
+    }
+
+    // 4B. 未知类型 HTTP 403 保守保留 Warn（绝不误降为 Low 或静默降噪，防止官方改脱敏体长度后掩盖真实风控）
+    if matches!(input.status_code, Some(403)) {
+        return DisambiguatedRisk {
+            category: Http403Category::Other,
+            risk_level: DisambiguatedRiskLevel::Warn,
+            denoised: false,
+            chip_label: "403 消歧 · 未知 403".into(),
+            title: "未归类 HTTP 403 拒绝响应（保守提醒）".into(),
+            explanation: "捕获到 403 响应但未命中已知安全降噪模式，保守保留提醒；建议结合节点合规性与官方核验排查，切勿盲目忽略。".into(),
             basis_source: DataSource::LocalConfig,
         };
     }
@@ -488,5 +501,19 @@ mod tests {
         );
         assert_eq!(r7.category, Http403Category::AccountBannedConfirmed);
         assert_eq!(r7.risk_level, DisambiguatedRiskLevel::Critical);
+
+        // 安全红队 P1-2：未知结构 HTTP 403 绝不得误降级为 Low 会话过期或被降噪
+        let r_unknown_403 = disambiguate_403(
+            &Log403Input {
+                raw_line: "POST /api/new_endpoint returned status 403 body=opaque_policy_deny",
+                status_code: Some(403),
+                cf_mitigated: None,
+                error_code: None,
+            },
+            &pro_facts,
+        );
+        assert_eq!(r_unknown_403.category, Http403Category::Other);
+        assert_eq!(r_unknown_403.risk_level, DisambiguatedRiskLevel::Warn);
+        assert!(!r_unknown_403.denoised);
     }
 }

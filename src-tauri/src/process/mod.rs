@@ -1109,6 +1109,272 @@ pub fn power_resume_notifier() -> std::sync::Arc<tokio::sync::Notify> {
         .clone()
 }
 
+static CLASH_EXIT_NOTIFIER: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>> =
+    std::sync::OnceLock::new();
+
+/// 获取全局 Clash/Mihomo 核心代理进程退出内核事件通知器（进程退出/崩溃时 <1ms 立即唤醒代理状态雷达）
+pub fn clash_process_exit_notifier() -> std::sync::Arc<tokio::sync::Notify> {
+    CLASH_EXIT_NOTIFIER
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Notify::new()))
+        .clone()
+}
+
+/// 判断进程名是否属于真正承载 TUN/路由的 Mihomo 核心内核进程
+/// 刻意不含 GUI 壳（`clash-verge.exe`）与常驻系统服务（`clash-verge-service.exe`），
+/// 确保内核单崩或 GUI 滞后收尾时不会把「内核已死」误判为代理仍在运行
+pub fn is_mihomo_kernel_exe(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "verge-mihomo.exe"
+            | "verge-mihomo-alpha.exe"
+            | "mihomo.exe"
+            | "mihomo-alpha.exe"
+            | "mihomo-windows-amd64.exe"
+            | "mihomo-windows-amd64-compatible.exe"
+            | "clash-meta.exe"
+            | "nyanpasu-mihomo.exe"
+            | "flclashcore.exe"
+            | "clash-rs.exe"
+    )
+}
+
+/// 判断进程名是否属于 Clash/Mihomo 代理核心或前端主进程（供内核退出守望监听）
+/// 刻意不含 `clash-verge-service.exe` 常驻系统服务
+pub fn is_clash_proxy_core_exe(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    is_mihomo_kernel_exe(&lower)
+        || matches!(
+            lower.as_str(),
+            "clash-verge.exe" | "mihomo-party.exe" | "clash-nyanpasu.exe" | "flclash.exe"
+        )
+}
+
+#[cfg(windows)]
+fn list_processes_matching(predicate: fn(&str) -> bool) -> Vec<(u32, String)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut out = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return out;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if predicate(&name) {
+                    out.push((entry.th32ProcessID, name));
+                }
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+    }
+    out
+}
+
+/// 枚举当前存活的 Mihomo 内核进程（PID, 进程名），Win32 原生 ToolHelp 快照耗时 <0.2ms
+#[cfg(windows)]
+pub fn list_mihomo_kernel_pids() -> Vec<(u32, String)> {
+    list_processes_matching(is_mihomo_kernel_exe)
+}
+
+#[cfg(not(windows))]
+pub fn list_mihomo_kernel_pids() -> Vec<(u32, String)> {
+    Vec::new()
+}
+
+/// 枚举当前存活的 Clash/Mihomo 代理进程（内核 + GUI 壳）
+#[cfg(windows)]
+pub fn list_clash_proxy_pids() -> Vec<(u32, String)> {
+    list_processes_matching(is_clash_proxy_core_exe)
+}
+
+#[cfg(not(windows))]
+pub fn list_clash_proxy_pids() -> Vec<(u32, String)> {
+    Vec::new()
+}
+
+/// 快速判断本机是否仍有真正承载路由/TUN 的 Mihomo 内核进程存活
+/// 用于 0ms 秒断判定：即使 `clash-verge.exe` GUI 仍在收尾或内核单崩，内核已死即视为离线
+pub fn has_live_mihomo_kernel_process() -> bool {
+    !list_mihomo_kernel_pids().is_empty()
+}
+
+/// 快速判断本机是否仍有核心 Clash/Mihomo 代理进程存活（内核或 GUI 壳）
+pub fn has_live_clash_proxy_process() -> bool {
+    !list_clash_proxy_pids().is_empty()
+}
+
+/// 方案 A+：启动 Windows 原生进程退出内核事件守望线程（OpenProcess + WaitForMultipleObjects）
+/// - 正常提权态：句柄直接挂在 Mihomo 内核与 Clash GUI 进程上，任意核心进程退出 <1ms 立即唤醒雷达；
+/// - 非提权态面对 SYSTEM 权限 Service Mode 内核（`ERROR_ACCESS_DENIED`）：自动缩短轮询上限至 250ms，
+///   按 `prev_kernel_pids` 差集检测内核消失并立即唤醒，绝不漏盯内核；
+/// - 维护跨轮 PID 集合差集，彻底消除「GUI 先退、内核在 150ms 防抖窗内退出被静默吞掉」的竞态。
+#[cfg(windows)]
+pub fn start_clash_process_exit_watcher() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, WAIT_FAILED, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForMultipleObjects, PROCESS_SYNCHRONIZE};
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    struct HandleGuard(Vec<(HANDLE, u32, String)>);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            for (h, _, _) in self.0.drain(..) {
+                if !h.is_null() {
+                    unsafe {
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+    }
+
+    let notify = clash_process_exit_notifier();
+    let _ = std::thread::Builder::new()
+        .name("fd-clash-exit-watcher".into())
+        .spawn(move || {
+            let mut prev_kernel_pids: HashSet<u32> = HashSet::new();
+            let mut logged_access_denied = false;
+
+            loop {
+                let pids = list_clash_proxy_pids();
+                let cur_kernel_pids: HashSet<u32> = pids
+                    .iter()
+                    .filter(|(_, name)| is_mihomo_kernel_exe(name))
+                    .map(|(pid, _)| *pid)
+                    .collect();
+
+                // 若上轮已知的任意 Mihomo 内核 PID 在本轮已消失（含防抖窗口内退出或 SYSTEM 进程降级检出），立刻补发唤醒
+                let vanished_kernel = prev_kernel_pids.iter().any(|p| !cur_kernel_pids.contains(p));
+                prev_kernel_pids = cur_kernel_pids;
+                if vanished_kernel {
+                    logger::log_warn(
+                        "radar",
+                        "进程守望检测到已知 Mihomo 内核 PID 已消失，立即唤醒代理状态雷达",
+                    );
+                    notify.notify_one();
+                }
+
+                if pids.is_empty() {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    continue;
+                }
+
+                let mut guard = HandleGuard(Vec::new());
+                let mut denied_kernel_present = false;
+                let mut vanished_kernel_during_open = false;
+                // R3-P2-1 修复：内核进程严格置顶且放宽上限至 64 (MAXIMUM_WAIT_OBJECTS)，防止 Electron 多进程 GUI 挤掉内核句柄
+                let mut sorted_pids = pids;
+                sorted_pids.sort_by_key(|(_, name)| usize::from(!is_mihomo_kernel_exe(name)));
+                for (pid, name) in sorted_pids.into_iter().take(64) {
+                    let is_kernel = is_mihomo_kernel_exe(&name);
+                    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                    if !h.is_null() {
+                        guard.0.push((h, pid, name));
+                    } else {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_ACCESS_DENIED && is_kernel {
+                            denied_kernel_present = true;
+                            if !logged_access_denied {
+                                logged_access_denied = true;
+                                logger::log_info(
+                                    "radar",
+                                    format!(
+                                        "Mihomo 内核 {name} (pid={pid}) 以高权限/SYSTEM 运行导致 OpenProcess(SYNCHRONIZE) 被拒，已自动启用 250ms PID 差集快检降级"
+                                    ),
+                                );
+                            }
+                        } else if err != ERROR_ACCESS_DENIED && is_kernel {
+                            vanished_kernel_during_open = true;
+                        }
+                    }
+                }
+
+                // P2-1 + R3-P2-1 修复：仅当内核进程恰在快照到 OpenProcess 间微秒窗口退出时立即唤醒，并清空 prev_kernel_pids 防下一轮重复触发
+                if vanished_kernel_during_open && !has_live_mihomo_kernel_process() {
+                    prev_kernel_pids.clear();
+                    logger::log_warn(
+                        "radar",
+                        "Win32 进程守望在打开句柄瞬间确认 Mihomo 内核进程已消失，立即唤醒代理状态雷达",
+                    );
+                    drop(guard);
+                    notify.notify_one();
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+
+                if guard.0.is_empty() {
+                    let sleep_ms = if denied_kernel_present { 250 } else { 500 };
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                    continue;
+                }
+
+                let raw_handles: Vec<HANDLE> = guard.0.iter().map(|(h, _, _)| *h).collect();
+                // 若存在因权限受限未能挂句柄的 SYSTEM 内核，缩短等待上限至 250ms 以便快检 PID 差集；
+                // 正常提权态等待 2000ms 以定期吸收重载订阅后新生成的 Mihomo PID，并在任意句柄退出时 <1ms 立即返回
+                let wait_timeout_ms = if denied_kernel_present { 250 } else { 2000 };
+                let wait_res = unsafe {
+                    WaitForMultipleObjects(
+                        raw_handles.len() as u32,
+                        raw_handles.as_ptr(),
+                        0,
+                        wait_timeout_ms,
+                    )
+                };
+                let count = raw_handles.len() as u32;
+                if wait_res < count {
+                    let idx = wait_res as usize;
+                    let (_, exited_pid, ref exited_name) = guard.0[idx];
+                    prev_kernel_pids.remove(&exited_pid);
+                    logger::log_warn(
+                        "radar",
+                        format!(
+                            "Win32 内核进程退出事件捕获核心代理进程退出: {exited_name} (pid={exited_pid})，毫秒级唤醒代理状态雷达"
+                        ),
+                    );
+                    drop(guard);
+                    notify.notify_one();
+                    // 短暂防抖，合并退出 Clash 时 GUI 与内核紧邻先后退出引发的重复唤醒；
+                    // 下一轮开头会自动比对 prev_kernel_pids，若防抖期间内核退出必会补发唤醒
+                    std::thread::sleep(Duration::from_millis(120));
+                } else if wait_res == WAIT_TIMEOUT {
+                    drop(guard);
+                } else if wait_res == WAIT_FAILED {
+                    drop(guard);
+                    std::thread::sleep(Duration::from_millis(1000));
+                } else {
+                    drop(guard);
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+        });
+}
+
+#[cfg(not(windows))]
+pub fn start_clash_process_exit_watcher() {}
+
 /// ND-07 + NET-P0-6：Windows 关机/注销极速强杀 + 休眠前 0ms 预锁防火墙 + 唤醒即时通知守望线程
 #[cfg(windows)]
 pub fn start_windows_shutdown_claude_killer() {
@@ -1825,5 +2091,15 @@ mod tests {
             r"C:\Program Files\WindowsApps\Claude_1.0.0_x64__abc\app\resources\cowork-svc.exe",
             true
         ));
+
+        // 方案 A+：核心 Mihomo 内核与 GUI 壳分离判定（绝不误将 clash-verge-service.exe 算作活体代理）
+        assert!(is_mihomo_kernel_exe("VERGE-MIHOMO.EXE"));
+        assert!(is_mihomo_kernel_exe("mihomo.exe"));
+        assert!(is_mihomo_kernel_exe("FlClashCore.exe"));
+        assert!(!is_mihomo_kernel_exe("clash-verge.exe"), "GUI 壳滞后收尾绝不可拖死内核死亡 0ms 秒断");
+        assert!(is_clash_proxy_core_exe("clash-verge.exe"));
+        assert!(is_clash_proxy_core_exe("mihomo-party.exe"));
+        assert!(!is_clash_proxy_core_exe("clash-verge-service.exe"));
+        assert!(!is_clash_proxy_core_exe("Claude.exe"));
     }
 }

@@ -6274,8 +6274,8 @@ pub fn build_claude_fixed_rules_full(
     rules
 }
 
-/// 禁区节点 exclude-filter 正则（用于 proxy-providers 节点池订阅过滤；保护台湾与国内运营商海外专线，100% 兼容 Go RE2）
-pub const CLAUDE_BLOCKED_EXCLUDE_FILTER: &str = r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))";
+/// 禁区节点 exclude-filter 正则（用于 proxy-providers 节点池订阅过滤；保护 🇨🇳台湾 与国内运营商海外专线，100% 兼容 Go RE2）
+pub const CLAUDE_BLOCKED_EXCLUDE_FILTER: &str = r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))";
 
 const SCRIPT_BLOCKED_BEGIN: &str = "// === FD-CLAUDE-GUARD:BLOCKED-REGION:BEGIN ===";
 const SCRIPT_BLOCKED_END: &str = "// === FD-CLAUDE-GUARD:BLOCKED-REGION:END ===";
@@ -6294,13 +6294,13 @@ pub enum ScriptMergeMode {
 fn render_blocked_region_js_block() -> String {
     format!(
         r#"{SCRIPT_BLOCKED_BEGIN}
-const BLOCKED_REGION_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))/i;
+const BLOCKED_REGION_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))/i;
 const BLOCKED_CITY_OR_FLAG_RE = /(🇨🇳|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus)/i;
-const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))";
+const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\\d|澳\\d|俄\\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))";
 const TAIWAN_SAFE_RE = /(台湾|臺灣|Taiwan|🇹🇼)/i;
 const CARRIER_PREFIX_RE = /(中国移动|中國移動|中国联通|中國聯通|中国电信|中國電信|中国广电|中國廣電|CU(?:\s|-)?(?:9929|4837|VIP))/gi;
 const SAFE_OVERSEAS_HINT_RE = /(新加坡|Singapore|🇸🇬|美国|美國|United\s*States|USA|🇺🇸|日本|Japan|🇯🇵|台湾|臺灣|Taiwan|🇹🇼|韩国|韓國|Korea|🇰🇷|英国|英國|United\s*Kingdom|🇬🇧|德国|德國|Germany|🇩🇪|澳大利亚|澳大利亞|澳洲|Australia|🇦🇺|加拿大|Canada|🇨🇦|法国|法國|France|🇫🇷|荷兰|荷蘭|Netherlands|🇳🇱|印度|India|🇮🇳|泰国|泰國|Thailand|🇹🇭|马来|馬來|Malaysia|🇲🇾|越南|Vietnam|🇻🇳|印尼|Indonesia|🇮🇩|菲律宾|菲律賓|Philippines|🇵🇭|(?:^|[^a-z])(SG|US|JP|TW|KR|GB|UK|DE|AU|CA|FR|NL|IN|TH|MY|VN|ID|PH)(?:[^a-z]|$))/i;
-const BLOCKED_HARD_CONFLICT_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国大陆|中國大陸|国内|回国|回國|China\s*Mainland|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$))/i;
+const BLOCKED_HARD_CONFLICT_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国大陆|中國大陸|国内|回国|回國|China\s*Mainland|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$))/i;
 const BLOCKED_UPPER_AMBIG_ISO_RE = /(?:^|[^A-Za-z])(BY|CU|MO)(?:[^A-Za-z]|$)/;
 function isBlockedClaudeNodeName(name) {{
   if (typeof name !== "string" || !name) return false;
@@ -8044,13 +8044,17 @@ fn is_unsafe_fake_ip_bypass_entry(raw: &str) -> bool {
     is_wildcard_bypass || is_sensitive_domain
 }
 
-/// 唯一原语：判定 `sniffer.skip-domain` 条目是否会令关键域名跳过 Mihomo TLS 嗅探
+/// 唯一原语：判定 `sniffer.skip-domain` 条目是否会令关键域名跳过 Mihomo TLS 嗅探（与 JS 覆写脚本 1:1 同步）
 fn is_unsafe_sniffer_skip_entry(raw: &str) -> bool {
     let low = raw.trim().to_ascii_lowercase();
     matches!(
         low.as_str(),
-        "*" | "+" | "+.com" | "*.com" | "+.ai" | "*.ai" | "+.co" | "*.co"
-            | "+.io" | "*.io" | "+.goog" | "*.goog"
+        "*" | "+" | "+.*" | "*.*"
+            | "+.com" | "*.com" | "+.ai" | "*.ai"
+            | "+.net" | "*.net" | "+.org" | "*.org"
+            | "+.de" | "*.de" | "+.gg" | "*.gg"
+            | "+.co" | "*.co" | "+.io" | "*.io"
+            | "+.goog" | "*.goog"
             | "+.google.com" | "*.google.com"
             | "+.googleapis.com" | "*.googleapis.com"
             | "+.googleapis.cn" | "*.googleapis.cn"
@@ -8058,7 +8062,9 @@ fn is_unsafe_sniffer_skip_entry(raw: &str) -> bool {
             | "+.gstatic.cn" | "*.gstatic.cn"
             | "+.l.google.com" | "*.l.google.com"
             | "+.apple.com" | "*.apple.com"
-    ) || low.contains("claude")
+    ) || low.starts_with("geosite:")
+        || low.starts_with("rule-set:")
+        || low.contains("claude")
         || low.contains("anthropic")
         || low.contains("clau.de")
         || low.contains("withpersona")

@@ -1382,11 +1382,11 @@ pub async fn probe_node_delay_via_mihomo(
         .filter(|&d| d > 0)
 }
 
-/// 禁区节点名称匹配正则（精确覆盖 HK01/HK_01/国旗 Emoji/Macao/Syria/Cuba/回国，保护 🇨🇳台湾 与 CU9929/4837/Powered by/US-MO 合规节点，100% 兼容 Go RE2）
+/// 禁区节点名称匹配正则（精确覆盖 HK/HKG/深港/广港/MFM/CHN/RUS/DPRK/国旗 Emoji/回国，保护 🇨🇳台湾 与 CU9929/4837/Powered by/US-MO 合规节点，100% 兼容 Go RE2）
 pub fn blocked_region_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))")
+        Regex::new(r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))")
             .expect("invalid blocked region regex")
     })
 }
@@ -1423,7 +1423,7 @@ fn safe_overseas_hint_regex() -> &'static Regex {
 fn blocked_hard_conflict_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国大陆|中國大陸|国内|回国|回國|China\s*Mainland|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|RU|KP|IR|SY)(?:[^a-z]|$))")
+        Regex::new(r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国大陆|中國大陸|国内|回国|回國|China\s*Mainland|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$))")
             .expect("invalid blocked hard conflict regex")
     })
 }
@@ -1476,6 +1476,96 @@ pub fn is_blocked_node_name(name: &str) -> bool {
         return false;
     }
     blocked_region_regex().is_match(name)
+}
+
+/// 判定 Mihomo 终端节点名称是否属于直连/拒绝/兼容/禁区等不安全出口
+/// R5-P0-1 / R5-P1-2 唯一真源：同时拦截 `COMPATIBLE`、`PASS`、`REJECT-DROP` 等 Mihomo 内置等价直连/拒绝代理
+pub fn is_unsafe_mihomo_terminal_node(node: &str) -> bool {
+    let trimmed = node.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS"
+    ) || is_blocked_node_name(trimmed)
+}
+
+/// R5-P0-1 / R5-P1-2 严格 Fail-Closed 终端节点解析原语：
+/// 从起始策略组（如 `GLOBAL` / `Claude-Fixed`）沿 `now` 字段递归展开至真实叶子节点（最多 8 跳 + 防环）。
+/// - 起始策略组缺失或无有效 `now`（无法至少完成 1 跳解析）-> 返回 `None`（绝不把组名当成叶子节点放行）；
+/// - 落脚节点若在 `proxies` 中带有非空 `all` 数组（如 `LoadBalance`/`Relay` 聚合组但无 `now`）-> 返回 `None`；
+/// - 超过 8 跳仍未落到叶子节点 -> 返回 `None`。
+pub fn resolve_terminal_proxy_node(
+    proxies: &HashMap<String, Value>,
+    start_group: &str,
+) -> Option<String> {
+    let start = start_group.trim();
+    if start.is_empty() {
+        return None;
+    }
+    let start_obj = proxies.get(start)?;
+    let first_now = start_obj
+        .get("now")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let mut cur = first_now.to_string();
+    let mut visited = std::collections::HashSet::<String>::new();
+    visited.insert(start.to_ascii_lowercase());
+
+    for _ in 0..8 {
+        if !visited.insert(cur.to_ascii_lowercase()) {
+            return None;
+        }
+        match proxies.get(&cur) {
+            Some(obj) => {
+                let next_now = obj
+                    .get("now")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(next) = next_now {
+                    if next.eq_ignore_ascii_case(&cur) {
+                        return None;
+                    }
+                    cur = next.to_string();
+                    continue;
+                }
+                let is_group_without_now = obj
+                    .get("all")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| !arr.is_empty());
+                if is_group_without_now {
+                    return None;
+                }
+                return Some(cur);
+            }
+            None => return Some(cur),
+        }
+    }
+
+    // 8 跳耗尽：仅当当前项已是叶子节点（非策略组且无 `now`/`all`）才放行，否则 Fail-Closed 返回 None
+    match proxies.get(&cur) {
+        Some(obj) => {
+            let has_now = obj
+                .get("now")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_all = obj
+                .get("all")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| !arr.is_empty());
+            if has_now || has_all {
+                None
+            } else {
+                Some(cur)
+            }
+        }
+        None => Some(cur),
+    }
 }
 
 /// 判断国家代码是否属于禁区
@@ -1932,7 +2022,8 @@ fn read_clash_external_controller_and_secret() -> (Option<String>, Option<String
     parsed
 }
 
-/// 自动发现可用的 Mihomo 端点（优先命名管道，其次 clash-verge.yaml 配置的 external-controller 与常见 9097/9090）
+/// 自动发现可用的 Mihomo 端点（优先命名管道，其次并发短超时探测 clash-verge.yaml 配置的 external-controller 与常见 9097/9090）
+/// 并发 + 350ms 单路超时彻底避免 Windows Loopback TCP SYN 重传对已关闭端口串行硬卡 4.2s~6.3s
 pub async fn discover_endpoint() -> Option<MihomoEndpoint> {
     for pipe in discover_mihomo_pipes() {
         let ep = MihomoEndpoint::NamedPipe(pipe);
@@ -1951,14 +2042,33 @@ pub async fn discover_endpoint() -> Option<MihomoEndpoint> {
         }
     }
 
-    for url in http_candidates {
-        let ep = MihomoEndpoint::Http(url);
-        if fetch_version(&ep).await.is_ok() {
-            return Some(ep);
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, url) in http_candidates.into_iter().enumerate() {
+        set.spawn(async move {
+            let ep = MihomoEndpoint::Http(url);
+            let ok = tokio::time::timeout(Duration::from_millis(350), fetch_version(&ep))
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+            (idx, ok.then_some(ep))
+        });
+    }
+
+    // 尽量保持配置优先级（idx 越小优先级越高），同时总耗时封顶 ~350ms
+    let mut best: Option<(usize, MihomoEndpoint)> = None;
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, Some(ep))) = res {
+            if idx == 0 {
+                set.abort_all();
+                return Some(ep);
+            }
+            if best.as_ref().map(|(b_idx, _)| idx < *b_idx).unwrap_or(true) {
+                best = Some((idx, ep));
+            }
         }
     }
 
-    None
+    best.map(|(_, ep)| ep)
 }
 
 fn mihomo_http_client() -> &'static reqwest::Client {
@@ -4991,5 +5101,102 @@ mod tests {
         ));
         assert!(is_guard_claude_telemetry_reject_rule("DOMAIN-SUFFIX, sentry.io, REJECT"));
         assert!(!is_guard_claude_telemetry_reject_rule("DOMAIN-SUFFIX, claude.ai, Claude-Fixed"));
+    }
+
+    #[test]
+    fn v0435_redteam_blocked_region_catches_iata3_shenhk_and_preserves_safe_overseas() {
+        for blocked in [
+            "HKG-01",
+            "MFM-02",
+            "CHN-01",
+            "PRC-01",
+            "RUS-01",
+            "BLR-01",
+            "DPRK-01",
+            "IRN-01",
+            "SYR-01",
+            "CUB-01",
+            "深港IEPL 01",
+            "广港专线",
+            "沪港02",
+            "港01",
+            "澳01",
+            "俄01",
+            "台湾-北京",
+            "TW-Shanghai",
+            "北京 IPLC",
+            "Crimea-01",
+        ] {
+            assert!(
+                is_blocked_node_name(blocked),
+                "禁区高频命名 {blocked} 必须被拦截"
+            );
+        }
+
+        for safe in [
+            "🇨🇳台湾 01",
+            "🇺🇸美国1|流媒体AI",
+            "加拿大 CAN-01",
+            "日本直连 01",
+            "台湾直连 02",
+            "CU9929 日本 01",
+            "中国移动 新加坡 01",
+            "US-MO 圣路易斯",
+        ] {
+            assert!(
+                !is_blocked_node_name(safe),
+                "合规海外节点 {safe} 绝不得被误杀"
+            );
+        }
+
+        // R5-P0-1 / R5-P1-2：严格 Fail-Closed 终端节点解析与不安全内置代理拦截负例
+        assert!(is_unsafe_mihomo_terminal_node("COMPATIBLE"));
+        assert!(is_unsafe_mihomo_terminal_node("PASS"));
+        assert!(is_unsafe_mihomo_terminal_node("REJECT-DROP"));
+        assert!(is_unsafe_mihomo_terminal_node("DIRECT"));
+        assert!(is_unsafe_mihomo_terminal_node("深港IEPL 01"));
+        assert!(!is_unsafe_mihomo_terminal_node("🇺🇸美国1"));
+
+        let mut proxies = HashMap::new();
+        // 1) 缺失起始组 -> None（绝不返回 Some("Claude-Fixed")）
+        assert_eq!(resolve_terminal_proxy_node(&proxies, "Claude-Fixed"), None);
+
+        // 2) LoadBalance 无 now 带 all -> None（绝不放行聚合组）
+        proxies.insert(
+            "Claude-Fixed".into(),
+            serde_json::json!({ "now": "LB-Group", "all": ["LB-Group"] }),
+        );
+        proxies.insert(
+            "LB-Group".into(),
+            serde_json::json!({ "all": ["深港IEPL 01", "DIRECT"] }),
+        );
+        assert_eq!(resolve_terminal_proxy_node(&proxies, "Claude-Fixed"), None);
+
+        // 3) 超 8 层深嵌套未到叶子 -> None
+        let mut deep = HashMap::new();
+        for i in 0..12 {
+            deep.insert(
+                format!("G{i}"),
+                serde_json::json!({ "now": format!("G{}", i + 1), "all": [format!("G{}", i + 1)] }),
+            );
+        }
+        deep.insert("G12".into(), serde_json::json!({ "type": "Shadowsocks" }));
+        assert_eq!(resolve_terminal_proxy_node(&deep, "G0"), None);
+
+        // 4) 合法 2 跳嵌套到叶子节点 -> 返回真实叶子名
+        let mut ok_nested = HashMap::new();
+        ok_nested.insert(
+            "Claude-Fixed".into(),
+            serde_json::json!({ "now": "子组A", "all": ["子组A"] }),
+        );
+        ok_nested.insert(
+            "子组A".into(),
+            serde_json::json!({ "now": "🇺🇸美国1", "all": ["🇺🇸美国1"] }),
+        );
+        ok_nested.insert("🇺🇸美国1".into(), serde_json::json!({ "type": "Trojan" }));
+        assert_eq!(
+            resolve_terminal_proxy_node(&ok_nested, "Claude-Fixed").as_deref(),
+            Some("🇺🇸美国1")
+        );
     }
 }

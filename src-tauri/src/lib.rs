@@ -493,6 +493,49 @@ fn classify_runtime_killswitch_trigger(
     None
 }
 
+/// 方案 A+ 纯函数（P0 短路保护）：判定是否跳过已关闭本地 TCP 端口的 `discover_endpoint()` 探测、直接 0ms 视作离线
+/// - 当上一拍在线、此前观测到已知 Mihomo 内核进程、此刻已知内核已全消失且无任何 Mihomo 命名管道残留时返回 `true`；
+/// - 彻底避免 Windows Loopback TCP SYN 重传硬卡数秒拖垮 `<1ms` 内核退出唤醒与 0ms 秒断。
+fn should_short_circuit_dead_kernel_endpoint_probe(
+    saw_known_kernel_when_online: bool,
+    was_online: bool,
+    mihomo_kernel_alive: bool,
+    has_mihomo_pipes: bool,
+) -> bool {
+    saw_known_kernel_when_online && was_online && !mihomo_kernel_alive && !has_mihomo_pipes
+}
+
+/// 方案 A+ 纯函数：判定 `pipe_offline` 瞬断是否可跳过 800ms 二次复核、直接 0ms 秒断
+/// - 仅当故障为 `pipe_offline`、**此前在线时确实观测到已知 Mihomo 内核进程存活**、
+///   此刻所有已知 Mihomo 内核进程均已消失（非重载订阅瞬断，亦防未知自定义客户端误杀）且不在事务锁期间时返回 `true`；
+/// - 未知非白名单客户端、内核仍活着或 `tun_disabled` 均保留 800ms 二次复核防误杀。
+fn should_skip_pipe_offline_debounce(
+    reason_code: &str,
+    saw_known_kernel_when_online: bool,
+    mihomo_kernel_alive: bool,
+    tx_locked: bool,
+) -> bool {
+    reason_code == "pipe_offline"
+        && saw_known_kernel_when_online
+        && !mihomo_kernel_alive
+        && !tx_locked
+}
+
+/// 方案 A+ 纯函数：根据 Claude 是否运行、是否已熔断及代理是否在线，选择超轻量 Mihomo 配置哨兵轮询间隔（ms）
+/// - Claude 运行中且未熔断且代理在线：300ms 高频哨兵（覆盖 DIRECT / 禁区节点 / 关 TUN 等 Mihomo 无 WS 推送的配置变更）
+/// - 空闲态、已熔断态或已确认代理离线态（如关闭自动熔断后持续离线）：1000ms 低功耗周期，避免反复 300ms 读磁盘 YAML 与探测失败端口
+fn select_radar_mihomo_poll_interval_ms(
+    claude_procs_alive: bool,
+    killswitch_active: bool,
+    clash_online: bool,
+) -> u64 {
+    if claude_procs_alive && !killswitch_active && clash_online {
+        300
+    } else {
+        1000
+    }
+}
+
 /// 纯函数：判定 Claude 运行中（bg_claude_procs > 0）代理突然失守是否必须触发自动 4 层热熔断
 /// 签名元组：(clash_online, tun_enable, clash_mode, global_now, claude_fixed_now)
 #[cfg_attr(not(test), allow(dead_code))]
@@ -5412,19 +5455,42 @@ fn spawn_background_engines(app: AppHandle) {
             .await
             .unwrap_or(((0, 0), std::collections::HashSet::new()));
         let power_resume = crate::process::power_resume_notifier();
+        crate::process::start_clash_process_exit_watcher();
+        let clash_exit_notify = crate::process::clash_process_exit_notifier();
         let mut last_mihomo_sig: Option<(bool, bool, String, String, String)> = None;
+        let mut saw_known_kernel_when_online: Option<bool> = None;
         let mut disconnect_burst = DisconnectBurstTracker::default();
         let mut web_flow_poll_tick: u8 = 0;
         let mut last_wake_handled_at: Option<Instant> = None;
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        // 严禁 MissedTickBehavior::Burst：防止偶发耗时后瞬间连爆多轮空转轰炸磁盘与管道
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // P0-1 修复：使用 Option<Instant> 彻底杜绝 Windows 冷开机 <2s 时 Instant 减法 Panic 导致雷达静默死亡
+        let mut last_slow_maintenance_at: Option<Instant> = None;
         loop {
             let before_tick_wall = SystemTime::now();
             let mut power_resumed_event = false;
+            let mut clash_exit_event = false;
+            let mut manual_wake_event = false;
+            let clash_currently_online = last_mihomo_sig.as_ref().map(|s| s.0).unwrap_or(true);
+            // 方案 A+：仅在 Claude 运行、未熔断且代理在线时提频到 300ms；空闲、已熔断或离线态维持 1000ms
+            let poll_ms = app_radar
+                .try_state::<AppState>()
+                .and_then(|st| {
+                    st.snapshot.read().ok().map(|s| {
+                        select_radar_mihomo_poll_interval_ms(
+                            s.bg_claude_procs > 0,
+                            s.kill_switch_active,
+                            clash_currently_online,
+                        )
+                    })
+                })
+                .unwrap_or(1000);
             tokio::select! {
-                _ = ticker.tick() => {}
-                _ = wake_radar.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(poll_ms)) => {}
+                _ = wake_radar.notified() => {
+                    manual_wake_event = true;
+                }
+                _ = clash_exit_notify.notified() => {
+                    clash_exit_event = true;
+                }
                 _ = power_resume.notified() => {
                     power_resumed_event = true;
                 }
@@ -5433,6 +5499,16 @@ fn spawn_background_engines(app: AppHandle) {
             let Some(state) = app_radar.try_state::<AppState>() else {
                 continue;
             };
+            // P2-2 修复：若本轮由核心代理进程退出事件紧急唤醒，优先直奔 1B-2 执行 0ms 秒断，跳过当轮 1B 磁盘扫盘
+            let run_slow_maintenance = !clash_exit_event
+                && (manual_wake_event
+                    || power_resumed_event
+                    || last_slow_maintenance_at
+                        .map(|ts| ts.elapsed() >= Duration::from_millis(950))
+                        .unwrap_or(true));
+            if run_slow_maintenance {
+                last_slow_maintenance_at = Some(Instant::now());
+            }
 
             // 同步当前配置中的休眠预锁开关到 Win32 电源监听窗口
             let wake_guard_enabled = state
@@ -5537,9 +5613,23 @@ fn spawn_background_engines(app: AppHandle) {
                         app_wake.clone(),
                         crate::updater::UPDATE_WAKE_RECOVERY_DELAY_SECS,
                     );
-                    // 严格放行判据：Mihomo 在线 + TUN 开启 + Rule 模式 + Fake-IP + Claude-Fixed 非禁区非 DIRECT/REJECT
+                    // 安全红队 P0-4 + R4-P1-2 严格放行判据：
+                    // 1) 先保留至少 2 秒网卡/Wintun 路由沉降窗口（防睡眠刚唤醒瞬间 Mihomo 返回休眠前内存配置导致 200ms 提前拆墙）；
+                    // 2) 严格以 15 秒总墙钟截止（wake_start.elapsed() < 15s），绝不因 204 探活超时拖成 80~119 秒；
+                    // 3) 校验 Mihomo 在线 + TUN 开启 + Rule 模式 + Fake-IP + Claude-Fixed 非禁区非 DIRECT/REJECT + 真实 204 数据面探活通过。
+                    const WAKE_SAFE_WINDOW: Duration = Duration::from_secs(15);
                     let mut recovered = false;
-                    for _ in 0..30 {
+                    for _ in 0..4 {
+                        if crate::killswitch::current_wake_rule_generation() != my_gen {
+                            logger::log_info(
+                                "wake_guard",
+                                format!("旧唤醒恢复协程 (gen={my_gen}) 在沉降期内已被新一轮休眠/唤醒取代，安静退出"),
+                            );
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    while wake_start.elapsed() < WAKE_SAFE_WINDOW {
                         if crate::killswitch::current_wake_rule_generation() != my_gen {
                             logger::log_info(
                                 "wake_guard",
@@ -5547,28 +5637,56 @@ fn spawn_background_engines(app: AppHandle) {
                             );
                             return;
                         }
-                        if let Some(ep) = discover_endpoint().await {
-                            if let Ok(m_cfg) = fetch_configs(&ep).await {
-                                let cfg_ok = m_cfg.tun_enable
-                                    && m_cfg.mode.eq_ignore_ascii_case("rule")
-                                    && m_cfg.dns_enhanced_mode.eq_ignore_ascii_case("fake-ip");
-                                if cfg_ok {
-                                    if let Ok(proxies) = fetch_proxies_raw(&ep).await {
-                                        if let Some(g) = extract_proxy_group(&proxies, "Claude-Fixed") {
-                                            let safe = !g.now.is_empty()
-                                                && !is_blocked_node_name(&g.now)
-                                                && !g.now.eq_ignore_ascii_case("DIRECT")
-                                                && !g.now.eq_ignore_ascii_case("REJECT");
-                                            if safe {
-                                                recovered = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        let rem = WAKE_SAFE_WINDOW.saturating_sub(wake_start.elapsed());
+                        if rem.is_zero() {
+                            break;
                         }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        // R6-P1-2 修复：整轮控制面（discover_endpoint / fetch_configs / fetch_proxies_raw）与数据面 204 探活
+                        // 统一受剩余墙钟 `rem` 硬截止约束，彻底杜绝 Mihomo IPC 半挂起将 15s 安全窗拖长到 26~30s
+                        let round_recovered = tokio::time::timeout(rem, async {
+                            let ep = discover_endpoint().await?;
+                            let m_cfg = fetch_configs(&ep).await.ok()?;
+                            let cfg_ok = m_cfg.tun_enable
+                                && m_cfg.mode.eq_ignore_ascii_case("rule")
+                                && m_cfg.dns_enhanced_mode.eq_ignore_ascii_case("fake-ip");
+                            if !cfg_ok {
+                                return None;
+                            }
+                            let proxies = fetch_proxies_raw(&ep).await.ok()?;
+                            let terminal_node =
+                                crate::mihomo::resolve_terminal_proxy_node(&proxies, "Claude-Fixed")?;
+                            if crate::mihomo::is_unsafe_mihomo_terminal_node(&terminal_node) {
+                                return None;
+                            }
+                            let probe_rem = WAKE_SAFE_WINDOW.saturating_sub(wake_start.elapsed());
+                            if probe_rem.is_zero() {
+                                return None;
+                            }
+                            let probe_budget = probe_rem.min(Duration::from_millis(2000));
+                            let timeout_ms = probe_budget.as_millis().clamp(400, 2000) as u32;
+                            crate::mihomo::probe_node_delay_via_mihomo(
+                                &ep,
+                                &terminal_node,
+                                "http://cp.cloudflare.com/generate_204",
+                                timeout_ms,
+                                "204",
+                            )
+                            .await
+                            .map(|_| true)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false);
+                        if round_recovered {
+                            recovered = true;
+                            break;
+                        }
+                        let rem = WAKE_SAFE_WINDOW.saturating_sub(wake_start.elapsed());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
                     }
                     if crate::killswitch::current_wake_rule_generation() != my_gen {
                         return;
@@ -5678,11 +5796,15 @@ fn spawn_background_engines(app: AppHandle) {
                     );
                 });
             }
-            // 1B. 事件级日志增量监听：磁盘指纹与扫盘全部移入 spawn_blocking；
+            // 1B. 事件级日志增量监听：严格按 >=950ms 节流（绝不随 300ms 代理配置哨兵高频扫盘）；
             //     仅新增 level=="fail" 高危实锤事件时才重跑 17 项体检与触发 L2 遥测，普通 warn 仅刷新未读快照与本地提醒
-            let cur_log_fp = tokio::task::spawn_blocking(claude_logs_fingerprint)
-                .await
-                .unwrap_or(last_log_fp);
+            let cur_log_fp = if run_slow_maintenance {
+                tokio::task::spawn_blocking(claude_logs_fingerprint)
+                    .await
+                    .unwrap_or(last_log_fp)
+            } else {
+                last_log_fp
+            };
             if cur_log_fp != last_log_fp {
                 last_log_fp = cur_log_fp;
                 let extra = state
@@ -5952,33 +6074,35 @@ fn spawn_background_engines(app: AppHandle) {
                                         | "退出回传 403"
                                 )
                             }));
-                    let alert_key = format!(
-                        "log_anomaly:{}:{}",
-                        if escalated_critical { "fail" } else { "warn" },
-                        new_anomalies
-                            .first()
-                            .map(|e| e.id.as_str())
-                            .unwrap_or("batch")
-                    );
-                    dispatch_native_alert(
-                        &app_radar,
-                        &state,
-                        &alert_key,
-                        escalated_critical,
-                        if calm_24h_on && escalated_critical {
-                            "FD Claude Guard 24h 冷静期最高级日志预警"
-                        } else if escalated_critical {
-                            "FD Claude Guard 高危日志预警"
-                        } else {
-                            "FD Claude Guard 日志提醒"
-                        },
-                        &format!(
-                            "新增 {} 条{}：{}（点击「账户审计 → 实时日志」查看详情与处理建议）",
-                            new_anomalies.len(),
-                            if has_critical { "日志异常" } else { "日志风险提醒" },
-                            latest_title
-                        ),
-                    );
+                    // 仅对高危实锤（fail）或 24h 冷静期升级项推送系统原生桌面通知；
+                    // 普通 warn 级日志（如偶发单次网络断连、529 官服过载等）仅原地静默留档，不再弹打扰型通知
+                    // （注：真节点断流仍由上方 ND-03 确认后独立强弹窗，真代理失守仍由方案 A+ 直接 4 层热熔断强告警）
+                    if escalated_critical {
+                        let alert_key = format!(
+                            "log_anomaly:fail:{}",
+                            new_anomalies
+                                .first()
+                                .map(|e| e.id.as_str())
+                                .unwrap_or("batch")
+                        );
+                        dispatch_native_alert(
+                            &app_radar,
+                            &state,
+                            &alert_key,
+                            true,
+                            if calm_24h_on {
+                                "FD Claude Guard 24h 冷静期最高级日志预警"
+                            } else {
+                                "FD Claude Guard 高危日志预警"
+                            },
+                            &format!(
+                                "新增 {} 条{}：{}（点击「账户审计 → 实时日志」查看详情与处理建议）",
+                                new_anomalies.len(),
+                                if has_critical { "日志异常" } else { "高危冷静期预警" },
+                                latest_title
+                            ),
+                        );
+                    }
                     // L2 低频高价值遥测：仅在存在高危实锤事件（level == "fail"）时才静默上报，彻底隔离 Free/KYC warn 噪音
                     if has_critical {
                         let cfg_tel = state.config.read().map(|c| c.clone()).unwrap_or_default();
@@ -6003,45 +6127,117 @@ fn spawn_background_engines(app: AppHandle) {
                 }
             }
 
-            // 1B-2. 超轻量 2 秒 Mihomo 状态哨兵：仅查 /configs + 单个策略组 /proxies/Claude-Fixed（仅 global 模式再查 /proxies/GLOBAL），替代百 KB 全量 /proxies
+            // 1B-2. 方案 A+ 超轻量代理状态哨兵（Claude 运行期 300ms / 进程退出内核事件 <1ms 唤醒）：
+            //       仅查 /configs + 单个策略组 /proxies/Claude-Fixed（仅 global 模式再查 /proxies/GLOBAL），替代百 KB 全量 /proxies
             if !is_deep_audit_running() {
-                let ep_opt = discover_endpoint().await;
+                let known_kernel_seen = saw_known_kernel_when_online.unwrap_or(false);
+                let was_online = last_mihomo_sig.as_ref().map(|s| s.0).unwrap_or(false);
+                // R2-P0 修复：已知 Mihomo 内核已死且无命名管道残留时直接 0ms 短路跳过 TCP 端口探测，杜绝 Windows Loopback SYN 重传拖慢热熔断
+                let short_circuit_offline = if known_kernel_seen && was_online {
+                    let (kernel_alive, has_pipes) = tokio::task::spawn_blocking(|| {
+                        (
+                            crate::process::has_live_mihomo_kernel_process(),
+                            !crate::mihomo::discover_mihomo_pipes().is_empty(),
+                        )
+                    })
+                    .await
+                    .unwrap_or((true, true));
+                    should_short_circuit_dead_kernel_endpoint_probe(
+                        known_kernel_seen,
+                        was_online,
+                        kernel_alive,
+                        has_pipes,
+                    )
+                } else {
+                    false
+                };
+                let ep_opt = if short_circuit_offline {
+                    None
+                } else {
+                    discover_endpoint().await
+                };
                 let cur_sig_opt = if let Some(ref ep) = ep_opt {
-                    // BUG-P1-01：fetch_configs 单次瞬时超时时 400ms 重试 1 次；仍失败则跳过本轮，绝不把管道抖动伪造为 tun_on=false 误杀 Claude
+                    // BUG-P1-01 + 方案 A+（P1-1 / P2-2 修复）：
+                    // 仅当在线期间确实观测到已知 Mihomo 内核进程存活（known_kernel_seen）且此刻内核已全部消失时，
+                    // 才在 fetch_configs 首次失败或 400ms 重试失败后立即视作离线并走 0ms 秒断；
+                    // 未知非白名单客户端始终保留 400ms 重试 + 800ms 复核防误杀。
+                    let mut fast_dead_offline = false;
                     let m_cfg_res = match fetch_configs(ep).await {
                         Ok(c) => Ok(c),
-                        Err(_) => {
-                            tokio::time::sleep(Duration::from_millis(400)).await;
-                            fetch_configs(ep).await
+                        Err(first_err) => {
+                            let kernel_dead_now = known_kernel_seen
+                                && !tokio::task::spawn_blocking(
+                                    crate::process::has_live_mihomo_kernel_process,
+                                )
+                                .await
+                                .unwrap_or(true);
+                            if kernel_dead_now {
+                                fast_dead_offline = true;
+                                Err(first_err)
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(400)).await;
+                                match fetch_configs(ep).await {
+                                    Ok(c) => Ok(c),
+                                    Err(second_err) => {
+                                        if known_kernel_seen
+                                            && !tokio::task::spawn_blocking(
+                                                crate::process::has_live_mihomo_kernel_process,
+                                            )
+                                            .await
+                                            .unwrap_or(true)
+                                        {
+                                            fast_dead_offline = true;
+                                        }
+                                        Err(second_err)
+                                    }
+                                }
+                            }
                         }
                     };
-                    match m_cfg_res {
-                        Ok(m_cfg) => {
-                            let tun_on = m_cfg.tun_enable;
-                            let clash_mode = m_cfg.mode.to_ascii_lowercase();
-                            let group_now = fetch_proxy_group_now(ep, "Claude-Fixed")
-                                .await
-                                .unwrap_or_default();
-                            let global_now = if clash_mode == "global" {
-                                fetch_proxy_group_now(ep, "GLOBAL")
+                    if fast_dead_offline {
+                        Some((false, false, String::new(), String::new(), String::new()))
+                    } else {
+                        match m_cfg_res {
+                            Ok(m_cfg) => {
+                                let tun_on = m_cfg.tun_enable;
+                                let clash_mode = m_cfg.mode.to_ascii_lowercase();
+                                let group_now = fetch_proxy_group_now(ep, "Claude-Fixed")
                                     .await
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
-                            Some((true, tun_on, clash_mode, global_now, group_now))
-                        }
-                        Err(err) => {
-                            logger::log_warn(
-                                "radar",
-                                format!("2s 状态哨兵 /configs 连续 2 次探测超时，跳过本轮防止误熔断: {err}"),
-                            );
-                            None
+                                    .unwrap_or_default();
+                                let global_now = if clash_mode == "global" {
+                                    fetch_proxy_group_now(ep, "GLOBAL")
+                                        .await
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                Some((true, tun_on, clash_mode, global_now, group_now))
+                            }
+                            Err(err) => {
+                                logger::log_warn(
+                                    "radar",
+                                    format!("状态哨兵 /configs 连续 2 次探测超时，跳过本轮防止误熔断: {err}"),
+                                );
+                                None
+                            }
                         }
                     }
                 } else {
                     Some((false, false, String::new(), String::new(), String::new()))
                 };
+                // 仅在代理在线且进入慢周期（或首次尚未探测）时刷新已知 Mihomo 内核存活基线，避免未知客户端每 300ms 重复遍历进程
+                if cur_sig_opt.as_ref().map(|s| s.0).unwrap_or(false)
+                    && (run_slow_maintenance || saw_known_kernel_when_online.is_none())
+                {
+                    let detected = tokio::task::spawn_blocking(
+                        crate::process::has_live_mihomo_kernel_process,
+                    )
+                    .await
+                    .ok();
+                    if let Some(alive) = detected {
+                        saw_known_kernel_when_online = Some(alive);
+                    }
+                }
                 if let Some(cur_sig) = cur_sig_opt {
                 match &last_mihomo_sig {
                     None => {
@@ -6101,7 +6297,7 @@ fn spawn_background_engines(app: AppHandle) {
                                     (reason_code, reason, true)
                                 }
                                 RuntimeKillSwitchTrigger::DebounceTransient { reason_code, reason } => {
-                                    // 管道/TUN 瞬断防误杀：事务锁互斥 + 800ms 二次复核确认
+                                    // 管道/TUN 瞬断防误杀：事务锁互斥 + 方案 A+ 进程死亡 0ms 秒断 + 活体进程 800ms 二次复核
                                     let tx_locked_now = state
                                         .kill_hold
                                         .write()
@@ -6115,25 +6311,49 @@ fn spawn_background_engines(app: AppHandle) {
                                         );
                                         (reason_code, reason, false)
                                     } else {
-                                        tokio::time::sleep(Duration::from_millis(800)).await;
-                                        // 无论 pipe_offline 还是 tun_disabled，800ms 复核必须同时验证管道可达 + TUN 开启 + 非直连模式，防止 Clash 闪崩重启丢 TUN 漏防
-                                        let still_broken = match discover_endpoint().await {
-                                            None => true,
-                                            Some(recheck_ep) => fetch_configs(&recheck_ep)
-                                                .await
-                                                .map(|c| {
-                                                    !c.tun_enable
-                                                        || c.mode.eq_ignore_ascii_case("direct")
-                                                })
-                                                .unwrap_or(true),
+                                        let kernel_alive_now = if reason_code == "pipe_offline" {
+                                            tokio::task::spawn_blocking(
+                                                crate::process::has_live_mihomo_kernel_process,
+                                            )
+                                            .await
+                                            .unwrap_or(true)
+                                        } else {
+                                            true
                                         };
-                                        if !still_broken {
-                                            logger::log_info(
+                                        if should_skip_pipe_offline_debounce(
+                                            reason_code,
+                                            known_kernel_seen,
+                                            kernel_alive_now,
+                                            tx_locked_now,
+                                        ) {
+                                            logger::log_warn(
                                                 "killswitch",
-                                                format!("管道/TUN 瞬断 ({reason_code}) 800ms 二次复核已自愈，跳过热熔断"),
+                                                format!(
+                                                    "方案 A+ 检测到已知 Mihomo 内核进程已全部消失 (reason={reason_code}, exit_event={clash_exit_event})，跳过 800ms 复核，0ms 立即执行 4 层热熔断"
+                                                ),
                                             );
+                                            (reason_code, reason, true)
+                                        } else {
+                                            tokio::time::sleep(Duration::from_millis(800)).await;
+                                            // 无论 pipe_offline 还是 tun_disabled，800ms 复核必须同时验证管道可达 + TUN 开启 + 非直连模式，防止 Clash 闪崩重启丢 TUN 漏防
+                                            let still_broken = match discover_endpoint().await {
+                                                None => true,
+                                                Some(recheck_ep) => fetch_configs(&recheck_ep)
+                                                    .await
+                                                    .map(|c| {
+                                                        !c.tun_enable
+                                                            || c.mode.eq_ignore_ascii_case("direct")
+                                                    })
+                                                    .unwrap_or(true),
+                                            };
+                                            if !still_broken {
+                                                logger::log_info(
+                                                    "killswitch",
+                                                    format!("管道/TUN 瞬断 ({reason_code}) 800ms 二次复核已自愈，跳过热熔断"),
+                                                );
+                                            }
+                                            (reason_code, reason, still_broken)
                                         }
-                                        (reason_code, reason, still_broken)
                                     }
                                 }
                             };
@@ -6422,6 +6642,8 @@ fn spawn_background_engines(app: AppHandle) {
                 }
 
                 // 1B-3. 实时连接异常轻量同步与高危泄漏自动毫秒级掐断（覆盖桌面端 + 纯网页端）
+                // P2-1 修复：仅在 >=950ms 慢周期拍内查询进程快照与 /connections，杜绝 300ms 拍白跑全系统进程遍历
+                if run_slow_maintenance {
                 if let Some(ref ep) = ep_opt {
                     let prev_live_anom = state
                         .snapshot
@@ -6432,7 +6654,7 @@ fn spawn_background_engines(app: AppHandle) {
                         .await
                         .unwrap_or(0);
                     web_flow_poll_tick = web_flow_poll_tick.wrapping_add(1);
-                    // 客户端运行或存在未清异常时每拍全速巡检；纯网页端空闲态（procs_now == 0）每 2 拍（~4s）保活巡检，彻底消灭网页端盲区
+                    // 客户端运行或存在未清异常时每 ~1s 节流拍巡检；纯网页端空闲态每 2 拍（~2s）保活巡检
                     let should_scan_flows =
                         procs_now > 0 || prev_live_anom > 0 || web_flow_poll_tick.is_multiple_of(2);
                     if should_scan_flows {
@@ -6519,6 +6741,7 @@ fn spawn_background_engines(app: AppHandle) {
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -8676,5 +8899,50 @@ mod window_size_tests {
         assert!(ks.firewall_applied);
         assert_eq!(ks.rule_name, crate::killswitch::FIREWALL_RULE_NAME);
         assert!(ks.reason.contains("解除熔断并放行出站"));
+    }
+
+    #[test]
+    fn v0435_plan_a_plus_dead_process_skip_debounce_and_adaptive_poll_interval() {
+        use super::{select_radar_mihomo_poll_interval_ms, should_skip_pipe_offline_debounce};
+
+        // 1. 仅 pipe_offline + 此前在线观测到已知内核 + 此刻内核全消失 + 非事务锁 -> 0ms 跳过 800ms 复核
+        assert!(should_skip_pipe_offline_debounce("pipe_offline", true, false, false));
+
+        // 2. 非白名单自定义 Mihomo 客户端（在线期间从未观测到已知内核）-> 绝不跳过 800ms 复核防重载误杀
+        assert!(!should_skip_pipe_offline_debounce("pipe_offline", false, false, false));
+
+        // 3. 重载订阅/内核热重启（内核仍在）-> 绝不跳过 800ms 复核防误杀
+        assert!(!should_skip_pipe_offline_debounce("pipe_offline", true, true, false));
+
+        // 4. 处于事务锁期间 -> 绝不跳过防误杀
+        assert!(!should_skip_pipe_offline_debounce("pipe_offline", true, false, true));
+
+        // 5. tun_disabled（内核仍在运行）-> 保留 800ms 防闪烁复核
+        assert!(!should_skip_pipe_offline_debounce("tun_disabled", true, false, false));
+        assert!(!should_skip_pipe_offline_debounce("tun_disabled", true, true, false));
+
+        // 6. 自适应哨兵周期：仅 Claude 运行且未熔断且代理在线时提频 300ms；空闲、已熔断或持续离线维持 1000ms
+        assert_eq!(select_radar_mihomo_poll_interval_ms(true, false, true), 300);
+        assert_eq!(select_radar_mihomo_poll_interval_ms(true, false, false), 1000);
+        assert_eq!(select_radar_mihomo_poll_interval_ms(false, false, true), 1000);
+        assert_eq!(select_radar_mihomo_poll_interval_ms(true, true, true), 1000);
+        assert_eq!(select_radar_mihomo_poll_interval_ms(false, true, false), 1000);
+
+        // 7. R2-P0 短路判定：仅当在线态观测到已知内核、此刻内核消失且无管道残留时才跳过 TCP 端口探测
+        assert!(super::should_short_circuit_dead_kernel_endpoint_probe(
+            true, true, false, false
+        ));
+        assert!(!super::should_short_circuit_dead_kernel_endpoint_probe(
+            false, true, false, false
+        ));
+        assert!(!super::should_short_circuit_dead_kernel_endpoint_probe(
+            true, false, false, false
+        ));
+        assert!(!super::should_short_circuit_dead_kernel_endpoint_probe(
+            true, true, true, false
+        ));
+        assert!(!super::should_short_circuit_dead_kernel_endpoint_probe(
+            true, true, false, true
+        ));
     }
 }

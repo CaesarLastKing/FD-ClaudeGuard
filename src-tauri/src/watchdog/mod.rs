@@ -140,17 +140,24 @@ pub struct AccountLogAudit {
 /// ACC-P1-1：严禁按文件名无条件吞掉 cowork_vm_node / chrome-native-host 整文件报错，必须命中具体噪音内容且排除高危风控词
 pub fn classify_ignored_log_noise(file_name: &str, lower: &str) -> Option<&'static str> {
     let fname = file_name.to_lowercase();
-    // 任何高危风控/封号/Portal/403/地区禁区实锤行一律绝不作为噪音丢弃
-    if lower.contains("account_banned")
+    // 安全红队 P1-3 修复：复用唯一封号/带凭证 403 真源 + 补齐全部高危免降噪词，绝不吞掉任何真实风控/封号/退出回传 403
+    if crate::account_audit::disambiguate::is_confirmed_ban_log_line(lower)
+        || crate::account_audit::disambiguate::is_credentialed_403_log_line(lower)
+        || lower.contains("account_banned")
         || lower.contains("account_suspended")
         || lower.contains("organization_disabled")
         || lower.contains("ban_evasion")
+        || lower.contains("forced_renewal")
+        || lower.contains("invalid_grant")
+        || lower.contains("signups_disabled")
         || lower.contains("portal.anthropic.com/verify")
         || lower.contains("withpersona.com")
         || lower.contains("region_unavailable")
         || lower.contains("permission_error")
         || lower.contains("status code 403")
+        || lower.contains("status=403")
         || lower.contains("returned 403")
+        || lower.contains("onquitcleanup")
     {
         return None;
     }
@@ -1161,6 +1168,144 @@ pub fn detect_timezone_jump_in_text(text: &str) -> Option<String> {
     None
 }
 
+/// 共用状态机：精准跟踪 Claude Desktop 内置本地预览模块（`[PreviewContext]` / `[Preview]`）多行日志块
+/// - P1-6 修复：单行 `[PreviewContext]` 日志（无未闭合 `{`）仅作用于当前行，绝不开启跨行吞错黑洞；
+/// - 仅当块头存在未闭合 `{` 时才进入多行块并按 `brace_depth` 精确闭合，支持嵌套 `{ ... }`，且上限 16 行自动复位；
+/// - 供 `watchdog` 与 `account_audit::local_scan` 唯一共用，确保两边口径 100% 一致。
+#[derive(Debug, Default)]
+pub(crate) struct LocalPreviewBlockTracker {
+    in_block: bool,
+    brace_depth: usize,
+    lines_in_block: usize,
+}
+
+impl LocalPreviewBlockTracker {
+    /// 推进一行日志并返回「当前行是否属于本地预览上下文」
+    pub(crate) fn observe_line(
+        &mut self,
+        trimmed: &str,
+        lower: &str,
+        has_line_timestamp: bool,
+    ) -> bool {
+        let open_braces = trimmed.bytes().filter(|&b| b == b'{').count();
+        let close_braces = trimmed.bytes().filter(|&b| b == b'}').count();
+        let is_header = is_local_preview_block_header(lower);
+
+        if has_line_timestamp {
+            // 新时间戳行强制复位前一个块，绝不跨日志条吞错
+            self.in_block = false;
+            self.brace_depth = 0;
+            self.lines_in_block = 0;
+
+            if is_header {
+                if open_braces > close_braces {
+                    self.in_block = true;
+                    self.brace_depth = open_braces - close_braces;
+                    self.lines_in_block = 0;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // 无行首时间戳续行
+        if !self.in_block {
+            if is_header {
+                if open_braces > close_braces {
+                    self.in_block = true;
+                    self.brace_depth = open_braces - close_braces;
+                    self.lines_in_block = 0;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // 已处于多行块中
+        self.lines_in_block = self.lines_in_block.saturating_add(1);
+        if self.lines_in_block > 16 {
+            self.in_block = false;
+            self.brace_depth = 0;
+            self.lines_in_block = 0;
+            return false;
+        }
+
+        self.brace_depth = self
+            .brace_depth
+            .saturating_add(open_braces)
+            .saturating_sub(close_braces);
+        if self.brace_depth == 0 {
+            self.in_block = false;
+            self.lines_in_block = 0;
+        }
+        true
+    }
+}
+
+/// 判断日志行是否为 Claude Desktop 内置本地预览模块（`[PreviewContext]` / `[Preview]`）的块头
+/// 仅匹配纯本地预览上下文，绝不吞掉指向 Anthropic/Claude 远端域名的网络日志
+pub(crate) fn is_local_preview_block_header(lower: &str) -> bool {
+    let has_preview_tag = lower.contains("[previewcontext]")
+        || (lower.contains("[preview]") && lower.contains("timeout waiting for load"))
+        || lower.contains("serverid: 'preview-local_")
+        || lower.contains("serverid: \"preview-local_");
+    if !has_preview_tag {
+        return false;
+    }
+    !lower.contains("anthropic.com")
+        && !lower.contains("claude.ai")
+        && !lower.contains("claudeusercontent.com")
+}
+
+/// 判断连接断开/重置类错误行是否属于本地预览回环服务（`[PreviewContext]` / `preview-local_`）
+/// P0-2 修复：严禁裸匹配 `127.0.0.1` / `localhost:`（否则会吞掉本地 Clash 代理端口 `127.0.0.1:7897` 断连并致盲退出回传 403 关联）！
+pub(crate) fn is_local_preview_disconnect_line(lower: &str, in_local_preview_ctx: bool) -> bool {
+    let is_conn_err = lower.contains("err_connection_reset")
+        || lower.contains("err_connection_closed")
+        || lower.contains("err_connection_refused")
+        || lower.contains("econnreset")
+        || lower.contains("econnrefused")
+        || lower.contains("etimedout");
+    if !is_conn_err {
+        return false;
+    }
+    // 任何含远端官方域、WebSocket 1006、代理关键词/常见本地代理端口或高危风控词的行绝不降噪
+    let mentions_protected_signal = lower.contains("anthropic.com")
+        || lower.contains("claude.ai")
+        || lower.contains("claudeusercontent.com")
+        || lower.contains("socket closed: 1006")
+        || lower.contains("proxy")
+        || lower.contains("account_banned")
+        || lower.contains("region_unavailable")
+        || lower.contains("permission_error")
+        || [
+            ":7890", ":7891", ":7897", ":1080", ":10808", ":10809", ":9090", ":9097",
+        ]
+        .iter()
+        .any(|port| lower.contains(port));
+    if mentions_protected_signal {
+        return false;
+    }
+    in_local_preview_ctx
+        || lower.contains("[previewcontext]")
+        || lower.contains("preview-local_")
+}
+
+/// 共用原语：判断日志行是否为 Claude Desktop 远程工具 WebSocket 的 1006 瞬断
+pub(crate) fn is_remote_tools_ws_1006_line(lower: &str) -> bool {
+    lower.contains("[remote-tools-device]") && lower.contains("socket closed: 1006")
+}
+
+/// 共用原语：判断日志行是否为 Claude Desktop 远程工具 WebSocket 重连鉴权自愈完成
+/// 精确锚定 `[remote-tools-device] authenticated` 并排除 `unauthenticated` / `false` / `fail` 等否定态
+pub(crate) fn is_remote_tools_ws_authenticated_line(lower: &str) -> bool {
+    lower.contains("[remote-tools-device] authenticated")
+        && !lower.contains("unauthenticated")
+        && !lower.contains("not authenticated")
+        && !lower.contains("false")
+        && !lower.contains("fail")
+}
+
 fn scan_log_text_with_context_detailed(
     file_name: &str,
     text: &str,
@@ -1173,6 +1318,7 @@ fn scan_log_text_with_context_detailed(
     let mut last_disconnect_secs: Option<i64> = None;
     let mut in_quit_after_disconnect = false;
     let mut last_seen_ts: Option<String> = None;
+    let mut preview_tracker = LocalPreviewBlockTracker::default();
 
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
@@ -1182,10 +1328,19 @@ fn scan_log_text_with_context_detailed(
         // 即使当前行随后会被噪音过滤跳过，只要行首带有有效时间戳就更新上下文游标，
         // 确保紧随其后的多行 Error 栈子行能准确继承原时间戳。
         let line_ts = extract_timestamp(trimmed);
+        let lower = trimmed.to_lowercase();
         if let Some(ref ts) = line_ts {
             last_seen_ts = Some(ts.clone());
         }
-        let lower = trimmed.to_lowercase();
+        let in_local_preview_ctx =
+            preview_tracker.observe_line(trimmed, &lower, line_ts.is_some());
+        if is_local_preview_disconnect_line(&lower, in_local_preview_ctx) {
+            ignored_noise += 1;
+            *noise_map
+                .entry("本地预览服务连接重置 (PreviewContext)")
+                .or_insert(0) += 1;
+            continue;
+        }
         if let Some(cat) = classify_ignored_log_noise(file_name, &lower) {
             ignored_noise += 1;
             *noise_map.entry(cat).or_insert(0) += 1;
@@ -1235,6 +1390,44 @@ fn scan_log_text_with_context_detailed(
                     *noise_map
                         .entry("已重登恢复的旧会话过期提醒 (session_stale_relogin)")
                         .or_insert(0) += 1;
+                }
+            }
+        }
+
+        // 远程工具 WebSocket 1006 瞬断自愈自动降级：
+        // 仅当 30 秒内紧跟 `[remote-tools-device] authenticated` 且该断连与恢复之间未出现任何带凭证/退出回传 403 时，
+        // 自动将此前那条偶发 1006 归档为已恢复普通记录，避免 4 小时周期回收长连接制造无效焦虑。
+        if is_remote_tools_ws_authenticated_line(&lower) {
+            if let Some(rec_secs) = cur_secs {
+                let mut saw_403_after = false;
+                for prev in events.iter_mut().rev() {
+                    if matches!(prev.tag.as_str(), "带凭证 403" | "退出回传 403" | "网页 403 盾") {
+                        saw_403_after = true;
+                        continue;
+                    }
+                    if !prev.anomaly || prev.tag != "网络断连" {
+                        continue;
+                    }
+                    let prev_low = prev.context.to_ascii_lowercase();
+                    if !is_remote_tools_ws_1006_line(&prev_low) {
+                        continue;
+                    }
+                    let Some(prev_secs) = parse_naive_secs(&prev.time) else {
+                        continue;
+                    };
+                    let delta = rec_secs - prev_secs;
+                    if (0..=30).contains(&delta) && !saw_403_after {
+                        prev.anomaly = false;
+                        prev.acked = true;
+                        prev.level = "ok".into();
+                        prev.rule_id = None;
+                        prev.title = "长连接瞬断（已自动重连恢复 · 无风险）".into();
+                        prev.cause = "说明：远程工具 WebSocket（wss://bridge.claudeusercontent.com）发生偶发 1006 断开，30 秒内已自动重连并完成鉴权恢复，期间未触发任何 403，已自动降级留档，不再计入未读风险。".into();
+                        ignored_noise = ignored_noise.saturating_add(1);
+                        *noise_map
+                            .entry("已自动重连恢复的长连接断开 (1006)")
+                            .or_insert(0) += 1;
+                    }
                 }
             }
         }
@@ -1424,7 +1617,7 @@ pub fn build_ban_attribution_snapshot(
 ) -> BanAttributionSnapshot {
     let disconnect_count = events
         .iter()
-        .filter(|e| e.tag == "网络断连")
+        .filter(|e| e.anomaly && e.tag == "网络断连")
         .map(|e| e.repeat_count.max(1))
         .sum::<usize>();
     let disconnect_to_quit_403_count = events
@@ -1921,7 +2114,7 @@ pub fn collect_log_analysis_with_acked(
             )
         })
         .count();
-    let disconnect_count = all.iter().filter(|e| e.tag == "网络断连").count();
+    let disconnect_count = all.iter().filter(|e| e.anomaly && e.tag == "网络断连").count();
     let telemetry_or_device_count = all
         .iter()
         .filter(|e| matches!(e.tag.as_str(), "遥测" | "设备采集"))
@@ -2584,6 +2777,117 @@ mod tests {
         assert!(
             (240_000..=420_000).contains(&elapsed),
             "5 分钟前 UTC 日志换算后误差应仅在秒级，实际 elapsed={elapsed}ms"
+        );
+    }
+
+    #[test]
+    fn v0435_preview_context_local_reset_ignored_while_real_proxy_disconnect_kept() {
+        // 复现真实 main.log 多行 [PreviewContext] 本地预览重置（应降噪）+ 真实远端代理断连（必须保留）
+        let sample = "\
+2026-12-07 06:02:56 [warn] [PreviewContext] Load failed, retry {
+  serverId: 'preview-local_0af26fca-3c96-4ed8-8b49-ed76c1988df7',
+  tabId: 'tab-7',
+  errorCode: -101,
+  errorDescription: 'ERR_CONNECTION_RESET',
+  attempt: 1,
+  maxRetries: 5,
+  heldRetries: 0
+}
+2026-12-07 06:02:57 [warn] [PreviewContext] Load failed, retry {
+  serverId: 'preview-local_0af26fca-3c96-4ed8-8b49-ed76c1988df7',
+  tabId: 'tab-7',
+  errorCode: -102,
+  errorDescription: 'ERR_CONNECTION_REFUSED',
+  attempt: 2,
+  maxRetries: 5,
+  heldRetries: 0
+}
+2026-12-07 06:03:10 [info] [remote-tools-device] socket closed: 1006
+2026-12-07 06:03:12 [warn] net::ERR_CONNECTION_RESET while calling https://api.anthropic.com/v1/messages
+";
+        let (events, ignored_noise, noise_map, _) =
+            scan_log_text_with_context_detailed("main.log", sample, 40);
+        let disconnect_evs: Vec<_> = events.iter().filter(|e| e.tag == "网络断连").collect();
+        assert_eq!(
+            disconnect_evs.len(),
+            2,
+            "仅应保留 2 条真实远端断连（1006 与 api.anthropic.com ERR_CONNECTION_RESET），实际={disconnect_evs:?}"
+        );
+        assert!(
+            !disconnect_evs.iter().any(|e| e.line == 5),
+            "PreviewContext 第 5 行的本地 ERR_CONNECTION_RESET 绝不可误报为代理断连"
+        );
+        assert!(ignored_noise >= 2, "本地预览连接失败应计入噪音计数");
+        assert_eq!(
+            noise_map.get("本地预览服务连接重置 (PreviewContext)").copied(),
+            Some(2),
+            "PreviewContext 两条本地连接错误应精确归类为本地预览噪音"
+        );
+
+        // 红队负例 P0-2：本地 Clash 代理端口 127.0.0.1:7897 / localhost:7890 断连绝不可被 PreviewContext 降噪吞掉
+        // 红队负例 P1-6：单行无 `{` 的 [PreviewContext] 绝不可开启跨行吞错黑洞，嵌套 `{ ... }` 后仍正确维持块深
+        let redteam_sample = "\
+2026-12-07 06:05:00 [info] [PreviewContext] Server stopped
+  Error: net::ERR_CONNECTION_RESET
+2026-12-07 06:05:10 [error] Error: connect ECONNREFUSED 127.0.0.1:7897
+2026-12-07 06:05:11 [warn] FetchError: read ECONNRESET 127.0.0.1:7890
+2026-12-07 06:05:12 [error] request via http://localhost:7897 failed: ERR_CONNECTION_RESET
+2026-12-07 06:05:14 [warn] [PreviewContext] Load failed {
+  meta: { nested: true },
+  serverId: 'preview-local_nested',
+  errorDescription: 'ERR_CONNECTION_RESET'
+}
+";
+        let (rt_events, _, rt_noise_map, _) =
+            scan_log_text_with_context_detailed("main.log", redteam_sample, 40);
+        let rt_disconnects: Vec<_> = rt_events.iter().filter(|e| e.tag == "网络断连").collect();
+        assert_eq!(
+            rt_disconnects.len(),
+            4,
+            "单行 PreviewContext 后的无时间戳 ERR_CONNECTION_RESET 与 3 条 127.0.0.1/localhost 本地代理端口断连必须全部保留，实际={rt_disconnects:?}"
+        );
+        assert_eq!(
+            rt_noise_map.get("本地预览服务连接重置 (PreviewContext)").copied(),
+            Some(1),
+            "含嵌套对象的多行 PreviewContext 块内 ERR_CONNECTION_RESET 仍应准确降噪 1 次"
+        );
+
+        // v0.4.34：1006 自动重连自愈降级（30s 内 authenticated 且无 403 -> 自动降级；伴随 cookie 403 / 网页 403 盾 / unauthenticated / 超时未恢复 -> 严格保留异常）
+        let ws_1006_sample = "\
+2026-12-07 08:19:28 [info] [remote-tools-device] socket closed: 1006
+2026-12-07 08:19:30 [info] [remote-tools-device] socket open
+2026-12-07 08:19:32 [info] [remote-tools-device] authenticated
+2026-12-07 08:25:00 [info] [remote-tools-device] socket closed: 1006
+2026-12-07 08:25:02 [error] POST /api/event returned 403 credential: cookie withheld (182 chars)
+2026-12-07 08:25:05 [info] [remote-tools-device] authenticated
+2026-12-07 08:26:00 [info] [remote-tools-device] socket closed: 1006
+2026-12-07 08:26:02 [warn] navigation to https://claude.ai/ failed with status code 403
+2026-12-07 08:26:05 [info] [remote-tools-device] authenticated
+2026-12-07 08:28:00 [info] [remote-tools-device] socket closed: 1006
+2026-12-07 08:28:03 [warn] [remote-tools-device] unauthenticated
+2026-12-07 08:30:00 [info] [remote-tools-device] socket closed: 1006
+2026-12-07 08:31:00 [info] [remote-tools-device] authenticated
+";
+        let (ws_evs, _, ws_noise_map, _) =
+            scan_log_text_with_context_detailed("main.log", ws_1006_sample, 40);
+        let active_ws_disconnects: Vec<_> = ws_evs
+            .iter()
+            .filter(|e| e.anomaly && e.tag == "网络断连")
+            .collect();
+        assert_eq!(
+            active_ws_disconnects.len(),
+            4,
+            "仅 08:19:28 自愈无 403 的 1006 应自动降级；伴随 cookie 403(08:25)、伴随网页 403 盾(08:26)、unauthenticated(08:28) 与 60s 超窗(08:30) 共 4 条必须保持异常，实际={active_ws_disconnects:?}"
+        );
+        assert!(
+            ws_evs
+                .iter()
+                .any(|e| !e.anomaly && e.acked && e.level == "ok" && e.time.contains("08:19:28")),
+            "08:19:28 已自愈 1006 应自动降级为 ok+acked 留档"
+        );
+        assert_eq!(
+            ws_noise_map.get("已自动重连恢复的长连接断开 (1006)").copied(),
+            Some(1)
         );
     }
 }
