@@ -215,7 +215,6 @@ describe("v0.3.4 模块 05 回归：前端状态机、竞态防覆写与交互�
     vi.spyOn(ipc, "auditStartupItems").mockResolvedValue({
       claudeAutostartRisk: false,
       entries: [],
-      guardAutostartEnabled: true,
     });
     vi.spyOn(ipc, "getNodesAndQuality").mockResolvedValue({
       connected: true,
