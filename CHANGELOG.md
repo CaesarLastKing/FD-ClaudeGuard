@@ -9,7 +9,7 @@
 
 ## [0.4.31] - 2026-12-07
 
-### [7 轮红队终审收敛（0 P0 / 0 P1）+ 小时级精细时长展示 + 真机稳定性收口]
+### [重要][安全] 7 轮红队终审收敛（0 P0 / 0 P1）+ 小时级精细时长展示 + 真机稳定性收口
 - **真机启动稳定性修复**：
   - `is_windows_explorer_running` 改用原生 `ProcessIdToSessionId` 同会话非 0 Session 校验替代 `GetShellWindow()`，既杜绝多用户/RDP 跨会话与 Session 0 提权，又彻底消除后台线程下误判导致无法安全拉起 Claude Desktop 或唤起 Clash Verge 的隐患。
 - **精细化小时级账号/订阅/连接时长展示与严格单号隔离**：
