@@ -47,6 +47,8 @@ describe("v0.2.8 无门槛网络急救与 6 项精准撤回中心回归", () => 
       riskModal: null,
       toasts: [],
       rollbackOverview: null,
+      settingsModalOpen: true,
+      settingsModalTab: "recovery",
     });
   });
 
@@ -77,7 +79,7 @@ describe("v0.2.8 无门槛网络急救与 6 项精准撤回中心回归", () => 
       .mockResolvedValue(rescuePayload);
     vi.spyOn(useGuardStore.getState(), "refreshPreflight").mockResolvedValue();
 
-    render(<SettingsModal open initialTab="recovery" onClose={() => {}} />);
+    render(<SettingsModal />);
 
     // 开源无锁态不存在付费墙门禁
     expect(screen.queryByTestId("locked-gate-maintain")).toBeNull();
@@ -114,7 +116,7 @@ describe("v0.2.8 无门槛网络急救与 6 项精准撤回中心回归", () => 
     });
     vi.spyOn(useGuardStore.getState(), "refreshPreflight").mockResolvedValue();
 
-    render(<SettingsModal open initialTab="recovery" onClose={() => {}} />);
+    render(<SettingsModal />);
 
     const btn = await screen.findByTestId("btn-rollback-clash_rules");
     fireEvent.click(btn);

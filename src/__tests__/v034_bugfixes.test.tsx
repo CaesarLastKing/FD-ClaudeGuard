@@ -195,7 +195,12 @@ describe("v0.3.4 模块 05 回归：前端状态机、竞态防覆写与交互�
   it("BUG-P2-07: 撤回中心读取基线失败时显示错误提示与重试按钮，不伪装成 0 项改动", async () => {
     vi.spyOn(ipc, "inspectRollbackStatus").mockRejectedValueOnce(new Error("读取快照权限不足"));
 
-    render(<SettingsModal open initialTab="recovery" onClose={() => {}} />);
+    useGuardStore.setState({
+      rollbackOverview: null,
+      settingsModalOpen: true,
+      settingsModalTab: "recovery",
+    });
+    render(<SettingsModal />);
     const errBox = await screen.findByTestId("rollback-load-error");
     expect(errBox).toHaveTextContent("读取撤回基线失败");
     expect(screen.getByTestId("btn-retry-rollback-overview")).toBeInTheDocument();
