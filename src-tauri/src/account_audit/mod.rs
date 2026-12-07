@@ -2173,22 +2173,35 @@ pub fn build_account_audit_report_with_known(
             .unwrap_or_else(|| "渠道未知".into())
     };
 
-    let account_age_days = if cloud_verified && !cloud_matches_cli {
-        cloud_snap.as_ref().and_then(|s| s.account_age_days)
-    } else {
-        local
-            .claude_json
-            .account_age_days
-            .or_else(|| cloud_snap.as_ref().and_then(|s| s.account_age_days))
+    // 单一原语：按源成对解析 (days, hours)，只要高优先级源已提供 days 或 hours 即锁定该源，严禁 hours 单独穿透到低优先级源造成旧缓存分裂
+    let pick_age_pair = |candidates: &[(Option<u64>, Option<u64>)]| -> (Option<u64>, Option<u64>) {
+        for &(days, hours) in candidates {
+            if days.is_some() || hours.is_some() {
+                return (days.or_else(|| hours.map(|h| h / 24)), hours);
+            }
+        }
+        (None, None)
     };
-    let account_age_hours = if cloud_verified && !cloud_matches_cli {
-        cloud_snap.as_ref().and_then(|s| s.account_age_hours)
+    // 严格遵守单号隔离：仅当主档案源自 CLI/双端同号且（未核验或云端同号）时才允许采用 ~/.claude.json 的注册/订阅年龄
+    let allow_cli_ages = matches!(
+        primary_source.as_str(),
+        "cli" | "cli_stale" | "cli_and_desktop"
+    ) && (!cloud_verified || cloud_matches_cli);
+
+    let cli_acct_pair = if allow_cli_ages {
+        (
+            local.claude_json.account_age_days,
+            local.claude_json.account_age_hours,
+        )
     } else {
-        local
-            .claude_json
-            .account_age_hours
-            .or_else(|| cloud_snap.as_ref().and_then(|s| s.account_age_hours))
+        (None, None)
     };
+    let cloud_acct_pair = (
+        cloud_snap.as_ref().and_then(|s| s.account_age_days),
+        cloud_snap.as_ref().and_then(|s| s.account_age_hours),
+    );
+    let (account_age_days, account_age_hours) = pick_age_pair(&[cli_acct_pair, cloud_acct_pair]);
+
     let inferred_sub_age_hours = if !plan.eq_ignore_ascii_case("Free") {
         inferred_local_upgrade_at_ms
             .filter(|&ts| ts > 0 && ts <= now_ms)
@@ -2197,33 +2210,26 @@ pub fn build_account_audit_report_with_known(
         None
     };
     let inferred_sub_age_days = inferred_sub_age_hours.map(|h| h / 24);
-    let subscription_age_days = if local_paid_overrides_cloud_free {
-        inferred_sub_age_days
-    } else if cloud_verified && !cloud_matches_cli {
-        cloud_snap
-            .as_ref()
-            .and_then(|s| s.subscription_age_days)
-            .or(inferred_sub_age_days)
+    let inferred_sub_pair = (inferred_sub_age_days, inferred_sub_age_hours);
+    let cli_sub_pair = if allow_cli_ages {
+        (
+            local.claude_json.subscription_age_days,
+            local.claude_json.subscription_age_hours,
+        )
     } else {
-        local
-            .claude_json
-            .subscription_age_days
-            .or_else(|| cloud_snap.as_ref().and_then(|s| s.subscription_age_days))
-            .or(inferred_sub_age_days)
+        (None, None)
     };
-    let subscription_age_hours = if local_paid_overrides_cloud_free {
-        inferred_sub_age_hours
-    } else if cloud_verified && !cloud_matches_cli {
-        cloud_snap
-            .as_ref()
-            .and_then(|s| s.subscription_age_hours)
-            .or(inferred_sub_age_hours)
+    let cloud_sub_pair = (
+        cloud_snap.as_ref().and_then(|s| s.subscription_age_days),
+        cloud_snap.as_ref().and_then(|s| s.subscription_age_hours),
+    );
+    let (subscription_age_days, subscription_age_hours) = if plan.eq_ignore_ascii_case("Free") {
+        // Free 账号顶层强制清零订阅时长，避免降级/残留 ~/.claude.json 泄漏旧付费订阅时长
+        (None, None)
+    } else if local_paid_overrides_cloud_free {
+        inferred_sub_pair
     } else {
-        local
-            .claude_json
-            .subscription_age_hours
-            .or_else(|| cloud_snap.as_ref().and_then(|s| s.subscription_age_hours))
-            .or(inferred_sub_age_hours)
+        pick_age_pair(&[cli_sub_pair, cloud_sub_pair, inferred_sub_pair])
     };
     let local_device_age_days = local.claude_json.local_device_age_days;
     let local_device_age_hours = local.claude_json.local_device_age_hours;
@@ -2569,7 +2575,11 @@ pub fn build_account_audit_report_with_known(
         .map(|h| h < 7 * 24)
         .or_else(|| account_age_days.map(|d| d < 7))
         .unwrap_or(false);
+    // 若云端已证实为持续付费 >1 天老订阅（且非本地覆盖旧 Free 缓存），不再被本地历史推算噪声误触发 24h 升级敏感期
     let recent_local_upgrade_24h = !primary_is_free
+        && (local_paid_overrides_cloud_free
+            || !cloud_verified
+            || subscription_age_days.map(|d| d <= 1).unwrap_or(true))
         && inferred_local_upgrade_at_ms
             .map(|ts| ts > 0 && now_ms.saturating_sub(ts) <= 86_400_000)
             .unwrap_or(false);
@@ -6160,5 +6170,143 @@ mod tests {
             ),
             "纯桌面端 Free->Pro 升级后必须立即解除 Free 降噪，绝不误吞真实 OAuth 403"
         );
+    }
+
+    #[test]
+    fn v0430_redteam_age_pair_isolation_and_legacy_cache_no_cross_source_split() {
+        let now_ms = 1_796_600_000_000i64;
+        let runtime = RuntimeGuardContext {
+            exit_country: Some("US".into()),
+            exit_colo: Some("SJC".into()),
+            ..Default::default()
+        };
+
+        // 1. P1-1：未云端核验的桌面端异号账号 A，绝不串用本机 CLI 残留老号 B 的注册/订阅时长
+        let mut local_unverified_desktop = LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
+        local_unverified_desktop.desktop.latest_active_org_prefix = Some("aaaa1111".into());
+        local_unverified_desktop.desktop.org_id_prefixes = vec!["aaaa1111".into()];
+        local_unverified_desktop.claude_json.org_uuid_prefix8 = Some("bbbb2222".into());
+        local_unverified_desktop.claude_json.account_age_days = Some(90);
+        local_unverified_desktop.claude_json.account_age_hours = Some(90 * 24);
+        local_unverified_desktop.claude_json.subscription_age_days = Some(30);
+        local_unverified_desktop.claude_json.subscription_age_hours = Some(30 * 24);
+        let mut known_map = HashMap::new();
+        known_map.insert(
+            "aaaa1111".into(),
+            KnownAccountMeta {
+                org_prefix8: "aaaa1111".into(),
+                email_masked: Some("new***@example.com".into()),
+                plan: Some("Pro".into()),
+                source: "桌面端".into(),
+                updated_at_ms: now_ms,
+            },
+        );
+        let rep_a = build_account_audit_report_with_known(
+            local_unverified_desktop,
+            None,
+            &runtime,
+            &known_map,
+        );
+        assert_eq!(rep_a.primary_source, "desktop_web");
+        assert_eq!(rep_a.account_age_days, None, "未核验桌面异号绝不可串用 CLI 注册天数");
+        assert_eq!(rep_a.account_age_hours, None, "未核验桌面异号绝不可串用 CLI 注册小时数");
+        assert_eq!(rep_a.subscription_age_days, None, "未核验桌面异号绝不可串用 CLI 订阅天数");
+        assert_eq!(rep_a.subscription_age_hours, None, "未核验桌面异号绝不可串用 CLI 订阅小时数");
+
+        // 2. P1-2a：旧版缓存（days=Some(30), hours=None）面对本地推算 2h 时，绝不跨源拼出 days=30 & hours=2 误触发 24h 高敏窗
+        let mut local_legacy = LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
+        local_legacy.desktop.latest_active_org_prefix = Some("cccc3333".into());
+        local_legacy.desktop.org_id_prefixes = vec!["cccc3333".into()];
+        local_legacy.desktop.inferred_paid_upgrade_at_ms = Some(now_ms - 2 * 3_600_000);
+        let legacy_cache = ProfileCloudCache {
+            profile_id: "default".into(),
+            bound_workspace_geo: Some("US".into()),
+            bound_org_prefix8: Some("cccc3333".into()),
+            verify_count: 1,
+            last_verified_at_ms: Some(now_ms - 60_000),
+            last_snapshot: Some(CloudProbeSnapshot {
+                verified_at_ms: now_ms - 60_000,
+                checked_at_iso: "2026-12-06T00:00:00Z".into(),
+                email_masked: Some("old***@example.com".into()),
+                org_id_prefix8: Some("cccc3333".into()),
+                plan: "Pro".into(),
+                merchant_channel: Some("Stripe".into()),
+                workspace_geo: Some("US".into()),
+                edge_country: Some("US".into()),
+                edge_colo: Some("SJC".into()),
+                account_age_days: Some(60),
+                account_age_hours: None,
+                account_created_at: None,
+                subscription_age_days: Some(30),
+                subscription_age_hours: None,
+                subscription_created_at: None,
+                subscription_ends_at: None,
+                chat_available: true,
+                chat_probe_state: "ok".into(),
+                is_banned: false,
+                appeals_redirect_enabled: false,
+                has_monitoring_notice: false,
+                active_flag_types: Vec::new(),
+                warning_summary_zh: None,
+                persona_kyc_status: Some("verified".into()),
+                kyc_probe_ok: true,
+                persona_kyc_completed_at: None,
+                persona_kyc_age_hours: Some(200),
+                portal_hold: false,
+                portal_state: "clear".into(),
+                five_hour_pct: None,
+                five_hour_resets_at: None,
+                seven_day_pct: None,
+                seven_day_resets_at: None,
+                warnings: Vec::new(),
+            }),
+        };
+        let rep_legacy = build_account_audit_report_with_known(
+            local_legacy,
+            Some(&legacy_cache),
+            &runtime,
+            &HashMap::new(),
+        );
+        assert_eq!(rep_legacy.subscription_age_days, Some(30));
+        assert_eq!(
+            rep_legacy.subscription_age_hours, None,
+            "旧缓存已提供 subscription_age_days=30 时，hours 绝不可穿透到低优先级 inferred 2h"
+        );
+        assert!(
+            !rep_legacy
+                .score_result
+                .deductions
+                .iter()
+                .any(|d| d.id == "high_risk_window"),
+            "30 天老订阅绝不得因跨源穿透被误扣 24h 高敏窗分数"
+        );
+
+        // 3. P1-2b：未云端核验的 Free CLI 账号即便 ~/.claude.json 残留订阅时间，顶层也必须清零
+        let mut local_free_cli = LocalAccountAudit {
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
+        local_free_cli.claude_json.exists = true;
+        local_free_cli.claude_json.org_uuid_prefix8 = Some("dddd4444".into());
+        local_free_cli.claude_json.subscription_age_days = Some(15);
+        local_free_cli.claude_json.subscription_age_hours = Some(15 * 24);
+        local_free_cli.claude_json.billing_type = Some("free".into());
+        local_free_cli.credentials.exists = true;
+        local_free_cli.credentials.subscription_type = Some("free".into());
+        let rep_free = build_account_audit_report_with_known(
+            local_free_cli,
+            None,
+            &runtime,
+            &HashMap::new(),
+        );
+        assert!(rep_free.plan.eq_ignore_ascii_case("Free"));
+        assert_eq!(rep_free.subscription_age_days, None, "Free 账号顶层必须清零 subscription_age_days");
+        assert_eq!(rep_free.subscription_age_hours, None, "Free 账号顶层必须清零 subscription_age_hours");
     }
 }
