@@ -16,22 +16,30 @@
     ${If} $PassiveMode <> 1
       MessageBox MB_OK|MB_ICONSTOP "安全限制：FD Claude Guard 仅允许安装于受系统保护的 Program Files 目录（$PROGRAMFILES64\FD Claude Guard），不支持自定义目录。安装器已自动切换回默认受保护目录。" /SD IDOK
     ${EndIf}
-    ; 先静默结束可能仍在运行的旧实例后再安全清理旧非法目录下的主程序三件套（绝不整目录 RMDir /r 防误删用户文件）
+    ; 先静默结束可能仍在运行的旧实例后再安全清理旧非法目录下的主程序三件套（先校验非 NTFS Junction 且绝不 RMDir /r）
     nsExec::ExecToStack 'taskkill /F /T /IM fd-claude-guard.exe'
     Pop $0
     Pop $1
     Sleep 400
-    ${If} $5 != ""
-    ${AndIf} ${FileExists} "$5\fd-claude-guard.exe"
-      Delete "$5\fd-claude-guard.exe"
-      Delete "$5\fd-quota-bridge.exe"
-      Delete "$5\uninstall.exe"
-      RMDir "$5"
-    ${EndIf}
     StrCpy $INSTDIR "$PROGRAMFILES64\FD Claude Guard"
     ; P0 关键：Tauri v2 模板在调用 NSIS_HOOK_PREINSTALL 之前已先执行过 SetOutPath $INSTDIR，
-    ; 改写 $INSTDIR 后必须立刻重设 SetOutPath，确保后续 File 指令将二进制与 sidecar 写入受保护目标目录！
+    ; 改写 $INSTDIR 后必须立刻重设 SetOutPath，确保后续 File 指令将二进制与 sidecar 写入受保护目标目录，并释放旧目录句柄！
     SetOutPath "$INSTDIR"
+    ${If} $5 != ""
+      System::Call 'kernel32::GetFileAttributesW(w "$5") i .r2'
+      ${If} $2 <> -1
+        IntOp $2 $2 & 0x0400
+        ${If} $2 = 0
+          ${If} ${FileExists} "$5\fd-claude-guard.exe"
+            Delete "$5\fd-claude-guard.exe"
+            Delete "$5\fd-quota-bridge.exe"
+            Delete "$5\uninstall.exe"
+          ${EndIf}
+          ; 非递归 RMDir 仅在目录为空时清理（顺手清除 Tauri 模板前置 SetOutPath 建出的空目录，绝不误删用户文件）
+          RMDir "$5"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
 
   ; 先静默结束可能仍在运行的旧实例（含旧版 currentUser 与 perMachine 实例），防止文件占用或单实例锁冲突
@@ -40,23 +48,30 @@
   Pop $1
   Sleep 400
 
-  ; 显式切至 current 用户上下文，精准定位历史 currentUser 模式（%LOCALAPPDATA%\FD Claude Guard）残留
+  ; 显式切至 current 用户上下文，安全清理历史 currentUser 模式（%LOCALAPPDATA%\FD Claude Guard）残留
+  ; 绝对红线（封堵 LPE 与 Junction 攻击）：管理员安装器严禁执行用户可写目录中的 uninstall.exe，严禁对用户目录使用 RMDir /r！
   SetShellVarContext current
-  ${If} ${FileExists} "$LOCALAPPDATA\FD Claude Guard\uninstall.exe"
-    nsExec::ExecToStack '"$LOCALAPPDATA\FD Claude Guard\uninstall.exe" /S _?=$LOCALAPPDATA\FD Claude Guard'
-    Pop $0
-    Pop $1
-    Sleep 800
+  System::Call 'kernel32::GetFileAttributesW(w "$LOCALAPPDATA\FD Claude Guard") i .r2'
+  ${If} $2 <> -1
+    IntOp $2 $2 & 0x0400
+    ${If} $2 = 0
+      Delete "$LOCALAPPDATA\FD Claude Guard\fd-claude-guard.exe"
+      Delete "$LOCALAPPDATA\FD Claude Guard\fd-quota-bridge.exe"
+      Delete "$LOCALAPPDATA\FD Claude Guard\uninstall.exe"
+      RMDir "$LOCALAPPDATA\FD Claude Guard"
+    ${EndIf}
   ${EndIf}
-  ${If} ${FileExists} "$LOCALAPPDATA\FD Claude Guard\fd-claude-guard.exe"
-    RMDir /r "$LOCALAPPDATA\FD Claude Guard"
-  ${EndIf}
-  ${If} ${FileExists} "$LOCALAPPDATA\FD Claude Guard\uninstall.exe"
-    RMDir /r "$LOCALAPPDATA\FD Claude Guard"
-  ${EndIf}
-  ; 清理可能残留的旧 currentUser 快捷方式与 HKCU 卸载注册表项（静默忽略不存在项）
+  ; 清理可能残留的旧 currentUser 桌面/开始菜单快捷方式与 HKCU 卸载注册表项（均禁 RMDir /r）
+  Delete "$DESKTOP\FD Claude Guard.lnk"
   Delete "$SMPROGRAMS\FD Claude Guard.lnk"
-  RMDir /r "$SMPROGRAMS\FD Claude Guard"
+  System::Call 'kernel32::GetFileAttributesW(w "$SMPROGRAMS\FD Claude Guard") i .r2'
+  ${If} $2 <> -1
+    IntOp $2 $2 & 0x0400
+    ${If} $2 = 0
+      Delete "$SMPROGRAMS\FD Claude Guard\FD Claude Guard.lnk"
+      RMDir "$SMPROGRAMS\FD Claude Guard"
+    ${EndIf}
+  ${EndIf}
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FD Claude Guard"
   DeleteRegKey HKCU "Software\FD Claude Guard"
   ; 严格恢复 perMachine 所需的 all 上下文，避免影响后续新版安装目录与公共快捷方式写入
@@ -71,39 +86,42 @@
   StrLen $9 "$PROGRAMFILES32\"
   StrCpy $R0 "$6" $9
   ${If} $6 != ""
-  ${AndIf} $8 == "$PROGRAMFILES64\"
-  ${OrIf} $R0 == "$PROGRAMFILES32\"
-    ${If} $UpdateMode <> 1
-      nsExec::ExecToStack 'schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$6\fd-claude-guard.exe\" --autostart"'
+    ${If} $8 == "$PROGRAMFILES64\"
+    ${OrIf} $R0 == "$PROGRAMFILES32\"
+      ; 统一探测现有自启任务状态（0=不存在，1=已启用，2=已被用户禁用）：
+      ; 无论自动更新 (/UPDATE) 还是用户手工双击覆盖升级，均绝不复活用户已禁用的自启任务
+      nsExec::ExecToStack `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if (-not $$t) { exit 0 } elseif ($$t.State -ne 'Disabled') { exit 1 } else { exit 2 }"`
       Pop $0
       Pop $1
-      ; 关闭 schtasks 默认电池禁启、拔电强杀与 72h 超时终止，避免笔记本拔电或长开机时误杀护航进程
-      nsExec::ExecToStack 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Set-ScheduledTask -TaskName FDClaudeGuard_AutoStart -Settings $$s | Out-Null"'
-      Pop $0
-      Pop $1
-    ${Else}
-      ; 覆盖升级时仅当原有自启任务存在且处于启用态（State != Disabled）才刷新路径与电源策略，绝不复活用户主动禁用的自启任务（使用反引号避免 NSIS 单引号 '' 词法分裂）
-      nsExec::ExecToStack `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t -and $$t.State -ne 'Disabled') { exit 0 } else { exit 1 }"`
-      Pop $0
-      Pop $1
-      ${If} $0 == 0
+      StrCpy $2 0
+      ${If} $0 == 1
+        StrCpy $2 1
+      ${ElseIf} $0 == 0
+        ${If} $UpdateMode <> 1
+          StrCpy $2 1
+        ${EndIf}
+      ${EndIf}
+      ${If} $2 == 1
         nsExec::ExecToStack 'schtasks /Create /F /SC ONLOGON /RL HIGHEST /TN "FDClaudeGuard_AutoStart" /TR "\"$6\fd-claude-guard.exe\" --autostart"'
         Pop $0
         Pop $1
+        ; 关闭 schtasks 默认电池禁启、拔电强杀与 72h 超时终止，避免笔记本拔电或长开机时误杀护航进程
         nsExec::ExecToStack 'powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0); Set-ScheduledTask -TaskName FDClaudeGuard_AutoStart -Settings $$s | Out-Null"'
         Pop $0
         Pop $1
       ${EndIf}
     ${EndIf}
   ${EndIf}
-  ; 若覆盖升级时已存在旧桌面/开始菜单快捷方式（含旧版自定义目录迁回 Program Files 场景），刷新指向当前受保护主程序
+  ; 若覆盖升级时已存在旧桌面/开始菜单快捷方式（含旧版自定义目录迁回 Program Files 场景），刷新指向当前受保护主程序并保留 AppUserModelId
   ${If} $UpdateMode == 1
   ${AndIf} $6 != ""
     ${If} ${FileExists} "$DESKTOP\FD Claude Guard.lnk"
       CreateShortCut "$DESKTOP\FD Claude Guard.lnk" "$6\fd-claude-guard.exe"
+      !insertmacro SetLnkAppUserModelId "$DESKTOP\FD Claude Guard.lnk"
     ${EndIf}
     ${If} ${FileExists} "$SMPROGRAMS\FD Claude Guard.lnk"
       CreateShortCut "$SMPROGRAMS\FD Claude Guard.lnk" "$6\fd-claude-guard.exe"
+      !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\FD Claude Guard.lnk"
     ${EndIf}
   ${EndIf}
   ; 安装进度条完成后自动跳到「安装完成」页，不再停留在 Completed 界面多点一次 Next
@@ -118,8 +136,24 @@
   Pop $1
   Sleep 500
   ${If} $UpdateMode <> 1
-    ; 必须带 /SD IDOK，防止静默卸载（/S）或 PREINSTALL 卸载旧 currentUser 版时弹窗阻塞卡死整个安装流程
-    MessageBox MB_OK|MB_ICONINFORMATION "卸载提示：卸载 FD Claude 安全启动器将同步清空防火墙守护规则与开机自启计划任务，确保卸载后网络恢复正常。" /SD IDOK
+    ; 必须带 /SD IDOK，防止静默卸载（/S）弹窗阻塞卡死整个流程
+    MessageBox MB_OK|MB_ICONINFORMATION "卸载提示：卸载 FD Claude 安全启动器将同步清空防火墙守护规则、还原 Claude Code 额度桥接与开机自启计划任务，确保卸载后网络与 CLI 状态栏恢复正常。" /SD IDOK
+    ; 卸载删除 fd-quota-bridge.exe 前，若主程序位于受保护的 Program Files 目录，调用内置无窗 --uninstall-cleanup 安全还原 ~/.claude/settings.json 的 statusLine
+    GetFullPathName $6 "$INSTDIR"
+    StrLen $7 "$PROGRAMFILES64\"
+    StrCpy $8 "$6" $7
+    StrLen $9 "$PROGRAMFILES32\"
+    StrCpy $R0 "$6" $9
+    ${If} $6 != ""
+      ${If} $8 == "$PROGRAMFILES64\"
+      ${OrIf} $R0 == "$PROGRAMFILES32\"
+        ${If} ${FileExists} "$6\fd-claude-guard.exe"
+          nsExec::ExecToStack '"$6\fd-claude-guard.exe" --uninstall-cleanup'
+          Pop $0
+          Pop $1
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
     nsExec::ExecToStack 'netsh advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut"'
     Pop $0
     Pop $1

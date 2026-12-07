@@ -420,21 +420,85 @@ pub fn notify_windows_env_and_inet_refresh() {
     }
 }
 
-/// 检测当前进程是否拥有 Windows 管理员权限（结果按进程生命周期缓存在 OnceLock 中，避免每次切入清理恢复重复启动子进程卡顿）
+/// 查询当前进程 Windows 访问令牌的 `TokenElevation` 标志（原生 Win32 API，零子进程、不受 `LanmanServer` 服务状态影响）
+/// 返回 `Some(true)` 表示已提权管理员，`Some(false)` 表示非提权普通令牌，`None` 表示令牌查询失败。
+#[cfg(windows)]
+fn query_current_process_token_elevation() -> Option<bool> {
+    use std::ffi::c_void;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return None;
+        }
+        let mut elevation = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            (&mut elevation as *mut TokenElevation).cast::<c_void>(),
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            None
+        } else {
+            Some(elevation.token_is_elevated != 0)
+        }
+    }
+}
+
+/// 检测当前进程是否拥有 Windows 管理员权限（用于决定是否直调管理员命令，查询失败保守返回 false）
 pub fn is_current_process_elevated() -> bool {
     #[cfg(windows)]
     {
-        static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ELEVATED.get_or_init(|| {
-            use std::os::windows::process::CommandExt;
-            // net.exe session 无需拉起重型 PowerShell 运行时，非管理员返回退出码 2（~10ms 返回）
-            Command::new("net")
-                .creation_flags(CREATE_NO_WINDOW)
-                .arg("session")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        })
+        static ELEVATED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        ELEVATED
+            .get_or_init(query_current_process_token_elevation)
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// 安全阻断专用（Fail-Closed）：仅当明确确认当前令牌为非提权普通用户时返回 false；
+/// 若处于管理员态或令牌状态不可知一律返回 true，彻底杜绝链式执行低权限用户命令的 LPE 跳板。
+pub fn is_current_process_elevated_fail_closed() -> bool {
+    #[cfg(windows)]
+    {
+        static ELEVATED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        ELEVATED
+            .get_or_init(query_current_process_token_elevation)
+            .unwrap_or(true)
     }
     #[cfg(not(windows))]
     {

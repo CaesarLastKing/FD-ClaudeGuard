@@ -21,9 +21,29 @@ use super::atomic_write_text;
 
 /// 命令行拦截参数（在 `main.rs` 最顶部早于 Tauri 初始化拦截）
 pub const STATUSLINE_BRIDGE_ARG: &str = "--statusline-bridge";
+/// NSIS 卸载前无窗快速清理参数（仅精准还原指向本工具的 statusLine 并移除桥接缓存，不触发外部链式命令）
+pub const UNINSTALL_CLEANUP_ARG: &str = "--uninstall-cleanup";
 
 /// 最大读取 `stdin` 字节上限（256KB），防止异常超大流拖慢退出
 const MAX_STDIN_BYTES: u64 = 256 * 1024;
+/// 5h 滚动窗口最大允许超前时长（5 小时 + 15 分钟时钟误差宽限，拦截异常或脏重置时间）
+pub const FIVE_HOUR_MAX_FUTURE_MS: i64 = 5 * 3_600_000 + 15 * 60_000;
+/// 7d 滚动窗口最大允许超前时长（7 天 + 1 小时时钟误差宽限）
+pub const SEVEN_DAY_MAX_FUTURE_MS: i64 = 7 * 86_400_000 + 60 * 60_000;
+
+/// 单一真源校验：判断重置时间是否超出对应额度窗口的物理上界（例如 5h 窗口超过 5h15m 必为异常数据）
+pub fn is_quota_reset_out_of_bounds(
+    resets_at: Option<&str>,
+    now_ms: i64,
+    max_future_ms: i64,
+) -> bool {
+    let Some(iso) = resets_at else {
+        return false;
+    };
+    DateTime::parse_from_rfc3339(iso)
+        .map(|dt| dt.timestamp_millis().saturating_sub(now_ms) > max_future_ms)
+        .unwrap_or(false)
+}
 
 /// 落盘的脱敏官方 `statusLine` 额度快照（绝不含聊天正文、本地路径与凭据）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -161,6 +181,12 @@ pub fn parse_statusline_stdin_payload(
         extract_rate_bucket(rl.get("five_hour").or_else(|| rl.get("fiveHour")));
     let (seven_pct, seven_resets) =
         extract_rate_bucket(rl.get("seven_day").or_else(|| rl.get("sevenDay")));
+    // 任一窗口重置时间超出物理上界（如 5h > 5h15m 或 7d > 7d1h）即判定整份载荷异常，整体拒收防污染
+    if is_quota_reset_out_of_bounds(five_resets.as_deref(), now_ms, FIVE_HOUR_MAX_FUTURE_MS)
+        || is_quota_reset_out_of_bounds(seven_resets.as_deref(), now_ms, SEVEN_DAY_MAX_FUTURE_MS)
+    {
+        return None;
+    }
     if five_pct.is_none() && seven_pct.is_none() {
         return None;
     }
@@ -186,7 +212,8 @@ pub fn parse_statusline_stdin_payload(
 /// 若用户原本配置了自定义 `statusLine` 命令，将其透明链式转发并回传 `stdout`
 /// ACC-P1-4：若当前进程处于管理员提权态，严禁执行用户可写目录里的链式命令（阻断普通用户→管理员提权跳板）
 fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
-    if crate::rollback::is_current_process_elevated() {
+    // Fail-Closed：只要当前进程处于管理员提权态或令牌状态未知，严禁执行用户可写目录里的链式命令
+    if crate::rollback::is_current_process_elevated_fail_closed() {
         return;
     }
     let Ok(raw_chain) = fs::read_to_string(chain_path) else {
@@ -484,7 +511,9 @@ pub fn set_claude_statusline_quota_bridge(
         // 若用户原本配置了非本工具的 statusLine，则落盘链式透传配置，绝不破坏用户原有状态栏
         if let Some(ref orig_val) = orig_opt {
             if let Some(orig_cmd) = extract_statusline_command(orig_val) {
-                if !orig_cmd.contains(STATUSLINE_BRIDGE_ARG) && !orig_cmd.contains("fd-quota-bridge") {
+                if !orig_cmd.contains(STATUSLINE_BRIDGE_ARG)
+                    && !orig_cmd.to_ascii_lowercase().contains("fd-quota-bridge")
+                {
                     let chain = StatusLineChainConfig {
                         captured_at_ms: now_epoch_ms_i64(),
                         original_command: Some(orig_cmd),
@@ -524,6 +553,51 @@ pub fn set_claude_statusline_quota_bridge(
         crate::rollback::clear_claude_statusline_baseline();
         Ok("已关闭 Claude Code 实时额度桥接，并精准还原 ~/.claude/settings.json 原配置。".into())
     }
+}
+
+/// NSIS 真正卸载（非覆盖升级）前调用的毫秒级无窗清理入口：
+/// 仅当 `~/.claude/settings.json` 中的 `statusLine` 指向本工具桥接时，按 First-Write-Wins 基线精准还原或移除，
+/// 避免卸载删除 `fd-quota-bridge.exe` 后导致 Claude Code 每次状态栏报错。
+pub fn run_uninstall_cleanup_cli() {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = crate::config::resolve_claude_cli_dir() {
+        candidate_dirs.push(d);
+    }
+    if let Some(home) = dirs::home_dir() {
+        let default_dir = home.join(".claude");
+        if !candidate_dirs.iter().any(|p| p == &default_dir) {
+            candidate_dirs.push(default_dir);
+        }
+    }
+    for cli_dir in candidate_dirs {
+        let settings_path = cli_dir.join("settings.json");
+        if !settings_path.exists() {
+            continue;
+        }
+        if crate::config::ensure_no_reparse_point_in_path(&settings_path, "卸载还原 settings.json 失败")
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(raw) = crate::account_audit::read_text_shared_strict(&settings_path) else {
+            continue;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+            let is_ours = val
+                .get("statusLine")
+                .and_then(extract_statusline_command)
+                .map(|c| {
+                    c.contains(STATUSLINE_BRIDGE_ARG)
+                        || c.to_ascii_lowercase().contains("fd-quota-bridge")
+                })
+                .unwrap_or(false);
+            if is_ours {
+                let _ = set_claude_statusline_quota_bridge(&cli_dir, false);
+            }
+        }
+    }
+    let _ = fs::remove_file(default_statusline_chain_path());
+    let _ = fs::remove_file(default_statusline_quota_path());
 }
 
 #[cfg(test)]
@@ -590,6 +664,32 @@ mod tests {
                 .and_then(|s| s.get("command"))
                 .and_then(|v| v.as_str()),
             Some("my-custom-bar --color")
+        );
+    }
+
+    #[test]
+    fn statusline_bridge_rejects_physically_impossible_reset_windows() {
+        let now_ms = 1_796_614_215_106i64; // 2026-12-07T03:30:15Z
+        let poisoned_5h = r#"{
+            "rate_limits": {
+                "five_hour": { "used_percentage": 27.4, "resets_at": "2026-12-08T00:00:00Z" },
+                "seven_day": { "used_percentage": 15.0, "resets_at": "2026-12-12T00:00:00Z" }
+            }
+        }"#;
+        assert!(
+            parse_statusline_stdin_payload(poisoned_5h, now_ms, Some("a4722ea6".into())).is_none(),
+            "5h 窗口超过 5h15m 的异常载荷必须整份拒收"
+        );
+
+        let poisoned_7d = r#"{
+            "rate_limits": {
+                "five_hour": { "used_percentage": 3.0, "resets_at": "2026-12-07T06:20:00Z" },
+                "seven_day": { "used_percentage": 1.0, "resets_at": "2026-12-20T00:00:00Z" }
+            }
+        }"#;
+        assert!(
+            parse_statusline_stdin_payload(poisoned_7d, now_ms, Some("a4722ea6".into())).is_none(),
+            "7d 窗口超过 7d1h 的异常载荷必须整份拒收"
         );
     }
 }

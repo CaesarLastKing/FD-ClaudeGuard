@@ -4,7 +4,10 @@ import { DEFAULT_CONFIG, FALLBACK_SNAPSHOT, ipc, isTauriRuntime } from "@/lib/ip
 import {
   extractRegionCode,
   formatRegionGeoLabel,
+  FIVE_HOUR_RESET_MAX_MS,
+  SEVEN_DAY_RESET_MAX_MS,
   formatResetCountdown,
+  isQuotaResetOutOfBounds,
 } from "@/lib/protocol";
 import type { AppConfig, GuardSnapshot, NavTab } from "@/types/guard";
 
@@ -698,18 +701,27 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   }, [snapshot.quotaFiveHourResetsAt, snapshot.quotaSevenDayResetsAt]);
 
   // 5h / 7D 实时额度（F-12 零风控本地透传，支持常规 5h+7D 与无 5h 仅 7D 的 Max 账号）
-  // P1-5：前端实时检测 5h/7d 重置点是否已过（防挂机文件不变时旧百分比永驻），且绝不把「5h 过窗」误判成「Max 仅 7D」塞错数字
+  // P1-5 + 物理窗口上界防呆：实时检测重置点过窗或超上界（5h > 5h15m / 7d > 7d1h 整份拦截），且绝不把「5h 过窗/越界」误判成「Max 仅 7D」
+  const nowMs = Date.now();
   const q5ResetsTs = snapshot.quotaFiveHourResetsAt ? Date.parse(snapshot.quotaFiveHourResetsAt) : NaN;
   const q7ResetsTs = snapshot.quotaSevenDayResetsAt ? Date.parse(snapshot.quotaSevenDayResetsAt) : NaN;
-  const q5ClientExpired = Number.isFinite(q5ResetsTs) && q5ResetsTs <= Date.now();
-  const q7ClientExpired = Number.isFinite(q7ResetsTs) && q7ResetsTs <= Date.now();
-  const q5Expired = Boolean(snapshot.quotaFiveHourExpired) || q5ClientExpired;
+  const q5OutOfBounds = isQuotaResetOutOfBounds(snapshot.quotaFiveHourResetsAt, FIVE_HOUR_RESET_MAX_MS, nowMs);
+  const q7OutOfBounds = isQuotaResetOutOfBounds(snapshot.quotaSevenDayResetsAt, SEVEN_DAY_RESET_MAX_MS, nowMs);
+  const quotaOutOfBounds = q5OutOfBounds || q7OutOfBounds;
+  const q5ClientExpired = Number.isFinite(q5ResetsTs) && q5ResetsTs <= nowMs;
+  const q7ClientExpired = Number.isFinite(q7ResetsTs) && q7ResetsTs <= nowMs;
+  const q5Expired = Boolean(snapshot.quotaFiveHourExpired) || q5ClientExpired || quotaOutOfBounds;
   const q5Pct = q5Expired ? null : (snapshot.quotaFiveHourPct ?? null);
-  const q7Pct = q7ClientExpired ? null : (snapshot.quotaSevenDayPct ?? null);
+  const q7Pct = q7ClientExpired || quotaOutOfBounds ? null : (snapshot.quotaSevenDayPct ?? null);
   const isSevenDayOnly = q5Pct == null && !q5Expired && q7Pct != null;
   const hasDualRings = !isSevenDayOnly && q7Pct != null;
-  const q5Reset = formatResetCountdown(snapshot.quotaFiveHourResetsAt, true) ?? (q5Expired ? "待刷新" : null);
-  const q7Reset = formatResetCountdown(snapshot.quotaSevenDayResetsAt, true);
+  const q5Reset = quotaOutOfBounds
+    ? "待刷新"
+    : formatResetCountdown(snapshot.quotaFiveHourResetsAt, true, FIVE_HOUR_RESET_MAX_MS) ??
+      (q5Expired ? "待刷新" : null);
+  const q7Reset = quotaOutOfBounds
+    ? null
+    : formatResetCountdown(snapshot.quotaSevenDayResetsAt, true, SEVEN_DAY_RESET_MAX_MS);
 
   // 统一同心套环配色与几何参数：
   // - 常规 5h+7D：外环 = 7D（灰），内环 = 5h（蓝），中心只显示 5h 额度（不显示 7D 数值）

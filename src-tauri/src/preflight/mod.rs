@@ -2710,11 +2710,14 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
         }
     }
 
-    // 同步移除 settings.json 中全部第三方端点覆盖键（统一复用 ALL_ANTHROPIC_ENDPOINT_ENV_KEYS，不碰账号目录）
+    // 同步移除 settings.json 中全部第三方端点覆盖键（统一复用 ALL_ANTHROPIC_ENDPOINT_ENV_KEYS，全 5 键均纳入 First-Write-Wins 基线且写盘失败绝不静默吞错）
+    let mut settings_write_err: Option<String> = None;
     if let Some(settings_path) = claude_settings_path() {
         if let Ok(raw) = fs::read_to_string(&settings_path) {
             if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
                 let mut modified = false;
+                let mut removed_settings_env: std::collections::HashMap<String, Option<String>> =
+                    std::collections::HashMap::new();
                 if let Some(env_map) = val.get_mut("env").and_then(|e| e.as_object_mut()) {
                     for ep_key in crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS {
                         if let Some(base_url) = env_map
@@ -2723,10 +2726,8 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                             .map(|s| s.to_string())
                         {
                             if is_third_party_base_url(&base_url) {
-                                if ep_key == "ANTHROPIC_BASE_URL" {
-                                    settings_orig_base_url = Some(base_url.clone());
-                                }
-                                backed_up.insert(format!("settings:{ep_key}"), Value::String(base_url));
+                                removed_settings_env
+                                    .insert(ep_key.to_string(), Some(base_url.clone()));
                                 env_map.remove(ep_key);
                                 modified = true;
                             }
@@ -2734,8 +2735,36 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                     }
                 }
                 if modified {
-                    if let Ok(serialized) = serde_json::to_string_pretty(&val) {
-                        let _ = atomic_write_text(&settings_path, &serialized);
+                    match serde_json::to_string_pretty(&val) {
+                        Ok(serialized) => {
+                            if let Err(e) = atomic_write_text(&settings_path, &serialized) {
+                                settings_write_err = Some(format!(
+                                    "清理 ~/.claude/settings.json 第三方端点失败（未写基线）: {e}"
+                                ));
+                            } else {
+                                // 仅当写盘真正成功后，才记录全部被移除的 5 个端点键到 First-Write-Wins 基线（与 rollback_claude_settings_inner 100% 对称）
+                                crate::rollback::capture_claude_settings_env_baseline_if_needed(
+                                    &settings_path,
+                                    true,
+                                    &removed_settings_env,
+                                );
+                                for (k, v) in &removed_settings_env {
+                                    if let Some(orig) = v {
+                                        if k == "ANTHROPIC_BASE_URL" {
+                                            settings_orig_base_url = Some(orig.clone());
+                                        }
+                                        backed_up.insert(
+                                            format!("settings:{k}"),
+                                            Value::String(orig.clone()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            settings_write_err =
+                                Some(format!("序列化 ~/.claude/settings.json 失败: {e}"));
+                        }
                     }
                 }
             }
@@ -2764,6 +2793,9 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
         }
     }
 
+    if let Some(err) = settings_write_err {
+        return Err(err);
+    }
     if let Some(err) = hklm_perm_err {
         return Err(err);
     }

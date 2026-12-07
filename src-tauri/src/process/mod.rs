@@ -683,35 +683,10 @@ pub fn clear_claude_telemetry_cache() -> u64 {
 }
 
 pub fn clear_directory_contents(dir: &Path) -> u64 {
-    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
-        return 0;
-    };
-    // 严禁跟随符号链接 / NTFS Junction，防止递归误删外部目录
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return 0;
-    }
-    let mut cleared = 0u64;
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                cleared += clear_directory_contents(&path);
-                let _ = fs::remove_dir(&path);
-            } else if meta.is_file() {
-                let sz = meta.len();
-                if fs::remove_file(&path).is_ok() {
-                    cleared += sz;
-                }
-            }
-        }
-    }
-    cleared
+    // 全仓统一委托防重解析点目录清空原语，同时校验目标目录与全部私有祖先链路（如 ~/.claude 或 CLAUDE_CONFIG_DIR）无 NTFS Junction / symlink
+    crate::config::remove_dir_contents_safe(dir)
+        .map(|(_, bytes)| bytes)
+        .unwrap_or(0)
 }
 
 /// 动态追踪 Claude.exe 可执行文件路径（兼容传统 Electron 安装与 MSIX 安装包）

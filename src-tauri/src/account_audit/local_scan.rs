@@ -238,6 +238,9 @@ pub struct CredentialsMetaSummary {
     pub expires_at: Option<String>,
     pub is_expired: Option<bool>,
     pub mcp_oauth_providers: Vec<String>,
+    /// `.credentials.json` 文件最后修改时间戳（毫秒，用于判断 CLI 升级付费证据是否晚于旧云端 Free 快照）
+    #[serde(default)]
+    pub modified_at_ms: Option<i64>,
 }
 
 /// 历史备份中识别出的脱敏账号记录
@@ -296,6 +299,9 @@ pub struct ClaudeJsonSummary {
     pub machine_id_prefix8: Option<String>,
     pub user_id_prefix8: Option<String>,
     pub cached_usage: Option<CachedUsageSummary>,
+    /// `~/.claude.json` 文件最后修改时间戳（毫秒，用于判断 CLI 升级付费证据是否晚于旧云端 Free 快照）
+    #[serde(default)]
+    pub modified_at_ms: Option<i64>,
 }
 
 /// `settings.json` 与端点/隐私降噪/遥测/定时任务扫描结果（控制台与账户审计 100% 同源）
@@ -727,6 +733,12 @@ pub fn scan_claude_json(path: Option<&Path>, now_ms: i64) -> ClaudeJsonSummary {
         }
     });
 
+    let modified_at_ms = fs::metadata(p)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+
     ClaudeJsonSummary {
         exists: true,
         parse_error: None,
@@ -747,6 +759,7 @@ pub fn scan_claude_json(path: Option<&Path>, now_ms: i64) -> ClaudeJsonSummary {
         machine_id_prefix8,
         user_id_prefix8,
         cached_usage,
+        modified_at_ms,
     }
 }
 
@@ -805,6 +818,12 @@ pub fn scan_credentials_meta(cli_dir: Option<&Path>, now_ms: i64) -> Credentials
         })
         .unwrap_or_default();
 
+    let modified_at_ms = fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+
     CredentialsMetaSummary {
         exists: true,
         subscription_type: oauth.as_ref().and_then(|o| o.subscription_type.clone()),
@@ -813,6 +832,7 @@ pub fn scan_credentials_meta(cli_dir: Option<&Path>, now_ms: i64) -> Credentials
         expires_at,
         is_expired,
         mcp_oauth_providers,
+        modified_at_ms,
     }
 }
 

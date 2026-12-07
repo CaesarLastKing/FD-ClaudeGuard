@@ -24,9 +24,23 @@ function maskIpAddress(rawIp) {
     }
   }
   if (ip.includes(":")) {
-    const groups = ip.split(":").filter(Boolean);
-    if (groups.length >= 3) {
-      return `${groups[0]}:${groups[1]}:${groups[2]}::*`;
+    // 兼容 :: 压缩格式：先展开为完整 8 组再仅保留前 3 组，避免将主机后缀拼入前缀
+    const clean = ip.split("%")[0];
+    let full = null;
+    if (clean.includes("::")) {
+      const [leftRaw, rightRaw] = clean.split("::");
+      const left = leftRaw ? leftRaw.split(":").filter(Boolean) : [];
+      const right = rightRaw ? rightRaw.split(":").filter(Boolean) : [];
+      const missing = 8 - left.length - right.length;
+      if (missing >= 0) {
+        full = [...left, ...Array(missing).fill("0"), ...right];
+      }
+    } else {
+      const parts = clean.split(":");
+      if (parts.length === 8) full = parts;
+    }
+    if (full && full.length === 8) {
+      return `${full[0]}:${full[1]}:${full[2]}::*`;
     }
     return "ipv6::*";
   }
@@ -97,18 +111,86 @@ async function checkRateLimit(db, scope, rawKey, maxHits, windowSecs, salt = "")
   return Number(row?.hits || 1) <= maxHits;
 }
 
+/** 恒定时间 Bearer 密钥校验（先 SHA-256 归一定长 32 字节再使用 timingSafeEqual，杜绝长度与逐字符时序侧信道） */
+async function verifyBearerTokenConstantTime(authHeader, expectedSecret) {
+  if (!expectedSecret || typeof expectedSecret !== "string") return false;
+  const expected = `Bearer ${expectedSecret}`;
+  const enc = new TextEncoder();
+  const [aBuf, bBuf] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(String(authHeader || ""))),
+    crypto.subtle.digest("SHA-256", enc.encode(expected)),
+  ]);
+  const a = new Uint8Array(aBuf);
+  const b = new Uint8Array(bBuf);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(a, b);
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function safeParseJsonArray(raw) {
+  try {
+    const parsed = JSON.parse(raw || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 async function readJsonWithLimit(request, maxBytes) {
-  const raw = await request.text();
-  const bytes = new TextEncoder().encode(raw).length;
+  const clHeader = request.headers.get("Content-Length");
+  if (clHeader !== null) {
+    const declared = Number(clHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { error: `载荷大小超出限制 (${declared} B / 上限 ${maxBytes} B)`, status: 413 };
+    }
+  }
+
+  let bytes = 0;
+  let raw = "";
+  if (request.body && typeof request.body.getReader === "function") {
+    const reader = request.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: false });
+    const chunks = [];
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        bytes += value.byteLength;
+        if (bytes > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {}
+          return { error: `载荷大小超出限制 (>${maxBytes} B)`, status: 413 };
+        }
+        chunks.push(decoder.decode(value, { stream: true }));
+      }
+      chunks.push(decoder.decode());
+      raw = chunks.join("");
+    } catch {
+      return { error: "读取请求体失败", status: 400 };
+    }
+  } else {
+    raw = await request.text();
+    bytes = new TextEncoder().encode(raw).length;
+    if (bytes > maxBytes) {
+      return { error: `载荷大小超出限制 (${bytes} B / 上限 ${maxBytes} B)`, status: 413 };
+    }
+  }
+
   if (bytes === 0) {
     return { error: "请求体为空", status: 400 };
   }
-  if (bytes > maxBytes) {
-    return { error: `载荷大小超出限制 (${bytes} B / 上限 ${maxBytes} B)`, status: 413 };
-  }
   try {
     const cleaned = scrubSensitiveText(raw);
-    return { parsed: JSON.parse(cleaned), rawClean: cleaned, bytes };
+    const parsed = JSON.parse(cleaned);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: "请求体必须为 JSON 对象", status: 400 };
+    }
+    return { parsed, rawClean: cleaned, bytes };
   } catch {
     return { error: "无效的 JSON 请求体", status: 400 };
   }
@@ -421,11 +503,17 @@ async function handleFetch(request, env) {
       return jsonResp({ ok: true, server_unix: nowUnix });
     }
 
-    // 3. 作者私有查单接口（必须配置 wrangler secret ADMIN_QUERY_KEY）
+    // 3. 作者私有查单接口（必须配置 wrangler secret ADMIN_QUERY_KEY，带每 IP 限流与恒定时间鉴权）
     if (request.method === "GET" && path === "/api/v1/admin/ticket") {
+      const admAllowed = await checkRateLimit(env.DB, "adm", ip, 60, 3600, rlSalt);
+      if (!admAllowed) {
+        return jsonResp({ ok: false, message: "请求过于频繁，请稍后再试" }, 429);
+      }
       const adminKey = env.ADMIN_QUERY_KEY;
       const auth = request.headers.get("Authorization") || "";
-      if (!adminKey || auth !== `Bearer ${adminKey}`) {
+      const authed = await verifyBearerTokenConstantTime(auth, adminKey);
+      if (!authed) {
+        await checkRateLimit(env.DB, "adm_fail", ip, 10, 3600, rlSalt);
         return jsonResp({ ok: false, message: "Unauthorized" }, 401);
       }
 
@@ -453,8 +541,9 @@ async function handleFetch(request, env) {
           ).all()
         ).results || [];
 
-        const itemCounts = {};
-        const customCounts = {};
+        // 使用无原型空对象 / Map 彻底杜绝外部提交 "toString"/"__proto__"/"constructor" 触发原型链污染
+        const itemCounts = new Map();
+        const customCounts = new Map();
         const uniqueDevices = new Set();
         const uniqueIps = new Set();
 
@@ -465,25 +554,32 @@ async function handleFetch(request, env) {
           uniqueDevices.add(r.install_id_hash);
           uniqueIps.add(r.client_ip);
           const devKey = r.install_id_hash && r.install_id_hash !== "anonymous" ? r.install_id_hash : `row:${r.id}`;
-          try {
-            for (const s of JSON.parse(r.selected_items_json || "[]")) {
-              const voteKey = `${devKey}\0${s}`;
-              if (seenItemVote.has(voteKey)) continue;
-              seenItemVote.add(voteKey);
-              itemCounts[s] = (itemCounts[s] || 0) + 1;
-            }
-            for (const c of JSON.parse(r.custom_wishes_json || "[]")) {
-              const voteKey = `${devKey}\0${c}`;
-              if (seenCustomVote.has(voteKey)) continue;
-              seenCustomVote.add(voteKey);
-              customCounts[c] = (customCounts[c] || 0) + 1;
-            }
-          } catch {}
+          for (const rawItem of safeParseJsonArray(r.selected_items_json)) {
+            const s = String(rawItem ?? "").trim();
+            if (!s) continue;
+            const voteKey = `${devKey}\0${s}`;
+            if (seenItemVote.has(voteKey)) continue;
+            seenItemVote.add(voteKey);
+            itemCounts.set(s, (itemCounts.get(s) || 0) + 1);
+          }
+          for (const rawCustom of safeParseJsonArray(r.custom_wishes_json)) {
+            const c = String(rawCustom ?? "").trim();
+            if (!c) continue;
+            const voteKey = `${devKey}\0${c}`;
+            if (seenCustomVote.has(voteKey)) continue;
+            seenCustomVote.add(voteKey);
+            customCounts.set(c, (customCounts.get(c) || 0) + 1);
+          }
         }
 
-        const ranking = Object.entries(itemCounts)
+        const ranking = Array.from(itemCounts.entries())
           .sort((a, b) => b[1] - a[1])
           .map(([name, votes]) => ({ name, votes }));
+        const customWishesObj = Object.create(null);
+        for (const [k, v] of customCounts.entries()) {
+          if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+          customWishesObj[k] = v;
+        }
 
         return jsonResp({
           ok: true,
@@ -492,7 +588,7 @@ async function handleFetch(request, env) {
             unique_devices: uniqueDevices.size,
             unique_ips: uniqueIps.size,
             ranking,
-            custom_wishes: customCounts,
+            custom_wishes: customWishesObj,
           },
           recent: rows.slice(0, 50).map((r) => ({
             id: r.id,
@@ -501,8 +597,8 @@ async function handleFetch(request, env) {
             client_ip: r.client_ip,
             client_country: r.client_country,
             app_version: r.app_version,
-            selected_items: JSON.parse(r.selected_items_json || "[]"),
-            custom_wishes: JSON.parse(r.custom_wishes_json || "[]"),
+            selected_items: safeParseJsonArray(r.selected_items_json),
+            custom_wishes: safeParseJsonArray(r.custom_wishes_json),
             created_at_iso: r.created_at_iso,
           })),
         });

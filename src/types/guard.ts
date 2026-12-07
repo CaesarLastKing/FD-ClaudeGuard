@@ -753,6 +753,8 @@ export interface CloudProbeSnapshot {
   subscriptionCreatedAt?: string | null;
   subscriptionEndsAt?: string | null;
   chatAvailable: boolean;
+  /** 对话域真实探针三态："ok" | "restricted" | "unknown"（网络/CF 波动未测通时为 unknown，绝不当作畅通绿灯） */
+  chatProbeState?: "ok" | "restricted" | "unknown" | string;
   isBanned: boolean;
   appealsRedirectEnabled: boolean;
   hasMonitoringNotice: boolean;
@@ -761,6 +763,7 @@ export interface CloudProbeSnapshot {
   personaKycStatus?: string | null;
   personaKycCompletedAt?: string | null;
   personaKycAgeHours?: number | null;
+  kycProbeOk?: boolean;
   portalHold: boolean;
   portalState: string;
   fiveHourPct?: number | null;

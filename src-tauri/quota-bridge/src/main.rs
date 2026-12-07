@@ -29,6 +29,13 @@ struct StatusLineChainConfig {
     original_command: Option<String>,
 }
 
+/// 5h 滚动窗口最大允许超前时长（5 小时 + 15 分钟时钟误差宽限，防止异常或测试载荷污染真实数据）
+const FIVE_HOUR_MAX_FUTURE_MS: i64 = 5 * 3_600_000 + 15 * 60_000;
+/// 7d 滚动窗口最大允许超前时长（7 天 + 1 小时时钟误差宽限）
+const SEVEN_DAY_MAX_FUTURE_MS: i64 = 7 * 86_400_000 + 60 * 60_000;
+/// 测试隔离目录环境变量（仅非提权态生效，防止发版冒烟/自动化测试污染用户生产数据目录）
+const DATA_DIR_OVERRIDE_ENV: &str = "FD_QUOTA_BRIDGE_DATA_DIR";
+
 fn now_epoch_ms_i64() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -36,11 +43,29 @@ fn now_epoch_ms_i64() -> i64 {
         .unwrap_or(0)
 }
 
-fn app_data_dir() -> PathBuf {
+fn default_app_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("FDClaudeGuard")
+}
+
+/// 解析数据落盘目录：非提权态下允许通过 `FD_QUOTA_BRIDGE_DATA_DIR` 指定绝对隔离目录，提权态严格忽略环境变量防劫持
+fn resolve_data_dir_with(override_dir: Option<&str>, elevated: bool) -> PathBuf {
+    if !elevated {
+        if let Some(raw) = override_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            let candidate = PathBuf::from(raw);
+            if candidate.is_absolute() && !is_reparse_or_symlink_path(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    default_app_data_dir()
+}
+
+fn app_data_dir() -> PathBuf {
+    let env_dir = std::env::var(DATA_DIR_OVERRIDE_ENV).ok();
+    resolve_data_dir_with(env_dir.as_deref(), is_current_process_elevated())
 }
 
 fn epoch_to_iso(raw: i64) -> Option<String> {
@@ -120,6 +145,15 @@ fn read_current_cli_org_prefix8() -> Option<String> {
     }
 }
 
+fn is_reset_out_of_bounds(resets_at: Option<&str>, now_ms: i64, max_future_ms: i64) -> bool {
+    let Some(iso) = resets_at else {
+        return false;
+    };
+    DateTime::parse_from_rfc3339(iso)
+        .map(|dt| dt.timestamp_millis().saturating_sub(now_ms) > max_future_ms)
+        .unwrap_or(false)
+}
+
 fn parse_stdin_payload(raw: &str, now_ms: i64) -> Option<StatusLineQuotaFile> {
     let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let rl = val.get("rate_limits").or_else(|| val.get("rateLimits"))?;
@@ -127,6 +161,12 @@ fn parse_stdin_payload(raw: &str, now_ms: i64) -> Option<StatusLineQuotaFile> {
         extract_rate_bucket(rl.get("five_hour").or_else(|| rl.get("fiveHour")));
     let (seven_pct, seven_resets) =
         extract_rate_bucket(rl.get("seven_day").or_else(|| rl.get("sevenDay")));
+    // 任一窗口重置时间超出物理上界（如 5h 窗口 > 5h15m 或 7d 窗口 > 7d1h）即判定整份载荷异常，整体拒收防污染
+    if is_reset_out_of_bounds(five_resets.as_deref(), now_ms, FIVE_HOUR_MAX_FUTURE_MS)
+        || is_reset_out_of_bounds(seven_resets.as_deref(), now_ms, SEVEN_DAY_MAX_FUTURE_MS)
+    {
+        return None;
+    }
     if five_pct.is_none() && seven_pct.is_none() {
         return None;
     }
@@ -453,5 +493,50 @@ mod tests {
     #[test]
     fn elevation_check_links_and_runs_cleanly() {
         let _ = is_current_process_elevated();
+    }
+
+    #[test]
+    fn parse_stdin_payload_rejects_out_of_bounds_reset_windows() {
+        // 复现线上污染场景：5h 重置时间距当前超过 20 小时，即使 7d 在 4 天内也必须整份拒收
+        let now_ms = 1_796_614_215_106i64; // 2026-12-07T03:30:15Z
+        let poisoned_5h = r#"{"rate_limits":{"five_hour":{"used_percentage":27.4,"resets_at":"2026-12-08T00:00:00Z"},"seven_day":{"used_percentage":15.0,"resets_at":"2026-12-12T00:00:00Z"}}}"#;
+        assert!(
+            parse_stdin_payload(poisoned_5h, now_ms).is_none(),
+            "5h 窗口超过 5h15m 时必须整份拒收防污染"
+        );
+
+        // 7d 重置时间超过 7d1h（10 天后）同样必须整份拒收
+        let poisoned_7d = r#"{"rate_limits":{"five_hour":{"used_percentage":3.0,"resets_at":"2026-12-07T06:20:00Z"},"seven_day":{"used_percentage":1.0,"resets_at":"2026-12-18T00:00:00Z"}}}"#;
+        assert!(
+            parse_stdin_payload(poisoned_7d, now_ms).is_none(),
+            "7d 窗口超过 7d1h 时必须整份拒收防污染"
+        );
+
+        // 合法 5h(2h50m后) + 7d(4d后) 必须正常通过
+        let valid_payload = r#"{"rate_limits":{"five_hour":{"used_percentage":3.0,"resets_at":"2026-12-07T06:20:00Z"},"seven_day":{"used_percentage":0.0,"resets_at":"2026-12-11T18:00:00Z"}}}"#;
+        let parsed = parse_stdin_payload(valid_payload, now_ms).expect("合法窗口应正常解析");
+        assert_eq!(parsed.five_hour_pct, Some(3.0));
+        assert_eq!(parsed.seven_day_pct, Some(0.0));
+    }
+
+    #[test]
+    fn resolve_data_dir_isolates_only_when_non_elevated_and_absolute() {
+        let isolated = std::env::temp_dir().join("fd-quota-bridge-test-isolated");
+        let isolated_str = isolated.to_string_lossy().to_string();
+        assert_eq!(
+            resolve_data_dir_with(Some(&isolated_str), false),
+            isolated,
+            "非提权态绝对隔离目录必须生效"
+        );
+        assert_eq!(
+            resolve_data_dir_with(Some(&isolated_str), true),
+            default_app_data_dir(),
+            "管理员提权态必须忽略环境变量，严防劫持"
+        );
+        assert_eq!(
+            resolve_data_dir_with(Some("relative/path"), false),
+            default_app_data_dir(),
+            "相对路径必须拒绝并回退默认目录"
+        );
     }
 }

@@ -48,5 +48,5 @@
 - **严禁**在仓库根目录与 `docs/` 根目录堆放临时脚本、截图或阶段 todo；临时产物统一放 `.tmp/`（用完即清）。
 - **严禁** AI 日常开工主动读取 `docs/archive/`（已被 `.rgignore` 默认屏蔽；排查历史回归时用 `rg --no-ignore` 或定向查阅 `docs/LESSONS.md`、`docs/archive/audits/dev-issues-log.md`）。
 - **改契约/发版/改文档必跑**：
-  - `npm run check:contracts`（10 维跨端契约 + 禁止活跃区引用 `docs/archive/`）
+  - `npm run check:contracts`（14 维跨端契约 + 安全词法守卫 + 禁止活跃区引用 `docs/archive/`）
   - `npm run check:docs`（`node --test tests/docs-guard.test.mjs`：目录同步、体积预算、根目录白名单与零断链守卫）

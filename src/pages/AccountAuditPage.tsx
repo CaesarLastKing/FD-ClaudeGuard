@@ -18,7 +18,12 @@ import {
 } from "lucide-react";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
 import { ipc } from "@/lib/ipc";
-import { formatResetCountdown } from "@/lib/protocol";
+import {
+  FIVE_HOUR_RESET_MAX_MS,
+  SEVEN_DAY_RESET_MAX_MS,
+  formatResetCountdown,
+  isQuotaResetOutOfBounds,
+} from "@/lib/protocol";
 import { LogAnalysisPage } from "@/pages/LogAnalysisPage";
 import { useGuardStore } from "@/stores/guardStore";
 import type { AccountAuditReport, ArchivedAccountSummary } from "@/types/guard";
@@ -1816,6 +1821,10 @@ export function AccountAuditPage() {
     const kycNotReq = kycStatusNorm === "not_required";
     const kycBlocked = kycStatusNorm != null && !kycVerified && !kycNotReq;
 
+    const chatProbeState = snap.chatProbeState ?? (snap.chatAvailable ? "ok" : "restricted");
+    const chatRestricted = !snap.chatAvailable || chatProbeState === "restricted";
+    const chatUnknown = !snap.isBanned && !chatRestricted && chatProbeState === "unknown";
+
     return (
       <div className="audit-profile-stats">
         {/* 1. 对话可用状态 */}
@@ -1825,21 +1834,33 @@ export function AccountAuditPage() {
           </div>
           <div
             className={`audit-pstat-v ${
-              stale ? "muted" : snap.isBanned || !snap.chatAvailable ? "danger" : ""
+              snap.isBanned || chatRestricted
+                ? "danger"
+                : chatUnknown
+                ? "warn"
+                : stale
+                ? "muted"
+                : ""
             }`}
           >
-            {!stale && (
+            {(!stale || snap.isBanned || chatRestricted || chatUnknown) && (
               <span
                 className={`guard-dot ${
-                  snap.isBanned || !snap.chatAvailable ? "danger" : ""
+                  snap.isBanned || chatRestricted
+                    ? "danger"
+                    : chatUnknown
+                    ? "warn"
+                    : ""
                 }`}
               />
             )}
             <span>
               {snap.isBanned
                 ? "账号已封禁"
-                : !snap.chatAvailable
+                : chatRestricted
                 ? "对话受限"
+                : chatUnknown
+                ? "对话探测未完成"
                 : stale
                 ? `对话可用${staleTag}`
                 : "对话可用"}
@@ -1850,6 +1871,10 @@ export function AccountAuditPage() {
               ? snap.appealsRedirectEnabled
                 ? "官方实锤封禁 · 允许提交申诉"
                 : "官方实锤封禁 · 无申诉入口"
+              : chatRestricted
+              ? "对话接口实锤受限 · 请核实官方提示"
+              : chatUnknown
+              ? "本次网络或 CF 波动未测通对话域，可稍后重验"
               : stale
               ? "核验超 7 天，建议重验刷新"
               : "对话畅通 · 无封禁限制"}
@@ -2247,105 +2272,143 @@ export function AccountAuditPage() {
                             }`
                           : `属地待核 · 出口 ${report.exitCountry ?? "未知"}`}
                       </span>
-                      <span
-                        title={report.quota.stampTooltip}
-                        style={{
-                          color:
-                            !report.cloudVerified && totalAccounts > 1
-                              ? "var(--primary-hover)"
-                              : "var(--text-3)",
-                          fontWeight: !report.cloudVerified && totalAccounts > 1 ? 500 : 400,
-                          flexShrink: 0,
-                        }}
-                      >
-                        {!report.cloudVerified && totalAccounts > 1 ? "新登录" : report.quota.stampShort}
-                      </span>
+                      {!report.cloudVerified && totalAccounts > 1 && (
+                        <span
+                          title={report.quota.stampTooltip}
+                          style={{
+                            color: "var(--primary-hover)",
+                            fontWeight: 500,
+                            flexShrink: 0,
+                          }}
+                        >
+                          新登录
+                        </span>
+                      )}
                     </div>
 
-                    <div className="audit-acct-quota">
-                      <div className="audit-q-col">
-                        <div
-                          className="audit-q-row"
-                          title={report.quota.fiveHourOfflineNote ?? report.quota.stampTooltip}
-                        >
-                          <span>
-                            5h 额度
-                            {formatResetCountdown(report.quota.fiveHourResetsAt, true) && (
-                              <span style={{ color: "var(--text-4)", marginLeft: 4, fontSize: 10 }}>
-                                {formatResetCountdown(report.quota.fiveHourResetsAt, true)}
-                              </span>
-                            )}
-                          </span>
-                          <span style={{ fontWeight: 500, color: "var(--text-1)" }}>
-                            {(() => {
-                              const resetTs = report.quota.fiveHourResetsAt
-                                ? Date.parse(report.quota.fiveHourResetsAt)
-                                : NaN;
-                              const expiredNow = Number.isFinite(resetTs) && resetTs <= Date.now();
-                              if (!expiredNow && report.quota.fiveHourPct != null) {
-                                return `${report.quota.fiveHourPct}%`;
-                              }
-                              return expiredNow || report.quota.fiveHourOfflineNote ? "待同步" : "—";
-                            })()}
-                          </span>
-                        </div>
-                        <div className="audit-q-track">
+                    {(() => {
+                      const nowMs = Date.now();
+                      const q5ResetTs = report.quota.fiveHourResetsAt
+                        ? Date.parse(report.quota.fiveHourResetsAt)
+                        : NaN;
+                      const q7ResetTs = report.quota.sevenDayResetsAt
+                        ? Date.parse(report.quota.sevenDayResetsAt)
+                        : NaN;
+                      const q5Oob = isQuotaResetOutOfBounds(
+                        report.quota.fiveHourResetsAt,
+                        FIVE_HOUR_RESET_MAX_MS,
+                        nowMs,
+                      );
+                      const q7Oob = isQuotaResetOutOfBounds(
+                        report.quota.sevenDayResetsAt,
+                        SEVEN_DAY_RESET_MAX_MS,
+                        nowMs,
+                      );
+                      const quotaOob = q5Oob || q7Oob;
+                      const q5Expired = quotaOob || (Number.isFinite(q5ResetTs) && q5ResetTs <= nowMs);
+                      const q7Expired = quotaOob || (Number.isFinite(q7ResetTs) && q7ResetTs <= nowMs);
+                      const q5Countdown = quotaOob
+                        ? null
+                        : formatResetCountdown(report.quota.fiveHourResetsAt, true, FIVE_HOUR_RESET_MAX_MS);
+                      const q7Countdown = quotaOob
+                        ? null
+                        : formatResetCountdown(report.quota.sevenDayResetsAt, true, SEVEN_DAY_RESET_MAX_MS);
+                      const rawSource = report.quota.sourceLabel?.trim() || "";
+                      const displaySource =
+                        rawSource === "状态栏实时" ? "状态栏本地" : rawSource;
+                      const quotaMetaSource = quotaOob
+                        ? "异常缓存已拦截"
+                        : displaySource && displaySource !== "暂无"
+                        ? report.quota.stampShort && report.quota.stampShort !== "暂无"
+                          ? `${displaySource} · ${report.quota.stampShort}`
+                          : displaySource
+                        : report.quota.stampShort && report.quota.stampShort !== "暂无"
+                        ? report.quota.stampShort
+                        : "本地暂无";
+                      const oobTooltip =
+                        "检测到异常重置时间（超出 Claude 物理窗口上限），已自动拦截不展示";
+
+                      return (
+                        <div className="audit-acct-quota">
                           <div
-                            className="audit-q-fill"
-                            style={{
-                              width: `${
-                                report.quota.fiveHourResetsAt &&
-                                Number.isFinite(Date.parse(report.quota.fiveHourResetsAt)) &&
-                                Date.parse(report.quota.fiveHourResetsAt) <= Date.now()
-                                  ? 0
-                                  : report.quota.fiveHourPct ?? 0
-                              }%`,
-                            }}
-                          />
-                        </div>
-                      </div>
-                      <div className="audit-q-col">
-                        <div
-                          className="audit-q-row"
-                          title={report.quota.sevenDayOfflineNote ?? report.quota.stampTooltip}
-                        >
-                          <span>
-                            7d 额度
-                            {formatResetCountdown(report.quota.sevenDayResetsAt, true) && (
-                              <span style={{ color: "var(--text-4)", marginLeft: 4, fontSize: 10 }}>
-                                {formatResetCountdown(report.quota.sevenDayResetsAt, true)}
-                              </span>
-                            )}
-                          </span>
-                          <span style={{ fontWeight: 500, color: "var(--text-1)" }}>
-                            {(() => {
-                              const resetTs = report.quota.sevenDayResetsAt
-                                ? Date.parse(report.quota.sevenDayResetsAt)
-                                : NaN;
-                              const expiredNow = Number.isFinite(resetTs) && resetTs <= Date.now();
-                              if (!expiredNow && report.quota.sevenDayPct != null) {
-                                return `${report.quota.sevenDayPct}%`;
+                            className="audit-q-meta"
+                            data-testid="audit-quota-source-meta"
+                            title={quotaOob ? oobTooltip : report.quota.stampTooltip}
+                          >
+                            <span className="audit-q-platform">Claude 额度</span>
+                            <span className="audit-q-source">{quotaMetaSource}</span>
+                          </div>
+                          <div className="audit-q-col">
+                            <div
+                              className="audit-q-row"
+                              title={
+                                quotaOob
+                                  ? oobTooltip
+                                  : report.quota.fiveHourOfflineNote ?? report.quota.stampTooltip
                               }
-                              return expiredNow || report.quota.sevenDayOfflineNote ? "待同步" : "—";
-                            })()}
-                          </span>
+                            >
+                              <span>
+                                5h 额度
+                                {q5Countdown && (
+                                  <span style={{ color: "var(--text-4)", marginLeft: 4, fontSize: 10 }}>
+                                    {q5Countdown}
+                                  </span>
+                                )}
+                              </span>
+                              <span style={{ fontWeight: 500, color: "var(--text-1)" }}>
+                                {!q5Expired && report.quota.fiveHourPct != null
+                                  ? `${report.quota.fiveHourPct}%`
+                                  : q5Expired || report.quota.fiveHourOfflineNote
+                                  ? "待同步"
+                                  : "—"}
+                              </span>
+                            </div>
+                            <div className="audit-q-track">
+                              <div
+                                className="audit-q-fill"
+                                style={{
+                                  width: `${q5Expired ? 0 : report.quota.fiveHourPct ?? 0}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                          <div className="audit-q-col">
+                            <div
+                              className="audit-q-row"
+                              title={
+                                quotaOob
+                                  ? oobTooltip
+                                  : report.quota.sevenDayOfflineNote ?? report.quota.stampTooltip
+                              }
+                            >
+                              <span>
+                                7d 额度
+                                {q7Countdown && (
+                                  <span style={{ color: "var(--text-4)", marginLeft: 4, fontSize: 10 }}>
+                                    {q7Countdown}
+                                  </span>
+                                )}
+                              </span>
+                              <span style={{ fontWeight: 500, color: "var(--text-1)" }}>
+                                {!q7Expired && report.quota.sevenDayPct != null
+                                  ? `${report.quota.sevenDayPct}%`
+                                  : q7Expired || report.quota.sevenDayOfflineNote
+                                  ? "待同步"
+                                  : "—"}
+                              </span>
+                            </div>
+                            <div className="audit-q-track">
+                              <div
+                                className="audit-q-fill soft"
+                                style={{
+                                  width: `${q7Expired ? 0 : report.quota.sevenDayPct ?? 0}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
                         </div>
-                        <div className="audit-q-track">
-                          <div
-                            className="audit-q-fill soft"
-                            style={{
-                              width: `${
-                                report.quota.sevenDayResetsAt &&
-                                Number.isFinite(Date.parse(report.quota.sevenDayResetsAt)) &&
-                                Date.parse(report.quota.sevenDayResetsAt) <= Date.now()
-                                  ? 0
-                                  : report.quota.sevenDayPct ?? 0
-                              }%`,
-                            }}
-                          />
-                        </div>
-                      </div>
-                    </div>
+                      );
+                    })()}
 
                     <div className="audit-acct-tags">
                       <span

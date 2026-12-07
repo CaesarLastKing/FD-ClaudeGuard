@@ -126,14 +126,41 @@ export function formatRegionGeoLabel(regionCode: string): string {
   return REGION_ZH_MAP[code] ?? code;
 }
 
+/** Claude 5h 滚动窗口最大允许超前时长（5 小时 + 15 分钟时钟误差宽限） */
+export const FIVE_HOUR_RESET_MAX_MS = (5 * 60 + 15) * 60_000;
+/** Claude 7d 滚动窗口最大允许超前时长（7 天 + 1 小时时钟误差宽限） */
+export const SEVEN_DAY_RESET_MAX_MS = (7 * 24 + 1) * 3_600_000;
+
+/**
+ * 判断额度重置时间是否超出对应窗口的物理上界（例如 5h 窗口倒计时 > 5h15m 必为异常/污染数据）
+ */
+export function isQuotaResetOutOfBounds(
+  iso?: string | null,
+  maxWindowMs?: number,
+  nowMs = Date.now(),
+): boolean {
+  if (!iso || maxWindowMs == null || !Number.isFinite(maxWindowMs)) return false;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return false;
+  return ts - nowMs > maxWindowMs;
+}
+
 /**
  * 将 ISO-8601 重置时间格式化为精简倒计时文案（如 "2h18m" / "4d后" 或 "2h 18m 后重置"）
+ * 可选传入 maxWindowMs 执行物理窗口上界防呆（超界直接返回 null，拒绝展示违背常识的倒计时）
  */
-export function formatResetCountdown(iso?: string | null, compact = true): string | null {
+export function formatResetCountdown(
+  iso?: string | null,
+  compact = true,
+  maxWindowMs?: number,
+): string | null {
   if (!iso) return null;
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return null;
   const diffMs = ts - Date.now();
+  if (maxWindowMs != null && Number.isFinite(maxWindowMs) && diffMs > maxWindowMs) {
+    return null;
+  }
   // P1-5：已过重置点 (diffMs <= 0) 诚实显示已重置待刷新，绝不永久挂「即将」假状态
   if (diffMs <= 0) return compact ? "待刷新" : "已过重置点，待刷新";
   if (diffMs <= 60_000) return compact ? "即将" : "即将重置";

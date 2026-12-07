@@ -3048,23 +3048,24 @@ pub const CF_STRIPE_OPTIONAL_QUIC_REJECT_RULES: &[&str] = &[
     "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,appleid.apple.com)),REJECT",
 ];
 
-/// 判断一条 YAML 规则文本是否为本工具注入的 ND-01 Claude QUIC (UDP 443) 拦截规则（供回滚精准剥离）
+/// 判断一条 YAML 规则文本是否为本工具注入的 ND-01 Claude QUIC (UDP 443) 拦截规则（统一复用 `normalize_clash_rule_compact` 并兼容 REJECT-DROP）
 pub fn is_guard_quic_reject_rule(rule_line: &str) -> bool {
-    let compact: String = rule_line
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let compact = normalize_clash_rule_compact(rule_line);
+    let compact_base = compact
+        .strip_suffix(",rejectdrop")
+        .or_else(|| compact.strip_suffix(",reject"));
+    let Some(base) = compact_base else {
+        return false;
+    };
     QUIC_REJECT_RULES
         .iter()
         .chain(CF_STRIPE_OPTIONAL_QUIC_REJECT_RULES.iter())
         .any(|&r| {
-            let target: String = r
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            compact == target
+            let target = normalize_clash_rule_compact(r);
+            target
+                .strip_suffix(",rejectdrop")
+                .or_else(|| target.strip_suffix(",reject"))
+                == Some(base)
         })
 }
 
@@ -3229,21 +3230,21 @@ pub fn is_guard_claude_telemetry_reject_rule(rule: &str) -> bool {
     false
 }
 
-/// 判断一条规则是否为本工具注入的 AGY 进程精准遥测 REJECT 规则（供回滚精准对称剥离）
+/// 判断一条规则是否为本工具注入的 AGY 进程精准遥测 REJECT 规则（统一复用 `normalize_clash_rule_compact` 并兼容 REJECT-DROP）
 pub fn is_guard_agy_telemetry_reject_rule(rule_line: &str) -> bool {
-    let compact: String = rule_line
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let compact = normalize_clash_rule_compact(rule_line);
+    let Some(base) = compact
+        .strip_suffix(",rejectdrop")
+        .or_else(|| compact.strip_suffix(",reject"))
+    else {
+        return false;
+    };
     for &dom in AGY_TELEMETRY_DOMAINS {
         for &proc_name in AGY_PROCESS_NAMES {
-            let expected = format!(
-                "and,((domain,{}),(process-name,{})),reject",
-                dom.to_ascii_lowercase(),
-                proc_name.to_ascii_lowercase()
-            );
-            if compact == expected {
+            let expected = normalize_clash_rule_compact(&format!(
+                "AND,((DOMAIN,{dom}),(PROCESS-NAME,{proc_name}))"
+            ));
+            if base == expected {
                 return true;
             }
         }

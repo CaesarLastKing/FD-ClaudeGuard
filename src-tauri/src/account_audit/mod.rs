@@ -412,9 +412,141 @@ pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&st
     true
 }
 
-/// 使用默认审计缓存路径判断指定组织（或默认主档案）是否为安全 Free 套餐
+/// 单一原语：判断字符串是否为有效付费套餐标签（排除空串 / Free / 未知）
+fn is_paid_plan_label(p: &str) -> bool {
+    let t = p.trim();
+    !t.is_empty() && !t.eq_ignore_ascii_case("Free") && t != "未知"
+}
+
+/// 单一原语：当云端缓存仍停留在旧 `Free` 快照时，联合检查本地桌面端与同组织 CLI 是否已观测到更新的付费套餐跃迁；
+/// 若命中返回 `Some((付费套餐标签, 推断升级时间戳ms))`，主报告、HUD 与后台 watchdog 100% 复用此判定。
+pub(crate) fn resolve_local_paid_override_for_cloud_free(
+    local: &LocalAccountAudit,
+    cloud_snap: Option<&CloudProbeSnapshot>,
+    primary_matches_cli: bool,
+) -> Option<(String, Option<i64>)> {
+    let snap = cloud_snap?;
+    if !snap.plan.eq_ignore_ascii_case("Free") {
+        return None;
+    }
+    let cloud_verified_at_ms = snap.verified_at_ms;
+
+    // 1. 桌面端付费信号（套餐日志或 plan-usage-history.json Free(u:{}) → 付费(fh/sd) 跃迁）
+    let desktop_detected_paid = local
+        .desktop
+        .detected_plan
+        .as_deref()
+        .filter(|p| is_paid_plan_label(p));
+    let desktop_plan_newer = desktop_detected_paid.is_some()
+        && local
+            .desktop
+            .detected_plan_at_ms
+            .map(|ts| ts > cloud_verified_at_ms)
+            .unwrap_or(false);
+    let desktop_usage_newer = local
+        .desktop
+        .inferred_paid_upgrade_at_ms
+        .map(|ts| ts > cloud_verified_at_ms)
+        .unwrap_or(false);
+    if desktop_plan_newer || desktop_usage_newer {
+        let label = desktop_detected_paid
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "已付费".to_string());
+        let upgrade_ts = local
+            .desktop
+            .inferred_paid_upgrade_at_ms
+            .filter(|&ts| ts > cloud_verified_at_ms)
+            .or_else(|| local.desktop.detected_plan_at_ms.filter(|&ts| ts > cloud_verified_at_ms));
+        return Some((label, upgrade_ts));
+    }
+
+    // 2. 同组织 CLI 本地凭据 / ~/.claude.json 付费信号（解决纯 CLI 或仅 CLI 升级被旧 Free 快照锁死 7 天的问题）
+    if primary_matches_cli {
+        let cli_paid_label = local
+            .claude_json
+            .plan_label
+            .as_deref()
+            .filter(|p| is_paid_plan_label(p))
+            .map(ToString::to_string)
+            .or_else(|| {
+                local_scan::normalize_plan_label(
+                    None,
+                    local.credentials.subscription_type.as_deref(),
+                    local.credentials.rate_limit_tier.as_deref(),
+                )
+                .filter(|p| is_paid_plan_label(p))
+            });
+        if let Some(plan) = cli_paid_label {
+            let sub_created_ms = local
+                .claude_json
+                .subscription_created_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.timestamp_millis());
+            let latest_cli_ts = [
+                sub_created_ms,
+                local.claude_json.modified_at_ms,
+                local.credentials.modified_at_ms,
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if latest_cli_ts.map(|ts| ts > cloud_verified_at_ms).unwrap_or(false) {
+                return Some((plan, sub_created_ms.filter(|&ts| ts > cloud_verified_at_ms).or(latest_cli_ts)));
+            }
+        }
+    }
+
+    None
+}
+
+/// 使用默认审计缓存路径判断指定组织（或默认主档案）是否为安全 Free 套餐；
+/// 额外轻量核对当前本地 CLI 凭据/配置，防止用户在旧 Free 缓存有效期内升级 Pro 后被后台 watchdog 误吞真实 OAuth 403。
 pub fn is_known_safe_free_org_from_cache(org_prefix8: Option<&str>) -> bool {
-    is_known_safe_free_org_in_cache_path(&default_audit_cache_path(), org_prefix8)
+    let cache_path = default_audit_cache_path();
+    if !is_known_safe_free_org_in_cache_path(&cache_path, org_prefix8) {
+        return false;
+    }
+    let store = load_audit_cache_store(&cache_path);
+    let snap_opt = match org_prefix8.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(org) => store
+            .profiles
+            .values()
+            .filter_map(|p| p.last_snapshot.as_ref())
+            .find(|s| {
+                s.org_id_prefix8
+                    .as_deref()
+                    .map(|o| o.eq_ignore_ascii_case(org))
+                    .unwrap_or(false)
+            }),
+        None => store
+            .profiles
+            .get("default")
+            .and_then(|p| p.last_snapshot.as_ref()),
+    };
+    let Some(snap) = snap_opt else {
+        return false;
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    let cli_dir = crate::config::resolve_claude_cli_dir();
+    let claude_json_path = crate::config::resolve_claude_json_path();
+    let claude_json = local_scan::scan_claude_json(claude_json_path.as_deref(), now_ms);
+    let credentials = local_scan::scan_credentials_meta(cli_dir.as_deref(), now_ms);
+    let target_org = org_prefix8
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(snap.org_id_prefix8.as_deref());
+    let matches_cli = match (claude_json.org_uuid_prefix8.as_deref(), target_org) {
+        (Some(c), Some(t)) => c.eq_ignore_ascii_case(t),
+        (None, _) => credentials.exists,
+        _ => false,
+    };
+    let probe_local = LocalAccountAudit {
+        claude_json,
+        credentials,
+        ..Default::default()
+    };
+    resolve_local_paid_override_for_cloud_free(&probe_local, Some(snap), matches_cli).is_none()
 }
 
 /// 单独登记一条脱敏账号元数据（即使本次核验因需切换确认未覆盖主档案，也保留脱敏邮箱映射供提示与清理弹窗使用）
@@ -1913,49 +2045,27 @@ pub fn build_account_audit_report_with_known(
     let geo_consistency =
         evaluate_geo_consistency(workspace_geo.as_deref(), exit_country.as_deref());
 
-    let is_paid_plan_str = |p: &str| {
-        let t = p.trim();
-        !t.is_empty() && !t.eq_ignore_ascii_case("Free") && t != "未知"
+    let primary_matches_cli = match (org_id_prefix8.as_deref(), cli_org.as_deref()) {
+        (Some(p), Some(c)) => p.eq_ignore_ascii_case(c),
+        (None, Some(_)) => true,
+        _ => false,
     };
-    let cloud_is_free = cloud_snap
-        .as_ref()
-        .map(|s| s.plan.eq_ignore_ascii_case("Free"))
-        .unwrap_or(false);
-    let cloud_verified_at_ms = cloud_snap.as_ref().map(|s| s.verified_at_ms).unwrap_or(0);
-    let desktop_detected_paid = local
-        .desktop
-        .detected_plan
-        .as_deref()
-        .filter(|p| is_paid_plan_str(p));
-    let desktop_plan_newer_than_cloud = desktop_detected_paid.is_some()
-        && local
-            .desktop
-            .detected_plan_at_ms
-            .map(|ts| ts > cloud_verified_at_ms)
-            .unwrap_or(false);
-    let upgrade_usage_newer_than_cloud = local
+    // 复用全仓唯一「本地桌面端 + 同组织 CLI 付费跃迁覆盖旧 Free 云端快照」原语，解除 7 天锁死
+    let local_paid_override = resolve_local_paid_override_for_cloud_free(
+        &local,
+        cloud_snap.as_ref(),
+        primary_matches_cli,
+    );
+    let local_paid_overrides_cloud_free = local_paid_override.is_some();
+
+    // 本地观测到的精确升级时间（优先 plan-usage-history.json 的 Free→付费 跃迁时间戳，次选晚于旧 Free 云端核验的套餐日志/CLI 凭据时间戳）
+    let inferred_local_upgrade_at_ms = local
         .desktop
         .inferred_paid_upgrade_at_ms
-        .map(|ts| ts > cloud_verified_at_ms)
-        .unwrap_or(false);
-    // 若本地桌面端在旧 Free 云端核验之后已明确出现付费套餐日志或 Free(u:{}) → 付费(fh/sd) 跃迁，
-    // 解除旧 Free 云端缓存锁死，零 sk 自动刷新套餐与 24h 支付敏感期
-    let local_paid_overrides_cloud_free =
-        cloud_is_free && (desktop_plan_newer_than_cloud || upgrade_usage_newer_than_cloud);
+        .or_else(|| local_paid_override.as_ref().and_then(|(_, ts)| *ts));
 
-    // 本地观测到的精确升级时间（优先 plan-usage-history.json 的 Free→付费 跃迁时间戳，次选晚于旧 Free 云端核验的套餐日志时间戳）
-    let inferred_local_upgrade_at_ms = local.desktop.inferred_paid_upgrade_at_ms.or(
-        if local_paid_overrides_cloud_free {
-            local.desktop.detected_plan_at_ms
-        } else {
-            None
-        },
-    );
-
-    let plan = if local_paid_overrides_cloud_free {
-        desktop_detected_paid
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "已付费".into())
+    let plan = if let Some((paid_label, _)) = local_paid_override {
+        paid_label
     } else {
         cloud_snap
             .as_ref()
@@ -2146,11 +2256,6 @@ pub fn build_account_audit_report_with_known(
 
     // BUG-P1-16：仅当主档案非 Free 且与 CLI 属同一组织（或本身以 CLI 为主）时才允许回退 CLI 的 subscription_created_at 推算续费日
     let primary_is_free = plan.eq_ignore_ascii_case("Free");
-    let primary_matches_cli = match (org_id_prefix8.as_deref(), cli_org.as_deref()) {
-        (Some(p), Some(c)) => p.eq_ignore_ascii_case(c),
-        (None, Some(_)) => true,
-        _ => false,
-    };
     let (subscription_renew_label, subscription_renew_is_estimated) = if primary_is_free {
         ("Free 无订阅".into(), false)
     } else {
@@ -2831,7 +2936,27 @@ fn build_quota_summary(
             .then_with(|| b.priority_rank.cmp(&a.priority_rank))
     });
 
-    if let Some(best) = candidates.into_iter().next() {
+    // 若最新候选存在物理上界越界（如历史测试残留脏文件导致 5h 倒计时 > 5h15m），优先回退到下一个完全合法的候选源，避免脏文件压死正常缓存
+    let is_candidate_physically_valid = |c: &QuotaCandidate| -> bool {
+        let five_oob = statusline_bridge::is_quota_reset_out_of_bounds(
+            c.five_hour_resets_at.as_deref(),
+            now_ms,
+            statusline_bridge::FIVE_HOUR_MAX_FUTURE_MS,
+        );
+        let seven_oob = statusline_bridge::is_quota_reset_out_of_bounds(
+            c.seven_day_resets_at.as_deref(),
+            now_ms,
+            statusline_bridge::SEVEN_DAY_MAX_FUTURE_MS,
+        );
+        !five_oob && !seven_oob
+    };
+    let best_idx = candidates
+        .iter()
+        .position(is_candidate_physically_valid)
+        .unwrap_or(0);
+
+    if !candidates.is_empty() {
+        let best = candidates.swap_remove(best_idx);
         let fetched_ms = best.fetched_at_ms;
         let short = if fetched_ms > 0 {
             format_short_age(fetched_ms, now_ms)
@@ -2857,6 +2982,37 @@ fn build_quota_summary(
             .unwrap_or(false);
         let any_activity_5h = local.behavior.last_5h.assistant_turns > 0 || desktop_active_5h;
         let any_activity_7d = local.behavior.last_7d.assistant_turns > 0 || desktop_active_7d;
+
+        // 物理窗口上界校验：若同份快照任一窗口越界，整份快照视为异常缓存全部拦截，杜绝假数据混入
+        let resets_5h_out_of_bounds = statusline_bridge::is_quota_reset_out_of_bounds(
+            best.five_hour_resets_at.as_deref(),
+            now_ms,
+            statusline_bridge::FIVE_HOUR_MAX_FUTURE_MS,
+        );
+        let resets_7d_out_of_bounds = statusline_bridge::is_quota_reset_out_of_bounds(
+            best.seven_day_resets_at.as_deref(),
+            now_ms,
+            statusline_bridge::SEVEN_DAY_MAX_FUTURE_MS,
+        );
+        if resets_5h_out_of_bounds || resets_7d_out_of_bounds {
+            let reason = format!(
+                "{} 检测到重置时间超出 Claude 物理窗口上限，已拦截异常缓存，待客户端同步或手动核验",
+                best.source_label
+            );
+            return QuotaDisplaySummary {
+                five_hour_pct: None,
+                seven_day_pct: None,
+                five_hour_resets_at: None,
+                seven_day_resets_at: None,
+                stamp_short: "待同步".into(),
+                source_label: best.source_label.to_string(),
+                stamp_tooltip: reason.clone(),
+                five_hour_offline_note: Some(reason.clone()),
+                seven_day_offline_note: Some(reason),
+                soft_locked,
+                source: DataSource::Unknown,
+            };
+        }
 
         // P1-12：5h 窗口过窗检测——窗口过期或已过重置点时绝不捏造 0%（跨设备或网页端可能已消耗额度），一律返回 None + 诚实待刷新说明
         let cache_expired_5h = fetched_ms > 0 && now_ms.saturating_sub(fetched_ms) > FIVE_HOUR_MS;
@@ -2974,29 +3130,18 @@ pub fn collect_quick_hud_quota(ctx: &ProfileContext, cache_path: &Path) -> Quota
         (Some(c), Some(a)) => c.eq_ignore_ascii_case(a),
         _ => true,
     };
-    // P1-12：HUD 快读与主报告共享同一套「本地付费信号覆盖旧 Free 云端缓存」判定，Free 升级 Pro 后悬浮窗立即解禁
+    // P1-12：HUD 快读与主报告 100% 复用唯一原语 `resolve_local_paid_override_for_cloud_free`，Free 升级 Pro（桌面端或 CLI）后悬浮窗立即解禁
     let cloud_is_free = cloud_snap
         .map(|s| s.plan.eq_ignore_ascii_case("Free"))
         .unwrap_or(false);
-    let cloud_verified_at_ms = last_verified_ms.unwrap_or(0);
+    let local_paid_overrides_cloud_free =
+        resolve_local_paid_override_for_cloud_free(&local, cloud_snap, primary_matches_cli)
+            .is_some();
     let desktop_detected_paid = local
         .desktop
         .detected_plan
         .as_deref()
-        .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("Free") && *p != "未知");
-    let desktop_plan_newer_than_cloud = desktop_detected_paid.is_some()
-        && local
-            .desktop
-            .detected_plan_at_ms
-            .map(|ts| ts > cloud_verified_at_ms)
-            .unwrap_or(false);
-    let upgrade_usage_newer_than_cloud = local
-        .desktop
-        .inferred_paid_upgrade_at_ms
-        .map(|ts| ts > cloud_verified_at_ms)
-        .unwrap_or(false);
-    let local_paid_overrides_cloud_free =
-        cloud_is_free && (desktop_plan_newer_than_cloud || upgrade_usage_newer_than_cloud);
+        .filter(|p| is_paid_plan_label(p));
     let local_desktop_confirms_paid =
         local_paid_overrides_cloud_free || desktop_detected_paid.is_some() || local.desktop.inferred_paid_upgrade_at_ms.is_some();
 
@@ -3178,35 +3323,14 @@ pub fn apply_claude_privacy_env_fix(cli_dir: &Path) -> Result<String, String> {
     Ok("已无损补齐 4/4 隐私降噪环境变量（已锁定首次基线，可随时精准撤回）".into())
 }
 
-/// 共享给桌面端与控制台的一键清空 `~/.claude/telemetry` 目录
+/// 共享给桌面端与控制台的一键清空 `~/.claude/telemetry` 目录（全链路重解析点/Junction 校验，禁裸 remove_dir_all）
 pub fn clean_claude_telemetry_dir(cli_dir: &Path) -> Result<(usize, u64), String> {
     let tel_dir = cli_dir.join("telemetry");
-    if !tel_dir.exists() {
+    if !tel_dir.exists() && fs::symlink_metadata(&tel_dir).is_err() {
         return Ok((0, 0));
     }
-    let mut removed = 0usize;
-    let mut freed = 0u64;
-    let rd = fs::read_dir(&tel_dir).map_err(|e| format!("读取 telemetry 目录失败: {e}"))?;
-    for ent in rd.flatten() {
-        let p = ent.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            let _ = fs::remove_dir_all(&p);
-            removed += 1;
-        } else {
-            let len = meta.len();
-            if fs::remove_file(&p).is_ok() {
-                removed += 1;
-                freed = freed.saturating_add(len);
-            }
-        }
-    }
-    Ok((removed, freed))
+    crate::config::remove_dir_contents_safe(&tel_dir)
+        .map_err(|e| format!("清理 telemetry 目录失败: {e}"))
 }
 
 /// 共享给桌面端与控制台的一键还原官方 API 端点（First-Write-Wins 备份 `settings.json` + HKCU/HKLM 冲突环境变量）
@@ -5775,5 +5899,60 @@ mod tests {
         );
         assert_eq!(rep_passed.score_result.max_score, 110);
         assert!(rep_passed.score_result.score > 100);
+    }
+
+    #[test]
+    fn quota_summary_blocks_poisoned_out_of_bounds_cache_and_falls_back_to_valid_source() {
+        let now_ms = 1_796_614_745_000i64; // 2026-12-07T03:39:05Z
+        let mut local = LocalAccountAudit {
+            profile_id: "default".into(),
+            scanned_at_ms: now_ms,
+            ..Default::default()
+        };
+        local.claude_json.org_uuid_prefix8 = Some("a4722ea6".into());
+        // 1) 仅有被污染的 statusline 缓存（5h 重置在 20h+ 之后）→ 整份拦截（连同份 7d 15% 一并清零）
+        local.statusline_usage = Some(local_scan::CachedUsageSummary {
+            fetched_at_ms: Some(now_ms - 60_000),
+            org_prefix8: Some("a4722ea6".into()),
+            five_hour_pct: Some(27.4),
+            five_hour_resets_at: Some("2026-12-08T00:00:00Z".into()),
+            five_hour_locked_reason: None,
+            seven_day_pct: Some(15.0),
+            seven_day_resets_at: Some("2026-12-12T00:00:00Z".into()),
+            seven_day_locked_reason: None,
+            cached_extra_usage_disabled_reason: None,
+        });
+
+        let blocked = build_quota_summary(&local, None, None, false, now_ms, true, Some("a4722ea6"));
+        assert_eq!(blocked.five_hour_pct, None, "超 5h 上限的脏缓存不得透传 5h 百分比");
+        assert_eq!(blocked.seven_day_pct, None, "同份脏缓存的 7d 假百分比也不得放行");
+        assert_eq!(blocked.five_hour_resets_at, None);
+        assert_eq!(blocked.seven_day_resets_at, None);
+        assert_eq!(blocked.stamp_short, "待同步");
+        assert!(
+            blocked
+                .five_hour_offline_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("物理窗口上限"),
+            "必须附带明确的异常缓存拦截说明"
+        );
+
+        // 2) 当同时存在更早但物理合法的桌面端缓存（3% / 0%）时，必须自动跳过脏 statusline 缓存并回退展示合法来源
+        local.desktop.cached_usage = Some(local_scan::CachedUsageSummary {
+            fetched_at_ms: Some(now_ms - 300_000),
+            org_prefix8: Some("a4722ea6".into()),
+            five_hour_pct: Some(3.0),
+            five_hour_resets_at: Some("2026-12-07T06:20:00Z".into()),
+            five_hour_locked_reason: None,
+            seven_day_pct: Some(0.0),
+            seven_day_resets_at: Some("2026-12-11T18:00:00Z".into()),
+            seven_day_locked_reason: None,
+            cached_extra_usage_disabled_reason: None,
+        });
+        let fallback = build_quota_summary(&local, None, None, false, now_ms, true, Some("a4722ea6"));
+        assert_eq!(fallback.five_hour_pct, Some(3));
+        assert_eq!(fallback.seven_day_pct, Some(0));
+        assert_eq!(fallback.source_label, "桌面端缓存");
     }
 }

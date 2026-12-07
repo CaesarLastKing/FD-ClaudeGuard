@@ -1636,11 +1636,12 @@ fn create_snapshot_zip_for_categories_inner(
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
     let file_name = format!("claude-backup-{kind}-{ts}.zip");
     let final_path = bdir.join(&file_name);
-    let tmp_path = bdir.join(format!("{file_name}.tmp"));
+    let (tmp_path, file) = crate::config::create_unique_temp_file_safe(
+        bdir,
+        &file_name,
+        &format!("[{FD_ERR_BACKUP_TX}] 创建临时备份 ZIP 失败"),
+    )?;
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
-
-    let file = File::create(&tmp_path)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 创建临时备份 ZIP 失败: {e}"))?;
     let mut zip = ZipWriter::new(file);
 
     let mut total_files = 0usize;
@@ -1700,8 +1701,11 @@ fn create_snapshot_zip_for_categories_inner(
     zip.finish()
         .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 封存 ZIP 快照失败: {e}"))?;
 
-    fs::rename(&tmp_path, &final_path)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 原子提交备份快照失败: {e}"))?;
+    crate::config::atomic_replace_file_safe(
+        &tmp_path,
+        &final_path,
+        &format!("[{FD_ERR_BACKUP_TX}] 原子提交备份快照失败"),
+    )?;
     tmp_guard.disarm();
 
     prune_old_backups(bdir, MAX_BACKUP_RETENTION);
@@ -2479,17 +2483,12 @@ pub fn atomic_extract_and_swap_with_roots(
     Ok(extracted)
 }
 
-/// 校验目标路径不是符号链接 / Junction，杜绝还原写回时软链穿越覆盖外部系统文件
+/// 校验目标路径及全部私有祖先目录均非符号链接 / NTFS Junction，杜绝还原写回时软链穿越覆盖外部系统文件
 fn ensure_not_symlink_target(path: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "[{FD_ERR_BACKUP_TX}] 检测到还原目标为符号链接/Junction，已安全拦截: {}",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
+    crate::config::ensure_no_reparse_point_in_path(
+        path,
+        &format!("[{FD_ERR_BACKUP_TX}] 还原目标重解析点校验失败"),
+    )
 }
 
 /// 清理将被本次还原覆盖的同级目录内的新增脏文件（如 SQLite `-wal`/`-shm`、LevelDB `.ldb` 与旧日志），
@@ -2533,11 +2532,12 @@ fn purge_restorable_stale_files(src: &Path, dst: &Path, is_classic_local: bool) 
                             for child in rd.flatten() {
                                 let cp = child.path();
                                 if let Ok(cm) = fs::symlink_metadata(&cp) {
-                                    if cm.file_type().is_symlink() {
+                                    if crate::config::is_reparse_or_symlink_meta(&cm) {
                                         continue;
                                     }
                                     if cm.is_dir() {
-                                        let _ = fs::remove_dir_all(&cp);
+                                        let _ = crate::config::remove_dir_contents_safe(&cp);
+                                        let _ = fs::remove_dir(&cp);
                                     } else {
                                         let _ = fs::remove_file(&cp);
                                     }
@@ -2822,13 +2822,16 @@ pub fn export_ai_diagnostic_bundle(
     let out_dir = dirs::desktop_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
-    // BUG-P2-05：精确到秒且先写临时文件再原子重命名，防同分钟覆盖与中途损坏
+    // BUG-P2-05：精确到秒且采用不可预测独占临时文件 + 原子提交，防并发碰撞与软链覆写
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let zip_path = out_dir.join(format!("FDClaudeGuard-诊断包-{ts}.zip"));
-    let tmp_path = out_dir.join(format!("FDClaudeGuard-诊断包-{ts}.zip.tmp"));
+    let zip_name = format!("FDClaudeGuard-诊断包-{ts}.zip");
+    let zip_path = out_dir.join(&zip_name);
+    let (tmp_path, file) = crate::config::create_unique_temp_file_safe(
+        &out_dir,
+        &zip_name,
+        "创建诊断包 ZIP 失败",
+    )?;
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
-
-    let file = File::create(&tmp_path).map_err(|e| format!("创建诊断包 ZIP 失败: {e}"))?;
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
@@ -2873,8 +2876,7 @@ pub fn export_ai_diagnostic_bundle(
 
     zip.finish()
         .map_err(|e| format!("封存诊断包 ZIP 失败: {e}"))?;
-    fs::rename(&tmp_path, &zip_path)
-        .map_err(|e| format!("原子提交诊断包 ZIP 失败: {e}"))?;
+    crate::config::atomic_replace_file_safe(&tmp_path, &zip_path, "原子提交诊断包 ZIP 失败")?;
     tmp_guard.disarm();
 
     crate::logger::log_event(

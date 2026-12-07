@@ -312,10 +312,37 @@
 .audit-acct-quota {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  column-gap: 10px;
+  row-gap: 6px;
   padding: 8px 0;
   border-top: 1px solid var(--divider);
   border-bottom: 1px solid var(--divider);
+}
+
+.audit-q-meta {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--text-3);
+}
+
+.audit-q-platform {
+  font-weight: 500;
+  color: var(--text-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.audit-q-source {
+  color: var(--text-4);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .audit-q-col {

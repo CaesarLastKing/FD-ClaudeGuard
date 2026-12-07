@@ -1508,14 +1508,12 @@ export function SettingsModal() {
                   {/* 区块 1：网络急救 */}
                   <div id="s-blk-rescue">
                     <div className="s-sec-hd">
-                      <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                         <span className="s-sec-title">网络急救</span>
-                        {overviewLoading && !overview ? (
+                        {!overview && !overviewError ? (
                           <span className="guard-chip guard-chip-neutral">检测中</span>
-                        ) : overviewError && !overview ? (
+                        ) : !overview && overviewError ? (
                           <span className="guard-chip guard-chip-fail">检测失败</span>
-                        ) : overviewError ? (
-                          <span className="guard-chip guard-chip-warn">状态刷新失败</span>
                         ) : hasLoopbackDns ? (
                           <span className="guard-chip guard-chip-fail">
                             检测到死 DNS：{overview?.loopbackDnsAdapters.join("、")}
@@ -1530,11 +1528,21 @@ export function SettingsModal() {
                           </span>
                         ) : hasResidualFw ? (
                           <span className="guard-chip guard-chip-fail">检测到残留防火墙规则</span>
+                        ) : overviewError ? (
+                          <span className="guard-chip guard-chip-warn">状态刷新失败</span>
                         ) : snapshot.killSwitchActive ? (
                           <span className="guard-chip guard-chip-warn">熔断防护生效中</span>
                         ) : (
                           <span className="guard-chip guard-chip-pass">网络正常</span>
                         )}
+                        {overview &&
+                          overviewError &&
+                          (hasLoopbackDns ||
+                            hasClashDnsDeadlock ||
+                            hasClashGlobalDirectTrap ||
+                            hasResidualFw) && (
+                            <span className="guard-chip guard-chip-warn">状态刷新失败</span>
+                          )}
                       </div>
                       <span className="s-sec-note">含防火墙防自锁清理，无异常项自动跳过</span>
                     </div>

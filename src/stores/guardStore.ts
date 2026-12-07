@@ -190,6 +190,7 @@ let preflightEventGen = 0;
 let nodesReqSeq = 0;
 let ackLogReqSeq = 0;
 let accountAuditReqSeq = 0;
+let accountAuditInFlightCount = 0;
 let configReqSeq = 0;
 // 深度核验事件版本号：防止 invoke 返回值晚于事件终态倒灌 running:true 永锁主按钮
 let deepAuditEventSeq = 0;
@@ -236,11 +237,14 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
 
   async bootstrap() {
     const seqPre = ++preflightReqSeq;
+    const startPreEventGen = preflightEventGen;
     const seqNode = ++nodesReqSeq;
     const seqAudit = ++accountAuditReqSeq;
     const seqCfg = ++configReqSeq;
     const beforeAuditEvSeq = deepAuditEventSeq;
-    set({ checking: true });
+    preflightInFlightCount += 1;
+    accountAuditInFlightCount += 1;
+    set({ checking: true, accountAuditLoading: true });
     try {
       let auditErr: string | null = null;
       const [config, preflight, startupAudit, nodeReport, deepAudit] = await Promise.all([
@@ -262,10 +266,12 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       const firstFail =
         preflight.items.find((x) => x.part === "must" && x.status !== "ok") ??
         preflight.items[0];
+      const canApplyPreflight =
+        seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
       set((state) => ({
         config: seqCfg === configReqSeq ? config : state.config,
         snapshot,
-        preflight: seqPre === preflightReqSeq ? preflight : state.preflight,
+        preflight: canApplyPreflight ? preflight : state.preflight,
         startupAudit,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
         deepAudit:
@@ -275,11 +281,17 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         ackedLogIds: Array.isArray(config.ackedLogIds) ? config.ackedLogIds : [],
         selectedCheckId: firstFail?.id ?? "node_proxy",
         initialized: true,
-        checking: false,
       }));
     } catch (err) {
-      set({ checking: false, initialized: true });
+      set({ initialized: true });
       get().pushToast("初始化探测失败", String(err), "danger");
+    } finally {
+      preflightInFlightCount = Math.max(0, preflightInFlightCount - 1);
+      accountAuditInFlightCount = Math.max(0, accountAuditInFlightCount - 1);
+      set((state) => ({
+        checking: preflightInFlightCount > 0 ? state.checking : false,
+        accountAuditLoading: accountAuditInFlightCount > 0 ? state.accountAuditLoading : false,
+      }));
     }
   },
 
@@ -315,7 +327,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         );
       }
     } catch (err) {
-      get().pushToast("重新实测失败", String(err), "danger");
+      if (seq === preflightReqSeq) {
+        get().pushToast("重新实测失败", String(err), "danger");
+      }
     } finally {
       preflightInFlightCount = Math.max(0, preflightInFlightCount - 1);
       if (preflightInFlightCount === 0) {
@@ -327,6 +341,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   async fixPreflightItem(itemId) {
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
+    const startPreEventGen = preflightEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, fixingItemId: itemId });
     try {
@@ -335,8 +350,10 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         ipc.auditStartupItems(),
         ipc.getNodesAndQuality(),
       ]);
+      const canApplyPreflight =
+        seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
       set((state) => ({
-        preflight: seqPre === preflightReqSeq ? res.report : state.preflight,
+        preflight: canApplyPreflight ? res.report : state.preflight,
         snapshot: res.snapshot,
         startupAudit,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
@@ -359,6 +376,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   async oneClickFixAll() {
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
+    const startPreEventGen = preflightEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, fixingItemId: "__all__" });
     try {
@@ -367,8 +385,10 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         ipc.auditStartupItems(),
         ipc.getNodesAndQuality(),
       ]);
+      const canApplyPreflight =
+        seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
       set((state) => ({
-        preflight: seqPre === preflightReqSeq ? res.report : state.preflight,
+        preflight: canApplyPreflight ? res.report : state.preflight,
         snapshot: res.snapshot,
         startupAudit,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
@@ -496,13 +516,16 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   async switchNode(name, forceIgnoreRisk = false) {
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
+    const startPreEventGen = preflightEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, switchingNodeName: name });
     try {
       const res = await ipc.switchLockedNode(name, forceIgnoreRisk);
       const nodeReport = await ipc.getNodesAndQuality();
+      const canApplyPreflight =
+        seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
       set((state) => ({
-        preflight: seqPre === preflightReqSeq ? res.report : state.preflight,
+        preflight: canApplyPreflight ? res.report : state.preflight,
         snapshot: res.snapshot,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
         fixing: false,
@@ -634,11 +657,12 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
 
   async refreshAccountAudit(silent = false) {
     const seq = ++accountAuditReqSeq;
+    accountAuditInFlightCount += 1;
     set({ accountAuditLoading: true, accountAuditError: null });
     try {
       const report = await ipc.auditAccountLocal();
       if (seq !== accountAuditReqSeq) return;
-      set({ accountAudit: report, accountAuditLoading: false, accountAuditError: null });
+      set({ accountAudit: report, accountAuditError: null });
       if (!silent) {
         get().pushToast(
           "本地只读审计已刷新",
@@ -649,16 +673,25 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     } catch (err) {
       if (seq !== accountAuditReqSeq) return;
       const msg = String(err);
-      set({ accountAuditLoading: false, accountAuditError: msg });
+      set({ accountAuditError: msg });
       if (!silent) {
         get().pushToast("账户审计刷新失败", msg, "danger");
+      }
+    } finally {
+      accountAuditInFlightCount = Math.max(0, accountAuditInFlightCount - 1);
+      if (accountAuditInFlightCount === 0) {
+        set({ accountAuditLoading: false });
       }
     }
   },
 
   setAccountAudit(report) {
     accountAuditReqSeq += 1;
-    set({ accountAudit: report, accountAuditLoading: false, accountAuditError: null });
+    set((state) => ({
+      accountAudit: report,
+      accountAuditLoading: accountAuditInFlightCount > 0 ? state.accountAuditLoading : false,
+      accountAuditError: null,
+    }));
   },
 
   patchAccountQuota(quota) {

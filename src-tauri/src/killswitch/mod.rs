@@ -803,6 +803,39 @@ pub fn parse_claude_connections_with_custom(
     )
 }
 
+/// P0-4：精准提取主机名（正确剥离 IPv4:port 与 `[IPv6]:port`，不误截裸 IPv6 `::1`）并判断是否本机回环地址
+fn extract_host_without_port(host_raw: &str) -> String {
+    let trimmed = host_raw.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_string();
+        }
+    }
+    // 含单个冒号视为 host:port；含多个冒号为裸 IPv6（如 ::1 或 fe80::1），保留原样不按冒号截断
+    let colon_count = trimmed.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1 {
+        trimmed.split(':').next().unwrap_or(&trimmed).to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn is_loopback_host(host_only: &str) -> bool {
+    let h = host_only.trim().trim_end_matches('.');
+    if h.eq_ignore_ascii_case("localhost") || h.ends_with(".localhost") || h == "::1" {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    false
+}
+
 /// 全参数 Mihomo 连接解析器：覆盖桌面端（含 `cowork-svc.exe`）、CLI 与网页端，并在开启 `lock_cf_and_stripe` 时捕获逃逸的 CF/hCaptcha/Stripe 连接
 pub fn parse_claude_connections_with_options(
     raw_json: &str,
@@ -879,39 +912,6 @@ pub fn parse_claude_connections_with_options(
         } else {
             format!("{host_raw}:{port}")
         };
-
-/// P0-4：精准提取主机名（正确剥离 IPv4:port 与 `[IPv6]:port`，不误截裸 IPv6 `::1`）并判断是否本机回环地址
-fn extract_host_without_port(host_raw: &str) -> String {
-    let trimmed = host_raw.trim().to_ascii_lowercase();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return rest[..end].to_string();
-        }
-    }
-    // 含单个冒号视为 host:port；含多个冒号为裸 IPv6（如 ::1 或 fe80::1），保留原样不按冒号截断
-    let colon_count = trimmed.bytes().filter(|&b| b == b':').count();
-    if colon_count == 1 {
-        trimmed.split(':').next().unwrap_or(&trimmed).to_string()
-    } else {
-        trimmed
-    }
-}
-
-fn is_loopback_host(host_only: &str) -> bool {
-    let h = host_only.trim().trim_end_matches('.');
-    if h.eq_ignore_ascii_case("localhost") || h.ends_with(".localhost") || h == "::1" {
-        return true;
-    }
-    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
-        return match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-            }
-        };
-    }
-    false
-}
 
         let effective_proc_for_match = resolved_proc.unwrap_or(raw_process);
         let lower_proc = effective_proc_for_match.to_lowercase();
@@ -1128,12 +1128,7 @@ pub async fn auto_cut_severe_leaks_on(
     conns: &[ClaudeConn],
 ) -> (Vec<String>, std::collections::HashSet<String>) {
     let has_active_claude_session = conns.iter().any(|c| {
-        let host_only = c
-            .host
-            .split(':')
-            .next()
-            .unwrap_or(&c.host)
-            .to_ascii_lowercase();
+        let host_only = extract_host_without_port(&c.host);
         let is_core_or_kyc = crate::mihomo::CLAUDE_CORE_DOMAINS
             .iter()
             .any(|&d| host_matches_suffix(&host_only, d))
@@ -1148,12 +1143,7 @@ pub async fn auto_cut_severe_leaks_on(
         if !c.anomaly || !c.severe_leak || c.id.is_empty() {
             continue;
         }
-        let host_only = c
-            .host
-            .split(':')
-            .next()
-            .unwrap_or(&c.host)
-            .to_ascii_lowercase();
+        let host_only = extract_host_without_port(&c.host);
         let is_shared_infra = crate::mihomo::CF_STRIPE_OPTIONAL_DOMAINS
             .iter()
             .any(|&d| host_matches_suffix(&host_only, d));

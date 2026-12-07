@@ -262,24 +262,65 @@ pub fn default_config_path() -> PathBuf {
     base.join(".fd-claude-guard").join("config.json")
 }
 
-/// 全仓唯一 Claude Code CLI 配置目录解析原语：优先遵守 `CLAUDE_CONFIG_DIR`，未设时回退 `~/.claude`
+/// 校验用户可控的 `CLAUDE_CONFIG_DIR` 路径是否安全（拒绝盘符根、Windows/Program Files/ProgramData 等系统目录、或含符号链接/NTFS Junction 的路径）
+pub(crate) fn is_safe_claude_config_dir(dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() || dir.parent().is_none() {
+        return false;
+    }
+    let norm = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if norm.is_empty() || norm.ends_with(':') {
+        return false;
+    }
+    for env_key in [
+        "SystemRoot",
+        "WINDIR",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ] {
+        if let Ok(val) = std::env::var(env_key) {
+            let sys_norm = val
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !sys_norm.is_empty()
+                && (norm == sys_norm || norm.starts_with(&format!("{sys_norm}\\")))
+            {
+                return false;
+            }
+        }
+    }
+    ensure_no_reparse_point_in_path(dir, "校验 CLAUDE_CONFIG_DIR 失败").is_ok()
+}
+
+/// 全仓唯一 Claude Code CLI 配置目录解析原语：优先遵守安全的 `CLAUDE_CONFIG_DIR`，未设或不安全时回退 `~/.claude`
 pub fn resolve_claude_cli_dir() -> Option<PathBuf> {
     std::env::var("CLAUDE_CONFIG_DIR")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .filter(|p| is_safe_claude_config_dir(p))
         .or_else(|| dirs::home_dir().map(|h| h.join(".claude")))
 }
 
-/// 全仓唯一 `.claude.json` 路径解析原语：若设置 `CLAUDE_CONFIG_DIR` 且其中存在 `.claude.json` 则优先返回，否则回退 `~/.claude.json`
+/// 全仓唯一 `.claude.json` 路径解析原语：若设置安全的 `CLAUDE_CONFIG_DIR` 且其中存在 `.claude.json` 则优先返回，否则回退 `~/.claude.json`
 pub fn resolve_claude_json_path() -> Option<PathBuf> {
     if let Ok(custom) = std::env::var("CLAUDE_CONFIG_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed).join(".claude.json");
-            if candidate.exists() {
-                return Some(candidate);
+            let dir = PathBuf::from(trimmed);
+            if is_safe_claude_config_dir(&dir) {
+                let candidate = dir.join(".claude.json");
+                if candidate.exists() {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -316,26 +357,27 @@ pub fn load_config(path: &Path) -> AppConfig {
     cfg
 }
 
-/// 全仓统一重解析点（符号链接 / Windows NTFS Junction）安全守卫：
-/// - 始终拒绝目标文件自身为 symlink / REPARSE_POINT；
-/// - 父目录仅校验项目/业务私有子目录及其下级（`.fd-claude-guard` / `FDClaudeGuard` / `.claude` / `profiles` / `backups` / `clash-verge`），
-///   不再对 `%USERPROFILE%`、`AppData`、`Temp` 等系统/公共祖先目录一刀切拦截 `0x0400`，避免误杀 OneDrive 云文件与合法迁盘 Junction 用户。
-pub(crate) fn ensure_no_reparse_point_in_path(path: &Path, err_prefix: &str) -> Result<(), String> {
-    fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-        if meta.file_type().is_symlink() {
+/// 统一判断路径元数据是否为符号链接或 Windows NTFS 重解析点（含 Junction）
+pub(crate) fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return true;
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return true;
-            }
-        }
-        false
     }
+    false
+}
 
+/// 全仓统一重解析点（符号链接 / Windows NTFS Junction）安全守卫：
+/// - 始终拒绝目标文件自身为 symlink / REPARSE_POINT；
+/// - 父目录仅校验项目/业务私有子目录及其下级，
+///   不再对 `%USERPROFILE%`、`AppData`、`Temp` 等系统/公共祖先目录一刀切拦截 `0x0400`，避免误杀 OneDrive 云文件与合法迁盘 Junction 用户。
+pub(crate) fn ensure_no_reparse_point_in_path(path: &Path, err_prefix: &str) -> Result<(), String> {
     fn normalize_cmp_path(p: &Path) -> String {
         let raw = p.to_string_lossy().replace('/', "\\");
         let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
@@ -378,7 +420,7 @@ pub(crate) fn ensure_no_reparse_point_in_path(path: &Path, err_prefix: &str) -> 
 
     // 1. 检查目标文件自身（若已存在）
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if is_reparse_or_symlink(&meta) {
+        if is_reparse_or_symlink_meta(&meta) {
             return Err(format!(
                 "{err_prefix}（安全拦截：目标路径为符号链接或重解析点，已拒绝覆盖）: {}",
                 path.display()
@@ -394,7 +436,7 @@ pub(crate) fn ensure_no_reparse_point_in_path(path: &Path, err_prefix: &str) -> 
             break;
         }
         if let Ok(meta) = fs::symlink_metadata(dir) {
-            if is_reparse_or_symlink(&meta) {
+            if is_reparse_or_symlink_meta(&meta) {
                 return Err(format!(
                     "{err_prefix}（安全拦截：父目录存在符号链接或 NTFS Junction，已拒绝写入）: {}",
                     dir.display()
@@ -402,6 +444,122 @@ pub(crate) fn ensure_no_reparse_point_in_path(path: &Path, err_prefix: &str) -> 
             }
         }
         cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// 全仓统一防重解析点目录清空原语：
+/// - 入口强制校验目标目录及全部私有祖先链路无 symlink / NTFS Junction；
+/// - 逐层手写递归遍历，遇任何 symlink / REPARSE_POINT 立即跳过绝不进入，彻底取代裸 `fs::remove_dir_all`。
+/// - 返回 `(成功删除条目数, 释放文件字节数)`。
+pub(crate) fn remove_dir_contents_safe(dir: &Path) -> Result<(usize, u64), String> {
+    fn inner(cur: &Path) -> Result<(usize, u64), String> {
+        let Ok(dir_meta) = fs::symlink_metadata(cur) else {
+            return Ok((0, 0));
+        };
+        if is_reparse_or_symlink_meta(&dir_meta) || !dir_meta.is_dir() {
+            return Ok((0, 0));
+        }
+        let mut removed = 0usize;
+        let mut freed = 0u64;
+        let rd = fs::read_dir(cur).map_err(|e| format!("读取目录失败 {}: {e}", cur.display()))?;
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if is_reparse_or_symlink_meta(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                if let Ok((sub_cnt, sub_bytes)) = inner(&p) {
+                    removed = removed.saturating_add(sub_cnt);
+                    freed = freed.saturating_add(sub_bytes);
+                }
+                if fs::remove_dir(&p).is_ok() {
+                    removed = removed.saturating_add(1);
+                }
+            } else if meta.is_file() {
+                let len = meta.len();
+                if fs::remove_file(&p).is_ok() {
+                    removed = removed.saturating_add(1);
+                    freed = freed.saturating_add(len);
+                }
+            }
+        }
+        Ok((removed, freed))
+    }
+
+    if !dir.exists() && fs::symlink_metadata(dir).is_err() {
+        return Ok((0, 0));
+    }
+    ensure_no_reparse_point_in_path(dir, "安全清空目录被拦截")?;
+    inner(dir)
+}
+
+/// 全仓统一不可预测独占临时文件创建原语（用于备份 ZIP / 诊断包等二进制流式写出）
+pub(crate) fn create_unique_temp_file_safe(
+    dir: &Path,
+    file_prefix: &str,
+    err_prefix: &str,
+) -> Result<(PathBuf, fs::File), String> {
+    ensure_no_reparse_point_in_path(dir, err_prefix)?;
+    fs::create_dir_all(dir).map_err(|e| format!("{err_prefix}（创建目录失败）: {e}"))?;
+    ensure_no_reparse_point_in_path(dir, err_prefix)?;
+
+    let seq = CONFIG_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp_path = dir.join(format!("{file_prefix}.tmp.{pid}.{seq}.{nanos:09x}"));
+    ensure_no_reparse_point_in_path(&tmp_path, err_prefix)?;
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("{err_prefix}（独占创建临时文件失败）: {e}"))?;
+    Ok((tmp_path, f))
+}
+
+/// 全仓统一真原子文件提交原语（校验目标无重解析点 + MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)）
+pub(crate) fn atomic_replace_file_safe(
+    tmp_path: &Path,
+    dst_path: &Path,
+    err_prefix: &str,
+) -> Result<(), String> {
+    ensure_no_reparse_point_in_path(dst_path, err_prefix)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let moved = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved != 0 {
+            return Ok(());
+        }
+    }
+    if let Err(rename_err) = fs::rename(tmp_path, dst_path) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(format!("{err_prefix}（原子替换失败，已取消不安全覆盖）: {rename_err}"));
     }
     Ok(())
 }

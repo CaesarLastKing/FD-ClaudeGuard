@@ -1630,6 +1630,90 @@ pub fn collect_log_analysis_with_acked(
         }
     }
 
+    // 跨日志文件重登恢复消歧（防 main1.log 留存旧 session_stale_relogin 而 main.log 已完成重登恢复导致持续误报）
+    let mut latest_relogin_recovery_by_org: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut latest_global_relogin_recovery: Option<String> = None;
+    for ev in &all {
+        if !ev.anomaly && ev.title.contains("已重登恢复") {
+            if latest_global_relogin_recovery
+                .as_deref()
+                .map(|cur| ev.time.as_str() > cur)
+                .unwrap_or(true)
+            {
+                latest_global_relogin_recovery = Some(ev.time.clone());
+            }
+            if let Some(org) = extract_org_prefix8_from_log_text(&ev.context) {
+                let key = org.to_ascii_lowercase();
+                let entry = latest_relogin_recovery_by_org.entry(key).or_default();
+                if ev.time > *entry {
+                    *entry = ev.time.clone();
+                }
+            }
+        }
+    }
+    // 同时扫最新文件尾部的重登成功信号行（哪怕未生成事件）
+    for f in &files {
+        if let Ok(raw) = crate::account_audit::local_scan::read_tail_shared(f, 512 * 1024) {
+            let mut last_ts: Option<String> = None;
+            for line in raw.lines() {
+                if let Some(ts) = extract_timestamp(line) {
+                    last_ts = Some(ts);
+                }
+                let lower = line.to_ascii_lowercase();
+                let is_rec = lower.contains("clearing latched session_stale_relogin")
+                    || lower.contains("dropped the stored session_stale_relogin")
+                    || (lower.contains("[oauth-v2]") && lower.contains("using cached token"))
+                    || lower.contains("[remote-tools-device] authenticated");
+                if is_rec {
+                    if let Some(ref ts) = last_ts {
+                        if latest_global_relogin_recovery
+                            .as_deref()
+                            .map(|cur| ts.as_str() > cur)
+                            .unwrap_or(true)
+                        {
+                            latest_global_relogin_recovery = Some(ts.clone());
+                        }
+                        if let Some(org) = extract_org_prefix8_from_log_text(line) {
+                            let key = org.to_ascii_lowercase();
+                            let entry = latest_relogin_recovery_by_org.entry(key).or_default();
+                            if *ts > *entry {
+                                *entry = ts.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if latest_global_relogin_recovery.is_some() || !latest_relogin_recovery_by_org.is_empty() {
+        for ev in &mut all {
+            if !ev.anomaly || ev.tag != "OAuth v2 鉴权" {
+                continue;
+            }
+            if !ev.context.to_ascii_lowercase().contains("session_stale_relogin") {
+                continue;
+            }
+            let rec_ts = extract_org_prefix8_from_log_text(&ev.context)
+                .and_then(|org| latest_relogin_recovery_by_org.get(&org.to_ascii_lowercase()))
+                .or(latest_global_relogin_recovery.as_ref());
+            if let Some(rts) = rec_ts {
+                if rts.as_str() >= ev.time.as_str() {
+                    ev.anomaly = false;
+                    ev.acked = true;
+                    ev.level = "ok".into();
+                    ev.rule_id = None;
+                    ev.title = "历史登录会话过旧（已重登恢复 · 非封号）".into();
+                    ev.cause = "说明：该条 session_stale_relogin 发生在重新登录之前，后续日志已确认清除旧态并恢复有效令牌，已自动降级留档，不再计入未读风险。".into();
+                    ignored_noise_count = ignored_noise_count.saturating_add(1);
+                    *noise_totals
+                        .entry("已重登恢复的旧会话过期提醒 (session_stale_relogin)")
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
     // 零 sk 补充：若日志中尚未直接打出 plan_changed 字面量，从桌面端 plan-usage-history.json 检测 24h 内 Free→付费 跃迁
     if !all.iter().any(|e| e.tag == "套餐变更") {
         let desktop_roots = crate::account_audit::local_scan::discover_desktop_data_dirs(
