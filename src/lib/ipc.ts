@@ -122,7 +122,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
 
 export const FALLBACK_PREFLIGHT: PreflightReport = {
   checkedAt: "",
-  stage: "v0.4.35",
+  stage: "v0.4.36",
   items: [
     // 1. 代理与节点（改 Clash 配置 · 5 项）
     {

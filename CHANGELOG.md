@@ -7,6 +7,16 @@
 
 ---
 
+## [0.4.36] - 2026-12-08
+
+### [修复][真机验收加固] 重度 CLI 用户 GB 级会话备份预算对称防死锁 + `~/.claude/projects` 项目路径空目录壳清理
+- **备份打包与还原硬预算同源对齐（真机 Gate 3 拦截修复）**：
+  - 针对重度 Claude Code 用户 `~/.claude/projects` 会话流水可达 `1.7 GB+` 的真机场景，将 ZIP 打包端与 `verify_zip_integrity` / `restore_backup_file` 解压预算同步对齐至 `100,000` 条目 / 单文件 `512 MiB` / 总未压缩 `8 GiB`（预留 `32 MiB` 安全余量），并采用 `Deflated(level=1)` 极速流式压缩；
+  - 打包按优先级分层排序，严格保障核心鉴权（`auth` / `cli_auth_and_backups`）与个人 `mcp_sessions` 最先 100% 入包；超出硬预算的超大历史会话流水自动跳过入包并按勾选正常清理，彻底杜绝“打包成功但还原时触发防 ZIP Bomb 超限拦截”的死包问题。
+- **CLI 项目路径空子目录指纹清理**：`backup_and_clean` 补齐对 `~/.claude/{projects,todos,plans,shell-snapshots,ide,debug,cache,statsig,session-env}` 的 `prune_empty_subdirs` 递归空目录清理，消除清理后残留本地工作区路径空文件夹名指纹。
+
+---
+
 ## [0.4.35] - 2026-12-08
 
 ### [重要][安全 & 性能] 4 合 1 内核态 CPU 压降 90%+ + Clash TUN 路由硬化 (v6) + 90s 禁区漂移 0ms 熔断 + 外科级防连坐清洗（3 轮零记忆收敛 0 P0 / 0 P1）

@@ -952,9 +952,16 @@ fn write_file_stream_to_zip(
     } else {
         CompressionMethod::Deflated
     };
-    let options = SimpleFileOptions::default()
-        .compression_method(method)
-        .large_file(true);
+    let options = if method == CompressionMethod::Deflated {
+        SimpleFileOptions::default()
+            .compression_method(method)
+            .compression_level(Some(1))
+            .large_file(true)
+    } else {
+        SimpleFileOptions::default()
+            .compression_method(method)
+            .large_file(true)
+    };
     zip.start_file(zip_name, options)
         .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 写入 ZIP 条目失败: {e}"))?;
     std::io::copy(&mut f, zip)
@@ -1889,10 +1896,29 @@ fn create_snapshot_zip_for_categories_inner(
     let mut total_files = 0usize;
     let mut skipped_cache_files = 0usize;
     let mut skipped_protected_files = 0usize;
+    let mut skipped_budget_files = 0usize;
+    let mut archived_uncompressed_bytes = 0u64;
     let mut archived_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut msix_pkgs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
-    for e in &entries {
+    // 优先保障核心鉴权与个人 MCP 配置 100% 入包可还原，其次日志/遥测，最后大体积会话流水（同优先级按体积从小到大保留更多会话）
+    let mut ordered_indices: Vec<usize> = (0..entries.len()).collect();
+    ordered_indices.sort_by_key(|&idx| {
+        let prio = match entries[idx].disposition {
+            FileDisposition::Category(CLEAN_CAT_AUTH | CLEAN_CAT_CLI_AUTH, _) => 0u8,
+            FileDisposition::Category(CLEAN_CAT_MCP_SESSIONS, _) => 1u8,
+            FileDisposition::Category(CLEAN_CAT_LOGS | CLEAN_CAT_TELEMETRY, _) => 2u8,
+            FileDisposition::Category(_, _) => 3u8,
+            FileDisposition::Protected(_) => 4u8,
+        };
+        (prio, entries[idx].size_bytes)
+    });
+
+    let total_budget_cap =
+        MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(ZIP_BUDGET_SAFETY_HEADROOM_BYTES);
+
+    for idx in ordered_indices {
+        let e = &entries[idx];
         match e.disposition {
             FileDisposition::Protected(_) => {
                 skipped_protected_files += 1;
@@ -1907,8 +1933,25 @@ fn create_snapshot_zip_for_categories_inner(
                     skipped_cache_files += 1;
                     continue;
                 }
-                if write_file_stream_to_zip(&mut zip, &e.abs_path, &e.zip_name, e.size_bytes)? {
+                let actual_len = fs::metadata(&e.abs_path)
+                    .map(|m| m.len())
+                    .unwrap_or(e.size_bytes);
+                let is_critical_auth = cid == CLEAN_CAT_AUTH || cid == CLEAN_CAT_CLI_AUTH;
+                let exceeds_budget = actual_len > MAX_ZIP_SINGLE_FILE_BYTES
+                    || total_files.saturating_add(2) >= MAX_ZIP_ENTRIES
+                    || archived_uncompressed_bytes.saturating_add(actual_len) > total_budget_cap;
+                if exceeds_budget {
+                    skipped_budget_files += 1;
+                    if !is_critical_auth {
+                        // 超出 ZIP 安全解压硬预算的非核心历史流水（如数 GB 的 .jsonl 会话记录）跳过入包防造出无法还原的死包，但允许下游按用户勾选正常清理防连坐
+                        archived_paths.insert(e.abs_path.clone());
+                    }
+                    continue;
+                }
+                if write_file_stream_to_zip(&mut zip, &e.abs_path, &e.zip_name, actual_len)? {
                     total_files += 1;
+                    archived_uncompressed_bytes =
+                        archived_uncompressed_bytes.saturating_add(actual_len);
                     archived_paths.insert(e.abs_path.clone());
                     if let Some(rest) = e.zip_name.strip_prefix("msix/") {
                         if let Some(pkg) = rest.split('/').next() {
@@ -1931,8 +1974,10 @@ fn create_snapshot_zip_for_categories_inner(
         "contaminated": is_contaminated,
         "createdAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         "archivedFiles": total_files,
+        "archivedUncompressedBytes": archived_uncompressed_bytes,
         "skippedCacheFiles": skipped_cache_files,
         "skippedProtectedFiles": skipped_protected_files,
+        "skippedBudgetFiles": skipped_budget_files,
         "protectedReasons": protected_reasons.into_iter().collect::<Vec<_>>(),
         "msixPackages": msix_pkgs.into_iter().collect::<Vec<_>>(),
     });
@@ -2303,6 +2348,26 @@ pub fn backup_and_clean_with_roots_selected_with_options(
             prune_empty_subdirs(&extra.dir);
         }
     }
+    if let Some(dot_claude) = roots
+        .cli_credentials
+        .as_deref()
+        .and_then(|p| p.parent())
+        .or_else(|| roots.cli_backups_dir.as_deref().and_then(|p| p.parent()))
+    {
+        for cli_sub in [
+            "projects",
+            "todos",
+            "plans",
+            "shell-snapshots",
+            "ide",
+            "debug",
+            "cache",
+            "statsig",
+            "session-env",
+        ] {
+            prune_empty_subdirs(&dot_claude.join(cli_sub));
+        }
+    }
 
     if !locked_auth_failures.is_empty() {
         let preview: Vec<&str> = locked_auth_failures.iter().take(4).map(String::as_str).collect();
@@ -2493,10 +2558,11 @@ pub(crate) fn is_safe_zip_entry_name(name: &str) -> bool {
         .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
-/// ZIP 安全解压硬预算（彻底防高压缩比 ZIP Bomb 造成磁盘爆满或 OOM）
-const MAX_ZIP_ENTRIES: usize = 20_000;
-const MAX_ZIP_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// ZIP 安全打包与解压同源硬预算（对齐 `MAX_SCAN_ENTRIES_PER_ROOT` 并覆盖重度 CLI 用户数 GB 会话归档，同时防外部高压缩比 ZIP Bomb 造成磁盘爆满或 OOM）
+const MAX_ZIP_ENTRIES: usize = 100_000;
+const MAX_ZIP_SINGLE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const ZIP_BUDGET_SAFETY_HEADROOM_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 校验 ZIP 完整性并计算总解压体积（流式分块校验 + 条目/单文件/总量硬预算，防 ZIP Bomb 与大快照 OOM）
 pub fn verify_zip_integrity(zip_path: &Path) -> Result<(usize, u64), String> {
@@ -4384,5 +4450,53 @@ mod tests {
         assert!(!edge_clean.contains("eyJzdWIi"), "%3D 后的 JWT 未脱敏: {edge_clean}");
         assert!(!edge_clean.contains("demo***88"), "%40 半脱敏邮箱未脱敏: {edge_clean}");
         assert!(!edge_clean.contains("2408:8207"), "句尾省略号 IPv6 未脱敏: {edge_clean}");
+    }
+
+    #[test]
+    fn oversize_session_jsonl_never_breaks_zip_restore_and_cli_project_empty_dirs_are_pruned() {
+        let dir = tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let cfg_base = dir.path().join("Roaming");
+        let local_base = dir.path().join("Local");
+        let home_base = dir.path().join("Home");
+
+        let roaming_claude = cfg_base.join("Claude");
+        fs::create_dir_all(roaming_claude.join("Network")).unwrap();
+        fs::write(roaming_claude.join("Network").join("Cookies"), "healthy-auth-cookie").unwrap();
+
+        let dot_claude = home_base.join(".claude");
+        let proj_dir = dot_claude.join("projects").join("C--Users-demo-secret-project");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(dot_claude.join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"tok"}}"#).unwrap();
+        fs::write(proj_dir.join("normal-session.jsonl"), r#"{"type":"user"}"#).unwrap();
+        // 模拟单文件超过 512MB 单条目硬预算的超大会话流水（稀疏文件秒级创建不占物理磁盘）
+        let huge_jsonl = proj_dir.join("huge-600mb-session.jsonl");
+        {
+            let f = File::create(&huge_jsonl).unwrap();
+            f.set_len(MAX_ZIP_SINGLE_FILE_BYTES + 1024 * 1024).unwrap();
+        }
+
+        let roots =
+            discover_claude_data_roots_from(Some(&cfg_base), Some(&local_base), Some(&home_base));
+        let snap = backup_and_clean_with_roots_selected(&backups, &roots, None).unwrap();
+
+        // 1) 超大会话文件与带项目路径指纹的空目录壳均必须被彻底清除
+        assert!(!huge_jsonl.exists(), "超大会话流水必须照常清理不残留");
+        assert!(
+            !proj_dir.exists(),
+            "~/.claude/projects 下的项目路径空子目录壳必须被 prune_empty_subdirs 清除"
+        );
+
+        // 2) 生成的备份 ZIP 必须 100% 通过 verify_zip_integrity 并可正常还原出核心 auth 凭证（绝不造出超限死包）
+        let zip_path = Path::new(&snap.full_path);
+        let (cnt, _) = verify_zip_integrity(zip_path).expect("生成的备份包必须通过完整性与预算校验");
+        assert!(cnt >= 3);
+        let restored_cnt = atomic_extract_and_swap_with_roots(zip_path, &roots, Some(&local_base))
+            .expect("含超大会话跳过的健康备份必须可 100% 正常还原核心凭证");
+        assert!(restored_cnt >= 2);
+        assert_eq!(
+            fs::read_to_string(roaming_claude.join("Network").join("Cookies")).unwrap(),
+            "healthy-auth-cookie"
+        );
     }
 }

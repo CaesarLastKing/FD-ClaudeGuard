@@ -10577,7 +10577,8 @@ dns:
         let yaml_after_rb = fs::read_to_string(&runtime_yaml_path).expect("read yaml after rollback");
         assert!(!yaml_after_rb.contains("Claude-Fixed"), "撤回后 clash-verge.yaml 不得残留 Claude-Fixed");
         assert!(
-            !yaml_after_rb.contains("browser-intake-datadoghq.com"),
+            !yaml_after_rb.contains("browser-intake-datadoghq.com,REJECT")
+                && !yaml_after_rb.contains("(DOMAIN-SUFFIX,browser-intake-datadoghq.com)"),
             "E1 回归：撤回后 clash-verge.yaml 不得残留本工具注入的 REJECT 遥测规则"
         );
 

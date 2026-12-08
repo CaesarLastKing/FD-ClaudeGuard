@@ -25,4 +25,4 @@
 
 | Spec 文件 | 关联需求编号 | 当前阶段 | 一句话定位 |
 | :--- | :---: | :---: | :--- |
-| [`SPEC-S01-anti-ban-and-perf-hardening.md`](./SPEC-S01-anti-ban-and-perf-hardening.md) | `S-01` | `已完成 (v0.4.35)` | `v0.4.34 → v0.4.35` 红队防 IP 泄漏、去探针反噬、外科级防连坐、安全回滚与 4 合 1 内核态 CPU 降耗全链路加固 |
+| [`SPEC-S01-anti-ban-and-perf-hardening.md`](./SPEC-S01-anti-ban-and-perf-hardening.md) | `S-01` | `已完成 (v0.4.36)` | `v0.4.34 → v0.4.36` 红队防 IP 泄漏、去探针反噬、外科级防连坐、安全回滚与 4 合 1 内核态 CPU 降耗全链路加固 |
