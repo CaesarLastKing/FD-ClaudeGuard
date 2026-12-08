@@ -77,14 +77,28 @@ function safeScalarStr(val, fallback = "") {
   return fallback;
 }
 
-/** 服务端兜底二次脱敏（防止旧版或异常客户端漏脱敏敏感串；支持含空格 Windows 用户名与正/反斜杠路径） */
+/** 服务端兜底二次脱敏（零 O(N^2) 回溯线性正则；同步覆盖 2/3 段 JWT、%3D/%22 后无 \b 边界密钥、URL 编码参数/邮箱、JSON 转义键值与跨平台用户目录） */
 function scrubSensitiveText(raw) {
-  return safeScalarStr(raw, "")
+  let out = safeScalarStr(raw, "")
     .replace(/sk-ant-[a-zA-Z0-9_-]{8,}/g, "<REDACTED:SK>")
-    .replace(/eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}/g, "<REDACTED:JWT>")
-    .replace(/[A-Za-z]:\\\\Users\\\\[^\\/\r\n"']+/gi, "<USER_HOME>")
-    .replace(/[A-Za-z]:\\Users\\[^\\/\r\n"']+/gi, "<USER_HOME>")
-    .replace(/[A-Za-z]:\/Users\/[^\\/\r\n"']+/gi, "<USER_HOME>");
+    .replace(/(^|[^A-Za-z0-9_-]|%[0-9A-Fa-f]{2})(sk-[a-zA-Z0-9_-]{16,})/g, "$1<REDACTED:SK>")
+    .replace(/\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{25,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b/g, "<REDACTED:SECRET>")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 <REDACTED:TOKEN>")
+    .replace(/(^|[^A-Za-z0-9_-]|%[0-9A-Fa-f]{2})(eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{6,}(?:\.[a-zA-Z0-9_-]{4,})?)/g, "$1<REDACTED:JWT>")
+    .replace(/((?:[?&]|%3[fF]|%26)(?:access_token|id_token|refresh_token|api_key|apikey|sub_token|sessionkey|token|key|secret|auth|password|pass|pwd)(?:=|%3[dD]))(?:[^%&\s"'}#\\]|%[^2\s"'}#\\&]|%2[^36\s"'}#\\&])+/gi, "$1<REDACTED:PARAM>")
+    .replace(/\b(sessionKey|cf_clearance|__cf_bm|access_token|refresh_token|id_token|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|x-api-key)(\\?["']?\s*[:=]\s*\\?["']?)([^"'\s,;}\\]+)/gi, "$1$2<REDACTED:KV>")
+    .replace(/[A-Za-z]:\\\\Users\\\\[^\\/\r\n"'}]+/gi, "<USER_HOME>")
+    .replace(/[A-Za-z]:\\Users\\[^\\/\r\n"'}]+/gi, "<USER_HOME>")
+    .replace(/[A-Za-z]:\/Users\/[^\\/\r\n"'}]+/gi, "<USER_HOME>")
+    .replace(/(\/(?:home|Users)\/)[^/\s"'},;()[\]]+/g, "$1<USER_HOME>");
+  // 先做 O(N) 字面量子串短路，再用有界无 `%` 字符类线性匹配邮箱，彻底杜绝 512KB 无 `@` 文本触发 ReDoS 拒绝服务
+  if (out.includes("@") || /%40/i.test(out)) {
+    out = out.replace(
+      /(^|[^A-Za-z0-9._+*-])([A-Za-z0-9._+*-]{1,64}(?:@|%40)[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24})/gi,
+      (_full, pre, addr) => pre + (addr.includes("***") ? addr : "<REDACTED:EMAIL>")
+    );
+  }
+  return out;
 }
 
 /** 递归对已解析 JSON 对象树执行深度脱敏（在 JSON.parse 之后运行，彻底封堵 \uXXXX Unicode 转义与超深嵌套逃逸） */

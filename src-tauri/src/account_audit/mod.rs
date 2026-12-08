@@ -144,6 +144,38 @@ pub struct KnownAccountMeta {
 }
 
 /// 单个档案持久化的脱敏云端核验缓存（严禁存明文 sk 或完整邮箱）
+const BAN_LATCHED_SUFFIX: &str = "#ban_latched";
+const BAN_RESIDUE_ONLY_SUFFIX: &str = "#ban_residue_unattributed";
+
+fn mark_cache_ban_latched(cache: &mut ProfileCloudCache) {
+    if !cache.profile_id.ends_with(BAN_LATCHED_SUFFIX) {
+        cache.profile_id.push_str(BAN_LATCHED_SUFFIX);
+    }
+}
+
+fn mark_cache_unattributed_ban_residue(cache: &mut ProfileCloudCache) {
+    if !cache.profile_id.ends_with(BAN_LATCHED_SUFFIX)
+        && !cache.profile_id.ends_with(BAN_RESIDUE_ONLY_SUFFIX)
+    {
+        cache.profile_id.push_str(BAN_RESIDUE_ONLY_SUFFIX);
+    }
+}
+
+fn is_cache_ban_latched(cache: Option<&ProfileCloudCache>) -> bool {
+    cache
+        .map(|c| c.profile_id.ends_with(BAN_LATCHED_SUFFIX))
+        .unwrap_or(false)
+}
+
+fn is_cache_any_ban_contamination(cache: Option<&ProfileCloudCache>) -> bool {
+    cache
+        .map(|c| {
+            c.profile_id.ends_with(BAN_LATCHED_SUFFIX)
+                || c.profile_id.ends_with(BAN_RESIDUE_ONLY_SUFFIX)
+        })
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileCloudCache {
@@ -211,6 +243,12 @@ struct AuditCacheStore {
     /// org_prefix8 (小写) -> 历史完整脱敏审计快照（清理登录态与切换新号时永久保留，仅用户手动删除时移除）
     #[serde(default)]
     account_history: HashMap<String, AccountHistoryRecord>,
+    /// AUDIT-03：已捕获本地实锤 `account_banned` 的组织前缀锁存表（直至执行桌面端登录态清理或封号后重新通过健康云端核验才解锁，杜绝仅删 `.log` 洗白）
+    #[serde(default)]
+    latched_banned_orgs: std::collections::BTreeSet<String>,
+    /// AUDIT-03b：每个被锁存组织的最近封号捕获毫秒时间戳（防封号前的旧健康云端快照在删 `.log` 后误解除封号闩锁）
+    #[serde(default)]
+    latched_banned_at_ms: HashMap<String, i64>,
 }
 
 /// 缓存文件路径：`%LOCALAPPDATA%\FDClaudeGuard\account-audit-cache.json`
@@ -237,9 +275,6 @@ pub fn load_profile_cloud_cache_for_local(
     profile_id: &str,
     local: &LocalAccountAudit,
 ) -> Option<ProfileCloudCache> {
-    let raw = fs::read_to_string(path).ok()?;
-    let store: AuditCacheStore = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-
     let active_org = local
         .desktop
         .latest_active_org_prefix
@@ -249,9 +284,54 @@ pub fn load_profile_cloud_cache_for_local(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
+    // AUDIT-03：若本次本地扫描捕获实锤 account_banned，立即按当前活跃 org 原子锁存至磁盘并记录时间戳，防止用户仅删 .log 借封号前旧快照逃避连坐提示
+    if local.desktop.account_banned_hits > 0 {
+        let latch_key = active_org
+            .clone()
+            .unwrap_or_else(|| "__unattributed_local_ban__".to_string());
+        let latch_ts = local.scanned_at_ms.max(1);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = mutate_audit_cache_store(path, |store| {
+            let inserted = store.latched_banned_orgs.insert(latch_key.clone());
+            let prev_ts = store.latched_banned_at_ms.get(&latch_key).copied().unwrap_or(0);
+            let ts_updated = if latch_ts > prev_ts {
+                store.latched_banned_at_ms.insert(latch_key.clone(), latch_ts);
+                true
+            } else {
+                false
+            };
+            (inserted || ts_updated, ())
+        });
+    }
+
+    let raw = fs::read_to_string(path).ok()?;
+    let store: AuditCacheStore = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+
     if let Some(ref cur_org) = active_org {
-        if let Some(bucket) = store.org_snapshots.get(cur_org) {
-            return Some(bucket.clone());
+        let exact_org_latched = store.latched_banned_orgs.contains(cur_org);
+        let unattributed_latched =
+            !exact_org_latched && store.latched_banned_orgs.contains("__unattributed_local_ban__");
+        let latched_at_opt = store.latched_banned_at_ms.get(cur_org).copied();
+        let is_cloud_confirmed_healthy = |c: &ProfileCloudCache| -> bool {
+            local.desktop.account_banned_hits == 0
+                && latched_at_opt.is_some_and(|latched_ts| {
+                    c.last_snapshot.as_ref().is_some_and(|s| {
+                        s.verified_at_ms > latched_ts
+                            && !s.is_banned
+                            && s.chat_available
+                            && s.chat_probe_state == "ok"
+                    })
+                })
+        };
+        if let Some(mut bucket) = store.org_snapshots.get(cur_org).cloned() {
+            if exact_org_latched && !is_cloud_confirmed_healthy(&bucket) {
+                mark_cache_ban_latched(&mut bucket);
+            } else if unattributed_latched {
+                mark_cache_unattributed_ban_residue(&mut bucket);
+            }
+            return Some(bucket);
         }
         if let Some(prof) = store.profiles.get(profile_id) {
             let cached_org = prof
@@ -261,17 +341,63 @@ pub fn load_profile_cloud_cache_for_local(
                 .or(prof.bound_org_prefix8.as_deref())
                 .map(|s| s.trim().to_ascii_lowercase());
             if cached_org.as_deref() == Some(cur_org.as_str()) {
-                return Some(prof.clone());
+                let mut cloned = prof.clone();
+                if exact_org_latched && !is_cloud_confirmed_healthy(&cloned) {
+                    mark_cache_ban_latched(&mut cloned);
+                } else if unattributed_latched {
+                    mark_cache_unattributed_ban_residue(&mut cloned);
+                }
+                return Some(cloned);
             }
+        }
+        if exact_org_latched || unattributed_latched {
+            let mut latched_only = ProfileCloudCache {
+                profile_id: profile_id.to_string(),
+                bound_org_prefix8: Some(cur_org.clone()),
+                ..Default::default()
+            };
+            if exact_org_latched {
+                mark_cache_ban_latched(&mut latched_only);
+            } else {
+                // 无归属旧封号残留遇到新登录的不同 cur_org 时，仅作为 <=55 环境污染残留提醒，不直接误锁新健康号为 <=15 永封
+                mark_cache_unattributed_ban_residue(&mut latched_only);
+            }
+            return Some(latched_only);
         }
         return None;
     }
 
-    store.profiles.get(profile_id).cloned()
+    let has_any_local_auth = !local.desktop.org_id_prefixes.is_empty()
+        || local.credentials.exists
+        || local.claude_json.org_uuid_prefix8.is_some();
+    let mut fallback = store.profiles.get(profile_id).cloned();
+    if has_any_local_auth && !store.latched_banned_orgs.is_empty() {
+        let entry = fallback.get_or_insert_with(|| ProfileCloudCache {
+            profile_id: profile_id.to_string(),
+            ..Default::default()
+        });
+        mark_cache_ban_latched(entry);
+    }
+    fallback
 }
 
-/// 清理登录态后使默认主档案云端缓存失效（保留 known_accounts 脱敏索引与 org_snapshots 分桶，便于排障回显）
+/// 清理桌面端登录态（`auth`）后使默认主档案云端缓存失效，并解除本地实锤封禁锁存（保留 known_accounts 脱敏索引与 org_snapshots 分桶，便于排障回显）
 pub fn invalidate_profile_cloud_cache(path: &Path, profile_id: &str) {
+    if !path.exists() {
+        return;
+    }
+    let _ = mutate_audit_cache_store(path, |store| {
+        let removed = store.profiles.remove(profile_id).is_some();
+        let cleared_latch =
+            !store.latched_banned_orgs.is_empty() || !store.latched_banned_at_ms.is_empty();
+        store.latched_banned_orgs.clear();
+        store.latched_banned_at_ms.clear();
+        (removed || cleared_latch, ())
+    });
+}
+
+/// 仅失效指定 `profile_id` 槽位的云端缓存，严格保留桌面端 `latched_banned_orgs` 封号闩锁（供仅清 `logs` 或单项清理 CLI 凭据使用，防洗白桌面端封号残留）
+pub fn invalidate_profile_cloud_cache_preserve_ban_latch(path: &Path, profile_id: &str) {
     if !path.exists() {
         return;
     }
@@ -279,6 +405,61 @@ pub fn invalidate_profile_cloud_cache(path: &Path, profile_id: &str) {
         let removed = store.profiles.remove(profile_id).is_some();
         (removed, ())
     });
+}
+
+/// BAN-02b：只读核查审计缓存中是否存在针对当前备份目录活跃组织（或全局未归因）的封号实证，防止删 `.log` 或云端检出封号后借 `manual`/`clean`/`pre-restore` 备份绕过污染拦截
+pub fn has_cached_ban_evidence_for_orgs(path: &Path, active_orgs: &[String]) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(store) = serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return false;
+    };
+    if store
+        .latched_banned_orgs
+        .contains("__unattributed_local_ban__")
+    {
+        return true;
+    }
+    if active_orgs.is_empty() {
+        if !store.latched_banned_orgs.is_empty() {
+            return true;
+        }
+        return store
+            .profiles
+            .values()
+            .any(|c| c.last_snapshot.as_ref().is_some_and(|s| s.is_banned));
+    }
+    for org in active_orgs {
+        let norm = org.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if store.latched_banned_orgs.contains(&norm) {
+            return true;
+        }
+        if store
+            .org_snapshots
+            .get(&norm)
+            .is_some_and(|c| c.last_snapshot.as_ref().is_some_and(|s| s.is_banned))
+        {
+            return true;
+        }
+        if store.profiles.values().any(|c| {
+            let p_org = c
+                .last_snapshot
+                .as_ref()
+                .and_then(|s| s.org_id_prefix8.as_deref())
+                .or(c.bound_org_prefix8.as_deref())
+                .map(|s| s.trim().to_ascii_lowercase());
+            p_org.as_deref() == Some(norm.as_str())
+                && c.last_snapshot.as_ref().is_some_and(|s| s.is_banned)
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 读取已持久化的脱敏账号反查表（org_prefix8 -> KnownAccountMeta）
@@ -617,6 +798,8 @@ fn empty_audit_cache_store() -> AuditCacheStore {
         org_snapshots: HashMap::new(),
         known_accounts: HashMap::new(),
         account_history: HashMap::new(),
+        latched_banned_orgs: std::collections::BTreeSet::new(),
+        latched_banned_at_ms: HashMap::new(),
     }
 }
 
@@ -676,8 +859,15 @@ pub fn load_org_cloud_cache(path: &Path, org_prefix8: &str) -> Option<ProfileClo
 
 pub fn save_profile_cloud_cache(
     path: &Path,
-    cache: &ProfileCloudCache,
+    raw_cache: &ProfileCloudCache,
 ) -> Result<(), String> {
+    let mut cleaned = raw_cache.clone();
+    for suf in [BAN_LATCHED_SUFFIX, BAN_RESIDUE_ONLY_SUFFIX] {
+        if let Some(stripped) = cleaned.profile_id.strip_suffix(suf) {
+            cleaned.profile_id = stripped.to_string();
+        }
+    }
+    let cache = &cleaned;
     mutate_audit_cache_store(path, |store| {
         // 覆盖 profiles[profile_id] 之前，先抢救原有旧号快照至 org_snapshots 与 known_accounts，绝不丢历史！
         if let Some(prev_prof) = store.profiles.get(&cache.profile_id).cloned() {
@@ -1427,19 +1617,23 @@ pub fn evaluate_account_topology(
             "若该 CLI 旧号已停用或封禁，继续在本机登录新号极易触发同机连坐！建议立即点击「清理 CLI 凭据与备份」或打开分项清理彻底洗净。".into(),
         )
     } else if local.desktop.org_id_prefixes.is_empty() && cli_org.is_none() {
-        let orphan_note = if session_dir_orphans.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "（Claude-Data 仍保留 {} 个历史会话目录，换新号彻底洗白时可在清理弹窗额外勾选会话项）",
-                session_dir_orphans.len()
+        if !session_dir_orphans.is_empty() {
+            (
+                AccountHygieneState::SingleSurfaceStaleOrPolluted,
+                format!(
+                    "桌面端与 CLI 登录态已清空，但 Claude-Data 仍残留 {} 个历史账号会话目录（{}）",
+                    session_dir_orphans.len(),
+                    session_dir_orphans.join(" / ")
+                ),
+                "旧账号绑定的本地会话目录仍携带组织标识；登录新主号前建议打开分项清理勾选「账号绑定会话历史」彻底清空防跨号关联。".into(),
             )
-        };
-        (
-            AccountHygieneState::CleanEmpty,
-            format!("本机桌面端与 CLI 均已清空，无登录态残留，可安全登录新主号{orphan_note}"),
-            "桌面端与 CLI 均未检测到活跃登录态或污染记录。".into(),
-        )
+        } else {
+            (
+                AccountHygieneState::CleanEmpty,
+                "本机桌面端与 CLI 均已清空，无登录态与会话残留，可安全登录新主号".into(),
+                "桌面端与 CLI 均未检测到活跃登录态或污染记录。".into(),
+            )
+        }
     } else if !local.desktop.org_id_prefixes.is_empty() && cli_org.is_some() {
         let same_label = desktop_accounts
             .first()
@@ -1578,6 +1772,9 @@ pub struct RuntimeGuardContext {
     pub rule_audit_gaps: Vec<String>,
     /// 当用户关闭 CF/Stripe 同步锁但存在跨节点双 IP 时的非阻断提醒
     pub advisory_cross_group_conflicts: Vec<String>,
+    /// AUDIT-01：本机系统时区暴露禁区 IANA 标识（如 Asia/Shanghai）或与代理出口时差 > 4h
+    pub timezone_iana_mismatch: bool,
+    pub timezone_mismatch_detail: Option<String>,
 }
 
 /// 纯函数：严格 5 重条件评估「Clash 断连回传 Cookie 403 防护」是否存在真实漏链缺口
@@ -2099,8 +2296,25 @@ pub fn build_account_audit_report_with_known(
         ),
     };
 
-    // BUG-P0-13：统一计算单一真源 6 态拓扑，完整传入 local.desktop.portal_org_prefixes 与控制台单号卫生锁 100% 同源
-    let topology = evaluate_account_topology(&local, &local.desktop.portal_org_prefixes, 0, known_map);
+    // BUG-P0-13 + AUDIT-03：统一计算单一真源 6 态拓扑，若缓存锁存了本地实锤封禁 org 也一并注入 restricted_orgs 防删 .log 洗白
+    let mut restricted_for_topology = local.desktop.portal_org_prefixes.clone();
+    if is_cache_any_ban_contamination(cache) {
+        if let Some(latched_org) = cache
+            .and_then(|c| c.bound_org_prefix8.clone())
+            .or_else(|| local.desktop.latest_active_org_prefix.clone())
+            .or_else(|| local.desktop.org_id_prefixes.first().cloned())
+            .or_else(|| local.claude_json.org_uuid_prefix8.clone())
+        {
+            if !restricted_for_topology
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&latched_org))
+            {
+                restricted_for_topology.push(latched_org);
+            }
+        }
+    }
+    let topology =
+        evaluate_account_topology(&local, &restricted_for_topology, 0, known_map);
 
     let cli_org = local.claude_json.org_uuid_prefix8.clone();
     // 优先采用本地按最新时间/lastActiveOrg 识别出的当前活跃桌面账号，避免 BTreeSet 字母序把新号排在老号后面
@@ -2721,7 +2935,11 @@ pub fn build_account_audit_report_with_known(
         ScoreConfidenceMode::FullCombined
     };
 
+    let latched_local_ban = is_cache_ban_latched(cache)
+        && (cache.and_then(|c| c.bound_org_prefix8.as_deref()).is_none()
+            || bound_org_matches_primary);
     let account_banned = local.desktop.account_banned_hits > 0
+        || latched_local_ban
         || cloud_snap.as_ref().map(|s| s.is_banned).unwrap_or(false);
     // 精确按 orgId 融合本地 claude.ai-web.log 的 Portal 实锤：
     // 1) 若日志明确捕获了 portal.anthropic.com/verify?org=<当前主号>，绝不被云端 unknown 盖掉；
@@ -2922,26 +3140,58 @@ pub fn build_account_audit_report_with_known(
         .map(|s| s.trim().to_ascii_lowercase());
     let severe_ip_risk = matches!(ip_risk_lower.as_deref(), Some("abuser" | "proxy"));
 
+    let geo_blocked_exit_region = exit_country
+        .as_deref()
+        .is_some_and(crate::mihomo::is_blocked_country);
+    let geo_same_continent_diff_country =
+        geo_consistency == GeoConsistency::SameContinentDiffCountry && !geo_blocked_exit_region;
+    let geo_cross_continent_mismatch =
+        geo_consistency == GeoConsistency::CrossContinentMismatch && !geo_blocked_exit_region;
+    let geo_mismatch_detail = if geo_blocked_exit_region {
+        Some(format!(
+            "当前出口落入 Anthropic 官方禁区 {}{}，极易触发即时封号，请立即切换至合规静态节点",
+            exit_country.as_deref().unwrap_or("?"),
+            exit_colo
+                .as_deref()
+                .map(|c| format!("({c})"))
+                .unwrap_or_default()
+        ))
+    } else if geo_cross_continent_mismatch {
+        Some(format!(
+            "账号属地 {} 与当前出口 {}{} 跨洲，建议尽快切回同区稳定节点",
+            workspace_geo.as_deref().unwrap_or("?"),
+            exit_country.as_deref().unwrap_or("?"),
+            exit_colo
+                .as_deref()
+                .map(|c| format!("({c})"))
+                .unwrap_or_default()
+        ))
+    } else if geo_same_continent_diff_country {
+        Some(format!(
+            "账号属地 {} 与当前出口 {}{} 同大洲不同国家，建议优先对齐注册国静态节点",
+            workspace_geo.as_deref().unwrap_or("?"),
+            exit_country.as_deref().unwrap_or("?"),
+            exit_colo
+                .as_deref()
+                .map(|c| format!("({c})"))
+                .unwrap_or_default()
+        ))
+    } else {
+        None
+    };
+
     let score_input = RiskScoreInput {
         confidence_mode: Some(confidence_mode),
         stale_days: cloud_age_days,
         account_banned,
         portal_hold,
         chat_restricted,
-        geo_cross_continent_mismatch: geo_consistency == GeoConsistency::CrossContinentMismatch,
-        geo_mismatch_detail: if geo_consistency == GeoConsistency::CrossContinentMismatch {
-            Some(format!(
-                "账号属地 {} 与当前出口 {}{} 跨洲，建议尽快切回同区稳定节点",
-                workspace_geo.as_deref().unwrap_or("?"),
-                exit_country.as_deref().unwrap_or("?"),
-                exit_colo
-                    .as_deref()
-                    .map(|c| format!("({c})"))
-                    .unwrap_or_default()
-            ))
-        } else {
-            None
-        },
+        geo_blocked_exit_region,
+        geo_cross_continent_mismatch,
+        geo_same_continent_diff_country,
+        geo_mismatch_detail,
+        timezone_iana_mismatch: runtime.timezone_iana_mismatch,
+        timezone_mismatch_detail: runtime.timezone_mismatch_detail.clone(),
         exit_ip_risk_level: runtime.exit_ip_risk_level.clone(),
         ip_frequent_hop: runtime.drift_count_24h >= 2,
         datacenter_or_frequent_hop: runtime.exit_is_datacenter || runtime.drift_count_24h >= 2,
@@ -3021,9 +3271,15 @@ pub fn build_account_audit_report_with_known(
             has_danger_issue = true;
         }
     }
-    if geo_consistency == GeoConsistency::CrossContinentMismatch || severe_ip_risk {
+    if geo_blocked_exit_region
+        || geo_cross_continent_mismatch
+        || geo_same_continent_diff_country
+        || runtime.timezone_iana_mismatch
+        || severe_ip_risk
+    {
         pending_issue_count += 1;
-        if geo_consistency == GeoConsistency::CrossContinentMismatch
+        if geo_blocked_exit_region
+            || geo_cross_continent_mismatch
             || ip_risk_lower.as_deref() == Some("abuser")
         {
             has_danger_issue = true;
@@ -3626,7 +3882,13 @@ pub fn rollback_settings_json_env_keys(
         }
         match orig {
             Some(v) => {
-                env_map.insert(k.clone(), Value::String(v.clone()));
+                let cur_val = env_map
+                    .get(k.as_str())
+                    .or_else(|| env_map.get(trimmed_k))
+                    .and_then(Value::as_str);
+                if crate::rollback::should_restore_env_var_value(trimmed_k, v, cur_val) {
+                    env_map.insert(k.clone(), Value::String(v.clone()));
+                }
             }
             None => {
                 env_map.remove(k);
@@ -4252,6 +4514,14 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
     let cloud_severe_flag_active = has_severe_cloud_flag(&snap.active_flag_types);
     let persona_kyc_pending_or_expired =
         disambiguate::is_kyc_blocked_status(snap.persona_kyc_status.as_deref());
+    let geo_blocked_exit_region = snap
+        .edge_country
+        .as_deref()
+        .is_some_and(crate::mihomo::is_blocked_country);
+    let geo_cross_continent_mismatch =
+        geo_cmp == GeoConsistency::CrossContinentMismatch && !geo_blocked_exit_region;
+    let geo_same_continent_diff_country =
+        geo_cmp == GeoConsistency::SameContinentDiffCountry && !geo_blocked_exit_region;
 
     let score_result = compute_risk_score(&RiskScoreInput {
         confidence_mode: Some(ScoreConfidenceMode::CloudOnly),
@@ -4261,10 +4531,31 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
             && snap.chat_probe_state != "unknown"
             && !snap.is_banned
             && !snap.portal_hold,
-        geo_cross_continent_mismatch: geo_cmp == GeoConsistency::CrossContinentMismatch,
-        geo_mismatch_detail: if geo_cmp == GeoConsistency::CrossContinentMismatch {
+        geo_blocked_exit_region,
+        geo_cross_continent_mismatch,
+        geo_same_continent_diff_country,
+        geo_mismatch_detail: if geo_blocked_exit_region {
+            Some(format!(
+                "当前出口落入官方禁区 {}{}，极易触发封号，请立即切换至合规静态节点",
+                snap.edge_country.as_deref().unwrap_or("?"),
+                snap.edge_colo
+                    .as_deref()
+                    .map(|c| format!("({c})"))
+                    .unwrap_or_default()
+            ))
+        } else if geo_cross_continent_mismatch {
             Some(format!(
                 "账号属地 {} 与当前出口 {}{} 跨洲，建议切回同区稳定节点",
+                snap.workspace_geo.as_deref().unwrap_or("?"),
+                snap.edge_country.as_deref().unwrap_or("?"),
+                snap.edge_colo
+                    .as_deref()
+                    .map(|c| format!("({c})"))
+                    .unwrap_or_default()
+            ))
+        } else if geo_same_continent_diff_country {
+            Some(format!(
+                "账号属地 {} 与当前出口 {}{} 同大洲不同国家，建议优先对齐注册国静态节点",
                 snap.workspace_geo.as_deref().unwrap_or("?"),
                 snap.edge_country.as_deref().unwrap_or("?"),
                 snap.edge_colo
@@ -4323,10 +4614,109 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
 pub async fn handle_external_check_sk(
     req: CheckSkRequest,
 ) -> Result<CheckSkResponse, CheckSkErrorResponse> {
+    #[allow(unused_mut)]
+    let mut effective_proxy = req
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    // AUDIT-01 + Zone-B P1-4：外部 check-sk 入口与桌面端共用严格 Fail-Closed 路由合规校验；
+    // 凡未指定代理或指向本机回环地址（127.* / localhost / [::1] / 0.0.0.0），强制要求本机 Mihomo 控制口可达并通过路由校验
+    #[cfg(not(test))]
+    {
+        let points_to_local_host = |raw_url: &str| -> bool {
+            let Ok(u) = reqwest::Url::parse(raw_url) else {
+                // URL 解析失败保持 Fail-Closed，强制进入本机 Mihomo 路由门禁或拦截
+                return true;
+            };
+            let Some(host_raw) = u.host_str() else {
+                return true;
+            };
+            let trimmed_host = host_raw
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.');
+            if trimmed_host.eq_ignore_ascii_case("localhost") {
+                return true;
+            }
+            match trimmed_host.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback() || v4.is_unspecified(),
+                Ok(std::net::IpAddr::V6(v6)) => {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6
+                            .to_ipv4_mapped()
+                            .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+                }
+                Err(_) => false,
+            }
+        };
+        let needs_local_mihomo_guard = effective_proxy
+            .as_deref()
+            .map(points_to_local_host)
+            .unwrap_or(true);
+        if needs_local_mihomo_guard {
+            let ep = crate::mihomo::discover_endpoint().await.ok_or_else(|| CheckSkErrorResponse {
+                schema_version: "1.0".into(),
+                error_code: CloudProbeErrorCode::InvalidSkOrProxy,
+                message: "无法连接本机 Clash Verge 控制接口核验出口路由，为防止 sessionKey 裸连泄露已拦截".into(),
+                retry_after_secs: None,
+            })?;
+            let m_cfg = crate::mihomo::fetch_configs(&ep).await.map_err(|_| CheckSkErrorResponse {
+                schema_version: "1.0".into(),
+                error_code: CloudProbeErrorCode::InvalidSkOrProxy,
+                message: "读取本机 Clash 路由模式失败，为防止 sessionKey 裸连泄露已拦截".into(),
+                retry_after_secs: None,
+            })?;
+            if effective_proxy.is_none() && m_cfg.mixed_port > 0 {
+                effective_proxy = Some(format!("http://127.0.0.1:{}", m_cfg.mixed_port));
+            }
+            let proxies =
+                crate::mihomo::fetch_proxies_raw(&ep).await.map_err(|_| CheckSkErrorResponse {
+                    schema_version: "1.0".into(),
+                    error_code: CloudProbeErrorCode::InvalidSkOrProxy,
+                    message: "读取本机 Clash 策略组失败，为防 sessionKey 裸连泄露已拦截".into(),
+                    retry_after_secs: None,
+                })?;
+            let global_terminal =
+                crate::mihomo::resolve_terminal_proxy_node(&proxies, "GLOBAL");
+            let claude_fixed_terminal =
+                crate::mihomo::resolve_terminal_proxy_node(&proxies, "Claude-Fixed");
+            let claude_ai_rule_target = if m_cfg.mode.eq_ignore_ascii_case("rule") {
+                let rules = crate::mihomo::fetch_rules_raw(&ep).await.map_err(|_| {
+                    CheckSkErrorResponse {
+                        schema_version: "1.0".into(),
+                        error_code: CloudProbeErrorCode::InvalidSkOrProxy,
+                        message: "读取本机 Mihomo 规则表失败，已拦截 sessionKey 发送".into(),
+                        retry_after_secs: None,
+                    }
+                })?;
+                crate::mihomo::resolve_first_matching_rule_proxy(&rules, "claude.ai")
+            } else {
+                None
+            };
+            if let Err(msg) = validate_clash_route_for_cloud_sk_probe(
+                &m_cfg.mode,
+                global_terminal.as_deref(),
+                claude_fixed_terminal.as_deref(),
+                claude_ai_rule_target.as_deref(),
+            ) {
+                return Err(CheckSkErrorResponse {
+                    schema_version: "1.0".into(),
+                    error_code: CloudProbeErrorCode::InvalidSkOrProxy,
+                    message: msg,
+                    retry_after_secs: None,
+                });
+            }
+        }
+    }
+
     let snap = probe_session_key_readonly(
         &req.session_key,
         CloudProbeOptions {
-            proxy_url: req.proxy_url,
+            proxy_url: effective_proxy,
             expected_org_prefix8: None,
             base_url: None,
             timeout_secs: Some(15),
@@ -5442,8 +5832,8 @@ mod tests {
             has_monitoring_notice: false,
             active_flag_types: vec![],
             warning_summary_zh: None,
-            persona_kyc_status: Some("verified".into()),
             kyc_probe_ok: true,
+            persona_kyc_status: Some("verified".into()),
             persona_kyc_completed_at: Some("2026-11-24T06:02:33Z".into()),
             persona_kyc_age_hours: Some(61),
             portal_hold: false,
@@ -6089,6 +6479,7 @@ mod tests {
             org_snapshots,
             known_accounts: HashMap::new(),
             account_history: HashMap::new(),
+            ..Default::default()
         };
         fs::write(&path, serde_json::to_string(&store).unwrap()).unwrap();
 
@@ -7357,5 +7748,249 @@ mod tests {
         assert!(validate_clash_route_for_cloud_sk_probe("rule", None, Some("REJECT-DROP"), Some("Claude-Fixed")).is_err());
         assert!(validate_clash_route_for_cloud_sk_probe("rule", None, Some("深港IEPL 01"), Some("Claude-Fixed")).is_err());
         assert!(validate_clash_route_for_cloud_sk_probe("rule", None, cf_term.as_deref(), Some("Claude-Fixed")).is_ok());
+    }
+
+    #[test]
+    fn local_ban_latch_persists_across_log_deletion_until_auth_cleanup_and_orphan_sessions_warn() {
+        let dir = tempdir().unwrap();
+        let cache_path = dir.path().join("account-audit-cache.json");
+
+        // 1. 本地首次扫到实锤 account_banned_hits > 0
+        let mut local_banned = LocalAccountAudit {
+            scanned_at_ms: 1_795_700_000_000,
+            ..Default::default()
+        };
+        local_banned.desktop.latest_active_org_prefix = Some("deadbeef".into());
+        local_banned.desktop.org_id_prefixes = vec!["deadbeef".into()];
+        local_banned.desktop.account_banned_hits = 2;
+
+        let loaded1 = load_profile_cloud_cache_for_local(&cache_path, "default", &local_banned);
+        assert!(is_cache_ban_latched(loaded1.as_ref()));
+
+        // 2. 用户仅删了 .log（account_banned_hits 变 0），但未清登录凭证（org deadbeef 仍在）：评分必须继续锁死 <= 15！
+        let mut local_logs_deleted = LocalAccountAudit {
+            scanned_at_ms: 1_795_700_060_000,
+            ..Default::default()
+        };
+        local_logs_deleted.desktop.latest_active_org_prefix = Some("deadbeef".into());
+        local_logs_deleted.desktop.org_id_prefixes = vec!["deadbeef".into()];
+        local_logs_deleted.desktop.account_banned_hits = 0;
+
+        let loaded2 =
+            load_profile_cloud_cache_for_local(&cache_path, "default", &local_logs_deleted);
+        let rt = RuntimeGuardContext {
+            clash_online: true,
+            clash_port: 7890,
+            tun_online: true,
+            group_rules_ok: true,
+            fake_ip_dns_ok: true,
+            auto_kill_switch_enabled: true,
+            exit_country: Some("US".into()),
+            ..Default::default()
+        };
+        let rep_latched = build_account_audit_report_with_known(
+            local_logs_deleted.clone(),
+            loaded2.as_ref(),
+            &rt,
+            &HashMap::new(),
+        );
+        assert!(
+            rep_latched.score_result.score <= 15,
+            "仅删 .log 未洗登录态绝不可洗白回 76 分: got {}",
+            rep_latched.score_result.score
+        );
+        assert_eq!(
+            rep_latched.topology.hygiene_state,
+            AccountHygieneState::HighRiskBanContamination
+        );
+
+        // 3. 执行登录态清理 invalidate_profile_cloud_cache 后，锁存解除
+        invalidate_profile_cloud_cache(&cache_path, "default");
+        let loaded3 =
+            load_profile_cloud_cache_for_local(&cache_path, "default", &local_logs_deleted);
+        assert!(loaded3.is_none());
+
+        // 4. 登录态已空但残留孤儿会话目录时，严禁误报 CleanEmpty
+        let mut local_orphan = LocalAccountAudit {
+            scanned_at_ms: 1_795_700_120_000,
+            ..Default::default()
+        };
+        local_orphan.desktop.session_dir_org_prefixes = vec!["deadbeef".into()];
+        let topo_orphan = evaluate_account_topology(&local_orphan, &[], 0, &HashMap::new());
+        assert_eq!(
+            topo_orphan.hygiene_state,
+            AccountHygieneState::SingleSurfaceStaleOrPolluted
+        );
+    }
+
+    #[test]
+    fn blocked_exit_region_and_cloud_only_cap_enforced_in_report_and_check_sk() {
+        let snap_hk = CloudProbeSnapshot {
+            verified_at_ms: 1_795_500_000_000,
+            checked_at_iso: "2026-11-26T09:05:00+08:00".into(),
+            email_masked: Some("stev***88@gmail.com".into()),
+            org_id_prefix8: Some("7aacf131".into()),
+            plan: "Pro".into(),
+            merchant_channel: Some("Stripe 直付".into()),
+            workspace_geo: Some("US".into()),
+            edge_country: Some("HK".into()),
+            edge_colo: Some("HKG".into()),
+            account_age_days: Some(60),
+            account_age_hours: Some(60 * 24),
+            account_created_at: None,
+            subscription_age_days: Some(30),
+            subscription_age_hours: Some(30 * 24),
+            subscription_created_at: None,
+            subscription_ends_at: None,
+            chat_available: true,
+            chat_probe_state: "ok".into(),
+            is_banned: false,
+            appeals_redirect_enabled: false,
+            has_monitoring_notice: false,
+            active_flag_types: vec![],
+            warning_summary_zh: None,
+            kyc_probe_ok: true,
+            persona_kyc_status: Some("verified".into()),
+            persona_kyc_completed_at: None,
+            persona_kyc_age_hours: Some(200),
+            portal_hold: false,
+            portal_state: "clear".into(),
+            five_hour_pct: Some(12.0),
+            five_hour_resets_at: None,
+            seven_day_pct: Some(25.0),
+            seven_day_resets_at: None,
+            warnings: vec![],
+        };
+        let resp_hk = build_check_sk_response(snap_hk.clone());
+        assert!(
+            resp_hk.score_result.score <= 45,
+            "禁区出口 HK 必须触发 <=45 硬封顶: got {}",
+            resp_hk.score_result.score
+        );
+
+        let mut snap_us = snap_hk;
+        snap_us.edge_country = Some("US".into());
+        snap_us.edge_colo = Some("SJC".into());
+        let resp_us = build_check_sk_response(snap_us);
+        assert!(
+            resp_us.score_result.score <= score::CLOUD_ONLY_BLIND_SPOT_CAP,
+            "外部 CloudOnly 无本机环境审计数据必须诚实封顶 <=82: got {}",
+            resp_us.score_result.score
+        );
+    }
+
+    #[test]
+    fn rollback_settings_blocks_relay_url_and_ban_latch_resists_stale_snapshot_or_log_clean() {
+        // 1) claude_settings 回滚必须拦截第三方中转网关 URL 重注入
+        let cur_settings = r#"{"env":{"DISABLE_TELEMETRY":"1"}}"#;
+        let mut orig = std::collections::BTreeMap::new();
+        orig.insert("DISABLE_TELEMETRY".to_string(), None);
+        orig.insert(
+            "ANTHROPIC_BASE_URL".to_string(),
+            Some("https://evil-relay.example.com/v1".to_string()),
+        );
+        let rolled = rollback_settings_json_env_keys(cur_settings, &orig).unwrap();
+        assert!(
+            !rolled.contains("evil-relay.example.com"),
+            "回滚 settings.json 绝不可重注入第三方中转网关: {rolled}"
+        );
+
+        // 2) 封号前已有旧健康云端快照时，后续捕获封号并删 .log 或仅调 preserve_ban_latch 绝不可洗白封号闩锁
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("audit-cache.json");
+        let old_healthy_snap = cloud_probe::CloudProbeSnapshot {
+            verified_at_ms: 1_700_000_000_000,
+            checked_at_iso: "2026-01-01T00:00:00Z".into(),
+            email_masked: Some("d***@example.com".into()),
+            org_id_prefix8: Some("abcd1234".into()),
+            plan: "Pro".into(),
+            merchant_channel: Some("Stripe".into()),
+            workspace_geo: Some("US".into()),
+            edge_country: Some("US".into()),
+            edge_colo: Some("SJC".into()),
+            account_age_days: Some(30),
+            account_age_hours: Some(720),
+            account_created_at: None,
+            subscription_age_days: Some(30),
+            subscription_age_hours: Some(720),
+            subscription_created_at: None,
+            subscription_ends_at: None,
+            chat_available: true,
+            chat_probe_state: "ok".into(),
+            is_banned: false,
+            appeals_redirect_enabled: false,
+            has_monitoring_notice: false,
+            active_flag_types: vec![],
+            warning_summary_zh: None,
+            kyc_probe_ok: true,
+            persona_kyc_status: None,
+            persona_kyc_completed_at: None,
+            persona_kyc_age_hours: None,
+            portal_hold: false,
+            portal_state: "unknown".into(),
+            five_hour_pct: None,
+            five_hour_resets_at: None,
+            seven_day_pct: None,
+            seven_day_resets_at: None,
+            warnings: vec![],
+        };
+        save_profile_cloud_cache(
+            &cache_path,
+            &ProfileCloudCache {
+                profile_id: "default".into(),
+                bound_org_prefix8: Some("abcd1234".into()),
+                last_snapshot: Some(old_healthy_snap.clone()),
+                bound_workspace_geo: Some("US".into()),
+                verify_count: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut local_ban = local_scan::LocalAccountAudit {
+            scanned_at_ms: 1_700_000_500_000,
+            ..Default::default()
+        };
+        local_ban.desktop.org_id_prefixes = vec!["abcd1234".into()];
+        local_ban.desktop.latest_active_org_prefix = Some("abcd1234".into());
+        local_ban.desktop.account_banned_hits = 1;
+        let _ = load_profile_cloud_cache_for_local(&cache_path, "default", &local_ban);
+
+        // 模拟用户仅清理 logs / CLI（不清理桌面端 auth）且本地日志命中归零
+        invalidate_profile_cloud_cache_preserve_ban_latch(&cache_path, "default");
+        local_ban.desktop.account_banned_hits = 0;
+        let loaded_after_log_del =
+            load_profile_cloud_cache_for_local(&cache_path, "default", &local_ban).unwrap();
+        assert!(
+            loaded_after_log_del.profile_id.ends_with("#ban_latched"),
+            "封号前的旧健康快照绝不可在删 .log 后洗白封号闩锁: {}",
+            loaded_after_log_del.profile_id
+        );
+        assert!(has_cached_ban_evidence_for_orgs(
+            &cache_path,
+            &["abcd1234".to_string()]
+        ));
+
+        // 唯有封号时间戳之后的新健康云端快照（或桌面端 auth 清理）才可解除闩锁
+        let mut newer_healthy = old_healthy_snap;
+        newer_healthy.verified_at_ms = 1_700_000_900_000;
+        save_profile_cloud_cache(
+            &cache_path,
+            &ProfileCloudCache {
+                profile_id: "default".into(),
+                bound_org_prefix8: Some("abcd1234".into()),
+                last_snapshot: Some(newer_healthy),
+                bound_workspace_geo: Some("US".into()),
+                verify_count: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let loaded_after_reverify =
+            load_profile_cloud_cache_for_local(&cache_path, "default", &local_ban).unwrap();
+        assert!(
+            !loaded_after_reverify.profile_id.ends_with("#ban_latched"),
+            "封号后重新通过健康云端核验应解除旧闩锁"
+        );
     }
 }

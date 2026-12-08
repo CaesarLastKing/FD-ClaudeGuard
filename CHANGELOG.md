@@ -7,6 +7,24 @@
 
 ---
 
+## [0.4.35] - 2026-12-08
+
+### [重要][安全 & 性能] 4 合 1 内核态 CPU 压降 90%+ + Clash TUN 路由硬化 (v6) + 90s 禁区漂移 0ms 熔断 + 外科级防连坐清洗（3 轮零记忆收敛 0 P0 / 0 P1）
+- **4 合 1 内核态 CPU 深度降载（`PERF-01` · 真机实测压降 `86.7% ~ 100%`）**：
+  - 300ms 配置哨兵在线期间直接复用 `cached_mihomo_ep`，消除正常在线态每 300ms 枚举全机命名管道与 `CreateToolhelp32Snapshot` 全进程快照（仅在 `clash_exit_event` 或请求报错时即时穿透回退，保持 0ms 退出秒断速度）；
+  - 1s 连接监控新增 `mihomo_connections_need_local_port_lookup` 按需懒加载，在 Mihomo `strict` 模式已填满 `metadata.process` 时零开销跳过 4 张 Win32 TCP/UDP 套接字表拷贝；
+  - 新增 220ms 共享进程快照缓存（所有热熔断与强杀入口调用 `list_claude_processes_fresh()` 强制穿透）与 `(PID, CreationTime)` / `PROCESS_QUERY_LIMITED_INFORMATION` `O(1)` 内核存活探活，移除旧版冗余退出监听线程。
+- **网络防穿透、休眠唤醒零漏窗与 90s 真实出口漂移熔断（`TUN-01` / `WAKE-01` / `DRIFT-01`）**：
+  - `claude-verge-override.js` 升级至 `SCHEMA: v6` 并与后端 1:1 同步：置顶 Anthropic 官方直属段（`160.79.104.0/23`、`2607:6bc0::/48`）、`workos.com`/`authkit.app` 与 STUN UDP 管控；默认硬化 `tun.strict-route: true`、`dns-hijack`（`any:53`、`tcp://any:53`）与私网 CIDR `/prefix` 下界强校验（拦截 `/0` 宽掩码旁路，支持 `allowTunRouteExclude` 企业双 VPN 兼容开关）；前置 `RULE-SET` 审计升级为 Fail-Closed 白名单；
+  - 四端对称维护双层 `AnthropicCIDR` Windows 防火墙远端 IP 阻断锁（兜底拦截 `node.exe` CLI / 浏览器 / Cowork VM 直连逃逸，绝不写 `program=node.exe`），Win32 PEB `NtQueryInformationProcess` 命令行按 `CommandLineToArgvW` 仅校验入口脚本 Token；
+  - 注册 `PowerRegisterSuspendResumeNotification` 捕获 Win11 S0 现代待机，唤醒/切网采用两阶段零 PowerShell 快立墙，800ms 瞬断护盾补齐五元组复核、Make-Before-Break 延迟拆盾与 `ND-02` 节点跳变衔接；新增 90s 运行期 `claude.ai/cdn-cgi/trace` 轻量巡检，落入禁区 0ms 直接热熔断，24h 冷静期同国换 IP 弹出桌面强告警。
+- **反探针风控、外科级防连坐清理、安全撤回与线性 $O(N)$ 防 ReDoS 脱敏（`PROBE-01` / `CLEAN-01` / `ROLLBACK-01` / `PRIVACY-01`）**：
+  - `cloud_probe` 改为 180ms 节奏化单线程串行探测，单缓冲精确解转义原生 Windows Chrome `Copy as cURL (cmd)`（保留 RFC 8941 `Sec-Ch-Ua*` 引号与 `cf_clearance`）并全程零化，遇 Cloudflare HTML `403/429/503` 或中途 `401` 立即短路退避不污染本地健康缓存；移除首次启动静默注入 `statusLine`（改为显式开启并联动 4 项官方隐私降噪变量）；
+  - 拆分 `account_sessions`（默认清理并备份会话历史）与 `mcp_sessions`（默认保留个人 MCP/Skills），接入 Win32 `CredEnumerateW`/`CredDeleteW` 清理凭据管理器 OAuth 令牌，引入 `latched_banned_at_ms` 封号闩锁与双源 `contaminated` 污染备份硬拦截；
+  - `Script.js` 撤回强制校验 `.pre-rollback.bak` 并保留自定义脚本标记壳支持无损再修复，`claude_settings` 与 `sys_env` 回滚统一拦截第三方中转网关 URL 重注入；遥测优先走本地代理，客户端与 `diag-worker` 全面升级纯线性 $O(N)$ 防 ReDoS 脱敏引擎。
+
+---
+
 ## [0.4.34] - 2026-12-07
 
 ### [重要][安全] 方案 A+ 毫秒级代理失守热熔断 + 全链路防封红队加固（7 轮零记忆收敛 0 P0 / 0 P1）+ 订阅续费真源与日志降噪

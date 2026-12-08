@@ -54,7 +54,8 @@ type BoolConfigKey =
   | "antiUploadFlush"
   | "safeExitPrompt"
   | "calm24h"
-  | "lockCfAndStripeToClaude";
+  | "lockCfAndStripeToClaude"
+  | "allowTunRouteExclude";
 
 interface PopoverState {
   title: string;
@@ -311,7 +312,7 @@ export function SettingsModal() {
 
   const busy = busyKey !== null;
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.34";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.4.35";
 
   const showPopover = (el: HTMLElement, title: string, body: string) => {
     const rect = el.getBoundingClientRect();
@@ -1422,6 +1423,15 @@ export function SettingsModal() {
                           "用于新注册账号或刚升级付费后的前 24 小时审核敏感期：开启后切换节点将弹出高危拦截确认，并提高 401/403 与高并发监控级别，助你平稳度过异步风控审核。",
                         badge: { text: "按需开启", tone: "neutral" },
                         checked: config.calm24h,
+                      })}
+                      {renderSwitchRow({
+                        configKey: "allowTunRouteExclude",
+                        title: "企业双 VPN 兼容（放行 TUN 排除网段）",
+                        desc: "默认关闭防公网 CIDR 旁路泄漏；仅企业内网双 VPN 共存时开启",
+                        fullDesc:
+                          "默认关闭（最安全）：强制锁定 tun.strict-route: true、any:53 DNS 劫持并剥离非私网 route-exclude-address，防止真实公网 IP 从排除路由旁路逃逸。仅当办公机同时运行企业内网 VPN 且必须保留自定义 TUN 排除网段时按需开启。",
+                        badge: { text: "兼容选项", tone: "neutral" },
+                        checked: Boolean(config.allowTunRouteExclude),
                       })}
                     </div>
                   </div>

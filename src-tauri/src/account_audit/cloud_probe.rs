@@ -22,8 +22,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_BASE_URL: &str = "https://claude.ai";
 const DEFAULT_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+const DEFAULT_SEC_CH_UA: &str =
+    "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\"";
 const COOLDOWN_SECONDS: u64 = 60;
+const CF_CHALLENGE_BACKOFF_SECONDS: u64 = 25;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -122,6 +125,234 @@ pub fn extract_session_key(raw: &str) -> Option<String> {
     static RE_SK: OnceLock<Regex> = OnceLock::new();
     let re = RE_SK.get_or_init(|| Regex::new(r"sk-ant-sid[0-9a-zA-Z_-]{16,}").unwrap());
     re.find(raw).map(|m| m.as_str().to_string())
+}
+
+/// PROBE-01：从用户粘贴的 `Copy as cURL` 中白名单安全提取同源浏览器请求头与伴生风控 Cookie（用完即零化，严禁控制字符/引号注入）
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExtractedCurlBrowserContext {
+    pub user_agent: Option<String>,
+    pub sec_ch_ua: Option<String>,
+    pub sec_ch_ua_mobile: Option<String>,
+    pub sec_ch_ua_platform: Option<String>,
+    pub accept_language: Option<String>,
+    /// 仅包含白名单伴生安全 Cookie（如 `cf_clearance=...; __cf_bm=...; anthropic-device-id=...`），不含 `sessionKey`
+    pub companion_cookies: String,
+}
+
+impl ExtractedCurlBrowserContext {
+    fn zeroize(&mut self) {
+        zeroize_string(&mut self.companion_cookies);
+        for s in [
+            &mut self.user_agent,
+            &mut self.sec_ch_ua,
+            &mut self.sec_ch_ua_mobile,
+            &mut self.sec_ch_ua_platform,
+            &mut self.accept_language,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            zeroize_string(s);
+        }
+    }
+}
+
+/// 单遍线性解转义 Windows `Copy as cURL (cmd)` 的 caret (`^`) 转义：
+/// - 精准还原外层参数起止 `^"...^"` 为 `"..."`，同时将内嵌 `^\^"` / 内层 `^"` 还原为 `\"`（完整保留 RFC 8941 `Sec-Ch-Ua*` 结构化双引号）；
+/// - 全程仅预分配单个 `String` 缓冲，避免链式 `.replace()` 在堆上遗留多份未擦除的明文 `sessionKey` / Cookie 副本。
+fn unescape_cmd_curl_preserving_quotes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+            out.push(ch);
+            continue;
+        }
+        if in_single_quote {
+            out.push(ch);
+            continue;
+        }
+        if ch == '"' {
+            in_double_quote = !in_double_quote;
+            out.push('"');
+            continue;
+        }
+        if ch == '\\' && chars.peek() == Some(&'"') {
+            let _ = chars.next();
+            out.push('\\');
+            out.push('"');
+            continue;
+        }
+        if ch == '^' {
+            match chars.peek().copied() {
+                Some('\r') => {
+                    let _ = chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                    }
+                    out.push(' ');
+                }
+                Some('\n') => {
+                    let _ = chars.next();
+                    out.push(' ');
+                }
+                Some('^') => {
+                    let _ = chars.next();
+                    out.push('^');
+                }
+                Some('\\') => {
+                    let _ = chars.next();
+                    let rest: String = chars.clone().take(2).collect();
+                    if rest == "^\"" {
+                        let _ = chars.next();
+                        let _ = chars.next();
+                        out.push('\\');
+                        out.push('"');
+                    } else {
+                        out.push('\\');
+                    }
+                }
+                Some('"') => {
+                    let _ = chars.next();
+                    let prev_is_arg_start = out
+                        .chars()
+                        .next_back()
+                        .map(|p| p.is_whitespace() || p == '=')
+                        .unwrap_or(true);
+                    let next_is_arg_end = match chars.peek().copied() {
+                        None => true,
+                        Some(n) => n.is_whitespace() || n == '\r' || n == '\n',
+                    };
+                    if !in_double_quote && prev_is_arg_start {
+                        in_double_quote = true;
+                        out.push('"');
+                    } else if in_double_quote && next_is_arg_end {
+                        in_double_quote = false;
+                        out.push('"');
+                    } else {
+                        out.push('\\');
+                        out.push('"');
+                    }
+                }
+                Some(other) => {
+                    let _ = chars.next();
+                    out.push(other);
+                }
+                None => out.push('^'),
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_header_val_strict(val: &str, max_len: usize) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\r' && *c != '\n')
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+pub(crate) fn extract_browser_context_from_curl(raw: &str) -> ExtractedCurlBrowserContext {
+    static RE_HEADER: OnceLock<Regex> = OnceLock::new();
+    static RE_COOKIE_B: OnceLock<Regex> = OnceLock::new();
+    let mut ctx = ExtractedCurlBrowserContext::default();
+    if !raw.to_ascii_lowercase().contains("curl") && !raw.contains("-H ") && !raw.contains("--header") {
+        return ctx;
+    }
+    // 兼容 bash 单引号 -H 'key: val' 与 Windows Chrome/Edge 原生 Copy as cURL (cmd) 的 -H ^"key: ^\^"val^\^"^"（单缓冲解转义并在退出前物理零化）
+    let mut normalized = unescape_cmd_curl_preserving_quotes(raw);
+    let re_h = RE_HEADER.get_or_init(|| {
+        Regex::new(r#"(?i)(?:-H|--header)\s+(?:'([^'\r\n]+)'|"((?:\\.|[^"\\\r\n])+)")"#).unwrap()
+    });
+    let mut raw_cookie_blobs: Vec<String> = Vec::new();
+    for caps in re_h.captures_iter(&normalized) {
+        let Some(raw_line) = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()) else {
+            continue;
+        };
+        let mut unescaped = raw_line.replace("\\\"", "\"");
+        if let Some((k_raw, v_raw)) = unescaped.split_once(':') {
+            let k = k_raw.trim().to_ascii_lowercase();
+            let v = v_raw.trim();
+            match k.as_str() {
+                "user-agent" => ctx.user_agent = sanitize_header_val_strict(v, 256),
+                "sec-ch-ua" => ctx.sec_ch_ua = sanitize_header_val_strict(v, 180),
+                "sec-ch-ua-mobile" => ctx.sec_ch_ua_mobile = sanitize_header_val_strict(v, 16),
+                "sec-ch-ua-platform" => ctx.sec_ch_ua_platform = sanitize_header_val_strict(v, 48),
+                "accept-language" => ctx.accept_language = sanitize_header_val_strict(v, 128),
+                "cookie" => raw_cookie_blobs.push(v.to_string()),
+                _ => {}
+            }
+        }
+        zeroize_string(&mut unescaped);
+    }
+    let re_b = RE_COOKIE_B.get_or_init(|| {
+        Regex::new(r#"(?i)(?:-b|--cookie)\s+(?:'([^'\r\n]+)'|"((?:\\.|[^"\\\r\n])+)")"#).unwrap()
+    });
+    for caps in re_b.captures_iter(&normalized) {
+        if let Some(c_str) = caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str()) {
+            raw_cookie_blobs.push(c_str.to_string());
+        }
+    }
+    zeroize_string(&mut normalized);
+    const SAFE_COMPANION_COOKIES: &[&str] = &[
+        "cf_clearance",
+        "__cf_bm",
+        "_cfuvid",
+        "anthropic-device-id",
+        "ant-did",
+        "lastActiveOrg",
+        "activitySessionId",
+        "CH-prefers-color-scheme",
+    ];
+    let mut pairs: Vec<String> = Vec::new();
+    let mut seen_names = std::collections::HashSet::<String>::new();
+    for blob in &raw_cookie_blobs {
+        for part in blob.split(';') {
+            let Some((ck, cv)) = part.trim().split_once('=') else {
+                continue;
+            };
+            let name = ck.trim();
+            let val = cv.trim();
+            if val.is_empty()
+                || val.len() > 2048
+                || val
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, ';' | '"' | '\\'))
+            {
+                continue;
+            }
+            if SAFE_COMPANION_COOKIES
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(name))
+                && seen_names.insert(name.to_ascii_lowercase())
+            {
+                pairs.push(format!("{name}={val}"));
+            }
+        }
+    }
+    ctx.companion_cookies = pairs.join("; ");
+    for mut b in raw_cookie_blobs {
+        zeroize_string(&mut b);
+    }
+    for mut p in pairs {
+        zeroize_string(&mut p);
+    }
+    ctx
 }
 
 /// 校验代理 URL 格式合法性（仅允许 `http://`、`https://`、`socks5://`、`socks5h://`，拒绝命令注入字符）
@@ -268,13 +499,23 @@ fn check_and_record_cooldown(fingerprint: &str) -> Result<(), CloudProbeError> {
     Ok(())
 }
 
-/// 代理超时/CF 拦截等非有效命中失败时撤销冷却，允许用户切干净节点后立即重试
+/// 纯本地代理网络不通时撤销冷却，允许用户开启/切好代理后立即重试
 fn release_cooldown(fingerprint: &str) {
     let mut guard = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
     guard.remove(fingerprint);
 }
 
-/// 从 `cf-ray` 响应头推导边缘机场码与国家码
+/// PROBE-01：命中 Cloudflare 403 挑战或鉴权拒绝时缩减至 25s 退避冷却（严禁 0s 释放导致无限高频撞盾加重账号风控权重）
+fn shorten_cooldown_to_backoff(fingerprint: &str, backoff_secs: u64) {
+    let mut guard = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let shift = COOLDOWN_SECONDS.saturating_sub(backoff_secs);
+    if let Some(adjusted) = now.checked_sub(Duration::from_secs(shift)) {
+        guard.insert(fingerprint.to_string(), adjusted);
+    }
+}
+
+/// 从 `cf-ray` 响应头推导边缘机场码与国家码（AUDIT-01 扩充覆盖全球 200+ Cloudflare 官方 IATA 边缘节点）
 pub fn parse_cf_edge_colo(cf_ray: Option<&str>) -> (Option<String>, Option<String>) {
     let Some(ray) = cf_ray else {
         return (None, None);
@@ -287,20 +528,77 @@ pub fn parse_cf_edge_colo(cf_ray: Option<&str>) -> (Option<String>, Option<Strin
         return (None, None);
     }
     let country = match upper.as_str() {
+        // 北美：美国 & 加拿大 & 墨西哥
         "SJC" | "LAX" | "SEA" | "SFO" | "ORD" | "DFW" | "IAD" | "EWR" | "JFK" | "MIA"
-        | "ATL" | "DEN" | "PHX" | "BOS" | "IAH" | "MSP" | "SLC" => Some("US"),
-        "NRT" | "KIX" | "HND" | "FUK" => Some("JP"),
+        | "ATL" | "DEN" | "PHX" | "BOS" | "IAH" | "MSP" | "SLC" | "PDX" | "SAN" | "LAS"
+        | "CLT" | "BNA" | "STL" | "CLE" | "PIT" | "MCI" | "AUS" | "RDU" | "TPA" | "MCO"
+        | "IND" | "CMH" | "DTW" | "BWI" | "PHL" | "SMF" | "SAT" | "JAX" | "MEM" | "OMA"
+        | "RIC" | "ORF" | "BUF" | "ALB" | "BDL" | "HNL" | "ANC" | "ABQ" | "OKC" | "TUL" => {
+            Some("US")
+        }
+        "SJU" => Some("PR"),
+        "YYZ" | "YVR" | "YUL" | "YYC" | "YOW" | "YWG" | "YHZ" | "YXE" => Some("CA"),
+        "QRO" | "MEX" | "GDL" | "MTY" => Some("MX"),
+        // 亚太
+        "NRT" | "KIX" | "HND" | "FUK" | "OKA" | "NGO" | "CTS" => Some("JP"),
         "SIN" => Some("SG"),
         "HKG" => Some("HK"),
+        "MFM" => Some("MO"),
+        "PEK" | "PVG" | "CAN" | "SZX" | "CTU" | "HGH" | "TSN" | "TAO" | "WUH" | "XIY"
+        | "CKG" | "NKG" | "CSX" | "CGO" | "FOC" | "XMN" | "DLC" | "SHE" => Some("CN"),
         "TPE" | "KHH" => Some("TW"),
-        "ICN" => Some("KR"),
-        "SYD" | "MEL" | "BNE" | "PER" | "ADL" => Some("AU"),
-        "AKL" => Some("NZ"),
-        "LHR" | "MAN" => Some("GB"),
-        "FRA" | "MUC" | "DUS" | "TXL" => Some("DE"),
+        "ICN" | "GMP" | "PUS" => Some("KR"),
+        "SYD" | "MEL" | "BNE" | "PER" | "ADL" | "CBR" | "HBA" => Some("AU"),
+        "AKL" | "CHC" | "WLG" => Some("NZ"),
+        "BOM" | "DEL" | "MAA" | "BLR" | "HYD" | "CCU" | "AMD" | "COK" | "NAG" | "PAT" => {
+            Some("IN")
+        }
+        "BKK" | "CNX" | "URT" => Some("TH"),
+        "KUL" | "JHB" => Some("MY"),
+        "CGK" | "DPS" | "JOG" | "SUB" => Some("ID"),
+        "MNL" | "CEB" | "CRK" => Some("PH"),
+        "HAN" | "SGN" | "DAD" => Some("VN"),
+        // 欧洲
+        "LHR" | "MAN" | "EDI" | "BHX" => Some("GB"),
+        "FRA" | "MUC" | "DUS" | "TXL" | "BER" | "HAM" | "STR" => Some("DE"),
         "AMS" => Some("NL"),
-        "CDG" | "MRS" => Some("FR"),
-        "YYZ" | "YVR" | "YUL" => Some("CA"),
+        "CDG" | "MRS" | "LYS" | "BOD" => Some("FR"),
+        "ZRH" | "GVA" => Some("CH"),
+        "VIE" => Some("AT"),
+        "MAD" | "BCN" => Some("ES"),
+        "LIS" => Some("PT"),
+        "MXP" | "FCO" | "PMO" => Some("IT"),
+        "DUB" | "ORK" => Some("IE"),
+        "ARN" | "GOT" => Some("SE"),
+        "OSL" => Some("NO"),
+        "CPH" => Some("DK"),
+        "HEL" => Some("FI"),
+        "BRU" => Some("BE"),
+        "LUX" => Some("LU"),
+        "WAW" => Some("PL"),
+        "PRG" => Some("CZ"),
+        "BUD" => Some("HU"),
+        "OTP" => Some("RO"),
+        "SOF" => Some("BG"),
+        "ATH" | "SKG" => Some("GR"),
+        "ZAG" => Some("HR"),
+        "BEG" => Some("RS"),
+        "KBP" => Some("UA"),
+        "SVO" | "DME" | "LED" | "KJA" | "KHV" | "YEK" => Some("RU"),
+        "MSQ" => Some("BY"),
+        // 中东 / 非洲 / 拉美
+        "IST" | "ADB" => Some("TR"),
+        "DXB" | "AUH" => Some("AE"),
+        "DOH" => Some("QA"),
+        "TLV" | "HFA" => Some("IL"),
+        "RUH" | "JED" | "DMM" => Some("SA"),
+        "JNB" | "CPT" | "DUR" => Some("ZA"),
+        "GRU" | "GIG" | "BSB" | "CNF" | "POA" | "REC" | "FOR" | "CWB" => Some("BR"),
+        "EZE" | "COR" | "NQN" => Some("AR"),
+        "SCL" => Some("CL"),
+        "BOG" | "MDE" => Some("CO"),
+        "LIM" => Some("PE"),
+        "PTY" => Some("PA"),
         _ => None,
     };
     (Some(upper), country.map(ToString::to_string))
@@ -388,7 +686,7 @@ fn detect_cf_challenge(status_code: u16, headers: &HashMap<String, String>, body
     {
         return true;
     }
-    if (status_code == 403 || status_code == 503)
+    if matches!(status_code, 403 | 429 | 503)
         && headers
             .get("server")
             .map(|v| v.to_ascii_lowercase().contains("cloudflare"))
@@ -398,20 +696,19 @@ fn detect_cf_challenge(status_code: u16, headers: &HashMap<String, String>, body
             .map(|v| v.to_ascii_lowercase().contains("text/html"))
             .unwrap_or(false)
     {
-        let snippet: String = body.chars().take(1200).collect::<String>().to_ascii_lowercase();
-        if snippet.contains("just a moment")
-            || snippet.contains("cf-browser-verification")
-            || snippet.contains("challenge-platform")
-            || snippet.contains("turnstile")
-        {
-            return true;
-        }
+        // Anthropic API 原生 403/429 响应均为 application/json；凡 Cloudflare 返回 text/html 的 403/429/503（含 Challenge / Error 1020 / Error 1015）一律归为 CF 拦截，严禁误判为账号封禁
+        return true;
     }
+    let _ = body;
     false
 }
 
-/// 构造通过 `curl.exe --config -`（stdin）传入的敏感配置文本，避免在 Windows 进程命令行明文暴露 `sessionKey` 与代理账密
-pub(crate) fn build_curl_stdin_config(session_key: &str, proxy_url: Option<&str>) -> String {
+/// 构造通过 `curl.exe --config -`（stdin）传入的敏感配置文本，避免在 Windows 进程命令行明文暴露 `sessionKey`、伴生 Cookie 与代理账密
+pub(crate) fn build_curl_stdin_config_with_companion(
+    session_key: &str,
+    companion_cookies: &str,
+    proxy_url: Option<&str>,
+) -> String {
     fn escape_curl_value(raw: &str) -> String {
         let mut out = String::with_capacity(raw.len());
         for ch in raw.chars() {
@@ -427,12 +724,23 @@ pub(crate) fn build_curl_stdin_config(session_key: &str, proxy_url: Option<&str>
     }
 
     let safe_sk = escape_curl_value(session_key);
-    let mut cfg = format!("header = \"Cookie: sessionKey={safe_sk}\"\n");
+    let safe_comp = escape_curl_value(companion_cookies.trim());
+    let cookie_line = if safe_comp.is_empty() {
+        format!("sessionKey={safe_sk}")
+    } else {
+        format!("{safe_comp}; sessionKey={safe_sk}")
+    };
+    let mut cfg = format!("header = \"Cookie: {cookie_line}\"\n");
     if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         let safe_proxy = escape_curl_value(proxy);
         cfg.push_str(&format!("proxy = \"{safe_proxy}\"\n"));
     }
     cfg
+}
+
+#[cfg(test)]
+pub(crate) fn build_curl_stdin_config(session_key: &str, proxy_url: Option<&str>) -> String {
+    build_curl_stdin_config_with_companion(session_key, "", proxy_url)
 }
 
 /// 解析 Windows 系统盘 System32 绝对路径下的原生 `curl.exe`（防 PATH 劫持与非 Schannel TLS 指纹漂移）
@@ -465,6 +773,7 @@ fn resolve_system32_curl_exe() -> std::path::PathBuf {
 fn curl_readonly_get(
     url: &str,
     session_key: &str,
+    browser_ctx: &ExtractedCurlBrowserContext,
     proxy_url: Option<&str>,
     timeout_secs: u64,
 ) -> RawHttpResponse {
@@ -503,7 +812,24 @@ fn curl_readonly_get(
     ] {
         cmd.env_remove(env_key);
     }
-    // ACC-P0-5：首参数必须为 `-q`（--disable），彻底阻止读取用户/当前目录 `_curlrc` 注入 `-L`/`-k`/`trace-ascii`
+    let ua = browser_ctx
+        .user_agent
+        .as_deref()
+        .unwrap_or(DEFAULT_USER_AGENT);
+    let sec_ch_ua = browser_ctx
+        .sec_ch_ua
+        .as_deref()
+        .unwrap_or(DEFAULT_SEC_CH_UA);
+    let sec_ch_mobile = browser_ctx.sec_ch_ua_mobile.as_deref().unwrap_or("?0");
+    let sec_ch_platform = browser_ctx
+        .sec_ch_ua_platform
+        .as_deref()
+        .unwrap_or("\"Windows\"");
+    let accept_lang = browser_ctx
+        .accept_language
+        .as_deref()
+        .unwrap_or("en-US,en;q=0.9");
+    // ACC-P0-5 + PROBE-01：首参数必须为 `-q`（--disable），补齐真实/一致的 Sec-Ch-Ua* 与 Sec-Fetch-* 浏览器同源头
     cmd.args([
         "-q",
         "--noproxy",
@@ -528,11 +854,23 @@ fn curl_readonly_get(
         "-H",
         "anthropic-client-platform: web_claude_ai",
         "-H",
-        &format!("User-Agent: {DEFAULT_USER_AGENT}"),
+        &format!("User-Agent: {ua}"),
+        "-H",
+        &format!("Sec-Ch-Ua: {sec_ch_ua}"),
+        "-H",
+        &format!("Sec-Ch-Ua-Mobile: {sec_ch_mobile}"),
+        "-H",
+        &format!("Sec-Ch-Ua-Platform: {sec_ch_platform}"),
+        "-H",
+        "Sec-Fetch-Site: same-origin",
+        "-H",
+        "Sec-Fetch-Mode: cors",
+        "-H",
+        "Sec-Fetch-Dest: empty",
         "-H",
         "Accept: application/json, text/plain, */*",
         "-H",
-        "Accept-Language: en-US,en;q=0.9",
+        &format!("Accept-Language: {accept_lang}"),
         "-H",
         "Referer: https://claude.ai/",
         "-H",
@@ -556,7 +894,11 @@ fn curl_readonly_get(
         }
     };
 
-    let mut stdin_cfg = build_curl_stdin_config(session_key, proxy_url);
+    let mut stdin_cfg = build_curl_stdin_config_with_companion(
+        session_key,
+        &browser_ctx.companion_cookies,
+        proxy_url,
+    );
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(stdin_cfg.as_bytes());
         let _ = stdin.flush();
@@ -1138,13 +1480,17 @@ pub fn assemble_cloud_snapshot(
 
     // P0-5：区分「明确受限（非网络错、非 CF 盾的 3xx/400/401/403/451）」与「探针受网络/CF/5xx 波动未完成 (unknown)」，
     // 绝不将瞬时超时或 CF 限流误判为半封号致命熔断 (≤15 分)，同时如实附带提示
-    let (chat_available, chat_probe_state) = match chat_resp {
+        let (chat_available, chat_probe_state) = match chat_resp {
         Some(r) if r.ok => (true, "ok".to_string()),
         Some(r)
             if !r.network_error
                 && !r.cf_blocked
-                && (matches!(r.status_code, 400 | 401 | 403 | 451)
-                    || (300..400).contains(&r.status_code)) =>
+                && ((matches!(r.status_code, 400 | 403 | 451) && r.data.is_some())
+                    || ((300..400).contains(&r.status_code)
+                        && !r
+                            .error_message
+                            .as_deref()
+                            .is_some_and(|m| m.contains("登录页")))) =>
         {
             (false, "restricted".to_string())
         }
@@ -1265,6 +1611,42 @@ fn is_loopback_base_url(url: &str) -> bool {
     false
 }
 
+const RECENT_SNAPSHOT_TTL_SECS: u64 = 90;
+
+static RECENT_SNAPSHOT_CACHE: OnceLock<Mutex<HashMap<String, (Instant, CloudProbeSnapshot)>>> =
+    OnceLock::new();
+
+fn recent_snapshot_cache() -> &'static Mutex<HashMap<String, (Instant, CloudProbeSnapshot)>> {
+    RECENT_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_recent_snapshot(cache_key: &str) -> Option<CloudProbeSnapshot> {
+    let mut guard = recent_snapshot_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    guard.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(RECENT_SNAPSHOT_TTL_SECS));
+    guard.get(cache_key).map(|(_, snap)| snap.clone())
+}
+
+fn store_recent_snapshot(cache_key: &str, snap: &CloudProbeSnapshot) {
+    let mut guard = recent_snapshot_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    guard.retain(|_, (ts, _)| now.duration_since(*ts) < Duration::from_secs(RECENT_SNAPSHOT_TTL_SECS));
+    if guard.len() >= 32 {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, (ts, _))| *ts)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(cache_key.to_string(), (now, snap.clone()));
+}
+
 /// 异步执行按需只读云端核验（明文 `sessionKey` 用完即焚，支持整段 `Copy as cURL`）
 pub async fn probe_session_key_readonly(
     raw_input: &str,
@@ -1276,9 +1658,17 @@ pub async fn probe_session_key_readonly(
         message: "未识别到有效的 sessionKey（需包含 sk-ant-sid...）".into(),
         retry_after_secs: None,
     })?;
+    let mut browser_ctx = extract_browser_context_from_curl(raw_input);
 
     let mut validated_proxy = match opts.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => Some(validate_proxy_url(p)?),
+        Some(p) => match validate_proxy_url(p) {
+            Ok(vp) => Some(vp),
+            Err(err) => {
+                zeroize_string(&mut sk);
+                browser_ctx.zeroize();
+                return Err(err);
+            }
+        },
         None => None,
     };
 
@@ -1292,6 +1682,7 @@ pub async fn probe_session_key_readonly(
     #[cfg(not(test))]
     if !base_url.eq_ignore_ascii_case(DEFAULT_BASE_URL) {
         zeroize_string(&mut sk);
+        browser_ctx.zeroize();
         if let Some(ref mut p) = validated_proxy {
             zeroize_string(p);
         }
@@ -1306,6 +1697,7 @@ pub async fn probe_session_key_readonly(
     // 方案 A 硬防线：访问真实外部域名时强制要求本机代理非空，严禁通过本机真实公网 IP 裸连 claude.ai 发送 sessionKey
     if validated_proxy.is_none() && !is_loopback_base_url(&base_url) {
         zeroize_string(&mut sk);
+        browser_ctx.zeroize();
         return Err(CloudProbeError {
             code: CloudProbeErrorCode::InvalidSkOrProxy,
             http_status: 400,
@@ -1315,24 +1707,48 @@ pub async fn probe_session_key_readonly(
     }
 
     let fingerprint = sha256_hex(sk.as_bytes());
-    if !opts.bypass_cooldown {
-        if let Err(err) = check_and_record_cooldown(&fingerprint) {
+    let expected_org_norm = opts
+        .expected_org_prefix8
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let cache_key = sha256_hex(
+        format!(
+            "{fingerprint}|{}|{base_url}|{expected_org_norm}",
+            validated_proxy.as_deref().unwrap_or("")
+        )
+        .as_bytes(),
+    );
+
+    // PROBE-01：二次确认切号覆盖等 bypass_cooldown 路径在 90s 内直接复用刚拿到的脱敏快照，0 次重复 HTTP 请求防连撞 Cloudflare
+    if opts.bypass_cooldown {
+        if let Some(cached) = lookup_recent_snapshot(&cache_key) {
             zeroize_string(&mut sk);
+            browser_ctx.zeroize();
             if let Some(ref mut p) = validated_proxy {
                 zeroize_string(p);
             }
-            return Err(err);
+            return Ok(cached);
         }
+    } else if let Err(err) = check_and_record_cooldown(&fingerprint) {
+        zeroize_string(&mut sk);
+        browser_ctx.zeroize();
+        if let Some(ref mut p) = validated_proxy {
+            zeroize_string(p);
+        }
+        return Err(err);
     }
 
     let timeout_secs = opts.timeout_secs.unwrap_or(15);
     let expected_org = opts.expected_org_prefix8.clone();
 
     let result = tokio::task::spawn_blocking(move || {
-        // ACC-P1-5：通过 Drop 守卫确保不论成功、提前返回还是 panic，sk 与代理账密堆内存均被零化擦除
+        // ACC-P1-5 + PROBE-01：通过 Drop 守卫确保不论成功、提前返回还是 panic，sk、伴生 Cookie 与代理账密堆内存均被零化擦除
         struct SecretDropGuard {
             sk: String,
             proxy: Option<String>,
+            browser_ctx: ExtractedCurlBrowserContext,
         }
         impl Drop for SecretDropGuard {
             fn drop(&mut self) {
@@ -1340,18 +1756,24 @@ pub async fn probe_session_key_readonly(
                 if let Some(ref mut p) = self.proxy {
                     zeroize_string(p);
                 }
+                self.browser_ctx.zeroize();
             }
         }
         let guard = SecretDropGuard {
             sk,
             proxy: validated_proxy.take(),
+            browser_ctx,
         };
         let validated_proxy_present = guard.proxy.is_some();
         let sk = guard.sk.as_str();
         let proxy_ref = guard.proxy.as_deref();
+        let ctx_ref = &guard.browser_ctx;
+        let pacing_ms = if is_loopback_base_url(&base_url) { 10 } else { 180 };
+
         let orgs_resp = curl_readonly_get(
             &format!("{base_url}/api/organizations"),
             sk,
+            ctx_ref,
             proxy_ref,
             timeout_secs,
         );
@@ -1363,7 +1785,7 @@ pub async fn probe_session_key_readonly(
 
         // 若组织接口未 200，立即中止（绝不继续发多余请求），并立即焚毁 sk
         if !orgs_resp.ok {
-            let out = assemble_cloud_snapshot(
+            return assemble_cloud_snapshot(
                 &orgs_resp,
                 None,
                 None,
@@ -1375,7 +1797,6 @@ pub async fn probe_session_key_readonly(
                 proxy_ref.is_some(),
                 now_ms,
             );
-            return out;
         }
 
         // 先做一次防串号早停校验：如不一致绝不继续查后续子接口
@@ -1409,65 +1830,85 @@ pub async fn probe_session_key_readonly(
             }
         }
 
-        // 并发拉取全部独立只读端点（将最坏串行 105s 压缩至单次超时 ~15s）
+        // PROBE-01：彻底取消 6 个独立 curl.exe 瞬时并发爆发（避免无 HTTP/2 连接复用的 6 路 TLS 握手撞 Cloudflare 速率墙），
+        // 改为带 180ms 温和间隔的单线程顺序只读请求；任一步遭遇 cf_blocked 立即短路停手！
         let is_free = primary_org
             .and_then(|o| o.get("billing_type"))
             .and_then(|v| v.as_str())
             .map(|b| b.eq_ignore_ascii_case("none"))
             .unwrap_or(false);
-        let enc_org = org_uuid.as_deref().map(|oid| urlencoding::encode(oid).into_owned());
+        let enc_org = org_uuid
+            .as_deref()
+            .map(|oid| urlencoding::encode(oid).into_owned());
 
-        let (account_resp, kyc_resp, usage_resp, chat_resp, sub_resp, portal_resp) =
-            std::thread::scope(|s| {
-                let acc_url = format!("{base_url}/api/account");
-                let h_acc = s.spawn(move || curl_readonly_get(&acc_url, sk, proxy_ref, timeout_secs));
+        std::thread::sleep(Duration::from_millis(pacing_ms));
+        let account_resp = curl_readonly_get(
+            &format!("{base_url}/api/account"),
+            sk,
+            ctx_ref,
+            proxy_ref,
+            timeout_secs,
+        );
+        let is_sub_auth_or_cf_abort = |r: &RawHttpResponse| -> bool {
+            r.cf_blocked
+                || r.status_code == 401
+                || ((300..400).contains(&r.status_code)
+                    && r.error_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("登录页")))
+        };
+        let mut cf_short_circuit = is_sub_auth_or_cf_abort(&account_resp);
 
-                let h_kyc = enc_org.as_ref().map(|enc| {
-                    let u = format!("{base_url}/api/organizations/{enc}/kyc_status");
-                    s.spawn(move || curl_readonly_get(&u, sk, proxy_ref, timeout_secs))
-                });
-                let h_usage = enc_org.as_ref().map(|enc| {
-                    let u = format!("{base_url}/api/organizations/{enc}/usage");
-                    s.spawn(move || curl_readonly_get(&u, sk, proxy_ref, timeout_secs))
-                });
-                let h_chat = enc_org.as_ref().map(|enc| {
-                    let u = format!("{base_url}/api/organizations/{enc}/chat_conversations?limit=1");
-                    s.spawn(move || curl_readonly_get(&u, sk, proxy_ref, timeout_secs))
-                });
-                let h_sub = if !is_free {
-                    enc_org.as_ref().map(|enc| {
-                        let u = format!("{base_url}/api/organizations/{enc}/subscription_details");
-                        s.spawn(move || curl_readonly_get(&u, sk, proxy_ref, timeout_secs))
-                    })
-                } else {
-                    None
-                };
-                let h_portal = enc_org.as_ref().map(|enc| {
-                    let u = format!("{base_url}/edge-api/organizations/{enc}/billing_portal");
-                    s.spawn(move || curl_readonly_get(&u, sk, proxy_ref, timeout_secs))
-                });
+        let mut next_scoped_get = |url: String| -> Option<RawHttpResponse> {
+            if cf_short_circuit {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(pacing_ms));
+            let resp = curl_readonly_get(&url, sk, ctx_ref, proxy_ref, timeout_secs);
+            if is_sub_auth_or_cf_abort(&resp) {
+                cf_short_circuit = true;
+            }
+            Some(resp)
+        };
 
-                let acc = h_acc.join().unwrap_or_else(|_| RawHttpResponse {
-                    ok: false,
-                    status_code: 0,
-                    cf_blocked: false,
-                    network_error: true,
-                    cf_ray: None,
-                    data: None,
-                    error_message: Some("account 探针线程异常".into()),
-                });
-                (
-                    acc,
-                    h_kyc.and_then(|h| h.join().ok()),
-                    h_usage.and_then(|h| h.join().ok()),
-                    h_chat.and_then(|h| h.join().ok()),
-                    h_sub.and_then(|h| h.join().ok()),
-                    h_portal.and_then(|h| h.join().ok()),
-                )
-            });
+        let kyc_resp = enc_org
+            .as_ref()
+            .and_then(|enc| next_scoped_get(format!("{base_url}/api/organizations/{enc}/kyc_status")));
+        let usage_resp = enc_org
+            .as_ref()
+            .and_then(|enc| next_scoped_get(format!("{base_url}/api/organizations/{enc}/usage")));
+        let chat_resp = enc_org.as_ref().and_then(|enc| {
+            next_scoped_get(format!(
+                "{base_url}/api/organizations/{enc}/chat_conversations?limit=1"
+            ))
+        });
+        let sub_resp = if !is_free {
+            enc_org.as_ref().and_then(|enc| {
+                next_scoped_get(format!(
+                    "{base_url}/api/organizations/{enc}/subscription_details"
+                ))
+            })
+        } else {
+            None
+        };
+        let portal_resp = enc_org.as_ref().and_then(|enc| {
+            next_scoped_get(format!(
+                "{base_url}/edge-api/organizations/{enc}/billing_portal"
+            ))
+        });
 
-        // 用完即焚：退出闭包时 SecretDropGuard::drop 自动覆写清零 sk 与代理账密堆内存
+        // 用完即焚：退出闭包时 SecretDropGuard::drop 自动覆写清零 sk、伴生 Cookie 与代理账密堆内存
         drop(guard);
+
+        // Zone-B P2-3：若后续子接口中途撞上 Cloudflare 403 盾短路，返回 CfChallengeOrAuthExpired 进 25s 退避并保护本地已有完整快照不被残缺结果覆写
+        if cf_short_circuit {
+            return Err(CloudProbeError {
+                code: CloudProbeErrorCode::CfChallengeOrAuthExpired,
+                http_status: 403,
+                message: "子接口触发 Cloudflare 安全验证挑战，已停止后续请求并保留原完整快照；建议在浏览器 Network 右键请求选择 Copy as cURL 携带 cf_clearance 后重试。".into(),
+                retry_after_secs: Some(CF_CHALLENGE_BACKOFF_SECONDS),
+            });
+        }
 
         assemble_cloud_snapshot(
             &orgs_resp,
@@ -1490,14 +1931,21 @@ pub async fn probe_session_key_readonly(
         retry_after_secs: None,
     })?;
 
-    // BUG-P1-17：若因代理故障或 CF 拦截失败，撤销 60s 冷却以便用户切节点后立即重试
-    if let Err(ref e) = result {
-        if matches!(
-            e.code,
-            CloudProbeErrorCode::ProxyOrUpstreamFailed | CloudProbeErrorCode::CfChallengeOrAuthExpired
-        ) {
-            release_cooldown(&fingerprint);
+    match result {
+        Ok(ref snap) => {
+            store_recent_snapshot(&cache_key, snap);
         }
+        Err(ref e) => match e.code {
+            // 纯本地代理断流/超时：释放冷却以便用户开启或切节点后立即重试
+            CloudProbeErrorCode::ProxyOrUpstreamFailed => {
+                release_cooldown(&fingerprint);
+            }
+            // PROBE-01：命中 Cloudflare 403 挑战或会话失效时保留 25s 退避锁（禁止 0s 释放引发连点刷盾）
+            CloudProbeErrorCode::CfChallengeOrAuthExpired => {
+                shorten_cooldown_to_backoff(&fingerprint, CF_CHALLENGE_BACKOFF_SECONDS);
+            }
+            _ => {}
+        },
     }
 
     result
@@ -1781,5 +2229,61 @@ mod tests {
         .unwrap();
         assert!(snap_timeout.chat_available, "单路网络超时绝不可误判为半封号受限");
         assert_eq!(snap_timeout.chat_probe_state, "unknown");
+    }
+
+    #[test]
+    fn extract_browser_context_from_curl_whitelists_companion_cookies_and_headers() {
+        let raw_curl = r#"curl "https://claude.ai/api/organizations" ^
+  -H "accept-language: en-US,en;q=0.9" ^
+  -H "sec-ch-ua: ^\"Google Chrome^\";v=^\"137^\", ^\"Chromium^\";v=^\"137^\"" ^
+  -H "sec-ch-ua-platform: ^\"Windows^\"" ^
+  -H "user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/137.0.0.0 Safari/537.36" ^
+  -b "cf_clearance=cf_tok_123; __cf_bm=bm_456; sessionKey=sk-ant-sid01-DemoOnlyExampleToken9942a8f1; __stripe_mid=should_not_forward; evil_cookie=drop_me""#;
+
+        let ctx = extract_browser_context_from_curl(raw_curl);
+        assert!(ctx.user_agent.as_deref().unwrap_or("").contains("Chrome/137.0.0.0"));
+        assert!(ctx.sec_ch_ua.as_deref().unwrap_or("").contains("137"));
+        assert!(ctx.companion_cookies.contains("cf_clearance=cf_tok_123"));
+        assert!(ctx.companion_cookies.contains("__cf_bm=bm_456"));
+        assert!(!ctx.companion_cookies.contains("sessionKey"));
+        assert!(!ctx.companion_cookies.contains("__stripe_mid"));
+        assert!(!ctx.companion_cookies.contains("evil_cookie"));
+
+        let stdin_cfg = build_curl_stdin_config_with_companion(
+            "sk-ant-sid01-DemoOnlyExampleToken9942a8f1",
+            &ctx.companion_cookies,
+            Some("http://127.0.0.1:7897"),
+        );
+        assert!(stdin_cfg.contains("cf_clearance=cf_tok_123; __cf_bm=bm_456; sessionKey=sk-ant-sid01-DemoOnlyExampleToken9942a8f1"));
+    }
+
+    #[test]
+    fn parse_cf_edge_colo_covers_200_plus_global_airports() {
+        assert_eq!(parse_cf_edge_colo(Some("8f123-PDX")), (Some("PDX".into()), Some("US".into())));
+        assert_eq!(parse_cf_edge_colo(Some("8f123-ZRH")), (Some("ZRH".into()), Some("CH".into())));
+        assert_eq!(parse_cf_edge_colo(Some("8f123-BKK")), (Some("BKK".into()), Some("TH".into())));
+        assert_eq!(parse_cf_edge_colo(Some("8f123-BOM")), (Some("BOM".into()), Some("IN".into())));
+        assert_eq!(parse_cf_edge_colo(Some("8f123-SVO")), (Some("SVO".into()), Some("RU".into())));
+    }
+
+    #[test]
+    fn windows_native_cmd_curl_caret_quotes_and_cf_html_403_never_false_restrict() {
+        let win_cmd_curl = "curl ^\"https://claude.ai/api/organizations^\" ^\r\n  -H ^\"accept-language: zh-CN,zh;q=0.9,en;q=0.8^\" ^\r\n  -H ^\"sec-ch-ua: ^\\^\"Google Chrome^\\^\";v=^\\^\"137^\\^\", ^\\^\"Chromium^\\^\";v=^\\^\"137^\\^\"^\" ^\r\n  -H ^\"sec-ch-ua-platform: ^\\^\"Windows^\\^\"^\" ^\r\n  -H ^\"user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/137.0.0.0 Safari/537.36^\" ^\r\n  -b ^\"cf_clearance=win_cf_999; __cf_bm=win_bm_888; sessionKey=sk-ant-sid01-DemoOnlyExampleToken9942a8f1^\"";
+        let ctx = extract_browser_context_from_curl(win_cmd_curl);
+        assert_eq!(
+            ctx.sec_ch_ua.as_deref(),
+            Some("\"Google Chrome\";v=\"137\", \"Chromium\";v=\"137\"")
+        );
+        assert_eq!(ctx.sec_ch_ua_platform.as_deref(), Some("\"Windows\""));
+        assert!(ctx.companion_cookies.contains("cf_clearance=win_cf_999"));
+        assert!(ctx.companion_cookies.contains("__cf_bm=win_bm_888"));
+        assert!(!ctx.companion_cookies.contains("sessionKey"));
+
+        // Cloudflare HTML 403/429（如 Error 1020 / Rate Limit，不含 Just a moment 词）必须识别为 CF 拦截
+        let mut cf_headers = HashMap::new();
+        cf_headers.insert("server".into(), "cloudflare".into());
+        cf_headers.insert("content-type".into(), "text/html; charset=UTF-8".into());
+        assert!(detect_cf_challenge(403, &cf_headers, "<html><body>Access denied | Error 1020</body></html>"));
+        assert!(detect_cf_challenge(429, &cf_headers, "<html><body>Error 1015 You are being rate limited</body></html>"));
     }
 }

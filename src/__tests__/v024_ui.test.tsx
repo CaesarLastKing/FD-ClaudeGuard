@@ -121,6 +121,40 @@ describe("v0.2.4 UI 核心回归门禁", () => {
       expect(statusPill).toHaveTextContent("节点不可用");
     });
 
+    it("出口静默漂移（nodeDriftWarn = true）时顶栏显示「出口漂移预警」，且节点异常但 Claude 运行中时仍可点击安全退出", () => {
+      useGuardStore.setState({
+        preflight: buildPreflightWithMustPassed(12),
+        snapshot: {
+          ...FALLBACK_SNAPSHOT,
+          mustPassed: 12,
+          mustTotal: 12,
+          nodeDown: false,
+          nodeDriftWarn: true,
+          killSwitchActive: false,
+        },
+      });
+
+      const { unmount } = render(<ConsolePage />);
+      expect(screen.getByTestId("console-guard-status-pill")).toHaveTextContent("出口漂移预警");
+      unmount();
+
+      useGuardStore.setState({
+        preflight: buildPreflightWithMustPassed(12),
+        snapshot: {
+          ...FALLBACK_SNAPSHOT,
+          mustPassed: 12,
+          mustTotal: 12,
+          bgClaudeProcs: 2,
+          nodeDown: true,
+          killSwitchActive: false,
+        },
+      });
+      render(<ConsolePage />);
+      const safeExitBtn = screen.getByTestId("btn-safe-exit-claude");
+      expect(safeExitBtn).toBeEnabled();
+      expect(safeExitBtn).toHaveTextContent("节点异常");
+    });
+
     it("自动熔断激活（killSwitchActive = true）时，状态胶囊显示「已自动熔断」", () => {
       useGuardStore.setState({
         preflight: buildPreflightWithMustPassed(12),
@@ -237,16 +271,19 @@ describe("v0.2.4 UI 核心回归门禁", () => {
       expect(cleanModal).toBeInTheDocument();
       const mcpCheck = (await screen.findByTestId("clean-check-mcp_sessions")) as HTMLInputElement;
       expect(mcpCheck.checked).toBe(false);
+      const sessCheck = (await screen.findByTestId("clean-check-account_sessions")) as HTMLInputElement;
+      expect(sessCheck.checked).toBe(true);
       expect(await screen.findByTestId("clean-protected-row")).toBeInTheDocument();
 
       // 4. 点击弹窗中的真实执行确认按钮
       fireEvent.click(await screen.findByTestId("btn-clean-modal-confirm"));
 
-      // 5. 断言 ipc.backupAndCleanClaude 被真实调用 1 次且包含默认 5 项（桌面端+CLI全清，不含 mcp_sessions）
+      // 5. 断言 ipc.backupAndCleanClaude 被真实调用 1 次且包含默认 6 项（桌面端+CLI+账号绑定会话全清，不含个人 mcp_sessions）
       await waitFor(() => expect(backupCleanSpy).toHaveBeenCalledTimes(1));
       expect(backupCleanSpy).toHaveBeenCalledWith([
         "auth",
         "cli_auth_and_backups",
+        "account_sessions",
         "logs",
         "telemetry",
         "cache",

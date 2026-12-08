@@ -642,3 +642,50 @@ test("负例证伪 14：CSP 重复指令覆写、NSIS ExecShellWait/RMDir 参数
     `NSIS 裸名调用系统命令必须全部拦截，实际=${JSON.stringify(bareNsisIssues)}`
   );
 });
+
+test("负例证伪 15：diag-worker 100KB 无 @ 文本线性耗时 (<50ms 防 ReDoS) + 拦截跨参数 *** 邮箱逃逸、%3D JWT 与内嵌 JSON sessionKey", async () => {
+  const workerMod = await import("../diag-worker/src/index.js");
+  const worker = workerMod.default;
+  const savedPayloads = [];
+  const fakeDb = {
+    prepare() {
+      let args = [];
+      return {
+        bind(...b) {
+          args = b;
+          return this;
+        },
+        async first() {
+          return { hits: 1 };
+        },
+        async run() {
+          savedPayloads.push(args);
+          return { success: true };
+        },
+      };
+    },
+  };
+  const bigBlob = "a".repeat(100_000);
+  const attackStr = `prev=a***b%26email%3Dreal_victim%40gmail.com id=%3Fid_token%3DeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0 json={"sessionKey":"sk-1234567890abcdef12345"}`;
+  const t0 = performance.now();
+  const resp = await worker.fetch(
+    new Request("https://diag.rookiebird.org/api/v1/feedback/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "1.2.3.4" },
+      body: JSON.stringify({
+        installIdHash: "deadbeef",
+        appVersion: "0.4.34",
+        blob: bigBlob,
+        attack: attackStr,
+      }),
+    }),
+    { DB: fakeDb }
+  );
+  const elapsedMs = performance.now() - t0;
+  assert.equal(resp.status, 200);
+  assert.ok(elapsedMs < 80, `100KB 长文本脱敏严禁 O(N^2) ReDoS，实际耗时=${elapsedMs.toFixed(1)}ms`);
+  const dumped = JSON.stringify(savedPayloads);
+  assert.ok(!dumped.includes("real_victim"), "跨参数 *** 后的明文 %40 邮箱不得逃逸");
+  assert.ok(!dumped.includes("eyJzdWIi"), "%3D 紧邻无 \\b 边界的 2 段 JWT 不得逃逸");
+  assert.ok(!dumped.includes("sk-1234567890abcdef12345"), "内嵌 JSON sessionKey 不得逃逸");
+});

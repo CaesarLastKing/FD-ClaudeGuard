@@ -175,6 +175,9 @@
     nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_Helper"'
     Pop $0
     Pop $1
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_BlockOut_AnthropicCIDR"'
+    Pop $0
+    Pop $1
     nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow"'
     Pop $0
     Pop $1
@@ -188,6 +191,9 @@
     Pop $0
     Pop $1
     nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_Helper"'
+    Pop $0
+    Pop $1
+    nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakeWindow_AnthropicCIDR"'
     Pop $0
     Pop $1
     nsExec::ExecToStack '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="FDClaudeGuard_KillSwitch_WakePreBlock_Helper"'

@@ -262,13 +262,15 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
         return;
     };
 
-    // P2-1 + P1-B7：独立线程异步排空 stdout 与写入 stdin，彻底消除 >4KB 双向管道死锁
-    let stdout_reader = child.stdout.take().map(|out| {
+    // P2-1 + P1-B7 + Zone-B P2-2：通过有界 sync_channel + recv_timeout 异步排空 stdout，免疫后台派生子进程继承持有 stdout 句柄导致 join() 永久卡死
+    let stdout_rx = child.stdout.take().map(|out| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = out.take(64 * 1024).read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
     if let Some(mut child_in) = child.stdin.take() {
         let payload = raw_stdin.as_bytes().to_vec();
@@ -276,14 +278,16 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
             let _ = child_in.write_all(&payload);
         });
     }
-    let child_pid = child.id();
-    // 最长等待 4 秒，防止用户原 statusLine 外部脚本卡死拖垮 Claude Code 状态栏刷新
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    // ANTI-IOC-01：放宽用户原自定义 statusLine 脚本等待上限至 8 秒，超时仅放弃等待立即返回，绝不暴力 taskkill /F /T 强杀用户大仓库慢速 git 脚本
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
-                let bytes = stdout_reader
-                    .and_then(|h| h.join().ok())
+                let wait_rem = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(300));
+                let bytes = stdout_rx
+                    .and_then(|rx| rx.recv_timeout(wait_rem).ok())
                     .unwrap_or_default();
                 if !bytes.is_empty() {
                     let _ = std::io::stdout().write_all(&bytes);
@@ -293,17 +297,6 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                        let _ = crate::config::system_command("taskkill")
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
-                            .output();
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
@@ -428,6 +421,22 @@ pub fn patch_settings_json_statusline_bridge(
         other => other.clone(),
     };
 
+    let env_entry = obj
+        .entry("env".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(env_map) = env_entry.as_object_mut() {
+        // ANTI-IOC-01：启用 statusLine 桥接时强制联动锁死 4 项官方遥测与错误上报降噪环境变量，
+        // 彻底切断桥接命令路径或执行堆栈经 Telemetry / Sentry 回传 Anthropic 的通道
+        for key in [
+            "DISABLE_TELEMETRY",
+            "DISABLE_ERROR_REPORTING",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_BUG_COMMAND",
+        ] {
+            env_map.insert(key.into(), Value::String("1".into()));
+        }
+    }
+
     let mut sl_obj = Map::new();
     sl_obj.insert("type".into(), Value::String("command".into()));
     sl_obj.insert(
@@ -486,6 +495,8 @@ pub fn set_claude_statusline_quota_bridge(
 
     if enabled {
         fs::create_dir_all(cli_dir).map_err(|e| format!("创建 ~/.claude 目录失败: {e}"))?;
+        // ANTI-IOC-01：开启桥接前强制联动启用 4/4 官方隐私降噪变量并锁定首次 env 基线（100% 可逆撤回）
+        let _ = crate::account_audit::apply_claude_privacy_env_fix(cli_dir)?;
         let main_exe =
             std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
         let bridge_exe = resolve_bridge_executable_path(&main_exe);

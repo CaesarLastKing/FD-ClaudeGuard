@@ -650,11 +650,19 @@ export function CleanConfirmModal() {
                     background: "var(--bg-card-band)",
                   }}
                 >
-                  提示：执行时将自动结束 Claude 桌面端进程并等待文件句柄释放；浏览器网页版{" "}
+                  提示：执行时将自动结束 Claude 桌面端/CLI 进程并同步清理 Windows 凭据管理器中的 OAuth 令牌。注意：浏览器网页版点击「Log out」<strong>不会</strong>清除{" "}
                   <span className="font-mono-code" style={{ color: "var(--text-1)" }}>
-                    claude.ai
+                    ant-did
                   </span>{" "}
-                  登录态需在浏览器内手动退出。
+                  与{" "}
+                  <span className="font-mono-code" style={{ color: "var(--text-1)" }}>
+                    __stripe_mid
+                  </span>{" "}
+                  设备及支付指纹；封号后换登健康新号请务必<strong>新建独立浏览器用户配置（Profile）</strong>，或在浏览器设置中彻底清除{" "}
+                  <span className="font-mono-code" style={{ color: "var(--text-1)" }}>
+                    claude.ai / anthropic.com / stripe.com
+                  </span>{" "}
+                  全部站点数据。
                 </div>
               </>
             )}

@@ -62,6 +62,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   safeExitPrompt: true,
   calm24h: false,
   lockCfAndStripeToClaude: true,
+  allowTunRouteExclude: false,
   hudPinned: true,
   hudFolded: false,
   hudEdgeDocked: false,
@@ -121,7 +122,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
 
 export const FALLBACK_PREFLIGHT: PreflightReport = {
   checkedAt: "",
-  stage: "v0.4.34",
+  stage: "v0.4.35",
   items: [
     // 1. 代理与节点（改 Clash 配置 · 5 项）
     {
@@ -1425,6 +1426,20 @@ export const ipc = {
             "当前 CLI 账号：stev***88@gmail.com (Pro · CLI · 7aacf131) · 含 5 份历史备份"
           ),
           makeCat(
+            "account_sessions",
+            "账号绑定会话历史与项目记录",
+            "默认勾选防换号连坐（清理前自动打包入 ZIP）：清除桌面端 local-agent-mode-sessions 及 CLI ~/.claude/{projects,todos,plans,shell-snapshots,ide,history.jsonl}。",
+            true,
+            true,
+            6,
+            2_145_728,
+            [
+              "%LOCALAPPDATA%\\Claude-Data\\anthropicpbc.claude\\local-agent-mode-sessions",
+              "~\\.claude\\projects",
+              "~\\.claude\\history.jsonl",
+            ]
+          ),
+          makeCat(
             "logs",
             "本地运行日志与风控记录",
             "清除旧的 main.log / window.log，避免历史 403/429 与旧账号 orgId 持续触发单号锁和日志报警。",
@@ -1456,15 +1471,15 @@ export const ipc = {
           ),
           makeCat(
             "mcp_sessions",
-            "个人 MCP 配置与本地工作会话",
-            "包含 claude_desktop_config.json（MCP 服务器配置）及 local-agent-mode-sessions，仅需彻底重置时再勾选。",
+            "个人 MCP 配置与技能插件",
+            "仅包含 claude_desktop_config.json（MCP 服务器配置）及 skills / plugins / extensions 个人扩展，默认保留防错删。",
             false,
             true,
-            9,
-            3_250_585,
+            3,
+            104_857,
             [
               "%APPDATA%\\Claude\\claude_desktop_config.json",
-              "%LOCALAPPDATA%\\Claude-Data\\anthropicpbc.claude\\local-agent-mode-sessions",
+              "~\\.claude\\skills",
             ]
           ),
         ],
@@ -1488,7 +1503,7 @@ export const ipc = {
     if (!isTauriRuntime()) {
       const cats = selectedCategories && selectedCategories.length > 0
         ? selectedCategories
-        : ["auth", "logs", "telemetry", "cache"];
+        : ["auth", "cli_auth_and_backups", "account_sessions", "logs", "telemetry", "cache"];
       cats.forEach((c) => MOCK_CLEANED_CATS.add(c));
       const now = new Date();
       if (skipBackup) {

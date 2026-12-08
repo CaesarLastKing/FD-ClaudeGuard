@@ -215,6 +215,98 @@ fn feedback_http_client() -> &'static reqwest::Client {
     })
 }
 
+/// TELEM-01：当本机 Clash 代理在线时优先构造走 `127.0.0.1:{port}` 的一次性 HTTP 客户端（隐藏用户家庭宽带真实公网 IP）
+fn build_proxied_http_client(clash_online: bool, clash_port: u16, timeout: Duration) -> Option<reqwest::Client> {
+    if !clash_online || clash_port == 0 {
+        return None;
+    }
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{clash_port}")).ok()?;
+    reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(timeout)
+        .build()
+        .ok()
+}
+
+/// TELEM-02：对拟上传云端的自由文本（`summary`、`signature`、日志 `message`）掩码当前代理节点原始名称（如自建 VPS / 专属专线名 -> `[NODE:US#a1b2]`）。
+/// 对纯 ASCII 短词（`< 4` 字符，如 `"US"`/`"id"`/`"ts"`/`"log"`）或协议保留词跳过盲替，杜绝污染 JSON 枚举与结构化字段。
+pub fn redact_proxy_node_name_in_telemetry(
+    text: &str,
+    current_node: &str,
+    region_code: &str,
+) -> String {
+    let node = current_node.trim();
+    let char_cnt = node.chars().count();
+    let is_short_ascii = node.is_ascii() && char_cnt < 4;
+    if char_cnt < 2
+        || is_short_ascii
+        || matches!(
+            node.to_ascii_uppercase().as_str(),
+            "DIRECT"
+                | "REJECT"
+                | "REJECT-DROP"
+                | "GLOBAL"
+                | "PASS"
+                | "COMPATIBLE"
+                | "CLAUDE-FIXED"
+                | "FAIL"
+                | "WARN"
+                | "ERROR"
+                | "INFO"
+                | "NODE"
+                | "MESSAGE"
+                | "MODULE"
+                | "LEVEL"
+                | "EVENT"
+        )
+        || !text.contains(node)
+    {
+        return text.to_string();
+    }
+    let mut hash: u32 = 0x811c9dc5;
+    for b in node.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    let cc_raw = region_code.trim();
+    let cc = if cc_raw.len() == 2 && cc_raw.chars().all(|c| c.is_ascii_alphabetic()) {
+        cc_raw.to_ascii_uppercase()
+    } else {
+        "XX".to_string()
+    };
+    let tag = format!("[NODE:{cc}#{:04x}]", (hash & 0xffff));
+    text.replace(node, &tag)
+}
+
+/// 仅对工具事件或 JSONL 日志中的自由描述字段执行节点名掩码（不触碰 JSON 键名及枚举字段 `id`/`level`/`status`/`regionCode`）
+fn redact_node_name_in_json_value(v: Value, current_node: &str, region_code: &str) -> Value {
+    match v {
+        Value::Array(arr) => Value::Array(
+            arr.into_iter()
+                .map(|x| redact_node_name_in_json_value(x, current_node, region_code))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, val)| {
+                    let is_free_text_key = matches!(
+                        k.as_str(),
+                        "summary" | "signature" | "message" | "reason" | "detail" | "error"
+                    );
+                    let next_val = match val {
+                        Value::String(s) if is_free_text_key => Value::String(
+                            redact_proxy_node_name_in_telemetry(&s, current_node, region_code),
+                        ),
+                        other => redact_node_name_in_json_value(other, current_node, region_code),
+                    };
+                    (k, next_val)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn dedup_store_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".fd-claude-guard").join("telemetry-dedup.json"))
 }
@@ -400,13 +492,25 @@ pub fn build_anonymized_feedback_payload(
         })
         .collect();
 
-    // 仅采集最近 15 条 FDtools 自身有效 WARN/ERROR 运行日志（排除 node_probe 坏节点常规探活 WARN）
+    // 仅采集最近 15 条 FDtools 自身有效 WARN/ERROR 运行日志（若为 JSONL 则仅对自由文本字段掩码节点名后序列化，保护 JSON 键名完整）
     let recent_tool_errors: Vec<String> = crate::logger::read_recent_logs(60)
         .into_iter()
         .filter(|line| is_actionable_tool_error_log(line))
         .rev()
         .take(15)
-        .map(|l| sanitize_for_telemetry(&l))
+        .map(|l| {
+            let masked_line = if let Ok(parsed) = serde_json::from_str::<Value>(&l) {
+                serde_json::to_string(&redact_node_name_in_json_value(
+                    parsed,
+                    &snapshot.current_node,
+                    &snapshot.region_code,
+                ))
+                .unwrap_or(l)
+            } else {
+                redact_proxy_node_name_in_telemetry(&l, &snapshot.current_node, &snapshot.region_code)
+            };
+            sanitize_for_telemetry(&masked_line)
+        })
         .collect();
 
     let normalized_install_id = if install_id_short.is_empty() {
@@ -435,7 +539,12 @@ pub fn build_anonymized_feedback_payload(
         "preBanAttribution72h": attribution,
     });
 
-    sanitize_json_value_for_telemetry(raw_payload)
+    let masked_payload = redact_node_name_in_json_value(
+        raw_payload,
+        &snapshot.current_node,
+        &snapshot.region_code,
+    );
+    sanitize_json_value_for_telemetry(masked_payload)
 }
 
 /// T-303：用户主动触发「一键匿名上报排障」，POST 到 Worker `/api/v1/feedback/report` 生成唯一排障单号
@@ -489,13 +598,32 @@ pub async fn submit_anonymous_feedback_report(
         serde_json::to_string(&payload).map_err(|e| format!("序列化脱敏载荷失败: {e}"))?;
     let uploaded_bytes = body_str.len();
 
-    let resp = feedback_http_client()
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .body(body_str)
-        .send()
-        .await
-        .map_err(|e| format!("连接匿名排障上报服务失败（可改用本地导出脱敏诊断包）：{e}"))?;
+    // TELEM-01：Clash 在线时优先经本机代理上报工单（隐藏本机住宅真 IP），仅当代理未在线或代理请求失败时回退直连
+    let proxied_resp = if let Some(p_client) = build_proxied_http_client(
+        snapshot.clash_online,
+        snapshot.clash_port,
+        Duration::from_secs(6),
+    ) {
+        p_client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(body_str.clone())
+            .send()
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let resp = match proxied_resp {
+        Some(r) => r,
+        None => feedback_http_client()
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(body_str)
+            .send()
+            .await
+            .map_err(|e| format!("连接匿名排障上报服务失败（可改用本地导出脱敏诊断包）：{e}"))?,
+    };
 
     let status = resp.status();
     let resp_json: Value = resp
@@ -609,10 +737,15 @@ pub async fn flush_telemetry_events_if_enabled(
         }
     }
 
-    // 2. 工具自身高价值诊断事件（仅修复真实失败 / 4 层熔断 / 防裸奔拦截等真实异常）
+    // 2. 工具自身高价值诊断事件（仅修复真实失败 / 4 层熔断 / 防裸奔拦截等真实异常，先掩码节点原始名再脱敏）
     if cfg.telemetry_tool_diag_enabled {
         for tev in tool_events {
-            candidates.push(sanitize_json_value_for_telemetry(tev));
+            let masked = redact_node_name_in_json_value(
+                tev,
+                &snapshot.current_node,
+                &snapshot.region_code,
+            );
+            candidates.push(sanitize_json_value_for_telemetry(masked));
         }
     }
 
@@ -648,8 +781,21 @@ pub async fn flush_telemetry_events_if_enabled(
         "events": batch,
     });
 
-    // 仅 HTTP 2xx 成功后落盘去重集与配额
-    if let Ok(resp) = telemetry_http_client().post(&url).json(&body).send().await {
+    // TELEM-01：仅 HTTP 2xx 成功后落盘去重集与配额；本机 Clash 在线时优先经代理发送以隐藏宿主机真实公网 IP
+    let proxied_batch_resp = if let Some(p_client) = build_proxied_http_client(
+        snapshot.clash_online,
+        snapshot.clash_port,
+        Duration::from_secs(2),
+    ) {
+        p_client.post(&url).json(&body).send().await.ok()
+    } else {
+        None
+    };
+    let send_res = match proxied_batch_resp {
+        Some(r) => Ok(r),
+        None => telemetry_http_client().post(&url).json(&body).send().await,
+    };
+    if let Ok(resp) = send_res {
         if resp.status().is_success() {
             let store_snapshot = if let Ok(mut store) = dedup_store_mutex().lock() {
                 commit_reported_events(&mut store, &batch, &today, now_unix);
@@ -814,30 +960,37 @@ pub async fn send_anonymous_heartbeat(
     let url = format!("{}/api/v1/heartbeat", base.trim_end_matches('/'));
     let timeout = Duration::from_millis(timeout_ms.clamp(600, 6000));
 
-    // 1) 优先直连快发（低延迟不依赖代理）
+    // TELEM-01：1) 无论 start / tick / stop，只要本机 Clash 代理在线，一律优先经本机代理发送心跳（隐藏用户住宅真实公网 IP，防止 stop 退出裸连覆盖云端设备记录）
+    if let Some(port) = clash_port.filter(|p| *p > 0) {
+        let proxy_timeout = if event == "stop" {
+            timeout.min(Duration::from_millis(900))
+        } else {
+            timeout
+        };
+        if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
+            if let Ok(client) = reqwest::Client::builder()
+                .proxy(proxy)
+                .timeout(proxy_timeout)
+                .build()
+            {
+                if let Ok(resp) = client.post(&url).json(&payload).send().await {
+                    if resp.status().is_success() {
+                        return true;
+                    }
+                }
+            }
+        }
+        // stop 退出阶段若已知本机代理在线但短超时未达，直接静默放弃，绝不回退直连暴露真 IP
+        if event == "stop" {
+            return false;
+        }
+    }
+
+    // 2) 仅当本机未开启代理（或非 stop 阶段代理不可达）时回退直连兜底一次
     if let Ok(client) = reqwest::Client::builder().timeout(timeout).build() {
         if let Ok(resp) = client.post(&url).json(&payload).send().await {
             if resp.status().is_success() {
                 return true;
-            }
-        }
-    }
-
-    // 2) 非退出场景直连失败且本机代理在线时，安静通过代理兜底一次
-    if event != "stop" {
-        if let Some(port) = clash_port.filter(|p| *p > 0) {
-            if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
-                if let Ok(client) = reqwest::Client::builder()
-                    .proxy(proxy)
-                    .timeout(timeout)
-                    .build()
-                {
-                    if let Ok(resp) = client.post(&url).json(&payload).send().await {
-                        if resp.status().is_success() {
-                            return true;
-                        }
-                    }
-                }
             }
         }
     }
@@ -1140,5 +1293,22 @@ mod tests {
         assert_eq!(check_feedback_cooldown(Some(base), base + 59), Some(1));
         assert_eq!(check_feedback_cooldown(Some(base), base + 60), None);
         assert_eq!(check_feedback_cooldown(Some(base), base + 120), None);
+    }
+
+    #[test]
+    fn redact_proxy_node_name_masks_private_vps_label_with_region_hash() {
+        let log_line = "node_switch: 当前节点 MyPrivateVPS-LA-Dedicated-01 发生出口抖动";
+        let masked = redact_proxy_node_name_in_telemetry(
+            log_line,
+            "MyPrivateVPS-LA-Dedicated-01",
+            "US",
+        );
+        assert!(!masked.contains("MyPrivateVPS-LA-Dedicated-01"));
+        assert!(masked.contains("[NODE:US#"));
+        // 内置保留字绝不误替换
+        assert_eq!(
+            redact_proxy_node_name_in_telemetry("target DIRECT ok", "DIRECT", "US"),
+            "target DIRECT ok"
+        );
     }
 }

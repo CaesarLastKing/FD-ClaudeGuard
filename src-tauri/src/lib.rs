@@ -672,6 +672,13 @@ fn evaluate_preflight_runtime_risk(
                 ));
                 break;
             }
+            "sys_ipv6" if item.is_kill_item => {
+                level_a_reason = Some(format!(
+                    "Claude 运行中实测公网 IPv6 直连旁路泄漏（{}），已自动 4 层热熔断防暴露真实 IP",
+                    item.summary
+                ));
+                break;
+            }
             _ => {}
         }
     }
@@ -730,11 +737,13 @@ async fn apply_post_preflight_runtime_risk(
                 format!("预检命中 A 级致命泄露故障 ({bg_claude_procs} 个 Claude 进程存活): {reason}"),
                 None,
             );
-            let ks = trigger_four_layer_killswitch(&reason, anti_flush_on).await;
-            let live_procs_after_ks = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
-                .await
-                .unwrap_or(0);
             acquire_killswitch_tx_once(app, state, "预检命中 A 级致命泄露故障热熔断防复活盯防");
+            let ks = trigger_four_layer_killswitch(&reason, anti_flush_on).await;
+            let live_procs_after_ks = tokio::task::spawn_blocking(|| {
+                crate::process::list_claude_processes_fresh().len() as u32
+            })
+            .await
+            .unwrap_or(0);
             if let Ok(mut guard) = state.killswitch.write() {
                 *guard = ks.clone();
             }
@@ -1087,6 +1096,7 @@ fn format_config_patch_compact(patch: &AppConfigPatch) -> String {
     if let Some(v) = patch.telemetry_tool_diag_enabled { parts.push(format!("telemetry_tool_diag={v}")); }
     if let Some(v) = patch.telemetry_claude_summary_enabled { parts.push(format!("telemetry_claude_summary={v}")); }
     if let Some(v) = patch.lock_cf_and_stripe_to_claude { parts.push(format!("lock_cf_and_stripe_to_claude={v}")); }
+    if let Some(v) = patch.allow_tun_route_exclude { parts.push(format!("allow_tun_route_exclude={v}")); }
     if parts.is_empty() {
         "(无字段变更)".into()
     } else {
@@ -1185,12 +1195,38 @@ fn maybe_trigger_start_heartbeat_after_enable(
     }
 }
 
+fn maybe_spawn_clash_rules_sync_on_config_change(
+    app: &AppHandle,
+    updated: &AppConfig,
+    need_sync_clash_rules: bool,
+) {
+    if !need_sync_clash_rules {
+        return;
+    }
+    let cfg_for_sync = updated.clone();
+    let app_for_sync = app.clone();
+    tauri::async_runtime::spawn(async move {
+        match crate::preflight::sync_clash_rules_for_config(&cfg_for_sync).await {
+            Ok(Some(note)) => {
+                logger::log_info("rules", format!("策略配置变更已热同步至 Clash ({note})"));
+                spawn_background_preflight_refresh(app_for_sync, "配置变更热同步 Clash 规则后刷新");
+            }
+            Ok(None) => {}
+            Err(err) => {
+                logger::log_warn("rules", format!("策略配置变更同步 Clash 规则失败: {err}"));
+            }
+        }
+    });
+}
+
 fn update_config_inner(
     app: AppHandle,
     state: State<'_, AppState>,
     patch: AppConfigPatch,
 ) -> Result<AppConfig, String> {
     let boot_changed = patch.boot_start;
+    let need_sync_clash_rules =
+        patch.allow_tun_route_exclude.is_some() || patch.lock_cf_and_stripe_to_claude.is_some();
     let patch_summary = format_config_patch_compact(&patch);
 
     // 若涉及开机自启变更，先通过 Windows 高权限计划任务真实注册/卸载，失败立即报错绝不静默假成功
@@ -1204,6 +1240,7 @@ fn update_config_inner(
     let (updated, prev_telemetry_enabled) =
         apply_config_patch_in_memory_and_windows(&app, &state, patch, &patch_summary)?;
     save_config(&state.config_path, &updated)?;
+    maybe_spawn_clash_rules_sync_on_config_change(&app, &updated, need_sync_clash_rules);
     maybe_trigger_start_heartbeat_after_enable(&state, prev_telemetry_enabled, &updated);
     Ok(updated)
 }
@@ -1226,6 +1263,8 @@ async fn update_config(
 ) -> Result<AppConfig, String> {
     ensure_main_window_caller(&window, "update_config")?;
     let boot_changed = patch.boot_start;
+    let need_sync_clash_rules =
+        patch.allow_tun_route_exclude.is_some() || patch.lock_cf_and_stripe_to_claude.is_some();
     let patch_summary = format_config_patch_compact(&patch);
 
     // P1-10：开机自启 schtasks/PowerShell 与配置文件落盘全部移入 spawn_blocking，绝不阻塞 WebView2 UI 主线程
@@ -1246,6 +1285,7 @@ async fn update_config(
     tokio::task::spawn_blocking(move || save_config(&cfg_path, &cfg_to_save))
         .await
         .map_err(|e| format!("配置落盘线程异常: {e}"))??;
+    maybe_spawn_clash_rules_sync_on_config_change(&app, &updated, need_sync_clash_rules);
     maybe_trigger_start_heartbeat_after_enable(&state, prev_telemetry_enabled, &updated);
     Ok(updated)
 }
@@ -2382,6 +2422,19 @@ async fn one_click_fix_all(
     Ok(result)
 }
 
+/// ENV-01：记录最近一次 `safe_launch_claude` 校验/拉起时间戳（毫秒），在 10s 启动握手窗口期内禁止后台深度节点测速轮换策略组，彻底杜绝启动瞬间串 IP
+static LAST_SAFE_LAUNCH_EPOCH_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn mark_safe_launch_guard_window_now() {
+    LAST_SAFE_LAUNCH_EPOCH_MS.store(crate::state::now_epoch_ms(), Ordering::SeqCst);
+}
+
+fn is_within_safe_launch_guard_window() -> bool {
+    let last = LAST_SAFE_LAUNCH_EPOCH_MS.load(Ordering::Acquire);
+    last > 0 && crate::state::now_epoch_ms().saturating_sub(last) < 10_000
+}
+
 #[tauri::command]
 async fn safe_launch_claude(
     window: tauri::WebviewWindow,
@@ -2398,7 +2451,11 @@ async fn safe_launch_claude(
         logger::log_warn("launch", &msg);
         return Err(msg);
     }
+    mark_safe_launch_guard_window_now();
     let _gate = state.preflight_gate.lock().await;
+    if get_deep_audit_progress().running {
+        return Err("后台节点深度核验刚刚启动，请等待核验结束恢复锁定节点后再安全启动 Claude。".into());
+    }
 
     // 强门禁：若熔断仍处于激活态或 Defender 仍有本工具阻断规则，直接拦截，绝不拉起被断网的 Claude 也不拆盯防锁
     let ks_active_now = state
@@ -2496,11 +2553,13 @@ async fn safe_launch_claude(
             if bundle.detected_org_id.is_none() {
                 crate::preflight::mark_clean_empty_launch_in_session();
             }
+            mark_safe_launch_guard_window_now();
             let launch_desc = tokio::task::spawn_blocking(move || {
                 crate::process::launch_claude_desktop_unelevated(&target)
             })
             .await
             .map_err(|e| format!("拉起 Claude Desktop 调度异常: {e}"))??;
+            mark_safe_launch_guard_window_now();
             logger::log_info("launch", format!("安全拉起 Claude Desktop 成功: {launch_desc}"));
             return Ok("全部必须项复核通过，已优雅释放防复活盯防锁并以普通用户权限安全拉起 Claude Desktop。".into());
         }
@@ -2744,6 +2803,20 @@ fn spawn_deep_node_audit_task(
     // BUG-P1-10：原子抢占单飞锁，杜绝前端并发双击触发双核验协程互抢节点
     if !try_acquire_deep_audit_lock() {
         return Ok(get_deep_audit_progress());
+    }
+    if is_within_safe_launch_guard_window() {
+        release_deep_audit_lock();
+        let msg = "Claude 正在安全启动握手保护窗（10 秒）内，为防止启动瞬间串 IP 已暂缓节点深度核验。".to_string();
+        if auto_silent {
+            logger::log_info("node_audit", &msg);
+            return Ok(DeepAuditProgress {
+                running: false,
+                phase: "blocked".into(),
+                message: msg,
+                ..Default::default()
+            });
+        }
+        return Err(msg);
     }
     let bg_procs = list_claude_processes().len() as u32;
     if bg_procs > 0 {
@@ -4347,6 +4420,10 @@ async fn backup_and_clean_claude(
             selected_categories
         ),
     );
+    let touches_desktop_auth = selected_categories
+        .as_ref()
+        .map(|cats| cats.iter().any(|c| c == "auth"))
+        .unwrap_or(true);
     let should_reset_primary_org = selected_categories
         .as_ref()
         .map(|cats| {
@@ -4366,13 +4443,18 @@ async fn backup_and_clean_claude(
     // T-031：清理事务完成后立即释放事务锁，不再强挂 45 秒长盯防拦用户重新打开 Claude 登录
     release_kill_hold_tx(&app, &state, None);
     let info = res?;
-    // T-046：勾选清理登录态或日志后，自动重置会话确认态、持久化单号确认记忆与云端主档案缓存
+    // T-046 + Zone-B P1-1：勾选清理登录态或日志后重置会话确认态与主档案缓存；但仅当真正清理桌面端 `auth` 时才解除本地 `latched_banned_orgs` 封号闩锁
     if should_reset_primary_org {
         crate::preflight::reset_console_session_on_cleanup();
-        crate::account_audit::invalidate_profile_cloud_cache(
-            &crate::account_audit::default_audit_cache_path(),
-            "default",
-        );
+        let audit_cache_path = crate::account_audit::default_audit_cache_path();
+        if touches_desktop_auth {
+            crate::account_audit::invalidate_profile_cloud_cache(&audit_cache_path, "default");
+        } else {
+            crate::account_audit::invalidate_profile_cloud_cache_preserve_ban_latch(
+                &audit_cache_path,
+                "default",
+            );
+        }
         if let Ok(mut cfg) = state.config.write() {
             if cfg.bound_primary_org_id.is_some() || cfg.confirmed_single_account_key.is_some() {
                 cfg.bound_primary_org_id = None;
@@ -5373,60 +5455,8 @@ fn spawn_background_engines(app: AppHandle) {
         }
     });
 
-    // 1. 毫秒级内核事件（Clash 进程退出句柄 + Windows 网卡变动）+ 1 秒高频策略雷达（全路径非阻塞）
+    // 1. 毫秒级内核事件（64 句柄 Clash/Mihomo 退出守望 + Windows 网卡变动）+ 高频策略雷达（全路径非阻塞，PERF-01 移除旧版重复单句柄守望线程）
     let instant_radar_wake = std::sync::Arc::new(tokio::sync::Notify::new());
-
-    // 1.0A 零轮询内核句柄守望者：OpenProcess + WaitForSingleObject 监听 Clash / Mihomo 退出，<10ms 唤醒熔断检查
-    {
-        let wake_proc = instant_radar_wake.clone();
-        std::thread::spawn(move || {
-            let mut warned_unattachable_pid: Option<u32> = None;
-            loop {
-                let pids = crate::process::find_clash_kernel_pids();
-                if let Some((pid, name)) = pids.first() {
-                    let pid_val = *pid;
-                    let name_cloned = name.clone();
-                    let outcome = crate::process::watch_process_exit_blocking(pid_val, || {
-                        warned_unattachable_pid = None;
-                        logger::log_info(
-                            "radar",
-                            format!(
-                                "内核退出守望者已挂载至代理进程 {name_cloned} (PID={pid_val})，0 轮询等待退出事件"
-                            ),
-                        );
-                    });
-                    if outcome == crate::process::ProcessExitWatchOutcome::Exited {
-                        warned_unattachable_pid = None;
-                        logger::log_warn(
-                            "radar",
-                            format!(
-                                "内核守望者 <10ms 捕获代理进程 {name} (PID={pid_val}) 退出，立即唤醒热熔断检查！"
-                            ),
-                        );
-                        wake_proc.notify_one();
-                        // 短暂避让 250ms 等待新内核或防止退出瞬间重复挂载
-                        std::thread::sleep(Duration::from_millis(250));
-                        continue;
-                    }
-                    // 非管理员态遇到高权限 Clash 服务进程导致 OpenProcess 拒访时：仅首记 1 条降级日志并降频休眠，杜绝 2s 刷屏
-                    if warned_unattachable_pid != Some(pid_val) {
-                        warned_unattachable_pid = Some(pid_val);
-                        logger::log_info(
-                            "radar",
-                            format!(
-                                "代理进程 {name} (PID={pid_val}) 需要管理员句柄挂载内核守望，已自动降级由 1s 策略雷达持续守护"
-                            ),
-                        );
-                    }
-                    std::thread::sleep(Duration::from_secs(10));
-                    continue;
-                }
-                warned_unattachable_pid = None;
-                // 未发现运行中的 Clash 进程时每 2 秒低频探测上线后再挂载零轮询句柄
-                std::thread::sleep(Duration::from_secs(2));
-            }
-        });
-    }
 
     // 1.0B 零轮询网卡变更守望者：NotifyIpInterfaceChange 监听 Wintun 虚拟网卡掉线/切网，<10ms 唤醒热熔断检查
     {
@@ -5458,10 +5488,12 @@ fn spawn_background_engines(app: AppHandle) {
         crate::process::start_clash_process_exit_watcher();
         let clash_exit_notify = crate::process::clash_process_exit_notifier();
         let mut last_mihomo_sig: Option<(bool, bool, String, String, String)> = None;
+        let mut cached_mihomo_ep: Option<crate::mihomo::MihomoEndpoint> = None;
         let mut saw_known_kernel_when_online: Option<bool> = None;
         let mut disconnect_burst = DisconnectBurstTracker::default();
         let mut web_flow_poll_tick: u8 = 0;
         let mut last_wake_handled_at: Option<Instant> = None;
+        let mut last_net_shift_preblock_at: Option<Instant> = None;
         // P0-1 修复：使用 Option<Instant> 彻底杜绝 Windows 冷开机 <2s 时 Instant 减法 Panic 导致雷达静默死亡
         let mut last_slow_maintenance_at: Option<Instant> = None;
         loop {
@@ -5518,8 +5550,7 @@ fn spawn_background_engines(app: AppHandle) {
                 .unwrap_or(true);
             crate::process::set_power_preblock_enabled(wake_guard_enabled);
 
-            // 1A. NET-P0-6 / P0-5 / P1-7：优先响应 Win32 WM_POWERBROADCAST 唤醒事件，并以墙钟跳变 >= 15s 兜底；
-            //     增加 2.5s 去抖合并窗防止同一次休眠唤醒时 ticker.tick() 与 power_resume.notified() 连续双触发顶掉前一恢复协程。
+            // 1A. NET-P0-6 / WAKE-01：响应 Win32 S3/S0 电源唤醒事件、墙钟跳变 >= 15s，以及 Claude 运行期间的物理网卡/热点切换（manual_wake_event）无损预阻断安全窗
             let wall_jump_secs = SystemTime::now()
                 .duration_since(before_tick_wall)
                 .map(|d| d.as_secs())
@@ -5527,7 +5558,27 @@ fn spawn_background_engines(app: AppHandle) {
             let wake_debounced = last_wake_handled_at
                 .map(|ts| ts.elapsed() < Duration::from_millis(2500))
                 .unwrap_or(false);
-            let should_handle_wake = if !wake_debounced && (power_resumed_event || wall_jump_secs >= 15) {
+            let (snap_procs_now, snap_ks_active) = state
+                .snapshot
+                .read()
+                .map(|s| (s.bg_claude_procs, s.kill_switch_active))
+                .unwrap_or((0, false));
+            let net_shift_eligible = manual_wake_event
+                && !power_resumed_event
+                && wall_jump_secs < 15
+                && wake_guard_enabled
+                && snap_procs_now > 0
+                && !snap_ks_active
+                && !is_deep_audit_running()
+                && last_net_shift_preblock_at
+                    .map(|ts| ts.elapsed() >= Duration::from_secs(6))
+                    .unwrap_or(true);
+            if net_shift_eligible {
+                last_net_shift_preblock_at = Some(Instant::now());
+            }
+            let should_handle_wake = if !wake_debounced
+                && (power_resumed_event || wall_jump_secs >= 15 || net_shift_eligible)
+            {
                 if wake_guard_enabled {
                     true
                 } else {
@@ -5541,7 +5592,9 @@ fn spawn_background_engines(app: AppHandle) {
             if should_handle_wake {
                 last_wake_handled_at = Some(Instant::now());
                 let trigger_desc = if power_resumed_event {
-                    "Win32 电源唤醒广播 (WM_POWERBROADCAST)".to_string()
+                    "Win32 电源唤醒广播 (S3/S0)".to_string()
+                } else if net_shift_eligible {
+                    "Windows 物理网卡/热点路由变更 (NotifyIpInterfaceChange)".to_string()
                 } else {
                     format!("墙钟跳变 {}s", wall_jump_secs)
                 };
@@ -5550,6 +5603,16 @@ fn spawn_background_engines(app: AppHandle) {
                 let app_wake = app_radar.clone();
                 let guard_on = wake_guard_enabled;
                 tauri::async_runtime::spawn(async move {
+                    struct WakeRecoveryActiveGuard(u64);
+                    impl Drop for WakeRecoveryActiveGuard {
+                        fn drop(&mut self) {
+                            if crate::killswitch::current_wake_rule_generation() == self.0 {
+                                crate::killswitch::set_wake_recovery_active(false);
+                            }
+                        }
+                    }
+                    crate::killswitch::set_wake_recovery_active(true);
+                    let _wake_active_guard = WakeRecoveryActiveGuard(my_gen);
                     let wake_start = Instant::now();
                     let release_or_alert = |gen_id: u64, app_h: AppHandle| async move {
                         let res = tokio::task::spawn_blocking(move || {
@@ -5691,10 +5754,11 @@ fn spawn_background_engines(app: AppHandle) {
                     if crate::killswitch::current_wake_rule_generation() != my_gen {
                         return;
                     }
-                    let wake_procs =
-                        tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
-                            .await
-                            .unwrap_or(0);
+                    let wake_procs = tokio::task::spawn_blocking(|| {
+                        crate::process::list_claude_processes_fresh().len() as u32
+                    })
+                    .await
+                    .unwrap_or(0);
                     let released_ok = if let Some(st_wake) = app_wake.try_state::<AppState>() {
                         if !recovered && wake_procs > 0 {
                             let (auto_ks_wake, anti_flush) = st_wake
@@ -5710,16 +5774,16 @@ fn spawn_background_engines(app: AppHandle) {
                                         .map(|k| k.active)
                                         .unwrap_or(false);
                                     if !already {
-                                        let ks = trigger_four_layer_killswitch(
-                                            "休眠唤醒 15 秒内代理 / TUN / Fake-IP / 规则模式未全部恢复且 Claude 存活，已自动转入正式 4 层熔断防裸连",
-                                            anti_flush,
-                                        )
-                                        .await;
                                         acquire_killswitch_tx_once(
                                             &app_wake,
                                             &st_wake,
                                             "休眠唤醒超时转 4 层熔断事务锁定",
                                         );
+                                        let ks = trigger_four_layer_killswitch(
+                                            "休眠唤醒 15 秒内代理 / TUN / Fake-IP / 规则模式未全部恢复且 Claude 存活，已自动转入正式 4 层熔断防裸连",
+                                            anti_flush,
+                                        )
+                                        .await;
                                         let rel = release_or_alert(my_gen, app_wake.clone()).await;
                                         let live_procs_after_ks = tokio::task::spawn_blocking(|| {
                                             list_claude_processes().len() as u32
@@ -5790,10 +5854,16 @@ fn spawn_background_engines(app: AppHandle) {
                         },
                         Some(wake_start.elapsed().as_millis() as u64),
                         format!(
-                            "休眠唤醒安全窗复测完成 (clash_tun_rule_fakeip_recovered={recovered}, claude_procs={wake_procs}, released={released_ok})"
+                            "休眠唤醒/切网安全窗复测完成 (clash_tun_rule_fakeip_recovered={recovered}, claude_procs={wake_procs}, released={released_ok})"
                         ),
                         Some(serde_json::json!({ "recovered": recovered, "claudeProcs": wake_procs, "released": released_ok })),
                     );
+                    if recovered && released_ok {
+                        spawn_background_preflight_refresh(
+                            app_wake.clone(),
+                            "休眠唤醒或切网恢复后自动复检出口 IP 与 IPv6 状态",
+                        );
+                    }
                 });
             }
             // 1B. 事件级日志增量监听：严格按 >=950ms 节流（绝不随 300ms 代理配置哨兵高频扫盘）；
@@ -6127,13 +6197,16 @@ fn spawn_background_engines(app: AppHandle) {
                 }
             }
 
-            // 1B-2. 方案 A+ 超轻量代理状态哨兵（Claude 运行期 300ms / 进程退出内核事件 <1ms 唤醒）：
-            //       仅查 /configs + 单个策略组 /proxies/Claude-Fixed（仅 global 模式再查 /proxies/GLOBAL），替代百 KB 全量 /proxies
+            // 1B-2. 方案 A+ + PERF-01a 超轻量代理状态哨兵（Claude 运行期 300ms / 进程退出内核事件 <1ms 唤醒）：
+            //       正常在线时直接复用 cached_mihomo_ep 请求 /configs（0 次进程快照、0 次 \\.\pipe\ 遍历、0 次 /version 探活），
+            //       仅在 clash_exit_event 唤醒或端点请求失败时才核验内核存活与重扫管道，压降 90%+ 内核态 CPU 且保持 0ms 秒断。
             if !is_deep_audit_running() {
                 let known_kernel_seen = saw_known_kernel_when_online.unwrap_or(false);
                 let was_online = last_mihomo_sig.as_ref().map(|s| s.0).unwrap_or(false);
-                // R2-P0 修复：已知 Mihomo 内核已死且无命名管道残留时直接 0ms 短路跳过 TCP 端口探测，杜绝 Windows Loopback SYN 重传拖慢热熔断
-                let short_circuit_offline = if known_kernel_seen && was_online {
+                if clash_exit_event {
+                    cached_mihomo_ep = None;
+                }
+                let short_circuit_offline = if clash_exit_event && known_kernel_seen && was_online {
                     let (kernel_alive, has_pipes) = tokio::task::spawn_blocking(|| {
                         (
                             crate::process::has_live_mihomo_kernel_process(),
@@ -6151,20 +6224,26 @@ fn spawn_background_engines(app: AppHandle) {
                 } else {
                     false
                 };
-                let ep_opt = if short_circuit_offline {
+
+                let mut ep_opt = if short_circuit_offline {
                     None
+                } else if let Some(existing_ep) = cached_mihomo_ep.clone() {
+                    Some(existing_ep)
                 } else {
-                    discover_endpoint().await
+                    let discovered = discover_endpoint().await;
+                    cached_mihomo_ep = discovered.clone();
+                    discovered
                 };
-                let cur_sig_opt = if let Some(ref ep) = ep_opt {
-                    // BUG-P1-01 + 方案 A+（P1-1 / P2-2 修复）：
-                    // 仅当在线期间确实观测到已知 Mihomo 内核进程存活（known_kernel_seen）且此刻内核已全部消失时，
-                    // 才在 fetch_configs 首次失败或 400ms 重试失败后立即视作离线并走 0ms 秒断；
-                    // 未知非白名单客户端始终保留 400ms 重试 + 800ms 复核防误杀。
+
+                let cur_sig_opt = if let Some(initial_ep) = ep_opt.clone() {
+                    let mut active_ep = initial_ep;
                     let mut fast_dead_offline = false;
-                    let m_cfg_res = match fetch_configs(ep).await {
+                    let first_try = fetch_configs(&active_ep).await;
+                    let m_cfg_res = match first_try {
                         Ok(c) => Ok(c),
                         Err(first_err) => {
+                            // 缓存端点请求失败：清空缓存，若尚未死内核则尝试重新发现一次新管道/端口（兼容 Clash 热重启换管道名）
+                            cached_mihomo_ep = None;
                             let kernel_dead_now = known_kernel_seen
                                 && !tokio::task::spawn_blocking(
                                     crate::process::has_live_mihomo_kernel_process,
@@ -6172,25 +6251,40 @@ fn spawn_background_engines(app: AppHandle) {
                                 .await
                                 .unwrap_or(true);
                             if kernel_dead_now {
+                                ep_opt = None;
                                 fast_dead_offline = true;
                                 Err(first_err)
-                            } else {
-                                tokio::time::sleep(Duration::from_millis(400)).await;
-                                match fetch_configs(ep).await {
+                            } else if let Some(rediscovered) = discover_endpoint().await {
+                                active_ep = rediscovered.clone();
+                                cached_mihomo_ep = Some(rediscovered.clone());
+                                ep_opt = Some(rediscovered);
+                                match fetch_configs(&active_ep).await {
                                     Ok(c) => Ok(c),
-                                    Err(second_err) => {
-                                        if known_kernel_seen
-                                            && !tokio::task::spawn_blocking(
-                                                crate::process::has_live_mihomo_kernel_process,
-                                            )
-                                            .await
-                                            .unwrap_or(true)
-                                        {
-                                            fast_dead_offline = true;
+                                    Err(_) => {
+                                        tokio::time::sleep(Duration::from_millis(400)).await;
+                                        match fetch_configs(&active_ep).await {
+                                            Ok(c) => Ok(c),
+                                            Err(second_err) => {
+                                                cached_mihomo_ep = None;
+                                                if known_kernel_seen
+                                                    && !tokio::task::spawn_blocking(
+                                                        crate::process::has_live_mihomo_kernel_process,
+                                                    )
+                                                    .await
+                                                    .unwrap_or(true)
+                                                {
+                                                    ep_opt = None;
+                                                    fast_dead_offline = true;
+                                                }
+                                                Err(second_err)
+                                            }
                                         }
-                                        Err(second_err)
                                     }
                                 }
+                            } else {
+                                ep_opt = None;
+                                fast_dead_offline = true;
+                                Err(first_err)
                             }
                         }
                     };
@@ -6201,11 +6295,11 @@ fn spawn_background_engines(app: AppHandle) {
                             Ok(m_cfg) => {
                                 let tun_on = m_cfg.tun_enable;
                                 let clash_mode = m_cfg.mode.to_ascii_lowercase();
-                                let group_now = fetch_proxy_group_now(ep, "Claude-Fixed")
+                                let group_now = fetch_proxy_group_now(&active_ep, "Claude-Fixed")
                                     .await
                                     .unwrap_or_default();
                                 let global_now = if clash_mode == "global" {
-                                    fetch_proxy_group_now(ep, "GLOBAL")
+                                    fetch_proxy_group_now(&active_ep, "GLOBAL")
                                         .await
                                         .unwrap_or_default()
                                 } else {
@@ -6216,7 +6310,7 @@ fn spawn_background_engines(app: AppHandle) {
                             Err(err) => {
                                 logger::log_warn(
                                     "radar",
-                                    format!("状态哨兵 /configs 连续 2 次探测超时，跳过本轮防止误熔断: {err}"),
+                                    format!("状态哨兵 /configs 连续探测超时，跳过本轮防止误熔断: {err}"),
                                 );
                                 None
                             }
@@ -6225,8 +6319,10 @@ fn spawn_background_engines(app: AppHandle) {
                 } else {
                     Some((false, false, String::new(), String::new(), String::new()))
                 };
-                // 仅在代理在线且进入慢周期（或首次尚未探测）时刷新已知 Mihomo 内核存活基线，避免未知客户端每 300ms 重复遍历进程
-                if cur_sig_opt.as_ref().map(|s| s.0).unwrap_or(false)
+                // PERF-01a：仅在首次上线或从离线恢复上线（或之前未检测到已知内核时每慢拍低频探测）才刷新内核存活基线，正常在线期间 0 进程快照
+                let now_is_online = cur_sig_opt.as_ref().map(|s| s.0).unwrap_or(false);
+                if now_is_online
+                    && (saw_known_kernel_when_online != Some(true) || !was_online)
                     && (run_slow_maintenance || saw_known_kernel_when_online.is_none())
                 {
                     let detected = tokio::task::spawn_blocking(
@@ -6238,14 +6334,15 @@ fn spawn_background_engines(app: AppHandle) {
                         saw_known_kernel_when_online = Some(alive);
                     }
                 }
-                if let Some(cur_sig) = cur_sig_opt {
+                if let Some(mut cur_sig) = cur_sig_opt {
                 match &last_mihomo_sig {
                     None => {
                         last_mihomo_sig = Some(cur_sig);
                     }
                     Some(prev) if *prev != cur_sig => {
                         let prev_sig = prev.clone();
-                        let node_changed_in_group = !cur_sig.4.is_empty() && prev_sig.4 != cur_sig.4;
+                        let mut node_changed_in_group =
+                            !cur_sig.4.is_empty() && prev_sig.4 != cur_sig.4;
                         logger::log_info(
                             "radar",
                             format!(
@@ -6268,10 +6365,12 @@ fn spawn_background_engines(app: AppHandle) {
                             );
                         }
 
-                        // T-020：Claude 运行中代理失守（退出 Clash / 关 TUN / 切 Direct / GLOBAL 脱组 / 切禁区）2 秒自动 4 层热熔断
-                        let cur_procs_hot = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
-                            .await
-                            .unwrap_or(0);
+                        // T-020：Claude 运行中代理失守（退出 Clash / 关 TUN / 切 Direct / GLOBAL 脱组 / 切禁区）2 秒自动 4 层热熔断（强制跳过 220ms 快照缓存防漏判刚启动进程）
+                        let cur_procs_hot = tokio::task::spawn_blocking(|| {
+                            crate::process::list_claude_processes_fresh().len() as u32
+                        })
+                        .await
+                        .unwrap_or(0);
                         let (auto_ks_on, anti_flush_on) = state
                             .config
                             .read()
@@ -6283,6 +6382,7 @@ fn spawn_background_engines(app: AppHandle) {
                             .map(|k| k.active)
                             .unwrap_or(false);
                         let mut hot_ks_triggered = false;
+                        let mut deferred_temp_shield_gen: Option<u64> = None;
                         if let Some(decision) = classify_runtime_killswitch_trigger(
                             &prev_sig,
                             &cur_sig,
@@ -6297,17 +6397,17 @@ fn spawn_background_engines(app: AppHandle) {
                                     (reason_code, reason, true)
                                 }
                                 RuntimeKillSwitchTrigger::DebounceTransient { reason_code, reason } => {
-                                    // 管道/TUN 瞬断防误杀：事务锁互斥 + 方案 A+ 进程死亡 0ms 秒断 + 活体进程 800ms 二次复核
+                                    // 管道/TUN 瞬断防误杀：事务锁/15s唤醒恢复窗互斥 + 方案 A+ 进程死亡 0ms 秒断 + 活体进程 800ms 二次复核
                                     let tx_locked_now = state
                                         .kill_hold
                                         .write()
                                         .ok()
                                         .map(|mut kh| kh.snapshot_and_sweep(Instant::now()).tx_locked)
                                         .unwrap_or(false);
-                                    if tx_locked_now {
+                                    if tx_locked_now || crate::killswitch::is_wake_recovery_active() {
                                         logger::log_info(
                                             "killswitch",
-                                            format!("检测到管道/TUN 瞬断 ({reason_code})，当前处于事务锁期间，跳过误杀"),
+                                            format!("检测到管道/TUN 瞬断 ({reason_code})，当前处于事务锁或 15s 唤醒安全窗内，保持预阻断保护不抢跑误杀"),
                                         );
                                         (reason_code, reason, false)
                                     } else {
@@ -6334,23 +6434,97 @@ fn spawn_background_engines(app: AppHandle) {
                                             );
                                             (reason_code, reason, true)
                                         } else {
+                                            // NET-05：在 800ms 二次复核等待前 0ms 原子挂起临时 WakeWindow 防火墙护盾；
+                                            // 遵循 Make-Before-Break：仅自愈时当场拆盾；若确认故障则保持护盾直至强杀并立好 BlockOut 后再拆，杜绝 600~1500ms 拆墙裸奔窗！
+                                            let (shield_ok, shield_gen) = tokio::task::spawn_blocking(
+                                                crate::killswitch::set_wake_preblock_rule_fast_for_suspend_with_gen,
+                                            )
+                                            .await
+                                            .unwrap_or((false, 0));
                                             tokio::time::sleep(Duration::from_millis(800)).await;
-                                            // 无论 pipe_offline 还是 tun_disabled，800ms 复核必须同时验证管道可达 + TUN 开启 + 非直连模式，防止 Clash 闪崩重启丢 TUN 漏防
-                                            let still_broken = match discover_endpoint().await {
-                                                None => true,
-                                                Some(recheck_ep) => fetch_configs(&recheck_ep)
-                                                    .await
-                                                    .map(|c| {
-                                                        !c.tun_enable
-                                                            || c.mode.eq_ignore_ascii_case("direct")
-                                                    })
-                                                    .unwrap_or(true),
+                                            let recheck_state = match discover_endpoint().await {
+                                                None => None,
+                                                Some(recheck_ep) => {
+                                                    match fetch_configs(&recheck_ep).await {
+                                                        Ok(c) => {
+                                                            let mode_low =
+                                                                c.mode.trim().to_ascii_lowercase();
+                                                            let fake_ip_ok = c
+                                                                .dns_enhanced_mode
+                                                                .eq_ignore_ascii_case("fake-ip");
+                                                            let group_now = fetch_proxy_group_now(
+                                                                &recheck_ep,
+                                                                "Claude-Fixed",
+                                                            )
+                                                            .await
+                                                            .unwrap_or_default();
+                                                            let global_now = if mode_low == "global"
+                                                            {
+                                                                fetch_proxy_group_now(
+                                                                    &recheck_ep,
+                                                                    "GLOBAL",
+                                                                )
+                                                                .await
+                                                                .unwrap_or_default()
+                                                            } else {
+                                                                String::new()
+                                                            };
+                                                            let group_ok = !group_now
+                                                                .trim()
+                                                                .is_empty()
+                                                                && !crate::mihomo::is_unsafe_mihomo_terminal_node(&group_now);
+                                                            let global_ok = mode_low != "global"
+                                                                || global_now == "Claude-Fixed";
+                                                            if c.tun_enable
+                                                                && mode_low != "direct"
+                                                                && fake_ip_ok
+                                                                && group_ok
+                                                                && global_ok
+                                                            {
+                                                                Some((
+                                                                    recheck_ep,
+                                                                    (
+                                                                        true,
+                                                                        c.tun_enable,
+                                                                        mode_low,
+                                                                        global_now,
+                                                                        group_now,
+                                                                    ),
+                                                                ))
+                                                            } else {
+                                                                None
+                                                            }
+                                                        }
+                                                        Err(_) => None,
+                                                    }
+                                                }
                                             };
-                                            if !still_broken {
+                                            let still_broken = recheck_state.is_none();
+                                            if let Some((healthy_ep, healthy_sig)) = recheck_state {
+                                                cached_mihomo_ep = Some(healthy_ep);
+                                                cur_sig = healthy_sig.clone();
+                                                last_mihomo_sig = Some(healthy_sig);
+                                                node_changed_in_group = !prev_sig.4.is_empty()
+                                                    && !cur_sig.4.is_empty()
+                                                    && prev_sig.4 != cur_sig.4;
+                                                if shield_ok {
+                                                    if node_changed_in_group && cur_procs_hot > 0 {
+                                                        // 伴随重载发生了锁定节点切换：保持临时防火墙护盾直至下方 ND-02 裁决（若触发热熔断则在立好 BlockOut 后释放，严守 Make-Before-Break）
+                                                        deferred_temp_shield_gen = Some(shield_gen);
+                                                    } else if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+                                                        crate::killswitch::set_wake_preblock_rule_release_if_gen(shield_gen)
+                                                    })
+                                                    .await
+                                                    {
+                                                        logger::log_warn("killswitch", format!("释放 800ms 瞬断自愈临时护盾失败: {e}"));
+                                                    }
+                                                }
                                                 logger::log_info(
                                                     "killswitch",
-                                                    format!("管道/TUN 瞬断 ({reason_code}) 800ms 二次复核已自愈，跳过热熔断"),
+                                                    format!("管道/TUN 瞬断 ({reason_code}) 800ms 二次复核已完整自愈（TUN/Fake-IP/Claude-Fixed 合规），继续核验节点一致性并维持 300ms 高频盯防"),
                                                 );
+                                            } else if shield_ok {
+                                                deferred_temp_shield_gen = Some(shield_gen);
                                             }
                                             (reason_code, reason, still_broken)
                                         }
@@ -6376,18 +6550,26 @@ fn spawn_background_engines(app: AppHandle) {
                                                 "cur": cur_sig
                                             })),
                                         );
-                                        let ks = trigger_four_layer_killswitch(hot_reason, anti_flush_on).await;
-                                        let live_procs_after_ks = tokio::task::spawn_blocking(|| {
-                                            list_claude_processes().len() as u32
-                                        })
-                                        .await
-                                        .unwrap_or(0);
-                                        // 热熔断统一持有幂等事务级防复活盯防锁，确保未手动解除熔断前绝不提前放行且不泄漏计数
                                         acquire_killswitch_tx_once(
                                             &app_radar,
                                             &state,
                                             "运行中代理失守热熔断防复活盯防",
                                         );
+                                        let ks = trigger_four_layer_killswitch(hot_reason, anti_flush_on).await;
+                                        if let Some(gen_to_rel) = deferred_temp_shield_gen.take() {
+                                            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || {
+                                                crate::killswitch::set_wake_preblock_rule_release_if_gen(gen_to_rel)
+                                            })
+                                            .await
+                                            {
+                                                logger::log_warn("killswitch", format!("热熔断立墙后清理临时 WakeWindow 失败: {e}"));
+                                            }
+                                        }
+                                        let live_procs_after_ks = tokio::task::spawn_blocking(|| {
+                                            crate::process::list_claude_processes_fresh().len() as u32
+                                        })
+                                        .await
+                                        .unwrap_or(0);
                                         if let Ok(mut guard) = state.killswitch.write() {
                                             *guard = ks.clone();
                                         }
@@ -6506,17 +6688,17 @@ fn spawn_background_engines(app: AppHandle) {
                                                     "calm24h": calm_24h_on
                                                 })),
                                             );
-                                            let ks = trigger_four_layer_killswitch(&ks_msg, anti_flush_on).await;
-                                            let live_procs_after_ks = tokio::task::spawn_blocking(|| {
-                                                list_claude_processes().len() as u32
-                                            })
-                                            .await
-                                            .unwrap_or(0);
                                             acquire_killswitch_tx_once(
                                                 &app_radar,
                                                 &state,
                                                 "ND-02 运行中非预期节点跳变热熔断防复活盯防",
                                             );
+                                            let ks = trigger_four_layer_killswitch(&ks_msg, anti_flush_on).await;
+                                            let live_procs_after_ks = tokio::task::spawn_blocking(|| {
+                                                crate::process::list_claude_processes_fresh().len() as u32
+                                            })
+                                            .await
+                                            .unwrap_or(0);
                                             if let Ok(mut guard) = state.killswitch.write() {
                                                 *guard = ks.clone();
                                             }
@@ -6558,6 +6740,12 @@ fn spawn_background_engines(app: AppHandle) {
                                     }
                                 }
                             }
+                        }
+                        if let Some(gen_to_rel) = deferred_temp_shield_gen.take() {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = crate::killswitch::set_wake_preblock_rule_release_if_gen(gen_to_rel);
+                            })
+                            .await;
                         }
 
                         if !hot_ks_triggered {
@@ -6819,13 +7007,13 @@ fn spawn_background_engines(app: AppHandle) {
                                 let ks_reason = format!(
                                     "防裸奔自动接管：检测到致命未就绪项（{fatal_reason}）下直接启动 Claude"
                                 );
+                                acquire_killswitch_tx_once(&app_proc_radar, &state, "防裸奔熔断事务锁定");
                                 let ks = trigger_four_layer_killswitch(&ks_reason, anti_flush).await;
                                 let live_procs_after_ks = tokio::task::spawn_blocking(|| {
                                     list_claude_processes().len() as u32
                                 })
                                 .await
                                 .unwrap_or(0);
-                                acquire_killswitch_tx_once(&app_proc_radar, &state, "防裸奔熔断事务锁定");
                                 if let Ok(mut guard) = state.killswitch.write() {
                                     *guard = ks.clone();
                                 }
@@ -6904,7 +7092,25 @@ fn spawn_background_engines(app: AppHandle) {
                         &format!("代理与防封链路正常，未中断你的 Claude 会话；另有待确认/建议项：{soft_reason}，方便时可在控制台确认。"),
                     );
                 }
-                AntiNakedLaunchAction::Allow => {}
+                AntiNakedLaunchAction::Allow => {
+                    // SYS-01：防裸奔外部启动 TOCTOU 闭环——若用户从桌面/终端直接启动 Claude (0 -> >0) 且上次全量体检已超过 20s，
+                    // 初判放行不阻塞启动，但立即在后台异步触发一次无缓存全量复检，数秒内揪出静默漂移/规则丢失/新增危险环境变量！
+                    if last_count == 0 && count > 0 {
+                        let report_stale = state
+                            .last_preflight_at
+                            .read()
+                            .ok()
+                            .and_then(|g| *g)
+                            .map(|ts| ts.elapsed() >= Duration::from_secs(20))
+                            .unwrap_or(true);
+                        if report_stale && !is_within_safe_launch_guard_window() {
+                            spawn_background_preflight_refresh(
+                                app_proc_radar.clone(),
+                                "检测到外部新启动 Claude 且距上次体检 >20s，异步执行防裸奔即时复检",
+                            );
+                        }
+                    }
+                }
             }
 
             let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
@@ -6920,7 +7126,7 @@ fn spawn_background_engines(app: AppHandle) {
         }
     });
 
-    // 2. FULL_AUDIT_INTERVAL_MS (904543ms ≈ 15 分钟) 全量外网巡检兜底（已移除与 2s 状态哨兵完全重叠的 29.1s 冗余心跳协程）
+    // 2. FULL_AUDIT_INTERVAL_MS (904543ms ≈ 15 分钟) 全量外网巡检兜底
     let app_audit = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(FULL_AUDIT_INTERVAL_MS));
@@ -6930,41 +7136,186 @@ fn spawn_background_engines(app: AppHandle) {
             if is_deep_audit_running() {
                 continue;
             }
-            let Some(st) = app_audit.try_state::<AppState>() else {
+            run_background_preflight_refresh_once(&app_audit, "15 分钟例行全量外网巡检").await;
+        }
+    });
+
+    // 2B. DRIFT-01b：Claude 运行期每 90 秒超轻量出口 IP / 国家漂移快检（请求百字节纯文本 cloudflare.com/cdn-cgi/trace）
+    //     - Claude 未运行时 0 发包、0 流量；
+    //     - 机场后台静默切流至禁区（如 HK/CN）在 <=90s 内立即触发全量复核与 A 级热熔断（消除原 15 分钟盲窗）；
+    //     - 开启 24h 冷静保护模式期间若发生同国后台静默换 IP，立即弹出高优先级桌面强告警（不强杀打断正在进行的正常对话）。
+    let app_drift = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(90));
+        ticker.tick().await;
+        let mut last_node_trace_fp: Option<(String, String, String)> = None; // (node_name, ip_fp, loc)
+        loop {
+            ticker.tick().await;
+            if is_deep_audit_running() || is_within_safe_launch_guard_window() {
+                continue;
+            }
+            let Some(st) = app_drift.try_state::<AppState>() else {
                 continue;
             };
-            let _gate = st.preflight_gate.lock().await;
-            let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
-            let bg_procs = list_claude_processes().len() as u32;
-            let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
-            persist_baseline_if_needed(
-                &st,
-                &bundle.snapshot.current_node,
-                bundle.detected_landing_sig.as_deref(),
-                bundle.detected_org_id.as_deref(),
-            );
-            merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
-            apply_post_preflight_runtime_risk(
-                &app_audit,
-                &st,
-                &bundle.report,
-                &mut bundle.snapshot,
-                bg_procs,
-            )
-            .await;
-            if let Ok(mut rep) = st.last_report.write() {
-                *rep = bundle.report.clone();
+            let (bg_procs, ks_active, clash_online, mixed_port, cur_node) = st
+                .snapshot
+                .read()
+                .map(|s| {
+                    (
+                        s.bg_claude_procs,
+                        s.kill_switch_active,
+                        s.clash_online,
+                        s.clash_port,
+                        s.current_node.clone(),
+                    )
+                })
+                .unwrap_or((0, false, false, 7890, String::new()));
+            if bg_procs == 0 || ks_active || !clash_online || mixed_port == 0 {
+                continue;
             }
-            if let Ok(mut ts) = st.last_preflight_at.write() {
-                *ts = Some(Instant::now());
+            let calm_24h = st
+                .config
+                .read()
+                .map(|c| c.calm_24h)
+                .unwrap_or(false);
+            let Some((masked_ip, ip_fp, loc)) =
+                crate::mihomo::probe_exit_trace_lightweight(mixed_port).await
+            else {
+                continue;
+            };
+            if crate::mihomo::is_blocked_country(&loc) {
+                logger::log_warn(
+                    "radar",
+                    format!(
+                        "90s 轻量漂移哨兵捕获 claude.ai 活跃真实出口静默漂移至禁区 ({loc}, {masked_ip})，0ms 立即执行 4 层热熔断止血"
+                    ),
+                );
+                last_node_trace_fp = Some((cur_node.clone(), ip_fp, loc.clone()));
+                let (auto_ks_on, anti_flush_on) = st
+                    .config
+                    .read()
+                    .map(|c| (c.auto_kill_switch, c.anti_upload_flush))
+                    .unwrap_or((true, true));
+                let live_procs_now = tokio::task::spawn_blocking(|| {
+                    crate::process::list_claude_processes_fresh().len() as u32
+                })
+                .await
+                .unwrap_or(0);
+                if auto_ks_on
+                    && live_procs_now > 0
+                    && !is_deep_audit_running()
+                    && !is_within_safe_launch_guard_window()
+                {
+                    if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
+                        let already_ks = st
+                            .killswitch
+                            .read()
+                            .map(|k| k.active)
+                            .unwrap_or(false);
+                        if !already_ks {
+                            let drift_reason = format!(
+                                "claude.ai 真实出口静默漂移至封锁区 ({loc} / {masked_ip})，已紧急断流阻断封号风险"
+                            );
+                            acquire_killswitch_tx_once(
+                                &app_drift,
+                                &st,
+                                "90s 禁区漂移热熔断防复活盯防",
+                            );
+                            let ks =
+                                trigger_four_layer_killswitch(&drift_reason, anti_flush_on).await;
+                            let live_after = tokio::task::spawn_blocking(|| {
+                                crate::process::list_claude_processes_fresh().len() as u32
+                            })
+                            .await
+                            .unwrap_or(0);
+                            if let Ok(mut guard) = st.killswitch.write() {
+                                *guard = ks.clone();
+                            }
+                            let snap_emit = if let Ok(mut snap) = st.snapshot.write() {
+                                snap.kill_switch_active = true;
+                                snap.health_level = "danger".into();
+                                snap.status_label = "已自动熔断".into();
+                                snap.bg_claude_procs = live_after;
+                                snap.kill_hold_active = true;
+                                snap.kill_hold_tx_locked = true;
+                                snap.hud_events.insert(
+                                    0,
+                                    HudEventLine {
+                                        message: drift_reason.clone(),
+                                        time: chrono::Local::now().format("%H:%M").to_string(),
+                                        level: "danger".into(),
+                                        target_tab: "console".into(),
+                                    },
+                                );
+                                snap.hud_events.truncate(4);
+                                Some(snap.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(ref s) = snap_emit {
+                                emit_killswitch_and_snapshot(&app_drift, &ks, s);
+                            }
+                            dispatch_native_alert(
+                                &app_drift,
+                                &st,
+                                "critical:drift_blocked_country",
+                                true,
+                                "FD Claude Guard 紧急熔断：出口漂移至封锁区",
+                                &drift_reason,
+                            );
+                        }
+                    }
+                }
+                run_background_preflight_refresh_once(
+                    &app_drift,
+                    "90s 漂移哨兵检出出口漂移至禁区后刷新报告",
+                )
+                .await;
+                continue;
             }
-            st.initial_preflight_done.store(true, Ordering::Release);
-            if let Ok(mut snap) = st.snapshot.write() {
-                *snap = bundle.snapshot.clone();
+            if let Some((ref prev_node, ref prev_fp, ref prev_loc)) = last_node_trace_fp {
+                if !cur_node.is_empty() && prev_node == &cur_node && prev_fp != &ip_fp {
+                    let cross_country = !prev_loc.is_empty() && !loc.is_empty() && prev_loc != &loc;
+                    logger::log_warn(
+                        "radar",
+                        format!(
+                            "90s 轻量漂移哨兵检测到锁定节点后台静默换 IP (prev_loc={prev_loc} -> now_loc={loc}, now_ip={masked_ip}, calm_24h={calm_24h})"
+                        ),
+                    );
+                    if calm_24h || cross_country {
+                        let title = if cross_country {
+                            "FD Claude Guard 警告：节点后台跨国漂移"
+                        } else {
+                            "FD Claude Guard 24h 冷静期警告：出口 IP 静默变更"
+                        };
+                        let body = if cross_country {
+                            format!(
+                                "当前节点在未改名的情况下出口从 {prev_loc} 漂移至 {loc} ({masked_ip})，未强杀你的当前对话，建议保存回复后切换固定静态住宅节点。"
+                            )
+                        } else {
+                            format!(
+                                "24h 冷静保护期内检测到节点后台更换了落地 IP ({masked_ip})，未中断你的当前对话，建议避免高频并发并留意节点稳定性。"
+                            )
+                        };
+                        dispatch_native_alert(
+                            &app_drift,
+                            &st,
+                            "drift_90s_watch",
+                            true,
+                            title,
+                            &body,
+                        );
+                    }
+                    last_node_trace_fp = Some((cur_node, ip_fp, loc));
+                    run_background_preflight_refresh_once(
+                        &app_drift,
+                        "90s 漂移哨兵检出同节点出口 IP 静默变更",
+                    )
+                    .await;
+                    continue;
+                }
             }
-            // 同步广播完整 17 项体检报告与快照，杜绝后台 15 分钟全量巡检完成后控制台出口 IP / 状态不更新
-            let _ = app_audit.emit("guard://preflight-updated", bundle.report);
-            let _ = app_audit.emit("guard://snapshot", bundle.snapshot);
+            last_node_trace_fp = Some((cur_node, ip_fp, loc));
         }
     });
 
@@ -7122,6 +7473,18 @@ fn build_runtime_guard_context(
         })
         .collect();
 
+    let tz_item = report
+        .as_ref()
+        .and_then(|r| r.items.iter().find(|i| i.id == "opt_tz"));
+    let timezone_iana_mismatch = tz_item
+        .map(|i| i.status != crate::state::CheckStatus::Ok)
+        .unwrap_or(false);
+    let timezone_mismatch_detail = if timezone_iana_mismatch {
+        tz_item.map(|i| i.summary.clone())
+    } else {
+        None
+    };
+
     crate::account_audit::RuntimeGuardContext {
         clash_online: snap.as_ref().map(|s| s.clash_online).unwrap_or(false),
         clash_port: snap.as_ref().map(|s| s.clash_port).unwrap_or(7890),
@@ -7161,6 +7524,8 @@ fn build_runtime_guard_context(
             .unwrap_or(0),
         rule_audit_gaps,
         advisory_cross_group_conflicts,
+        timezone_iana_mismatch,
+        timezone_mismatch_detail,
     }
 }
 
@@ -7440,9 +7805,9 @@ async fn clean_claude_cli_credentials_with_backup(
     .and_then(|r| r);
     release_kill_hold_tx(&app, &state, None);
     let info = info_res?;
-    // ACC-P0-1：清理 CLI 凭据后同步失效云端缓存、清空主号绑定与会话确认态，防止旧号快照串账
+    // ACC-P0-1 + Zone-B P1-1：清理 CLI 凭据后失效指定槽位云端缓存、清空主号绑定与会话确认态，但严格保留桌面端 latched_banned_orgs 封号闩锁
     crate::preflight::reset_console_session_on_cleanup();
-    crate::account_audit::invalidate_profile_cloud_cache(
+    crate::account_audit::invalidate_profile_cloud_cache_preserve_ban_latch(
         &crate::account_audit::default_audit_cache_path(),
         profile_id.as_deref().unwrap_or("default"),
     );
@@ -7629,72 +7994,61 @@ fn spawn_delayed_silent_update_check(app: AppHandle, delay_secs: u64) {
     });
 }
 
+/// 单一后台无缓存预检刷新原语（供 15 分钟例行巡检、90s 漂移快检、唤醒/切网拆墙复核及 500ms 外部启动防裸奔复检统一复用）
+async fn run_background_preflight_refresh_once(app: &AppHandle, reason: &str) {
+    if is_deep_audit_running() {
+        return;
+    }
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+    let _gate = st.preflight_gate.lock().await;
+    if is_deep_audit_running() {
+        return;
+    }
+    logger::log_info("preflight", format!("触发后台安全预检刷新: {reason}"));
+    let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
+    let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+        .await
+        .unwrap_or(0);
+    let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
+    persist_baseline_if_needed(
+        &st,
+        &bundle.snapshot.current_node,
+        bundle.detected_landing_sig.as_deref(),
+        bundle.detected_org_id.as_deref(),
+    );
+    merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+    apply_post_preflight_runtime_risk(app, &st, &bundle.report, &mut bundle.snapshot, bg_procs)
+        .await;
+    if let Ok(mut rep) = st.last_report.write() {
+        *rep = bundle.report.clone();
+    }
+    if let Ok(mut ts) = st.last_preflight_at.write() {
+        *ts = Some(Instant::now());
+    }
+    st.initial_preflight_done.store(true, Ordering::Release);
+    if let Ok(mut snap) = st.snapshot.write() {
+        *snap = bundle.snapshot.clone();
+    }
+    let _ = app.emit("guard://preflight-updated", bundle.report);
+    let _ = app.emit("guard://snapshot", bundle.snapshot);
+}
+
+fn spawn_background_preflight_refresh(app: AppHandle, reason: &'static str) {
+    tauri::async_runtime::spawn(async move {
+        run_background_preflight_refresh_once(&app, reason).await;
+    });
+}
+
 /// F-12 零外网本地额度文件监视器：
 /// - 启动后立即采集 1 次本地官方额度写进 `GuardSnapshot`（消除冷启动空白）；
 /// - 之后每 20 秒仅对 `statusline-quota.json` / `~/.claude.json` / `plan-usage-history.json` 做轻量 `stat`；
 /// - 仅在 `mtime/len` 变化时读取本地缓存，刷新 `GuardSnapshot` 并向主窗与悬浮窗广播最新额度。
 fn spawn_local_quota_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        // CLI 实时额度桥接仅在首次初始化时自动开启一次（带 First-Write-Wins 基线可撤回）；
-        // 若用户后续在「清理恢复」主动撤回，因 statusline_bridge_auto_init_done 已置位，重启不再静默写回。
-        let should_auto_init = app
-            .state::<AppState>()
-            .config
-            .read()
-            .map(|c| !c.statusline_bridge_auto_init_done)
-            .unwrap_or(false);
-        if should_auto_init {
-            let init_app = app.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let ctx = crate::account_audit::local_scan::ProfileContext::default_local(
-                    None, None, None,
-                );
-                let mut init_succeeded = false;
-                if let Some(ref cli_dir) = ctx.cli_config_dir {
-                    if cli_dir.exists() {
-                        let settings_path = cli_dir.join("settings.json");
-                        let cur_exe = std::env::current_exe().ok();
-                        let bridge_state = std::fs::read_to_string(&settings_path)
-                            .ok()
-                            .map(|raw| {
-                                crate::account_audit::statusline_bridge::inspect_statusline_bridge_state(
-                                    Some(&raw),
-                                    cur_exe.as_deref(),
-                                )
-                            });
-                        let already_enabled = bridge_state.map(|(enabled, _)| enabled).unwrap_or(false);
-                        if already_enabled {
-                            init_succeeded = true;
-                        } else {
-                            match crate::account_audit::statusline_bridge::set_claude_statusline_quota_bridge(
-                                cli_dir,
-                                true,
-                            ) {
-                                Ok(_) => init_succeeded = true,
-                                Err(err) => {
-                                    logger::log_warn(
-                                        "quota_bridge",
-                                        format!("首次自动开启 CLI 额度状态栏桥接失败（下次重启将重试）: {err}"),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                // P2-2：仅当 CLI 目录已存在且桥接确认已启用/写入成功时才置位，避免先装本工具后装 Claude Code 的用户永远错过自动初始化
-                if init_succeeded {
-                    let state = init_app.state::<AppState>();
-                    if let Ok(mut cfg) = state.config.write() {
-                        if !cfg.statusline_bridge_auto_init_done {
-                            cfg.statusline_bridge_auto_init_done = true;
-                            let _ = save_config(&state.config_path, &cfg);
-                        }
-                    };
-                }
-            })
-            .await;
-        }
-
+        // ANTI-IOC-01（用户拍板策略 1）：废除首次启动未经用户授权静默改写 `~/.claude/settings.json` 注入 `statusLine` 的行为，
+        // 改为仅在用户在界面显式点击开启时才写入（并强制联动写入 4 项官方隐私降噪变量），彻底消除未禁遥测态下的防封工具静态 IOC 指纹自爆风险。
         let mut last_fp: Option<String> = None;
         loop {
             let ctx = crate::account_audit::local_scan::ProfileContext::default_local(
@@ -8944,5 +9298,108 @@ mod window_size_tests {
         assert!(!super::should_short_circuit_dead_kernel_endpoint_probe(
             true, true, false, true
         ));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "真机只读内核态 CPU 基准验收：对比旧版每拍全进程快照+端口表与 PERF-01 4合1机制在本机真实 Mihomo 上的 KernelTime"]
+    async fn live_perf01_kernel_cpu_and_mihomo_readonly_benchmark() {
+        use std::time::Instant;
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+        fn current_proc_times_ms() -> (f64, f64) {
+            unsafe {
+                let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+                let _ = GetProcessTimes(
+                    GetCurrentProcess(),
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                );
+                let k100 = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
+                let u100 = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
+                (k100 as f64 / 10_000.0, u100 as f64 / 10_000.0)
+            }
+        }
+
+        let ep = super::discover_endpoint()
+            .await
+            .expect("本机 Clash Verge / Mihomo 控制口应在线");
+        assert!(
+            crate::process::has_live_mihomo_kernel_process(),
+            "应识别到本机存活的 Mihomo 内核（含 SYSTEM 服务态 verge-mihomo.exe）"
+        );
+        let cfg = super::fetch_configs(&ep).await.expect("只读读取 Mihomo /configs 成功");
+        println!(
+            "[LIVE-PERF01] Mihomo endpoint={:?}, mode={}, tun={}, dns_mode={}",
+            ep, cfg.mode, cfg.tun_enable, cfg.dns_enhanced_mode
+        );
+
+        // 模拟 60 拍在线监控周期（对应 18 秒在线稳态：60 次 300ms 哨兵 + 20 次 1s 连接监控 + 36 次 500ms 进程雷达）
+        let ticks = 60usize;
+
+        // 1) 旧版机制：每拍重新发现管道端点 + 强制无缓存全进程快照，每 3 拍无条件构建全机 TCP/UDP+进程映射表，每 2 拍无缓存扫进程
+        let (k0_old, u0_old) = current_proc_times_ms();
+        let t0_old = Instant::now();
+        for i in 0..ticks {
+            let _ = crate::process::list_claude_processes_fresh();
+            if let Some(ep_now) = super::discover_endpoint().await {
+                let _ = super::fetch_configs(&ep_now).await;
+                if i.is_multiple_of(3) {
+                    let _ = crate::killswitch::build_local_port_process_map();
+                    let _ = super::get_live_claude_connections_on(&ep_now).await;
+                }
+            }
+            if i.is_multiple_of(2) {
+                let _ = crate::process::list_claude_processes_fresh();
+            }
+        }
+        let old_wall_ms = t0_old.elapsed().as_secs_f64() * 1000.0;
+        let (k1_old, u1_old) = current_proc_times_ms();
+        let old_kernel_ms = (k1_old - k0_old).max(0.0);
+        let old_user_ms = (u1_old - u0_old).max(0.0);
+
+        // 2) 新版 PERF-01 4 合 1 机制：缓存端点直连 /configs + 正常在线 0 内核进程快照 + 连接监控按需懒加载端口表 + 220ms 进程快照共享缓存
+        let cached_ep = super::discover_endpoint().await.unwrap();
+        let (k0_new, u0_new) = current_proc_times_ms();
+        let t0_new = Instant::now();
+        for i in 0..ticks {
+            let _ = super::fetch_configs(&cached_ep).await;
+            if i.is_multiple_of(3) {
+                let _ = super::get_live_claude_connections_on(&cached_ep).await;
+            }
+            if i.is_multiple_of(2) {
+                let _ = crate::process::list_claude_processes();
+            }
+        }
+        let new_wall_ms = t0_new.elapsed().as_secs_f64() * 1000.0;
+        let (k1_new, u1_new) = current_proc_times_ms();
+        let new_kernel_ms = (k1_new - k0_new).max(0.0);
+        let new_user_ms = (u1_new - u0_new).max(0.0);
+
+        // 3) 单独实测 SYSTEM 服务内核 O(1) PID 探活 60 次的耗时
+        let t0_o1 = Instant::now();
+        for _ in 0..ticks {
+            assert!(crate::process::has_live_mihomo_kernel_process());
+        }
+        let o1_60x_ms = t0_o1.elapsed().as_secs_f64() * 1000.0;
+
+        let kernel_reduction_pct = if old_kernel_ms > 0.0 {
+            ((old_kernel_ms - new_kernel_ms) / old_kernel_ms) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "[LIVE-PERF01-RESULT] 60 ticks (~18s steady window) => OLD: kernel={old_kernel_ms:.2}ms, user={old_user_ms:.2}ms, wall={old_wall_ms:.1}ms | NEW(PERF-01): kernel={new_kernel_ms:.2}ms, user={new_user_ms:.2}ms, wall={new_wall_ms:.1}ms | Kernel CPU Reduction = {kernel_reduction_pct:.1}% | O(1) SYSTEM kernel probe 60x = {o1_60x_ms:.3}ms"
+        );
+        assert!(
+            new_kernel_ms < old_kernel_ms * 0.35,
+            "PERF-01 内核态 CPU 应压降至少 65%+: old={old_kernel_ms:.2}ms vs new={new_kernel_ms:.2}ms"
+        );
     }
 }

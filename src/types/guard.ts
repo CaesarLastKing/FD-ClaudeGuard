@@ -37,6 +37,8 @@ export interface AppConfig {
   telemetryToolDiagEnabled?: boolean;
   telemetryClaudeSummaryEnabled?: boolean;
   lockCfAndStripeToClaude?: boolean;
+  /** NET-02：企业双 VPN 兼容开关（默认 false 强制清洗 TUN 公网排除路由防旁路泄漏） */
+  allowTunRouteExclude?: boolean;
   /** ND-05：用户从「未收录新域雷达」锁入 Claude-Fixed 的自定义扩展域名 */
   customClaudeDomains?: string[];
   /** ND-05：用户从「未收录新域雷达」加入 REJECT 的自定义遥测拦截域名 */
@@ -56,7 +58,7 @@ export interface CustomDomainUpdateResult {
   config: AppConfig;
 }
 
-/** 严格对齐后端 Rust AppConfigPatch（仅允许传入后端实际消费的 21 个配置项，防止误传只读字段被静默丢弃） */
+/** 严格对齐后端 Rust AppConfigPatch（仅允许传入后端实际消费的 22 个配置项，防止误传只读字段被静默丢弃） */
 export type AppConfigPatch = Pick<
   Partial<AppConfig>,
   | "theme"
@@ -80,6 +82,7 @@ export type AppConfigPatch = Pick<
   | "telemetryToolDiagEnabled"
   | "telemetryClaudeSummaryEnabled"
   | "lockCfAndStripeToClaude"
+  | "allowTunRouteExclude"
 >;
 
 export interface PreflightItem {

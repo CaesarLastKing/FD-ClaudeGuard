@@ -414,6 +414,7 @@ pub fn reset_node_drift_history(node_name: &str) {
 }
 
 /// 判断单次出口探测是否属于跨节点/切节点瞬时错国毛刺（例如「🇦🇺澳大利亚|原生」在脱组或刚切完瞬间测出 KR / SG）
+/// DRIFT-01a 安全红线：若本次实测落入禁区国家（如 HK / CN / MO / RU），绝不可当作毛刺忽略，必须立即返回 false 作废缓存并报警！
 pub fn is_cross_country_glitch(
     node_name: &str,
     measured_cc: &str,
@@ -424,8 +425,11 @@ pub fn is_cross_country_glitch(
     if expected == "GL" || measured.is_empty() || expected == measured {
         return false;
     }
-    // 若节点名明确指向某国家/地区（如 AU / GB / JP / US），而本次读到完全不同的国家，
-    // 只要历史中已验证过该节点确实落在本国（或尚未建立稳定历史且疑似脱组串线），判定为跨节点瞬时毛刺
+    if is_blocked_country(&measured) {
+        return false;
+    }
+    // 若节点名明确指向某国家/地区（如 AU / GB / JP / US），而本次读到另一个合法国家，
+    // 仅当历史中已验证过该节点确实落在本国时，才允许进入单次瞬时毛刺候选（连续 2 次异国将在上层升级为真实跨国漂移）
     let prefix = format!("{expected}:");
     history.iter().any(|(_, sig)| sig.starts_with(&prefix))
 }
@@ -614,12 +618,54 @@ pub fn record_verified_node_geo_guarded(
         return 0;
     }
 
-    // 检查是否属于切节点过渡瞬间的跨国残留毛刺（例如 AU 节点瞬间读到 KR）
-    let is_glitch = stability_cache()
+    // DRIFT-01a：检查是否属于切节点过渡瞬间的单次跨国残留毛刺；
+    // 若同一节点连续 >=2 次探测均落在异国（或单次落入禁区），说明机场已在服务端真实切换出口国家，必须立即判定为真实漂移并作废 72h 节点缓存！
+    static CONSECUTIVE_FOREIGN_HITS: OnceLock<Mutex<HashMap<String, (String, u8)>>> =
+        OnceLock::new();
+    let expected_cc = extract_region_code(node_name);
+    let raw_glitch_candidate = stability_cache()
         .read()
         .ok()
-        .and_then(|m| m.get(node_name).map(|e| is_cross_country_glitch(node_name, &cc, &e.landing_history)))
+        .and_then(|m| {
+            m.get(node_name)
+                .map(|e| is_cross_country_glitch(node_name, &cc, &e.landing_history))
+        })
         .unwrap_or(false);
+    let is_glitch = if !raw_glitch_candidate {
+        if expected_cc == "GL" || expected_cc == cc {
+            if let Ok(mut fmap) = CONSECUTIVE_FOREIGN_HITS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+            {
+                fmap.remove(node_name);
+            }
+        }
+        false
+    } else {
+        let hits = CONSECUTIVE_FOREIGN_HITS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .ok()
+            .map(|mut fmap| {
+                let entry = fmap
+                    .entry(node_name.to_string())
+                    .or_insert_with(|| (cc.clone(), 0));
+                if entry.0 == cc {
+                    entry.1 = entry.1.saturating_add(1);
+                } else {
+                    *entry = (cc.clone(), 1);
+                }
+                entry.1
+            })
+            .unwrap_or(2);
+        if hits >= 2 {
+            // 连续 2 次测出异国：确认为机场后台真实跨国切流，立即作废旧深度核验缓存！
+            invalidate_verified_node_record(node_name);
+            false
+        } else {
+            true
+        }
+    };
     if is_glitch {
         if let Ok(map) = stability_cache().read() {
             if let Some(entry) = map.get(node_name) {
@@ -1094,6 +1140,61 @@ pub fn evaluate_remote_ipv6_leak(ipv4_cc: &str, ipv6_cc: Option<&str>) -> (bool,
     (false, String::new())
 }
 
+const NEUTRAL_PROBE_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+
+fn mask_ip_and_fingerprint(raw_ip: &str) -> (String, String) {
+    let trimmed = raw_ip.trim();
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in trimmed.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let masked = if trimmed.contains(':') {
+        let segs: Vec<&str> = trimmed.split(':').collect();
+        if segs.len() >= 2 {
+            format!("{}:{}:*:*", segs[0], segs[1])
+        } else {
+            "*:*:*".into()
+        }
+    } else {
+        let octs: Vec<&str> = trimmed.split('.').collect();
+        if octs.len() == 4 {
+            format!("{}.{}.*.*", octs[0], octs[1])
+        } else {
+            "*.*.*.*".into()
+        }
+    };
+    (masked, format!("{hash:08x}"))
+}
+
+/// DRIFT-01b：供 Claude 运行期每 90 秒调用的超轻量出口 IP / 国家漂移快检（经本地代理请求已置顶锁入 `Claude-Fixed` 的 `claude.ai/cdn-cgi/trace` 纯边缘静态文本，零 Cookie 零限流且绝不跨组误报）
+/// 返回 `(脱敏展示 IP, 内存比对用 8 位哈希指纹, 大写两字国家码)`。
+pub async fn probe_exit_trace_lightweight(mixed_port: u16) -> Option<(String, String, String)> {
+    let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+    let proxy = reqwest::Proxy::all(&proxy_url).ok()?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_millis(3500))
+        .pool_max_idle_per_host(0)
+        .user_agent(NEUTRAL_PROBE_USER_AGENT)
+        .build()
+        .ok()?;
+    let resp = client
+        .get("https://claude.ai/cdn-cgi/trace")
+        .header("Connection", "close")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    let (ip, loc) = parse_cloudflare_trace_ip_and_loc(&text)?;
+    let (masked, fp) = mask_ip_and_fingerprint(&ip);
+    Some((masked, fp, loc))
+}
+
 /// ND-06：单主力节点按需轻验伤（约 2~3 秒）：
 /// 1) 连续 3 次禁用连接复用的独立采样抓取机场「同节点名多 IP 轮询池」；
 /// 2) 1.5s 超时探测节点远程 IPv6 出口是否落入禁区或与 IPv4 跨国分裂。
@@ -1112,13 +1213,13 @@ pub async fn probe_node_light_integrity(
                 .proxy(proxy)
                 .timeout(Duration::from_millis(1800))
                 .pool_max_idle_per_host(0)
-                .user_agent("FD-Claude-Guard/0.5")
+                .user_agent(NEUTRAL_PROBE_USER_AGENT)
                 .build()
             else {
                 break;
             };
             if let Ok(resp) = client
-                .get("https://cloudflare.com/cdn-cgi/trace")
+                .get("https://claude.ai/cdn-cgi/trace")
                 .header("Connection", "close")
                 .send()
                 .await
@@ -1153,7 +1254,7 @@ pub async fn probe_node_light_integrity(
             .proxy(proxy)
             .timeout(Duration::from_millis(1500))
             .pool_max_idle_per_host(0)
-            .user_agent("FD-Claude-Guard/0.5")
+            .user_agent(NEUTRAL_PROBE_USER_AGENT)
             .build()
         else {
             return (false, String::new());
@@ -2344,6 +2445,100 @@ pub async fn fetch_configs(endpoint: &MihomoEndpoint) -> Result<MihomoConfigs, S
         dns_ipv6,
         find_process_mode,
     })
+}
+
+/// TUN-01 纯函数：判断 CIDR 是否属于私网 / 回环 / 链路本地 / Fake-IP / 组播等安全本地保留段（含严格 `/prefix` 掩码下界校验，封堵 `10.0.0.0/0`、`fc00::/0` 宽掩码旁路绕过）
+pub fn is_safe_private_or_reserved_cidr(cidr_raw: &str) -> bool {
+    let trimmed = cidr_raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let (ip_part, prefix_opt) = match trimmed.split_once('/') {
+        Some((ip_s, p_s)) => {
+            let Ok(p) = p_s.trim().parse::<u8>() else {
+                return false;
+            };
+            (ip_s.trim(), Some(p))
+        }
+        None => (trimmed, None),
+    };
+    if let Ok(v4) = ip_part.parse::<std::net::Ipv4Addr>() {
+        let prefix = prefix_opt.unwrap_or(32);
+        if prefix > 32 {
+            return false;
+        }
+        let o = v4.octets();
+        return (o[0] == 10 && prefix >= 8)
+            || (o[0] == 127 && prefix >= 8)
+            || (o[0] == 169 && o[1] == 254 && prefix >= 16)
+            || (o[0] == 172 && (16..=31).contains(&o[1]) && prefix >= 12)
+            || (o[0] == 192 && o[1] == 168 && prefix >= 16)
+            || (o[0] == 100 && (64..=127).contains(&o[1]) && prefix >= 10)
+            || (o[0] == 198 && (o[1] == 18 || o[1] == 19) && prefix >= 15)
+            || (o[0] >= 224 && prefix >= 4);
+    }
+    if let Ok(v6) = ip_part.parse::<std::net::Ipv6Addr>() {
+        let prefix = prefix_opt.unwrap_or(128);
+        if prefix > 128 {
+            return false;
+        }
+        let s = v6.segments();
+        return (v6.is_loopback() && prefix == 128)
+            || ((s[0] & 0xfe00) == 0xfc00 && prefix >= 7)
+            || ((s[0] & 0xffc0) == 0xfe80 && prefix >= 10)
+            || ((s[0] & 0xff00) == 0xff00 && prefix >= 8);
+    }
+    false
+}
+
+/// TUN-01 纯函数：审计 Mihomo `/configs` JSON 中可能将公网流量旁路出 Wintun 虚拟网卡的高危 TUN 字段
+pub fn audit_tun_config_bypass_risks(val: &Value, allow_route_exclude: bool) -> Vec<String> {
+    let mut risks = Vec::new();
+    let Some(tun) = val.get("tun").and_then(|v| v.as_object()) else {
+        return risks;
+    };
+    if !allow_route_exclude {
+        if tun.get("strict-route").and_then(|v| v.as_bool()) == Some(false) {
+            risks.push("tun.strict-route 被设为 false（可能导致 WebRTC/绑定网卡流量从物理网卡旁路泄漏）".into());
+        }
+        for key in [
+            "route-exclude-address",
+            "inet4-route-exclude-address",
+            "inet6-route-exclude-address",
+        ] {
+            if let Some(arr) = tun.get(key).and_then(|v| v.as_array()) {
+                let unsafe_cidrs: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| !is_safe_private_or_reserved_cidr(s))
+                    .collect();
+                if !unsafe_cidrs.is_empty() {
+                    let sample = unsafe_cidrs.into_iter().take(3).collect::<Vec<_>>().join(", ");
+                    risks.push(format!("tun.{key} 存在公网网段旁路排除 ({sample})"));
+                }
+            }
+        }
+    }
+    if let Some(arr) = tun.get("exclude-package").and_then(|v| v.as_array()) {
+        if !arr.is_empty() {
+            risks.push("tun.exclude-package 存在应用包级 TUN 旁路排除".into());
+        }
+    }
+    risks
+}
+
+/// 实时查询 Mihomo `/configs` 并检查 TUN 路由旁路风险
+pub async fn fetch_tun_bypass_risks(
+    endpoint: &MihomoEndpoint,
+    allow_route_exclude: bool,
+) -> Vec<String> {
+    let Ok((200, body)) = mihomo_request(endpoint, "GET", "/configs", None).await else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return Vec::new();
+    };
+    audit_tun_config_bypass_risks(&val, allow_route_exclude)
 }
 
 pub async fn patch_configs_json(endpoint: &MihomoEndpoint, body: &Value) -> Result<(), String> {
@@ -3816,10 +4011,36 @@ fn match_domain_wildcard(pattern: &str, domain: &str) -> bool {
     Regex::new(&re_str).map(|re| re.is_match(domain)).unwrap_or(false)
 }
 
-/// 检测 `GEOSITE` / `RULE-SET` 是否可能截胡给定目标域（覆盖 Mihomo 官方 `category-ai-!cn` 与主流机场 AI/海外集合）
+/// 检测 `GEOSITE` / `RULE-SET` 是否可能截胡给定目标域（TUN-01：`RULE-SET` 采用 Fail-Closed 白名单，彻底堵死自定义名称规则集前置截胡盲区）
 fn opaque_ruleset_may_hijack_domain(rtype: &str, payload: &str, target: &str) -> bool {
     if !matches!(rtype, "geosite" | "ruleset") || payload.is_empty() {
         return false;
+    }
+    // 外部不可见内容的 `RULE-SET`（引用 rule-providers）：除明确纯局域网/国内 IP/纯广告集外，排在 Claude-Fixed 前的一律视为潜在截胡！
+    if rtype == "ruleset" {
+        let safe_local_or_cn_only = matches!(
+            payload,
+            "private"
+                | "lan"
+                | "local"
+                | "lancidr"
+                | "cncidr"
+                | "chinaip"
+                | "chinadomain"
+                | "cn"
+                | "china"
+                | "reject"
+                | "advertising"
+                | "ad"
+                | "ads"
+                | "hijacking"
+                | "icloud"
+                | "telegramcidr"
+                | "bilibili"
+                | "netease"
+                | "wechat"
+        );
+        return !safe_local_or_cn_only;
     }
     let is_claude_eco = target.contains("claude") || target.contains("anthropic") || target == "clau.de";
     let is_stripe_or_cf = target.contains("stripe") || target.contains("cloudflare") || target.contains("hcaptcha") || target == "link.com";
@@ -5197,6 +5418,69 @@ mod tests {
         assert_eq!(
             resolve_terminal_proxy_node(&ok_nested, "Claude-Fixed").as_deref(),
             Some("🇺🇸美国1")
+        );
+    }
+
+    #[test]
+    fn tun01_and_drift01_blocks_custom_ruleset_hijack_public_tun_bypass_and_hk_drift() {
+        // 1) 自定义名 RULE-SET（如 CustomDirect / HK_Fast）排在 Claude-Fixed 前必须被 Fail-Closed 拦截
+        let rules = vec![
+            serde_json::json!({ "type": "RuleSet", "payload": "CustomDirect", "proxy": "DIRECT" }),
+            serde_json::json!({ "type": "DomainSuffix", "payload": "claude.ai", "proxy": "Claude-Fixed" }),
+        ];
+        assert_eq!(
+            resolve_first_matching_rule_proxy(&rules, "claude.ai").as_deref(),
+            Some("DIRECT"),
+            "未知自定义名 RULE-SET 前置必须被视为可截胡 claude.ai"
+        );
+        // 纯局域网/国内 IP 集前置不误报
+        let safe_rules = vec![
+            serde_json::json!({ "type": "RuleSet", "payload": "lancidr", "proxy": "DIRECT" }),
+            serde_json::json!({ "type": "DomainSuffix", "payload": "claude.ai", "proxy": "Claude-Fixed" }),
+        ];
+        assert_eq!(
+            resolve_first_matching_rule_proxy(&safe_rules, "claude.ai").as_deref(),
+            Some("Claude-Fixed")
+        );
+
+        // 2) TUN 公网 route-exclude-address 与 strict-route:false 旁路检测
+        let bad_tun = serde_json::json!({
+            "tun": {
+                "enable": true,
+                "strict-route": false,
+                "route-exclude-address": ["192.168.0.0/16", "104.16.0.0/12"]
+            }
+        });
+        let risks = audit_tun_config_bypass_risks(&bad_tun, false);
+        assert_eq!(risks.len(), 2);
+        assert!(audit_tun_config_bypass_risks(&bad_tun, true).is_empty());
+
+        let good_tun = serde_json::json!({
+            "tun": {
+                "enable": true,
+                "strict-route": true,
+                "route-exclude-address": ["192.168.0.0/16", "10.0.0.0/8", "fc00::/7"]
+            }
+        });
+        assert!(audit_tun_config_bypass_risks(&good_tun, false).is_empty());
+
+        // Zone-A P1-2：宽掩码旁路（10.0.0.0/0, 192.168.0.0/1, fc00::/0, ::1/0）必须全部被拒绝！
+        assert!(!is_safe_private_or_reserved_cidr("10.0.0.0/0"));
+        assert!(!is_safe_private_or_reserved_cidr("192.168.0.0/1"));
+        assert!(!is_safe_private_or_reserved_cidr("fc00::/0"));
+        assert!(!is_safe_private_or_reserved_cidr("::1/0"));
+        assert!(is_safe_private_or_reserved_cidr("10.0.0.0/8"));
+        assert!(is_safe_private_or_reserved_cidr("::1/128"));
+
+        // 3) 禁区漂移绝不可被 is_cross_country_glitch 当作瞬时毛刺吞掉
+        let hist = vec![(1_700_000_000, "US:1.2.*.*".to_string())];
+        assert!(
+            !is_cross_country_glitch("🇺🇸 美国01", "HK", &hist),
+            "美国节点后台漂移到香港禁区绝不可当作瞬时毛刺忽略"
+        );
+        assert!(
+            is_cross_country_glitch("🇺🇸 美国01", "SG", &hist),
+            "合法异国单次首跳允许作毛刺候选（连续 2 次由上层升级为真漂移）"
         );
     }
 }

@@ -1,6 +1,6 @@
 /**
  * FD Claude Guard — Clash Verge Rev 全局扩展覆写脚本标准模板
- * // FD-CLAUDE-GUARD-SCHEMA: v5
+ * // FD-CLAUDE-GUARD-SCHEMA: v6
  * 作用：
  * 1. 创建固定手动选择策略组 Claude-Fixed (type: select)，自动剔除禁区节点 (HK/MO/CN/RU/BY/KP/IR/SY/CU) 且绝不误杀 🇨🇳台湾 与国内运营商海外专线合规节点
  * 2. 优先级铁律：Claude 核心安全策略（QUIC 禁流 / 第 3 层纯遥测拦截 / 官方全家桶与 KYC / 可选 CF·Stripe·OAuth / 出口监测 / Claude 进程）永远绝对置顶第一顺位
@@ -149,6 +149,15 @@ const CLAUDE_RULES = [
   "DOMAIN-SUFFIX,ip-api.com,Claude-Fixed",
   "DOMAIN-SUFFIX,ipapi.is,Claude-Fixed",
   "DOMAIN-SUFFIX,ipinfo.io,Claude-Fixed",
+  // Anthropic 官方直属 ASN IP 段兜底（反制浏览器开启 DoH + Cloudflare TLS ECH 剥离域名穿透 Sniffer）
+  "IP-CIDR,160.79.104.0/23,Claude-Fixed,no-resolve",
+  "IP-CIDR6,2607:6bc0::/48,Claude-Fixed,no-resolve",
+  // 企业 SSO (WorkOS) & 公共 WebRTC STUN 端口强制锁入 Claude-Fixed（防掉入下方 DIRECT 暴露真实本地公网 IP，且兼容 Persona KYC 视频核验）
+  "DOMAIN-SUFFIX,workos.com,Claude-Fixed",
+  "DOMAIN-SUFFIX,authkit.app,Claude-Fixed",
+  "AND,((NETWORK,UDP),(DST-PORT,3478)),Claude-Fixed",
+  "AND,((NETWORK,UDP),(DST-PORT,5349)),Claude-Fixed",
+  "AND,((NETWORK,UDP),(DST-PORT,19302)),Claude-Fixed",
   // 本机回环保护（置于所有进程级兜底之前，防止 Claude/MCP/OAuth 本地回调与 AGY 本地 LSP IPC 被进程规则误代理）
   "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
   "IP-CIDR6,::1/128,DIRECT,no-resolve",
@@ -267,8 +276,11 @@ function main(config) {
     config.dns.nameserver = ["223.5.5.5", "119.29.29.29"];
   }
   // 严禁强行给原本无 fallback 的订阅注入海外 DoH fallback（否则会激活机场原有 fallback-filter 导致节点域名解析死锁）；
-  // 若原订阅本身配置了 fallback 但缺少 proxy-server-nameserver，自动补齐国内直连 DNS 解析节点域名防止鸡生蛋死锁。
-  if (Array.isArray(config.dns.fallback) && config.dns.fallback.length > 0) {
+  // 若原订阅本身配置了 fallback 或开启了 respect-rules 但缺少 proxy-server-nameserver，自动补齐国内直连 DNS 解析节点域名防止鸡生蛋死锁。
+  if (
+    (Array.isArray(config.dns.fallback) && config.dns.fallback.length > 0) ||
+    config.dns["respect-rules"] === true
+  ) {
     if (!Array.isArray(config.dns["proxy-server-nameserver"]) || config.dns["proxy-server-nameserver"].length === 0) {
       config.dns["proxy-server-nameserver"] = ["223.5.5.5", "119.29.29.29"];
     }
@@ -388,6 +400,68 @@ function main(config) {
   if (typeof config["find-process-mode"] === "string" && config["find-process-mode"].toLowerCase() === "off") {
     config["find-process-mode"] = "strict";
   }
+  // === FD-CLAUDE-GUARD:TUN-HARDEN:BEGIN ===
+  const ALLOW_TUN_ROUTE_EXCLUDE = false;
+  const isSafePrivateOrReservedCidr = (cidr) => {
+    if (typeof cidr !== "string") return false;
+    const trimmed = cidr.trim();
+    if (!trimmed) return true;
+    const slashParts = trimmed.split("/");
+    if (slashParts.length > 2) return false;
+    const ip = slashParts[0].trim().toLowerCase();
+    const hasPrefix = slashParts.length === 2;
+    if (hasPrefix && !/^\d{1,3}$/.test(slashParts[1].trim())) return false;
+    const rawPrefix = hasPrefix ? Number(slashParts[1].trim()) : null;
+    const v4 = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (v4) {
+      const a = Number(v4[1]), b = Number(v4[2]), c = Number(v4[3]), d = Number(v4[4]);
+      if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+      const prefix = rawPrefix === null ? 32 : rawPrefix;
+      if (prefix > 32) return false;
+      return (
+        (a === 10 && prefix >= 8) ||
+        (a === 127 && prefix >= 8) ||
+        (a === 169 && b === 254 && prefix >= 16) ||
+        (a === 172 && b >= 16 && b <= 31 && prefix >= 12) ||
+        (a === 192 && b === 168 && prefix >= 16) ||
+        (a === 100 && b >= 64 && b <= 127 && prefix >= 10) ||
+        (a === 198 && (b === 18 || b === 19) && prefix >= 15) ||
+        (a >= 224 && prefix >= 4)
+      );
+    }
+    if (ip.includes(":")) {
+      const prefix = rawPrefix === null ? 128 : rawPrefix;
+      if (prefix > 128 || !/^[0-9a-f:.]+$/.test(ip)) return false;
+      if (ip === "::1") return prefix === 128;
+      const firstColon = ip.indexOf(":");
+      const firstSeg = firstColon > 0 ? ip.slice(0, firstColon) : "";
+      if (!/^[0-9a-f]{1,4}$/.test(firstSeg)) return false;
+      const seg0 = parseInt(firstSeg, 16);
+      return (
+        ((seg0 & 0xfe00) === 0xfc00 && prefix >= 7) ||
+        ((seg0 & 0xffc0) === 0xfe80 && prefix >= 10) ||
+        ((seg0 & 0xff00) === 0xff00 && prefix >= 8)
+      );
+    }
+    return false;
+  };
+  if (config.tun && typeof config.tun === "object") {
+    if (!ALLOW_TUN_ROUTE_EXCLUDE) {
+      config.tun["strict-route"] = true;
+      for (const k of ["route-exclude-address", "inet4-route-exclude-address", "inet6-route-exclude-address"]) {
+        if (Array.isArray(config.tun[k])) {
+          config.tun[k] = config.tun[k].filter((c) => isSafePrivateOrReservedCidr(c));
+        }
+      }
+    }
+    if (Array.isArray(config.tun["exclude-package"]) && config.tun["exclude-package"].length > 0) {
+      config.tun["exclude-package"] = [];
+    }
+    const curHijack = Array.isArray(config.tun["dns-hijack"]) ? config.tun["dns-hijack"] : [];
+    const mergedHijack = Array.from(new Set([...curHijack, "any:53", "tcp://any:53"]));
+    config.tun["dns-hijack"] = mergedHijack;
+  }
+  // === FD-CLAUDE-GUARD:TUN-HARDEN:END ===
 
   const proxies = Array.isArray(config.proxies) ? config.proxies : [];
   const safeNodes = proxies

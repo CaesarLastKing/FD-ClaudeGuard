@@ -486,9 +486,80 @@ export function AccountAuditPage() {
     }
   };
 
+  /** PROBE-01 + R2-P1-14 + Zone-B P1-2：纯 sessionKey 原样传递；若粘贴了 Copy as cURL，保留 Sec-Ch-Ua* RFC 8941 结构化双引号并以单引号安全包裹最小白名单头与伴生 Cookie 传入 IPC */
+  const buildMinimalProbePayload = (raw: string, sk: string): string => {
+    const trimmed = raw.trim();
+    if (!/curl\s|-H\s|--header|-b\s|--cookie/i.test(trimmed)) {
+      return sk;
+    }
+    const norm = trimmed
+      .replace(/\^\\"/g, '\\"')
+      .replace(/\^"/g, '\\"')
+      .replace(/\^%/g, "%")
+      .replace(/\^&/g, "&");
+    const safeHeaders: string[] = [];
+    const rawCookies: string[] = [];
+    const headerRe = /(?:-H|--header)\s+(?:'([^'\r\n]+)'|"((?:\\.|[^"\\\r\n])+)")/gi;
+    let hm: RegExpExecArray | null;
+    while ((hm = headerRe.exec(norm)) !== null) {
+      const rawLine = (hm[1] ?? hm[2] ?? "").replace(/\\"/g, '"');
+      const idx = rawLine.indexOf(":");
+      if (idx <= 0) continue;
+      const k = rawLine.slice(0, idx).trim().toLowerCase();
+      const v = rawLine
+        .slice(idx + 1)
+        .trim()
+        .replace(/[\r\n']/g, "");
+      if (!v) continue;
+      if (
+        k === "user-agent" ||
+        k === "sec-ch-ua" ||
+        k === "sec-ch-ua-mobile" ||
+        k === "sec-ch-ua-platform" ||
+        k === "accept-language"
+      ) {
+        safeHeaders.push(`-H '${k}: ${v.slice(0, 240)}'`);
+      } else if (k === "cookie") {
+        rawCookies.push(v);
+      }
+    }
+    const cookieRe = /(?:-b|--cookie)\s+(?:'([^'\r\n]+)'|"((?:\\.|[^"\\\r\n])+)")/gi;
+    let cm: RegExpExecArray | null;
+    while ((cm = cookieRe.exec(norm)) !== null) {
+      const cStr = cm[1] ?? cm[2] ?? "";
+      if (cStr) rawCookies.push(cStr);
+    }
+    const allowedCookies = new Set([
+      "cf_clearance",
+      "__cf_bm",
+      "_cfuvid",
+      "anthropic-device-id",
+      "ant-did",
+      "lastactiveorg",
+      "activitysessionid",
+    ]);
+    const keptCookies: string[] = [`sessionKey=${sk}`];
+    for (const blob of rawCookies) {
+      for (const part of blob.split(";")) {
+        const eq = part.indexOf("=");
+        if (eq <= 0) continue;
+        const ck = part.slice(0, eq).trim();
+        const cv = part.slice(eq + 1).trim();
+        if (cv && cv.length <= 2048 && !/[\r\n"';\\]/.test(cv) && allowedCookies.has(ck.toLowerCase())) {
+          keptCookies.push(`${ck}=${cv}`);
+        }
+      }
+    }
+    if (safeHeaders.length === 0 && keptCookies.length <= 1) {
+      return sk;
+    }
+    return `curl "https://claude.ai/api/organizations" ${safeHeaders.join(" ")} -b "${keptCookies.join("; ")}"`;
+  };
+
   const handleVerifyCloud = async (allowSwitchPrimary = false) => {
     if (!extractedSk) return;
-    await runVerifyCloudWithSk(extractedSk, allowSwitchPrimary);
+    const minimalPayload = buildMinimalProbePayload(skInput, extractedSk);
+    await runVerifyCloudWithSk(minimalPayload, allowSwitchPrimary);
   };
 
   const handleFixTelemetryEnv = async () => {
@@ -1751,6 +1822,24 @@ export function AccountAuditPage() {
                     >
                       怎么 10 秒复制？ {showHowSk ? "▴" : "▾"}
                     </button>
+                  </div>
+                  <div
+                    style={{
+                      marginTop: 6,
+                      fontSize: 11,
+                      lineHeight: 1.48,
+                      color: "var(--text-2)",
+                      padding: "6px 10px",
+                      borderRadius: 6,
+                      background: "var(--bg-card-band)",
+                      border: "1px dashed var(--divider-strong)",
+                    }}
+                  >
+                    防封建议：注册不满 7 天的新号或刚升级付费 24 小时内的高敏期，建议优先使用上方<strong>零发网本地审计</strong>；确需云端核验时，推荐从浏览器 Network 右键请求选择{" "}
+                    <span className="font-mono-code" style={{ color: "var(--text-1)" }}>
+                      Copy as cURL
+                    </span>{" "}
+                    整段粘贴（工具会自动提取同源 <span className="font-mono-code">cf_clearance</span> 伴生凭证并以单线程温和节律请求，用完即焚）。
                   </div>
                   {showHowSk && (
                     <div className="audit-sk-how" data-testid="audit-sk-how-panel">

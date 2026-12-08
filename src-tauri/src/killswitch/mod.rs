@@ -34,6 +34,8 @@ pub const FIREWALL_RULE_NATIVE_HOST_NAME: &str = "FDClaudeGuard_KillSwitch_Block
 pub const FIREWALL_RULE_CLI_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut_Cli";
 pub const FIREWALL_RULE_COWORK_SVC_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut_CoworkSvc";
 pub const FIREWALL_RULE_HELPER_NAME: &str = "FDClaudeGuard_KillSwitch_BlockOut_Helper";
+pub const FIREWALL_RULE_ANTHROPIC_CIDR_NAME: &str =
+    "FDClaudeGuard_KillSwitch_BlockOut_AnthropicCIDR";
 pub const FIREWALL_WAKE_RULE_NAME: &str = "FDClaudeGuard_KillSwitch_WakeWindow";
 pub const FIREWALL_WAKE_RULE_NATIVE_HOST_NAME: &str =
     "FDClaudeGuard_KillSwitch_WakeWindow_NativeHost";
@@ -41,6 +43,12 @@ pub const FIREWALL_WAKE_RULE_CLI_NAME: &str = "FDClaudeGuard_KillSwitch_WakeWind
 pub const FIREWALL_WAKE_RULE_COWORK_SVC_NAME: &str =
     "FDClaudeGuard_KillSwitch_WakeWindow_CoworkSvc";
 pub const FIREWALL_WAKE_RULE_HELPER_NAME: &str = "FDClaudeGuard_KillSwitch_WakeWindow_Helper";
+pub const FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME: &str =
+    "FDClaudeGuard_KillSwitch_WakeWindow_AnthropicCIDR";
+/// Anthropic 官方自有直属 ASN (AS399358) 公网 IPv4/IPv6 CIDR：
+/// 在 BlockOut / WakeWindow 期间作为第二层目标地址级 WFP 防火墙阻断兜底，
+/// 封死 node.exe CLI、浏览器 DoH 直连、IDE 插件及 Cowork Hyper-V vmwp.exe NAT 绕过进程级规则的直连逃逸（正常经代理节点发往机场服务器 IP 的探活与连接不受影响）。
+pub const ANTHROPIC_DIRECT_BLOCK_CIDRS: &str = "160.79.104.0/23,2607:6bc0::/48";
 pub const FIREWALL_PROBE_RULE_NAME: &str = "FDClaudeGuard_KillSwitch_Probe";
 pub const FIREWALL_HELPER_TASK_NAME: &str = "FDClaudeGuard_FirewallHelper";
 /// 兼容旧版本可能遗留的规则名，清理时一并清除
@@ -54,11 +62,13 @@ pub const ALL_ACTIVE_BLOCK_RULE_NAMES: &[&str] = &[
     FIREWALL_RULE_CLI_NAME,
     FIREWALL_RULE_COWORK_SVC_NAME,
     FIREWALL_RULE_HELPER_NAME,
+    FIREWALL_RULE_ANTHROPIC_CIDR_NAME,
     FIREWALL_WAKE_RULE_NAME,
     FIREWALL_WAKE_RULE_NATIVE_HOST_NAME,
     FIREWALL_WAKE_RULE_CLI_NAME,
     FIREWALL_WAKE_RULE_COWORK_SVC_NAME,
     FIREWALL_WAKE_RULE_HELPER_NAME,
+    FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME,
     LEGACY_WAKE_HELPER_RULE_NAME,
     LEGACY_FIREWALL_RULE_NAME,
 ];
@@ -1097,13 +1107,49 @@ fn load_live_conn_domain_rules_cached() -> (Vec<String>, Vec<String>, bool) {
     val
 }
 
-/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接（避免哨兵循环重复 discover_endpoint，Win32 端口表与配置缓存均在 blocking 池运行不阻塞 Tokio）
+/// PERF-01b 纯函数：判断当前 `/connections` JSON 是否存在缺失 `metadata.process` 但具有 `sourcePort` 的连接。
+/// 当 Mihomo 已开启 `find-process-mode: strict`（99%+ 常态），全部连接均已携带进程名，直接跳过重型 Win32 全机进程快照与 4 张内核 TCP/UDP Socket 表拷贝。
+pub fn mihomo_connections_need_local_port_lookup(raw_json: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+        return false;
+    };
+    let Some(arr) = val.get("connections").and_then(|c| c.as_array()) else {
+        return false;
+    };
+    arr.iter().any(|item| {
+        let meta = item.get("metadata").unwrap_or(&Value::Null);
+        let proc_empty = meta
+            .get("process")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        let has_src_port = meta
+            .get("sourcePort")
+            .and_then(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|_| ())
+                    .or_else(|| v.as_u64().map(|_| ()))
+            })
+            .is_some();
+        proc_empty && has_src_port
+    })
+}
+
+/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接（按需懒加载 Win32 端口表，消除每秒 5 次冗余内核态大表复制）
 pub async fn get_live_claude_connections_on(ep: &MihomoEndpoint) -> Vec<ClaudeConn> {
     let Ok((200, body)) = mihomo_request(ep, "GET", "/connections", None).await else {
         return Vec::new();
     };
     tokio::task::spawn_blocking(move || {
-        let (tcp_map, udp_map) = build_local_port_process_map();
+        let (tcp_map, udp_map) = if mihomo_connections_need_local_port_lookup(&body) {
+            build_local_port_process_map()
+        } else {
+            (
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+            )
+        };
         let (custom_claude, custom_reject, lock_cf) = load_live_conn_domain_rules_cached();
         parse_claude_connections_with_options(
             &body,
@@ -1396,11 +1442,20 @@ pub async fn trigger_four_layer_killswitch(
     };
 
     let apply_fw_fut = tokio::task::spawn_blocking(|| {
-        // 安全红队 P0-3 + R4-P0-2 修复：先用零 PowerShell 的内存预热缓存毫秒级立即立墙，
-        // 再复用同一份 used_base / seen_paths 增量补齐新路径，彻底杜绝两轮独立命名冲突覆写已立规则
-        let fast_targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
+        // FW-01 第一顺位：先立 Anthropic 官方直属 IP CIDR 出站兜底阻断（覆盖 node.exe CLI / 浏览器 / Cowork Hyper-V NAT 直连逃逸）
         let mut firewall_applied = false;
         let mut applied_rule_count = 0usize;
+        if apply_defender_remote_ip_block_rule(
+            FIREWALL_RULE_ANTHROPIC_CIDR_NAME,
+            ANTHROPIC_DIRECT_BLOCK_CIDRS,
+        ) {
+            firewall_applied = true;
+            applied_rule_count += 1;
+        }
+
+        // 安全红队 P0-3 + R4-P0-2 修复：再用零 PowerShell 的内存预热缓存+实时运行路径毫秒级立墙，
+        // 随后复用同一份 used_base / seen_paths 增量补齐新路径，彻底杜绝两轮独立命名冲突覆写已立规则
+        let fast_targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
         let (phase1_rules, _) =
             allocate_incremental_block_rule_names(&fast_targets, &[], false);
         for (rule_name, p_str) in &phase1_rules {
@@ -1514,6 +1569,16 @@ static WAKE_RULE_GENERATION: std::sync::atomic::AtomicU64 =
 static WAKE_SUSPEND_ALL_APPLIED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static WAKE_RULE_OP_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+static WAKE_RECOVERY_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_wake_recovery_active(active: bool) {
+    WAKE_RECOVERY_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn is_wake_recovery_active() -> bool {
+    WAKE_RECOVERY_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 /// R2-P0-3 / P0-5：系统唤醒瞬间递增世代号，立即中止任何卡在睡前窗口里解冻的残留防火墙写入，并隔离旧唤醒恢复协程
 pub fn bump_wake_rule_generation() -> u64 {
@@ -1534,8 +1599,8 @@ static WAKE_PHASE1_TARGETS: std::sync::OnceLock<
     std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
 > = std::sync::OnceLock::new();
 
-/// R2-P0-3 + R5-P1-1 + R6-P1-1：供 `PBT_APMSUSPEND` 2 秒窗口使用的极速挂锁（只读内存缓存不拉 PowerShell，且在锁内记录阶段 1 目标防并发清空竞态）
-pub fn set_wake_preblock_rule_fast_for_suspend() -> bool {
+/// R2-P0-3 + R5-P1-1 + R6-P1-1：供 `PBT_APMSUSPEND` 2 秒窗口与 800ms 瞬断缓冲盾使用的极速挂锁（原子返回 `(any_ok, my_gen)`）
+pub fn set_wake_preblock_rule_fast_for_suspend_with_gen() -> (bool, u64) {
     WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
     let my_gen = bump_wake_rule_generation();
     let targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
@@ -1544,17 +1609,34 @@ pub fn set_wake_preblock_rule_fast_for_suspend() -> bool {
     if current_wake_rule_generation() == my_gen {
         WAKE_SUSPEND_ALL_APPLIED.store(all_ok, std::sync::atomic::Ordering::Release);
     }
-    any_ok
+    (any_ok, my_gen)
 }
 
-/// 唤醒后幂等补齐全部目标的唤醒预锁（绑定调用方 `expected_gen`，在 `WAKE_RULE_OP_LOCK` 锁内读取阶段 1 目标复用增量规则名原语）
+pub fn set_wake_preblock_rule_fast_for_suspend() -> bool {
+    set_wake_preblock_rule_fast_for_suspend_with_gen().0
+}
+
+/// 唤醒/切网后幂等补齐全部目标的唤醒预锁（两阶段立墙：若睡前尚未完成预锁，阶段 1 先零 PowerShell 毫秒级立起 AnthropicCIDR + 常规/运行中路径阻断墙，阶段 2 再增量补齐 MSIX 冷门路径）
 pub fn ensure_wake_preblock_rules_all_targets_for_gen(expected_gen: u64) -> bool {
+    let mut fast_any_ok = false;
+    if !is_wake_suspend_lock_complete() {
+        let fast_targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
+        let (p1_any, p1_all) =
+            apply_wake_preblock_rules_for_targets(&fast_targets, Some(expected_gen), false);
+        fast_any_ok = p1_any;
+        if p1_all && current_wake_rule_generation() == expected_gen {
+            WAKE_SUSPEND_ALL_APPLIED.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    if current_wake_rule_generation() != expected_gen {
+        return fast_any_ok;
+    }
     let targets = resolve_all_claude_firewall_targets();
     let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(expected_gen), true);
     if all_ok && current_wake_rule_generation() == expected_gen {
         WAKE_SUSPEND_ALL_APPLIED.store(true, std::sync::atomic::Ordering::Release);
     }
-    any_ok
+    fast_any_ok || any_ok
 }
 
 pub fn ensure_wake_preblock_rules_all_targets() -> bool {
@@ -1587,22 +1669,39 @@ fn apply_wake_preblock_rules_for_targets(
         Vec::new()
     };
     if targets.is_empty() && prior_phase1_targets.is_empty() {
+        let cidr_ok = apply_defender_remote_ip_block_rule(
+            FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME,
+            ANTHROPIC_DIRECT_BLOCK_CIDRS,
+        );
         // 睡前 2 秒硬超时窗口内（expected_gen.is_some() && !skip_existing）严禁同步调用含 PowerShell 的 resolve_claude_exe_path
         if expected_gen.is_some() && !skip_existing {
-            return (false, false);
+            return (cidr_ok, cidr_ok);
         }
         let target_exe = resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string());
         if gen_aborted() {
-            return (false, false);
+            return (cidr_ok, false);
         }
-        let ok = apply_defender_block_rule(FIREWALL_WAKE_RULE_NAME, target_exe.as_deref());
-        return (ok, ok);
+        let exe_ok = apply_defender_block_rule(FIREWALL_WAKE_RULE_NAME, target_exe.as_deref());
+        return (cidr_ok || exe_ok, cidr_ok && exe_ok);
     }
     let existing_snapshot = if skip_existing {
         list_existing_wake_rule_names()
     } else {
         std::collections::HashSet::new()
     };
+    let mut any_ok = false;
+    let mut all_ok = true;
+    // FW-01：唤醒/切网安全窗第一顺位挂起 Anthropic 官方直属 IP CIDR 出站兜底锁（封死 node.exe CLI / 浏览器 / Cowork VM 唤醒直连）
+    if (skip_existing && existing_snapshot.contains(FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME))
+        || apply_defender_remote_ip_block_rule(
+            FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME,
+            ANTHROPIC_DIRECT_BLOCK_CIDRS,
+        )
+    {
+        any_ok = true;
+    } else {
+        all_ok = false;
+    }
     // R5-P1-1：若存在睡前阶段 1 快路径目标，统一用增量规则名原语，确保阶段 2 新增路径（即便排在同槽位首位）分配独立规则名不被 skip_existing 误跳过
     let allocated = if prior_phase1_targets.is_empty() {
         allocate_block_rule_names(targets, true)
@@ -1613,8 +1712,6 @@ fn apply_wake_preblock_rules_for_targets(
         combined.extend(p2);
         combined
     };
-    let mut any_ok = false;
-    let mut all_ok = true;
     for (rule_name, p_str) in allocated {
         if gen_aborted() {
             return (any_ok, false);
@@ -1705,6 +1802,7 @@ fn set_wake_preblock_rule_inner_release(expected_gen: Option<u64>) -> bool {
         FIREWALL_WAKE_RULE_CLI_NAME.to_string(),
         FIREWALL_WAKE_RULE_COWORK_SVC_NAME.to_string(),
         FIREWALL_WAKE_RULE_HELPER_NAME.to_string(),
+        FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME.to_string(),
         LEGACY_WAKE_HELPER_RULE_NAME.to_string(),
     ];
     if let Some(dlock) = DYNAMIC_GUARD_RULES.get() {
@@ -1810,6 +1908,7 @@ fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
             FIREWALL_WAKE_RULE_CLI_NAME.to_string(),
             FIREWALL_WAKE_RULE_COWORK_SVC_NAME.to_string(),
             FIREWALL_WAKE_RULE_HELPER_NAME.to_string(),
+            FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME.to_string(),
             LEGACY_WAKE_HELPER_RULE_NAME.to_string(),
         ]
     } else {
@@ -2286,6 +2385,38 @@ fn apply_defender_block_rule(rule_name: &str, exe_path: Option<&str>) -> bool {
 
 #[cfg(not(windows))]
 fn apply_defender_block_rule(_rule_name: &str, _exe_path: Option<&str>) -> bool {
+    false
+}
+
+/// FW-01：按远端目标 IP CIDR 写入 Windows Defender 防火墙出站阻断规则（不依赖 `program=`，拦截解释器 CLI、浏览器与 VM NAT 直连逃逸）
+#[cfg(windows)]
+fn apply_defender_remote_ip_block_rule(rule_name: &str, remote_cidrs: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if remote_cidrs.trim().is_empty() {
+        return false;
+    }
+    let _ = remove_defender_rule_by_name(rule_name);
+    let out = crate::config::system_command("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={rule_name}"),
+            "dir=out",
+            "action=block",
+            &format!("remoteip={remote_cidrs}"),
+            "enable=yes",
+        ])
+        .output();
+    matches!(out, Ok(o) if o.status.success())
+}
+
+#[cfg(not(windows))]
+fn apply_defender_remote_ip_block_rule(_rule_name: &str, _remote_cidrs: &str) -> bool {
     false
 }
 
@@ -2968,5 +3099,35 @@ mod tests {
         assert_eq!(wake_p1[0].0, FIREWALL_WAKE_RULE_NAME);
         assert_ne!(wake_p2[0].0, wake_p1[0].0);
         assert!(wake_p2[0].0.starts_with(&format!("{FIREWALL_WAKE_RULE_NAME}_")));
+    }
+
+    #[test]
+    fn perf01b_skips_heavy_port_table_lookup_when_mihomo_strict_populates_process() {
+        let strict_all_populated = r#"{
+            "connections": [
+                { "id": "1", "metadata": { "process": "Claude.exe", "sourcePort": "52010", "host": "api.anthropic.com" } },
+                { "id": "2", "metadata": { "process": "chrome.exe", "sourcePort": "52011", "host": "claude.ai" } }
+            ]
+        }"#;
+        assert!(
+            !mihomo_connections_need_local_port_lookup(strict_all_populated),
+            "Mihomo 已填满 metadata.process 时必须跳过 Win32 全机端口/进程表构建"
+        );
+
+        let missing_process = r#"{
+            "connections": [
+                { "id": "1", "metadata": { "process": "", "sourcePort": "52010", "host": "api.anthropic.com" } }
+            ]
+        }"#;
+        assert!(
+            mihomo_connections_need_local_port_lookup(missing_process),
+            "存在 process 为空且带 sourcePort 的连接时才按需加载端口映射表"
+        );
+
+        // Anthropic CIDR 防火墙兜底规则名必须遵守统一前缀，确保一键网络急救与唤醒释放 100% 清除
+        assert!(FIREWALL_RULE_ANTHROPIC_CIDR_NAME.starts_with(FIREWALL_RULE_PREFIX));
+        assert!(FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME.starts_with("FDClaudeGuard_KillSwitch_WakeWindow"));
+        assert!(ALL_ACTIVE_BLOCK_RULE_NAMES.contains(&FIREWALL_RULE_ANTHROPIC_CIDR_NAME));
+        assert!(ALL_ACTIVE_BLOCK_RULE_NAMES.contains(&FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME));
     }
 }

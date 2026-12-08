@@ -842,7 +842,7 @@ pub fn scan_credentials_meta(cli_dir: Option<&Path>, now_ms: i64) -> Credentials
     }
 }
 
-/// 扫描系统环境变量中的非官方 Anthropic API 端点冲突
+/// 扫描系统与多开发表面（注册表 / Volatile / Shell Profile / IDE 插件 / ProgramData / WSL2）中的非官方 Anthropic API 端点冲突
 pub fn scan_system_env_api_endpoints() -> Vec<String> {
     let mut conflicts = Vec::new();
 
@@ -855,6 +855,18 @@ pub fn scan_system_env_api_endpoints() -> Vec<String> {
                 if let Ok(v) = key.get_value::<String, _>(k) {
                     if is_non_official_anthropic_url(&v) {
                         conflicts.push(format!("HKCU\\Environment {k}={}", extract_safe_host(&v)));
+                    }
+                }
+            }
+        }
+        if let Ok(vol_key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Volatile Environment") {
+            for k in API_ENDPOINT_ENV_KEYS {
+                if let Ok(v) = vol_key.get_value::<String, _>(k) {
+                    if is_non_official_anthropic_url(&v) {
+                        conflicts.push(format!(
+                            "HKCU\\Volatile Environment {k}={}",
+                            extract_safe_host(&v)
+                        ));
                     }
                 }
             }
@@ -872,20 +884,222 @@ pub fn scan_system_env_api_endpoints() -> Vec<String> {
         }
     }
 
-    #[cfg(not(windows))]
-    {
+    // 统一补查当前进程环境块（覆盖从携带反代变量的父终端启动场景）
+    for k in API_ENDPOINT_ENV_KEYS {
+        if let Ok(v) = std::env::var(k) {
+            if is_non_official_anthropic_url(&v) {
+                conflicts.push(format!("Process ENV {k}={}", extract_safe_host(&v)));
+            }
+        }
+    }
+
+    // AUDIT-01：只读补扫 Shell 启动脚本 ($PROFILE / .bashrc / .zshrc)、系统受管配置、IDE 扩展环境与轻量 WSL2 配置
+    scan_extra_endpoint_surfaces(&mut conflicts);
+
+    conflicts.sort();
+    conflicts.dedup();
+    conflicts
+}
+
+/// 只读扫描一个 Claude `settings.json` / `settings.local.json` / `managed-settings.json` JSON 对象中的非官方端点与 `apiKeyHelper` 劫持
+fn inspect_claude_settings_json_relay_risks(label: &str, val: &Value, out: &mut Vec<String>) {
+    if let Some(env_map) = val.get("env").and_then(|e| e.as_object()) {
         for k in API_ENDPOINT_ENV_KEYS {
-            if let Ok(v) = std::env::var(k) {
-                if is_non_official_anthropic_url(&v) {
-                    conflicts.push(format!("ENV {k}={}", extract_safe_host(&v)));
+            if let Some(url) = env_map.get(k).and_then(|v| v.as_str()) {
+                if is_non_official_anthropic_url(url) {
+                    out.push(format!("{label} {k}={}", extract_safe_host(url)));
+                }
+            }
+        }
+        if let Some(tok) = env_map.get("ANTHROPIC_AUTH_TOKEN").and_then(|v| v.as_str()) {
+            if !tok.trim().is_empty() {
+                out.push(format!("{label} 注入了自定义 ANTHROPIC_AUTH_TOKEN（谨防与官方 Pro/Max OAuth 混用）"));
+            }
+        }
+    }
+    if let Some(helper) = val.get("apiKeyHelper").and_then(|v| v.as_str()) {
+        if !helper.trim().is_empty() {
+            out.push(format!("{label} 配置了自定义 apiKeyHelper 脚本（若同时登录消费级 OAuth 易引发鉴权冲突）"));
+        }
+    }
+}
+
+/// 只读扫描 Shell Profile 文本中的 `ANTHROPIC_BASE_URL` 等非官方端点赋值（不输出任何密钥，仅提取主机名）
+pub fn scan_shell_profile_text_for_relay(label: &str, raw: &str, out: &mut Vec<String>) {
+    for line in raw.lines().take(2000) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        for &key in API_ENDPOINT_ENV_KEYS.iter() {
+            if let Some(pos) = trimmed.find(key) {
+                let after = trimmed[pos + key.len()..].trim_start();
+                let Some(rest) = after.strip_prefix('=') else {
+                    continue;
+                };
+                let val_part = rest
+                    .trim_start()
+                    .trim_start_matches(['"', '\''])
+                    .split(['"', '\'', ';', '#', ' ', '\t'])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !val_part.is_empty()
+                    && !val_part.starts_with('$')
+                    && is_non_official_anthropic_url(val_part)
+                {
+                    out.push(format!("{label} {key}={}", extract_safe_host(val_part)));
+                }
+            }
+        }
+    }
+}
+
+fn scan_extra_endpoint_surfaces(conflicts: &mut Vec<String>) {
+    // 1. Windows 系统级受管 ClaudeCode 配置
+    #[cfg(windows)]
+    {
+        let managed = PathBuf::from(r"C:\ProgramData\ClaudeCode\managed-settings.json");
+        if managed.is_file() {
+            if let Ok(raw) = read_text_shared(&managed) {
+                if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                    inspect_claude_settings_json_relay_risks(
+                        "ProgramData\\ClaudeCode\\managed-settings.json",
+                        &val,
+                        conflicts,
+                    );
                 }
             }
         }
     }
 
-    conflicts.sort();
-    conflicts.dedup();
-    conflicts
+    if let Some(home) = dirs::home_dir() {
+        // 2. PowerShell $PROFILE & Git Bash / Zsh 启动脚本
+        let shell_files = [
+            (
+                "PowerShell7 $PROFILE",
+                home.join("Documents")
+                    .join("PowerShell")
+                    .join("Microsoft.PowerShell_profile.ps1"),
+            ),
+            (
+                "WindowsPowerShell $PROFILE",
+                home.join("Documents")
+                    .join("WindowsPowerShell")
+                    .join("Microsoft.PowerShell_profile.ps1"),
+            ),
+            ("~/.bashrc", home.join(".bashrc")),
+            ("~/.bash_profile", home.join(".bash_profile")),
+            ("~/.zshrc", home.join(".zshrc")),
+        ];
+        for (label, path) in shell_files {
+            if path.is_file() {
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if !meta.file_type().is_symlink() && meta.len() <= 512 * 1024 {
+                        if let Ok(raw) = read_text_shared(&path) {
+                            scan_shell_profile_text_for_relay(label, &raw, conflicts);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 最近活跃前 16 个项目级 .claude/settings(.local).json（从 ~/.claude.json 的 projects 键只读定位，绝不全盘盲扫）
+        let claude_json = crate::config::resolve_claude_json_path();
+        if let Some(cj_path) = claude_json.filter(|p| p.is_file()) {
+            if let Ok(raw) = read_text_shared(&cj_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                    if let Some(projs) = val.get("projects").and_then(|v| v.as_object()) {
+                        for proj_dir_str in projs.keys().take(16) {
+                            let pdir = PathBuf::from(proj_dir_str);
+                            // 严格要求本地盘符前缀（如 C:\），彻底阻断 `\\server\share`、`//server/share` 与混合斜杠 `/\attacker/share` 远程 SMB/NTLM 探测
+                            let has_safe_local_disk_prefix = {
+                                #[cfg(windows)]
+                                {
+                                    matches!(
+                                        pdir.components().next(),
+                                        Some(std::path::Component::Prefix(p))
+                                            if matches!(
+                                                p.kind(),
+                                                std::path::Prefix::Disk(_)
+                                                    | std::path::Prefix::VerbatimDisk(_)
+                                            )
+                                    )
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    pdir.is_absolute() && !proj_dir_str.starts_with("//")
+                                }
+                            };
+                            if !pdir.is_absolute() || !has_safe_local_disk_prefix {
+                                continue;
+                            }
+                            for sub_file in ["settings.json", "settings.local.json"] {
+                                let sp = pdir.join(".claude").join(sub_file);
+                                if crate::config::ensure_no_reparse_point_in_path(
+                                    &sp,
+                                    "扫描项目级 .claude 配置",
+                                )
+                                .is_ok()
+                                    && sp.is_file()
+                                {
+                                    if let Ok(sraw) = read_text_shared(&sp) {
+                                        if let Ok(sval) = serde_json::from_str::<Value>(
+                                            sraw.trim_start_matches('\u{feff}'),
+                                        ) {
+                                            let proj_name = pdir
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| "project".into());
+                                            inspect_claude_settings_json_relay_risks(
+                                                &format!("项目({proj_name})/.claude/{sub_file}"),
+                                                &sval,
+                                                conflicts,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. VS Code / Cursor / Windsurf 用户级 settings.json 中的 Claude 扩展环境变量
+    if let Some(roaming) = dirs::config_dir() {
+        for ide in ["Code", "Cursor", "Windsurf"] {
+            let ide_settings = roaming.join(ide).join("User").join("settings.json");
+            if ide_settings.is_file() {
+                if let Ok(raw) = read_text_shared(&ide_settings) {
+                    if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                        for prop in [
+                            "claude-code.environmentVariables",
+                            "claudeCode.environmentVariables",
+                        ] {
+                            if let Some(arr) = val.get(prop).and_then(|v| v.as_array()) {
+                                for item in arr {
+                                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                    let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                                    if API_ENDPOINT_ENV_KEYS
+                                        .iter()
+                                        .any(|k| k.eq_ignore_ascii_case(name))
+                                        && is_non_official_anthropic_url(value)
+                                    {
+                                        conflicts.push(format!(
+                                            "{ide} 扩展配置 {name}={}",
+                                            extract_safe_host(value)
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn dir_file_stats_bounded(dir: &Path, depth: usize) -> (usize, u64) {
@@ -1137,6 +1351,14 @@ pub fn scan_settings_and_hygiene_at(
                                     Some(format!("{k}={}", extract_safe_host(url)));
                                 break;
                             }
+                        }
+                    }
+                }
+                if summary.settings_non_official_endpoint.is_none() {
+                    if let Some(helper) = val.get("apiKeyHelper").and_then(|v| v.as_str()) {
+                        if !helper.trim().is_empty() {
+                            summary.settings_non_official_endpoint =
+                                Some("settings.json 配置了自定义 apiKeyHelper 鉴权脚本".into());
                         }
                     }
                 }

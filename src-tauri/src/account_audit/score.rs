@@ -33,6 +33,8 @@ pub const BASE_MAX_SCORE: i32 = 100;
 pub const KYC_BUFFER_BONUS: i32 = 10;
 pub const VERIFIED_MAX_SCORE: i32 = BASE_MAX_SCORE + KYC_BUFFER_BONUS;
 pub const LOCAL_BLIND_SPOT_CAP: i32 = 76;
+pub const CLOUD_ONLY_BLIND_SPOT_CAP: i32 = 82;
+pub const BLOCKED_EXIT_REGION_CAP: i32 = 45;
 pub const FATAL_MELTDOWN_CAP: i32 = 15;
 pub const PORTAL_HOLD_CAP: i32 = 35;
 pub const SEVERE_FLAG_CAP: i32 = 50;
@@ -65,8 +67,19 @@ pub struct RiskScoreInput {
     pub chat_restricted: bool,
 
     // 维度 1（26 分）：出口属地与 IP 质量/漂移
+    /// 出口落入官方禁区国家/地区（CN/HK/MO/RU/BY/KP/IR/SY/CU，重扣 -26 且硬封顶 <= 45 红灯）
+    #[serde(default)]
+    pub geo_blocked_exit_region: bool,
     pub geo_cross_continent_mismatch: bool,
+    /// 同大洲但不同合法国家（如 JP 号走 SG 出口，扣 -8 提醒跨国漂移）
+    #[serde(default)]
+    pub geo_same_continent_diff_country: bool,
     pub geo_mismatch_detail: Option<String>,
+    /// 本机系统时区暴露禁区 IANA 标识（如 Asia/Shanghai）或与出口时差 >4h（扣 -5 诚实提示）
+    #[serde(default)]
+    pub timezone_iana_mismatch: bool,
+    #[serde(default)]
+    pub timezone_mismatch_detail: Option<String>,
     /// 出口 IP 风险等级：`"hosting"`（常规机房 -4）/ `"proxy"`（共享代理 -10）/ `"abuser"`（高危滥用 -16）
     #[serde(default)]
     pub exit_ip_risk_level: Option<String>,
@@ -202,7 +215,20 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
     //    关键原则：机房/共享/滥用分级扣分与跨洲错配独立累加，绝不 else if 互斥吞分
     // =========================================================================
     let mut geo_deducted: i32 = 0;
-    if input.geo_cross_continent_mismatch {
+    if input.geo_blocked_exit_region {
+        geo_deducted += WEIGHT_GEO_AND_IP;
+        deductions.push(ScoreDeductionItem {
+            id: "geo_blocked_region".into(),
+            weight_max: WEIGHT_GEO_AND_IP,
+            delta: -WEIGHT_GEO_AND_IP,
+            delta_label: format!("-{WEIGHT_GEO_AND_IP}"),
+            tone: "danger".into(),
+            title: "当前出口位于不支持/禁区地区（属地与 IP · 26 分）".into(),
+            desc: input.geo_mismatch_detail.clone().unwrap_or_else(|| {
+                "当前代理出口位于官方不支持或高危禁区（如 HK/CN/MO/RU 等），极易触发 region_unavailable 或封号，请立即切换合规节点".into()
+            }),
+        });
+    } else if input.geo_cross_continent_mismatch {
         geo_deducted += 20;
         deductions.push(ScoreDeductionItem {
             id: "geo_mismatch".into(),
@@ -213,6 +239,33 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
             title: "归属地与出口跨洲错配（属地与 IP · 26 分）".into(),
             desc: input.geo_mismatch_detail.clone().unwrap_or_else(|| {
                 "账号属地与当前代理出口跨洲，强烈建议切回同区稳定节点".into()
+            }),
+        });
+    } else if input.geo_same_continent_diff_country {
+        geo_deducted += 8;
+        deductions.push(ScoreDeductionItem {
+            id: "geo_same_continent_diff".into(),
+            weight_max: WEIGHT_GEO_AND_IP,
+            delta: -8,
+            delta_label: "-8".into(),
+            tone: "warn".into(),
+            title: "归属地与出口同洲异国（属地与 IP · 26 分）".into(),
+            desc: input.geo_mismatch_detail.clone().unwrap_or_else(|| {
+                "账号属地与当前出口同属一大洲但并非同一国家，长期使用建议优先固定至归属地同国节点".into()
+            }),
+        });
+    }
+    if input.timezone_iana_mismatch {
+        geo_deducted += 5;
+        deductions.push(ScoreDeductionItem {
+            id: "geo_tz_iana_mismatch".into(),
+            weight_max: WEIGHT_GEO_AND_IP,
+            delta: -5,
+            delta_label: "-5".into(),
+            tone: "warn".into(),
+            title: "系统时区与代理出口跨层不一致".into(),
+            desc: input.timezone_mismatch_detail.clone().unwrap_or_else(|| {
+                "网页版/桌面端 JS 会读取本机系统 IANA 时区（如 Asia/Shanghai），新号首周注册或绑卡建议对齐目标国时区（日常切忌频繁横跳）".into()
             }),
         });
     }
@@ -589,7 +642,8 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
         || hit_severe_flag
         || hit_ban_residue
         || hit_kyc_pending
-        || hit_proxy_endpoint;
+        || hit_proxy_endpoint
+        || input.geo_blocked_exit_region;
     let is_blind_spot = matches!(
         mode,
         ScoreConfidenceMode::LocalOnly | ScoreConfidenceMode::Stale7d
@@ -708,6 +762,20 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
             });
         }
 
+        // 硬封顶：出口位于官方禁区地区 <= 45 红灯
+        if input.geo_blocked_exit_region && score > BLOCKED_EXIT_REGION_CAP {
+            score = BLOCKED_EXIT_REGION_CAP;
+            deductions.push(ScoreDeductionItem {
+                id: "hard_cap_blocked_exit".into(),
+                weight_max: BLOCKED_EXIT_REGION_CAP,
+                delta: 0,
+                delta_label: format!("封顶 ≤{BLOCKED_EXIT_REGION_CAP}"),
+                tone: "danger".into(),
+                title: "禁区出口高危硬封顶".into(),
+                desc: "代理出口落入官方禁区（如 HK/CN/MO/RU 等），无论账号属地是否同在亚洲均触发硬封顶 ≤45".into(),
+            });
+        }
+
         // 硬封顶：非官方 API 反代 <= 60
         if hit_proxy_endpoint && score > PROXY_ENDPOINT_CAP {
             score = PROXY_ENDPOINT_CAP;
@@ -723,7 +791,7 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
         }
     }
 
-    // 信息盲区诚实封顶（未核验 sk 或超 7 天衰减，上限 76）
+    // 信息盲区诚实封顶（未核验 sk 或超 7 天衰减上限 76；外部纯云端 CloudOnly 缺本机 48 分实测上限 82）
     let mut blind_spot_note = None;
     if !fatal_banned && !hit_portal_hold {
         match mode {
@@ -764,17 +832,38 @@ pub fn compute_risk_score(input: &RiskScoreInput) -> ScoreResult {
                     ),
                 });
             }
-            ScoreConfidenceMode::FullCombined | ScoreConfidenceMode::CloudOnly => {}
+            ScoreConfidenceMode::CloudOnly => {
+                if score > CLOUD_ONLY_BLIND_SPOT_CAP {
+                    score = CLOUD_ONLY_BLIND_SPOT_CAP;
+                    let note = format!(
+                        "仅基于云端快照评估（封顶 {CLOUD_ONLY_BLIND_SPOT_CAP}）；未包含本机多号混登、非官方反代与出口 IP 纯净度审计"
+                    );
+                    blind_spot_note = Some(note);
+                    deductions.push(ScoreDeductionItem {
+                        id: "cloud_only_blind_spot_cap".into(),
+                        weight_max: CLOUD_ONLY_BLIND_SPOT_CAP,
+                        delta: 0,
+                        delta_label: format!("封顶 {CLOUD_ONLY_BLIND_SPOT_CAP}"),
+                        tone: "muted".into(),
+                        title: "纯云端评估（不含本机环境盲区）".into(),
+                        desc: format!(
+                            "未检测本机连坐残留、反代环境变量与 ASN 纯净度，诚实封顶 {CLOUD_ONLY_BLIND_SPOT_CAP} 分"
+                        ),
+                    });
+                }
+            }
+            ScoreConfidenceMode::FullCombined => {}
         }
     }
 
     score = score.clamp(0, max_score);
 
-    // P2：110 分制按基础风险分与最终封顶分中的较低者定档，实名 +10 只提升抗风控总分上限，绝不掩盖跨洲/混登等已有扣分隐患
+    // P2 + Zone-B P1-5：110 分制按基础风险分与最终封顶分中的较低者定档；禁区出口硬封顶 <=45 必锁入 critical 红灯
     let level_score = base_score_before_bonus.min(score);
-    let (level, level_label, color_token) = if level_score < 45 {
-        ("critical", "高危警报", "red")
-    } else if level_score < 70 {
+    let (level, level_label, color_token) =
+        if level_score < 45 || input.geo_blocked_exit_region {
+            ("critical", "高危警报", "red")
+        } else if level_score < 70 {
         ("mid_high", "中高风险", "orange")
     } else if level_score < 85 {
         ("watch", "建议优化", "amber")
@@ -1086,5 +1175,17 @@ mod tests {
         assert_eq!(res.max_score, 100);
         assert_eq!(res.confidence, "stale_7d");
         assert!(res.blind_spot_note.unwrap().contains("12 天前"));
+
+        // Zone-B P1-5：禁区出口硬封顶 <=45 必须锁入 critical 红灯，且绝不享受 +10 实名护城河（max_score 保持 100）
+        let blocked_kyc = compute_risk_score(&RiskScoreInput {
+            confidence_mode: Some(ScoreConfidenceMode::FullCombined),
+            geo_blocked_exit_region: true,
+            persona_kyc_verified_over_72h: true,
+            ..Default::default()
+        });
+        assert!(blocked_kyc.score <= 45);
+        assert_eq!(blocked_kyc.max_score, 100);
+        assert_eq!(blocked_kyc.level, "critical");
+        assert_eq!(blocked_kyc.color_token, "red");
     }
 }

@@ -22,18 +22,20 @@ const ZIP_STORED_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 清理分类 ID（前后端严格对齐）
 pub const CLEAN_CAT_AUTH: &str = "auth";
+pub const CLEAN_CAT_CLI_AUTH: &str = "cli_auth_and_backups";
+pub const CLEAN_CAT_ACCOUNT_SESSIONS: &str = "account_sessions";
 pub const CLEAN_CAT_LOGS: &str = "logs";
 pub const CLEAN_CAT_TELEMETRY: &str = "telemetry";
 pub const CLEAN_CAT_CACHE: &str = "cache";
 pub const CLEAN_CAT_MCP_SESSIONS: &str = "mcp_sessions";
-pub const CLEAN_CAT_CLI_AUTH: &str = "cli_auth_and_backups";
 
 pub const DEFAULT_CLEAN_CATEGORIES: &[&str] = &[
     CLEAN_CAT_AUTH,
+    CLEAN_CAT_CLI_AUTH,
+    CLEAN_CAT_ACCOUNT_SESSIONS,
     CLEAN_CAT_LOGS,
     CLEAN_CAT_TELEMETRY,
     CLEAN_CAT_CACHE,
-    CLEAN_CAT_CLI_AUTH,
 ];
 
 /// 清理前透明预览弹窗的单条分类明细
@@ -113,18 +115,27 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
     static RE_COOKIE_HEADER: OnceLock<Regex> = OnceLock::new();
     static RE_THIRD_PARTY_SECRET: OnceLock<Regex> = OnceLock::new();
 
+    static RE_URLENC_EMAIL: OnceLock<Regex> = OnceLock::new();
+    static RE_URL_TOKEN_ENCODED: OnceLock<Regex> = OnceLock::new();
+
+    // 邮箱本地部分剔除 `%`，防止 `prev=a***b%26email%3Dvictim%40gmail.com` 跨参数吞噬 `***` 逃逸
     let re_email = RE_EMAIL.get_or_init(|| {
-        Regex::new(r"[A-Za-z0-9._%+*-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()
+        Regex::new(r"[A-Za-z0-9._+*-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()
+    });
+    let re_urlenc_email = RE_URLENC_EMAIL.get_or_init(|| {
+        Regex::new(r"(?i)[A-Za-z0-9._+*-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()
     });
     let re_bearer = RE_BEARER
         .get_or_init(|| Regex::new(r"(?i)(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}").unwrap());
+    // TELEM-02：同时覆盖标准 3 段式、日志截断后的 2 段式 JWT，以及 `%3D`/`%22` URL 编码后无 `\b` 边界的 JWT
     let re_jwt = RE_JWT.get_or_init(|| {
-        Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}\b").unwrap()
+        Regex::new(r"(^|[^A-Za-z0-9_-]|%[0-9A-Fa-f]{2})(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{4,})?)").unwrap()
     });
     let re_sk_ant =
         RE_SK_ANT.get_or_init(|| Regex::new(r"sk-ant-[A-Za-z0-9_-]{8,}").unwrap());
-    let re_sk_generic =
-        RE_SK_GENERIC.get_or_init(|| Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").unwrap());
+    let re_sk_generic = RE_SK_GENERIC.get_or_init(|| {
+        Regex::new(r"(^|[^A-Za-z0-9_-]|%[0-9A-Fa-f]{2})(sk-[A-Za-z0-9_-]{16,})").unwrap()
+    });
     let re_third_party_secret = RE_THIRD_PARTY_SECRET.get_or_init(|| {
         Regex::new(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{25,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b").unwrap()
     });
@@ -154,25 +165,39 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
     let re_unix_user_path = RE_UNIX_USER_PATH.get_or_init(|| {
         Regex::new(r#"(?i)(/(?:mnt/[a-z]|[a-z])/Users/|/home/)([^/\s\x22'\x7d\r\n,;()\[\]]+)"#).unwrap()
     });
-    // ACC-P0-6 + P1-C5：强制前导非字母数字边界 (^|[^0-9A-Za-z_])，防止 `node:2408:...` 吞入单词尾部 hex 导致完整公网 IPv6 逃逸
+    // ACC-P0-6 + P1-C5 + TELEM-02：强制前导非字母数字边界 (^|[^0-9a-z])（不含 `_`），既完整保留 `node:`/`interface:` 单词前缀，又精准脱敏 `host_2408:...` 下划线紧邻公网 IPv6
     let re_ipv6 = RE_IPV6.get_or_init(|| {
-        Regex::new(r"(?i)(^|[^0-9a-z_])(\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f.:]{0,15}\]?)").unwrap()
+        Regex::new(r"(?i)(^|[^0-9a-z])(\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f.:]{0,15}\]?)").unwrap()
     });
     let re_ipv4 = RE_IPV4.get_or_init(|| {
         Regex::new(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b").unwrap()
     });
-    // T-303：脱敏机场订阅 URL 或查询参数中的 token / key / secret / auth / api_key / access_token / sub_token（排除反斜杠防破坏转义引号）
+    // T-303：脱敏机场订阅 URL 或查询参数中的 token / key / secret / auth / api_key / access_token / sub_token / sessionKey（排除反斜杠防破坏转义引号）
     let re_url_token = RE_URL_TOKEN.get_or_init(|| {
-        Regex::new(r#"(?i)([?&](?:access_token|api_key|apikey|sub_token|token|key|secret|auth|password|pass|pwd)=)([^&\s\x22'\x7d\\#]+)"#).unwrap()
+        Regex::new(r#"(?i)([?&](?:access_token|id_token|refresh_token|api_key|apikey|sub_token|sessionkey|token|key|secret|auth|password|pass|pwd)=)([^&\s\x22'\x7d\\#]+)"#).unwrap()
+    });
+    // TELEM-02：覆盖 URL 编码后的查询参数密钥（纯线性 DFA 正则不吞 `%26`/`%23`，单次扫描零回溯）
+    let re_url_token_encoded = RE_URL_TOKEN_ENCODED.get_or_init(|| {
+        Regex::new(r#"(?i)((?:[?&]|%3f|%26)(?:access_token|id_token|refresh_token|api_key|apikey|sub_token|sessionkey|token|key|secret|auth|password|pass|pwd)(?:=|%3d))(?:[^%&\s\x22'\x7d\\#]|%[^2\s\x22'\x7d\\#&]|%2[^36\s\x22'\x7d\\#&])+"#).unwrap()
     });
     // 路径型订阅链接（如 /subscribe/<token>、/link/<token>）
     let re_sub_path = RE_SUB_PATH.get_or_init(|| {
         Regex::new(r"(?i)(/(?:api/v1/client/)?(?:subscribe|sub|link)/)([A-Za-z0-9._~-]{8,})").unwrap()
     });
 
-    // 已脱敏邮箱（含 *** 如 demo***88@example.com）保留可读后缀，仅对未脱敏明文邮箱打码
+    // 已脱敏邮箱（含 *** 如 demo***88@example.com）保留可读后缀，仅对未脱敏明文邮箱打码（含 %40 URL 编码邮箱）
     let mut out = re_email
         .replace_all(input, |caps: &Captures| {
+            let matched = &caps[0];
+            if matched.contains("***") {
+                matched.to_string()
+            } else {
+                REDACT_PLACEHOLDER.to_string()
+            }
+        })
+        .to_string();
+    out = re_urlenc_email
+        .replace_all(&out, |caps: &Captures| {
             let matched = &caps[0];
             if matched.contains("***") {
                 matched.to_string()
@@ -186,10 +211,16 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
             format!("{} {REDACT_PLACEHOLDER}", &caps[1])
         })
         .to_string();
-    out = re_jwt.replace_all(&out, REDACT_PLACEHOLDER).to_string();
+    out = re_jwt
+        .replace_all(&out, |caps: &Captures| {
+            format!("{}{REDACT_PLACEHOLDER}", &caps[1])
+        })
+        .to_string();
     out = re_sk_ant.replace_all(&out, REDACT_PLACEHOLDER).to_string();
     out = re_sk_generic
-        .replace_all(&out, REDACT_PLACEHOLDER)
+        .replace_all(&out, |caps: &Captures| {
+            format!("{}{REDACT_PLACEHOLDER}", &caps[1])
+        })
         .to_string();
     out = re_third_party_secret
         .replace_all(&out, REDACT_PLACEHOLDER)
@@ -274,11 +305,8 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
                 } else {
                     ("", raw)
                 };
-            let (body_no_trail_dot, trailing_dot) = if let Some(s) = rest_after_lead.strip_suffix('.') {
-                (s, ".")
-            } else {
-                (rest_after_lead, "")
-            };
+            let body_no_trail_dot = rest_after_lead.trim_end_matches('.');
+            let trailing_dot = &rest_after_lead[body_no_trail_dot.len()..];
             let has_brackets = body_no_trail_dot.starts_with('[') && body_no_trail_dot.ends_with(']');
             let trimmed = body_no_trail_dot.trim_matches(|c| c == '[' || c == ']');
             if trimmed.len() == 8
@@ -287,11 +315,14 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
             {
                 return format!("{boundary_prefix}{raw}");
             }
-            let parsed_pair: Option<(std::net::Ipv6Addr, &str)> =
-                if let Ok(addr) = trimmed.parse::<std::net::Ipv6Addr>() {
+            fn parse_v6_with_opt_port(
+                candidate: &str,
+                has_brackets: bool,
+            ) -> Option<(std::net::Ipv6Addr, &str)> {
+                if let Ok(addr) = candidate.parse::<std::net::Ipv6Addr>() {
                     Some((addr, ""))
                 } else if !has_brackets {
-                    trimmed.rsplit_once(':').and_then(|(ip_part, port_part)| {
+                    candidate.rsplit_once(':').and_then(|(ip_part, port_part)| {
                         if !port_part.is_empty()
                             && port_part.len() <= 5
                             && port_part.bytes().all(|b| b.is_ascii_digit())
@@ -299,22 +330,40 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
                             ip_part
                                 .parse::<std::net::Ipv6Addr>()
                                 .ok()
-                                .map(|addr| (addr, &trimmed[ip_part.len()..]))
+                                .map(|addr| (addr, &candidate[ip_part.len()..]))
                         } else {
                             None
                         }
                     })
                 } else {
                     None
+                }
+            }
+            let parsed_triple: Option<(&str, std::net::Ipv6Addr, &str)> =
+                if let Some((addr, port_suffix)) = parse_v6_with_opt_port(trimmed, has_brackets) {
+                    Some(("", addr, port_suffix))
+                } else if !has_brackets {
+                    // 兼容 `node:2408:...` 中单词尾部 hex（如 `de:`）被并入 9 段匹配的情况
+                    trimmed.split_once(':').and_then(|(word_tail, rest_ip)| {
+                        parse_v6_with_opt_port(rest_ip, has_brackets)
+                            .map(|(addr, port_suffix)| (word_tail, addr, port_suffix))
+                    })
+                } else {
+                    None
                 };
-            if let Some((addr, port_suffix)) = parsed_pair {
+            if let Some((word_tail, addr, port_suffix)) = parsed_triple {
                 let seg0 = addr.segments()[0];
+                let word_colon = if word_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("{word_tail}:")
+                };
                 if addr.is_loopback() || addr.is_unspecified() || (seg0 & 0xffc0) == 0xfe80 {
                     format!("{boundary_prefix}{raw}")
                 } else if has_brackets {
-                    format!("{boundary_prefix}{leading_prefix}[{REDACT_PLACEHOLDER}]{trailing_dot}")
+                    format!("{boundary_prefix}{leading_prefix}{word_colon}[{REDACT_PLACEHOLDER}]{trailing_dot}")
                 } else {
-                    format!("{boundary_prefix}{leading_prefix}{REDACT_PLACEHOLDER}{port_suffix}{trailing_dot}")
+                    format!("{boundary_prefix}{leading_prefix}{word_colon}{REDACT_PLACEHOLDER}{port_suffix}{trailing_dot}")
                 }
             } else {
                 format!("{boundary_prefix}{raw}")
@@ -325,10 +374,15 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
         .replace_all(&out, |caps: &Captures| {
             let a = &caps[1];
             let b = &caps[2];
-            // 保留本地回环、Fake-IP (198.18/19) 与内网地址便于排障，公网 IP 统一打码
+            let is_rfc1918_172 = a == "172"
+                && b.parse::<u8>()
+                    .map(|n| (16..=31).contains(&n))
+                    .unwrap_or(false);
+            // 保留本地回环、Fake-IP (198.18/19) 与 RFC1918 内网地址 (10/8, 172.16/12, 192.168/16) 便于排障，公网 IP 统一打码
             if a == "127"
                 || (a == "198" && (b == "18" || b == "19"))
                 || a == "10"
+                || is_rfc1918_172
                 || (a == "192" && b == "168")
             {
                 caps[0].to_string()
@@ -348,11 +402,38 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
             format!("{}{REDACT_PLACEHOLDER}", &caps[1])
         })
         .to_string();
+    out = re_url_token_encoded
+        .replace_all(&out, |caps: &Captures| {
+            format!("{}{REDACT_PLACEHOLDER}", &caps[1])
+        })
+        .to_string();
     out = re_sub_path
         .replace_all(&out, |caps: &Captures| {
             format!("{}{REDACT_PLACEHOLDER}", &caps[1])
         })
         .to_string();
+    // TELEM-02：若用户配置了自定义 CLAUDE_CONFIG_DIR（复用唯一安全目录解析原语），先归一化分隔符并以大小写不敏感正则脱敏全部斜杠/JSON 转义变体
+    if let Some(custom_dir) = crate::config::resolve_claude_cli_dir() {
+        let norm_dir = custom_dir
+            .to_string_lossy()
+            .trim()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_string();
+        if norm_dir.len() >= 4 && !norm_dir.eq_ignore_ascii_case(REDACT_PLACEHOLDER) {
+            let escaped_parts: Vec<String> = norm_dir
+                .split('\\')
+                .filter(|s| !s.is_empty())
+                .map(regex::escape)
+                .collect();
+            if escaped_parts.len() >= 2 {
+                let pat = format!("(?i){}", escaped_parts.join(r"(?:\\\\|\\|/)"));
+                if let Ok(re_custom) = Regex::new(&pat) {
+                    out = re_custom.replace_all(&out, REDACT_PLACEHOLDER).to_string();
+                }
+            }
+        }
+    }
     out
 }
 
@@ -364,9 +445,9 @@ pub fn sanitize_for_telemetry(input: &str) -> String {
     let re_uuid = RE_UUID.get_or_init(|| {
         Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b").unwrap()
     });
-    // R2-P1-9：允许 `*` 开头（堵住 `***@corp.com` 等短用户名掩码邮箱逃逸云端遥测）
+    // R2-P1-9 + TELEM-02：同时覆盖 `@` 与 `%40` URL 编码半脱敏掩码邮箱
     let re_masked_email = RE_MASKED_EMAIL.get_or_init(|| {
-        Regex::new(r"[A-Za-z0-9._%+*-]*\*{2,}[A-Za-z0-9._%+*-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()
+        Regex::new(r"(?i)[A-Za-z0-9._+*-]*\*{2,}[A-Za-z0-9._+*-]*(?:@|%40)[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap()
     });
     let re_hex32 = RE_HEX32.get_or_init(|| Regex::new(r"(?i)\b[0-9a-f]{32}\b").unwrap());
     let base = sanitize_sensitive_text(input);
@@ -400,8 +481,14 @@ pub fn backups_dir() -> PathBuf {
 }
 
 fn infer_backup_kind(file_name: &str) -> String {
-    if file_name.contains("-pre-restore-") {
+    if file_name.contains("-pre-restore-contaminated-") {
+        "pre-restore-contaminated".into()
+    } else if file_name.contains("-pre-restore-") {
         "pre-restore".into()
+    } else if file_name.contains("-clean-contaminated-") {
+        "clean-contaminated".into()
+    } else if file_name.contains("-manual-contaminated-") {
+        "manual-contaminated".into()
     } else if file_name.contains("-clean-") {
         "clean".into()
     } else if file_name.contains("-manual-") {
@@ -587,18 +674,17 @@ fn is_regenerable_cache_dir(name_lower: &str) -> bool {
     )
 }
 
-/// 判断目录名是否为个人 MCP 配置或本地工作会话（默认保留防错删）
-fn is_mcp_or_session_dir(name_lower: &str) -> bool {
+/// BAN-02：判断目录名是否为账号绑定的本地工作会话目录（默认勾选清理并打包备份，彻底斩断跨号会话 UUID 连坐）
+fn is_account_session_dir(name_lower: &str) -> bool {
     matches!(
         name_lower,
-        "local-agent-mode-sessions"
-            | "claude-code-sessions"
-            | "claude_code_sessions"
-            | "extensions"
-            | "mcp"
-            | "skills"
-            | "plugins"
+        "local-agent-mode-sessions" | "claude-code-sessions" | "claude_code_sessions"
     )
+}
+
+/// 判断目录名是否为纯个人 MCP 配置、技能或扩展插件（默认不勾选保留防错删）
+fn is_personal_mcp_or_skill_dir(name_lower: &str) -> bool {
+    matches!(name_lower, "extensions" | "mcp" | "skills" | "plugins")
 }
 
 /// 对单个普通文件按所在根目录类型与相对路径做精准分类
@@ -643,7 +729,10 @@ fn classify_claude_file(
         if let Some(reason) = is_protected_dir_name(seg, is_classic_local) {
             return FileDisposition::Protected(reason);
         }
-        if is_mcp_or_session_dir(seg) {
+        if is_account_session_dir(seg) {
+            return FileDisposition::Category(CLEAN_CAT_ACCOUNT_SESSIONS, true);
+        }
+        if is_personal_mcp_or_skill_dir(seg) {
             return FileDisposition::Category(CLEAN_CAT_MCP_SESSIONS, true);
         }
         if is_regenerable_cache_dir(seg) {
@@ -1045,13 +1134,25 @@ pub fn discover_claude_data_roots_from(
                             local,
                         });
                     }
-                    // ACC-P0-1：同步纳入 MSIX LocalState / RoamingState / TempState 持久化容器，杜绝跨号指纹残留
+                    // ACC-P0-1 + BAN-02：同步纳入 MSIX LocalState / RoamingState / TempState 以及 AC\INetCookies / AC\INetCache 容器，杜绝跨号指纹残留
                     for sub_state in ["LocalState", "RoamingState", "TempState"] {
                         let st_dir = e.path().join(sub_state);
                         if st_dir.is_dir() {
                             msix_claude_data.push(ClaudeDataExtraRoot {
                                 package_dir_name: format!("{pkg_name}__{sub_state}"),
                                 dir: st_dir,
+                            });
+                        }
+                    }
+                    for (ac_sub, tag) in [
+                        ("INetCookies", "AC_INetCookies"),
+                        ("INetCache", "AC_INetCache"),
+                    ] {
+                        let ac_dir = e.path().join("AC").join(ac_sub);
+                        if ac_dir.is_dir() {
+                            msix_claude_data.push(ClaudeDataExtraRoot {
+                                package_dir_name: format!("{pkg_name}__{tag}"),
+                                dir: ac_dir,
                             });
                         }
                     }
@@ -1196,7 +1297,8 @@ fn scan_all_claude_roots(
                 });
             }
         }
-        // ACC-P0-1 + R2-P1-8：同步扫描 ~/.claude/{debug,cache,statsig,session-env} 残留缓存/指纹目录，并强制归入 CLEAN_CAT_CLI_AUTH 确保 CLI 单项清理也能一并清净
+        // ACC-P0-1 + R2-P1-8 + BAN-02：同步扫描 ~/.claude/{debug,cache,statsig,session-env} 归入 CLEAN_CAT_CLI_AUTH；
+        // 扫描 ~/.claude/{projects,todos,plans,shell-snapshots,ide} 与 history.jsonl 归入 CLEAN_CAT_ACCOUNT_SESSIONS（默认勾选且入 ZIP 备份）
         if let Some(dot_claude) = p.parent() {
             for sub in ["debug", "cache", "statsig", "session-env"] {
                 let sub_dir = dot_claude.join(sub);
@@ -1212,6 +1314,34 @@ fn scan_all_claude_roots(
                         &mut entries,
                         &mut protected_reasons,
                     );
+                }
+            }
+            for sess_sub in ["projects", "todos", "plans", "shell-snapshots", "ide"] {
+                let sub_dir = dot_claude.join(sess_sub);
+                if sub_dir.is_dir() {
+                    scan_root_dir(
+                        &sub_dir,
+                        &format!("cli/.claude/{sess_sub}"),
+                        &format!("~\\.claude\\{sess_sub}"),
+                        false,
+                        false,
+                        false,
+                        Some((CLEAN_CAT_ACCOUNT_SESSIONS, true)),
+                        &mut entries,
+                        &mut protected_reasons,
+                    );
+                }
+            }
+            let hist_jsonl = dot_claude.join("history.jsonl");
+            if let Ok(hmeta) = fs::symlink_metadata(&hist_jsonl) {
+                if !hmeta.file_type().is_symlink() && hmeta.is_file() {
+                    entries.push(ScannedEntry {
+                        abs_path: hist_jsonl,
+                        zip_name: "cli/.claude/history.jsonl".to_string(),
+                        display_hint: "~\\.claude\\history.jsonl".to_string(),
+                        size_bytes: hmeta.len(),
+                        disposition: FileDisposition::Category(CLEAN_CAT_ACCOUNT_SESSIONS, true),
+                    });
                 }
             }
         }
@@ -1296,6 +1426,13 @@ fn scan_all_claude_roots(
                 }
             }
         } else {
+            let forced_cat = if extra.package_dir_name.ends_with("__AC_INetCookies") {
+                Some((CLEAN_CAT_AUTH, true))
+            } else if extra.package_dir_name.ends_with("__AC_INetCache") {
+                Some((CLEAN_CAT_CACHE, false))
+            } else {
+                None
+            };
             scan_root_dir(
                 &extra.dir,
                 &format!("claude-data/{}", extra.package_dir_name),
@@ -1303,7 +1440,7 @@ fn scan_all_claude_roots(
                 false,
                 false,
                 true,
-                None,
+                forced_cat,
                 &mut entries,
                 &mut protected_reasons,
             );
@@ -1486,6 +1623,13 @@ pub fn preview_claude_cleanup_plan_with_roots(
             true,
         ),
         (
+            CLEAN_CAT_ACCOUNT_SESSIONS,
+            "账号绑定会话历史与项目记录",
+            "默认勾选防换号连坐（清理前自动打包入 ZIP）：清除桌面端 local-agent-mode-sessions 及 CLI ~/.claude/{projects,todos,plans,shell-snapshots,ide,history.jsonl}。",
+            true,
+            true,
+        ),
+        (
             CLEAN_CAT_LOGS,
             "本地运行日志与风控记录",
             "清除旧的 main.log / window.log，避免历史 403/429 与旧账号 orgId 持续触发单号锁和日志报警。",
@@ -1508,8 +1652,8 @@ pub fn preview_claude_cleanup_plan_with_roots(
         ),
         (
             CLEAN_CAT_MCP_SESSIONS,
-            "个人 MCP 配置与本地工作会话",
-            "包含 claude_desktop_config.json（MCP 服务器配置）及 local-agent-mode-sessions，仅需彻底重置时再勾选。",
+            "个人 MCP 配置与技能插件",
+            "仅包含 claude_desktop_config.json（MCP 服务器配置）及 skills / plugins / extensions 个人扩展，默认保留防错删。",
             false,
             true,
         ),
@@ -1678,8 +1822,61 @@ fn create_snapshot_zip_for_categories_inner(
     let (entries, protected_reasons) = scan_all_claude_roots(roots);
     let scan_ms = started.elapsed().as_millis() as u64;
 
+    // BAN-02：凡包含登录鉴权/指纹的快照（无论 clean / manual / pre-restore），统一扫描日志尾段（兼容 >4MB 与转义 JSON）并联动检查审计缓存中的封号实证，防止借 manual 备份还原绕过污染拦截
+    let includes_auth_entries = selected_categories
+        .map(|sel| sel.contains(CLEAN_CAT_AUTH) || sel.contains(CLEAN_CAT_CLI_AUTH))
+        .unwrap_or(true);
+    let log_has_ban = entries.iter().any(|e| {
+        if !matches!(e.disposition, FileDisposition::Category(CLEAN_CAT_LOGS, _)) {
+            return false;
+        }
+        let fname_low = e
+            .abs_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if fname_low.starts_with("mcp") {
+            return false;
+        }
+        crate::account_audit::local_scan::read_tail_shared(&e.abs_path, 2 * 1024 * 1024)
+            .map(|tail| {
+                let unescaped = tail.replace("\\\"", "\"");
+                unescaped
+                    .lines()
+                    .any(crate::account_audit::disambiguate::is_confirmed_ban_log_line)
+            })
+            .unwrap_or(false)
+    });
+    let cache_has_ban = if includes_auth_entries && bdir == backups_dir() {
+        let local_ctx =
+            crate::account_audit::local_scan::ProfileContext::default_local(None, None, None);
+        let local_probe = crate::account_audit::local_scan::scan_local_profile(&local_ctx);
+        let mut active_orgs: Vec<String> = local_probe.desktop.org_id_prefixes.clone();
+        if let Some(ref o) = local_probe.claude_json.org_uuid_prefix8 {
+            if !active_orgs.iter().any(|x| x.eq_ignore_ascii_case(o)) {
+                active_orgs.push(o.clone());
+            }
+        }
+        crate::account_audit::has_cached_ban_evidence_for_orgs(
+            &crate::account_audit::default_audit_cache_path(),
+            &active_orgs,
+        )
+    } else {
+        false
+    };
+    let is_contaminated = includes_auth_entries && (log_has_ban || cache_has_ban);
+    let effective_kind = if is_contaminated {
+        if kind == "clean" {
+            "clean-contaminated".to_string()
+        } else {
+            format!("{kind}-contaminated")
+        }
+    } else {
+        kind.to_string()
+    };
+
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
-    let file_name = format!("claude-backup-{kind}-{ts}.zip");
+    let file_name = format!("claude-backup-{effective_kind}-{ts}.zip");
     let final_path = bdir.join(&file_name);
     let (tmp_path, file) = crate::config::create_unique_temp_file_safe(
         bdir,
@@ -1730,7 +1927,8 @@ fn create_snapshot_zip_for_categories_inner(
     let manifest = serde_json::json!({
         "magic": DIAG_MANIFEST_MAGIC,
         "magicHex": DIAG_MANIFEST_MAGIC_HEX,
-        "kind": kind,
+        "kind": effective_kind,
+        "contaminated": is_contaminated,
         "createdAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         "archivedFiles": total_files,
         "skippedCacheFiles": skipped_cache_files,
@@ -1772,7 +1970,7 @@ fn create_snapshot_zip_for_categories_inner(
     );
     Ok((
         BackupInfo {
-            kind: kind.to_string(),
+            kind: effective_kind.to_string(),
             file_name,
             full_path: final_path.to_string_lossy().to_string(),
             created_at: now_dt.format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -1808,12 +2006,109 @@ pub fn backup_and_clean_claude_dirs_selected(
     backup_and_clean_claude_dirs_selected_with_options(selected_categories, false)
 }
 
+/// BAN-02：通过 Win32 `advapi32.dll` 清理 Windows 凭据管理器中残留的 Claude / Anthropic Generic OAuth 令牌
+#[cfg(windows)]
+fn purge_claude_win32_generic_credentials() -> usize {
+    #[repr(C)]
+    struct CredentialW {
+        flags: u32,
+        cred_type: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written_low: u32,
+        last_written_high: u32,
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut core::ffi::c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredEnumerateW(
+            filter: *const u16,
+            flags: u32,
+            count: *mut u32,
+            credentials: *mut *mut *mut CredentialW,
+        ) -> i32;
+        fn CredDeleteW(target_name: *const u16, cred_type: u32, flags: u32) -> i32;
+        fn CredFree(buffer: *mut core::ffi::c_void);
+    }
+
+    unsafe fn wide_ptr_to_string(ptr: *const u16) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while len < 4096 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        Some(String::from_utf16_lossy(slice))
+    }
+
+    let mut count: u32 = 0;
+    let mut creds_ptr: *mut *mut CredentialW = std::ptr::null_mut();
+    let ok = unsafe { CredEnumerateW(std::ptr::null(), 0, &mut count, &mut creds_ptr) };
+    if ok == 0 || creds_ptr.is_null() || count == 0 {
+        return 0;
+    }
+
+    let mut targets_to_delete: Vec<(Vec<u16>, u32)> = Vec::new();
+    unsafe {
+        let items = std::slice::from_raw_parts(creds_ptr, count as usize);
+        for &cred_ptr in items {
+            if cred_ptr.is_null() {
+                continue;
+            }
+            let cred = &*cred_ptr;
+            if cred.cred_type != 1 {
+                continue;
+            }
+            if let Some(t_str) = wide_ptr_to_string(cred.target_name) {
+                let lower = t_str.trim().to_ascii_lowercase();
+                let is_claude_oauth = !lower.contains("fdtools")
+                    && !lower.contains("claude-guard")
+                    && !lower.contains("claudeguard")
+                    && (lower.starts_with("claude code")
+                        || lower.starts_with("claude-code")
+                        || lower.starts_with("claude.ai")
+                        || lower.starts_with("anthropic"));
+                if is_claude_oauth {
+                    let mut wide: Vec<u16> = t_str.encode_utf16().collect();
+                    wide.push(0);
+                    targets_to_delete.push((wide, cred.cred_type));
+                }
+            }
+        }
+        CredFree(creds_ptr as *mut core::ffi::c_void);
+    }
+
+    let mut deleted = 0usize;
+    for (wide_name, ctype) in targets_to_delete {
+        let del_ok = unsafe { CredDeleteW(wide_name.as_ptr(), ctype, 0) };
+        if del_ok != 0 {
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
+#[cfg(not(windows))]
+fn purge_claude_win32_generic_credentials() -> usize {
+    0
+}
+
 /// 拍板 4：支持无痕模式（`skip_backup=true` 时跳过凭据明文 ZIP 备份，直接按勾选项彻底清洗）
 pub fn backup_and_clean_claude_dirs_selected_with_options(
     selected_categories: Option<&[String]>,
     skip_backup: bool,
 ) -> Result<BackupInfo, String> {
     let started = std::time::Instant::now();
+    // BAN-02：若当前以管理员权限运行，先静默停止 CoworkVMService 释放关联数据句柄
+    let _ = crate::process::stop_cowork_vm_service_if_elevated();
     // 循环强杀并等待直至 Claude 进程树归 0（最长 3 秒），防止 Electron/MSIX 句柄未释放导致 Cookies/logs 删除失败
     for attempt in 0..10 {
         let _ = kill_claude_process_tree(false);
@@ -1841,20 +2136,36 @@ pub fn backup_and_clean_claude_dirs_selected_with_options(
         skip_backup,
     )?;
     // ACC-P0-1 + P1-12 + P2-3：仅当勾选清理登录态或日志时才删除 statusline-quota.json 并失效云端缓存（仅清 cache/telemetry 时不误删当前额度快照）
-    let touches_auth_or_logs = selected_categories
-        .map(|cats| {
-            cats.iter()
-                .any(|c| c == "auth" || c == "logs" || c == "cli_auth_and_backups")
-        })
+    // BAN-02 + Zone-B P1-1 修复：严禁因仅勾选 `"logs"` 调用 invalidate_profile_cloud_cache 解锁封号锁存（否则用户取消勾选 auth 只删日志即可洗白回 76 分）！
+    let touches_desktop_auth = selected_categories
+        .map(|cats| cats.iter().any(|c| c == "auth"))
         .unwrap_or(true);
-    if touches_auth_or_logs {
+    let touches_cli_auth = selected_categories
+        .map(|cats| cats.iter().any(|c| c == "cli_auth_and_backups"))
+        .unwrap_or(true);
+    if touches_desktop_auth || touches_cli_auth {
+        let cred_purged = purge_claude_win32_generic_credentials();
+        if cred_purged > 0 {
+            crate::logger::log_info(
+                "maintenance",
+                format!("已同步清除 Windows 凭据管理器中 {cred_purged} 条 Claude OAuth 凭据"),
+            );
+        }
         if let Some(local_dir) = dirs::data_local_dir() {
             let _ = fs::remove_file(local_dir.join("FDClaudeGuard").join("statusline-quota.json"));
         }
-        crate::account_audit::invalidate_profile_cloud_cache(
-            &crate::account_audit::default_audit_cache_path(),
-            "default",
-        );
+        // 仅当桌面端登录态（或全选）真正被清洗时，才清除本地封号组织锁存；仅清 CLI 凭据时只失效 default 槽位，保留桌面端封号闩锁
+        if touches_desktop_auth {
+            crate::account_audit::invalidate_profile_cloud_cache(
+                &crate::account_audit::default_audit_cache_path(),
+                "default",
+            );
+        } else if touches_cli_auth {
+            crate::account_audit::invalidate_profile_cloud_cache_preserve_ban_latch(
+                &crate::account_audit::default_audit_cache_path(),
+                "default",
+            );
+        }
     }
     crate::logger::log_event(
         "INFO",
@@ -1943,7 +2254,8 @@ pub fn backup_and_clean_with_roots_selected_with_options(
                     if let Err(err) = crate::config::ensure_no_reparse_point_in_path(&e.abs_path, "清理 .claude.json 前置安全校验失败") {
                         locked_auth_failures.push(format!("{} ({err})", e.display_hint));
                     } else {
-                        match strip_oauth_account_from_claude_json(&e.abs_path) {
+                        let clear_projects = selected_set.contains(CLEAN_CAT_ACCOUNT_SESSIONS);
+                        match strip_oauth_account_from_claude_json_ext(&e.abs_path, clear_projects) {
                             Ok(_) => removed_files += 1,
                             Err(err) => locked_auth_failures.push(format!("{} ({err})", e.display_hint)),
                         }
@@ -2018,6 +2330,13 @@ pub fn backup_and_clean_with_roots_selected_with_options(
 
 /// ACC-P0-1：白名单清洗 `~/.claude.json`——仅保留纯本地 UI/工作区偏好键，彻底抹除 `oauthAccount`、`machineID`、`userID`、`anonymousId`、`firstStartTime` 及全部 `cached*`/`*Cache` 旧号设备与风控指纹，杜绝同机换号连坐！
 pub fn strip_oauth_account_from_claude_json(path: &Path) -> Result<bool, String> {
+    strip_oauth_account_from_claude_json_ext(path, false)
+}
+
+pub fn strip_oauth_account_from_claude_json_ext(
+    path: &Path,
+    clear_projects: bool,
+) -> Result<bool, String> {
     if !path.exists() {
         return Ok(false);
     }
@@ -2041,14 +2360,21 @@ pub fn strip_oauth_account_from_claude_json(path: &Path) -> Result<bool, String>
         "tipsHistory",
     ];
     let before_len = obj.len();
-    obj.retain(|k, _| SAFE_LOCAL_PREF_WHITELIST.contains(&k.as_str()));
-    // P2-3：同步剥离 projects.* 子对象中的 lastSessionId 等旧号会话标识，保留项目路径与信任偏好
+    obj.retain(|k, _| {
+        if clear_projects && k == "projects" {
+            return false;
+        }
+        SAFE_LOCAL_PREF_WHITELIST.contains(&k.as_str())
+    });
+    // P2-3：若未勾选清空全部 projects，仍剥离 projects.* 子对象中的 lastSessionId 等旧号会话标识
     let mut stripped_project_session = false;
-    if let Some(projects_map) = obj.get_mut("projects").and_then(|v| v.as_object_mut()) {
-        for proj in projects_map.values_mut() {
-            if let Some(pobj) = proj.as_object_mut() {
-                if pobj.remove("lastSessionId").is_some() {
-                    stripped_project_session = true;
+    if !clear_projects {
+        if let Some(projects_map) = obj.get_mut("projects").and_then(|v| v.as_object_mut()) {
+            for proj in projects_map.values_mut() {
+                if let Some(pobj) = proj.as_object_mut() {
+                    if pobj.remove("lastSessionId").is_some() {
+                        stripped_project_session = true;
+                    }
                 }
             }
         }
@@ -2079,21 +2405,25 @@ fn clean_claude_cli_credentials_with_backup_with_dirs(
     home_dir: Option<&Path>,
     cli_dir: Option<&Path>,
 ) -> Result<BackupInfo, String> {
-    // 优先清理自定义 CLAUDE_CONFIG_DIR 下的 .claude.json，否则回退 home/.claude.json
+    // 优先清理自定义 CLAUDE_CONFIG_DIR 下的 .claude.json，否则回退 home/.claude.json；同步纳入 telemetry 防止离线队列补传旧号遥测
     let custom_claude_json = cli_dir
         .map(|d| d.join(".claude.json"))
         .filter(|p| p.exists());
     let roots = ClaudeDataRoots {
+        telemetry: cli_dir.map(|d| d.join("telemetry")),
         cli_claude_json: custom_claude_json.or_else(|| home_dir.map(|h| h.join(".claude.json"))),
         cli_credentials: cli_dir.map(|d| d.join(".credentials.json")),
         cli_backups_dir: cli_dir.map(|d| d.join("backups")),
         ..Default::default()
     };
-    let cats = vec![CLEAN_CAT_CLI_AUTH.to_string()];
+    let cats = vec![
+        CLEAN_CAT_CLI_AUTH.to_string(),
+        CLEAN_CAT_TELEMETRY.to_string(),
+    ];
     backup_and_clean_with_roots_selected(bdir, &roots, Some(&cats))
 }
 
-/// 供账户审计页直接调用的默认路径 CLI 备份清理（兼容 CLAUDE_CONFIG_DIR，强制循环强杀至 0 进程否则中止 + 清理旧 statusline-quota.json 与云端缓存）
+/// 供账户审计页直接调用的默认路径 CLI 备份清理（兼容 CLAUDE_CONFIG_DIR，强制循环强杀至 0 进程否则中止 + 清理旧 statusline-quota.json、Win32 OAuth 凭据与云端缓存）
 pub fn clean_claude_cli_credentials_with_backup() -> Result<BackupInfo, String> {
     if !list_claude_processes().is_empty() {
         for _ in 0..10 {
@@ -2117,10 +2447,11 @@ pub fn clean_claude_cli_credentials_with_backup() -> Result<BackupInfo, String> 
         dirs::home_dir().as_deref(),
         cli_dir.as_deref(),
     )?;
+    let _ = purge_claude_win32_generic_credentials();
     let _ = fs::remove_file(
         crate::account_audit::statusline_bridge::default_statusline_quota_path(),
     );
-    crate::account_audit::invalidate_profile_cloud_cache(
+    crate::account_audit::invalidate_profile_cloud_cache_preserve_ban_latch(
         &crate::account_audit::default_audit_cache_path(),
         "default",
     );
@@ -2259,7 +2590,35 @@ fn check_free_disk_space(_target_dir: &Path, _required_bytes: u64) -> Result<(),
     Ok(())
 }
 
-/// 原子事务还原：校验 0 进程 + ZIP 完整性 + 2 倍磁盘余量 → 自动建 pre-restore 安全点 → 临时目录解压 → 原子重命名切换
+/// BAN-02：检查备份 ZIP 是否被打标为封号污染快照（防止用户误点一键还原将已封禁设备/Cookie 指纹重新写回本机触发连坐）
+pub fn is_backup_zip_contaminated(zip_path: &Path) -> bool {
+    if zip_path
+        .file_name()
+        .map(|n| n.to_string_lossy().contains("-contaminated-"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let Ok(file) = File::open(zip_path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return false;
+    };
+    let Ok(manifest_entry) = archive.by_name("backup-manifest.json") else {
+        return false;
+    };
+    let mut raw = String::new();
+    if manifest_entry.take(64 * 1024).read_to_string(&mut raw).is_err() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("contaminated").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+/// 原子事务还原：校验 0 进程 + 污染快照拦截 + ZIP 完整性 + 2 倍磁盘余量 → 自动建 pre-restore 安全点 → 临时目录解压 → 原子重命名切换
 pub fn restore_backup_file(file_name: &str) -> Result<String, String> {
     validate_safe_backup_zip_name(file_name)?;
 
@@ -2276,6 +2635,11 @@ pub fn restore_backup_file(file_name: &str) -> Result<String, String> {
     crate::config::ensure_no_reparse_point_in_path(&zip_path, "原子还原备份安全校验")?;
     if !zip_path.exists() {
         return Err(format!("[{FD_ERR_BACKUP_TX}] 找不到备份文件: {file_name}"));
+    }
+    if is_backup_zip_contaminated(&zip_path) {
+        return Err(format!(
+            "[{FD_ERR_BACKUP_TX}] 已拦截高危还原：备份快照 {file_name} 创建于封号污染环境（contaminated），直接一键还原会将已封禁账号的 Cookie 与设备指纹写回本机导致新号连坐！如确需提取其中个别个人文件，请在备份文件夹手动解压。"
+        ));
     }
 
     let (_, uncompressed_bytes) = verify_zip_integrity(&zip_path)?;
@@ -2412,7 +2776,14 @@ pub fn atomic_extract_and_swap_with_roots(
             match (parts.next(), parts.next()) {
                 (Some(pkg), Some(rel)) if !rel.is_empty() => {
                     let pkg_valid = if let Some((pkg_dir, sub_state)) = pkg.rsplit_once("__") {
-                        if matches!(sub_state, "LocalState" | "RoamingState" | "TempState") {
+                        if matches!(
+                            sub_state,
+                            "LocalState"
+                                | "RoamingState"
+                                | "TempState"
+                                | "AC_INetCookies"
+                                | "AC_INetCache"
+                        ) {
                             is_allowed_claude_package_dir_name(pkg_dir)
                         } else {
                             is_allowed_claude_package_dir_name(pkg)
@@ -2538,12 +2909,32 @@ pub fn atomic_extract_and_swap_with_roots(
             }
         }
         if let Some(dot_claude) = roots.cli_credentials.as_deref().and_then(|p| p.parent()) {
-            for sub in ["debug", "cache", "statsig", "session-env"] {
+            for sub in [
+                "debug",
+                "cache",
+                "statsig",
+                "session-env",
+                "projects",
+                "todos",
+                "plans",
+                "shell-snapshots",
+                "ide",
+            ] {
                 let src = cli_stage.join(".claude").join(sub);
                 if src.exists() {
                     let dst = dot_claude.join(sub);
                     res = res.and_then(|_| merge_into_dest(src, &dst, false));
                 }
+            }
+            let hist_src = cli_stage.join(".claude").join("history.jsonl");
+            if hist_src.exists() {
+                let hist_dst = dot_claude.join("history.jsonl");
+                res = res.and_then(|_| {
+                    ensure_not_symlink_target(&hist_dst)?;
+                    fs::copy(&hist_src, &hist_dst)
+                        .map(|_| ())
+                        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 还原 history.jsonl 失败: {e}"))
+                });
             }
         }
     }
@@ -2590,11 +2981,27 @@ pub fn atomic_extract_and_swap_with_roots(
             .map(|m| m.dir.clone())
             .or_else(|| {
                 data_local_dir_for_msix.and_then(|base| {
-                    // R2-P1-8：兼容 MSIX LocalState / RoamingState / TempState（命名规则 `<pkg>__<State>`），二次校验 pkg_dir 合法性与包名白名单
+                    // R2-P1-8 + BAN-02：兼容 MSIX LocalState / RoamingState / TempState / AC\INetCookies / AC\INetCache，二次校验 pkg_dir 合法性与包名白名单
                     if let Some((pkg_dir, sub_state)) = pkg.rsplit_once("__") {
                         if matches!(sub_state, "LocalState" | "RoamingState" | "TempState") {
                             return is_allowed_claude_package_dir_name(pkg_dir)
                                 .then(|| base.join("Packages").join(pkg_dir).join(sub_state));
+                        }
+                        if sub_state == "AC_INetCookies" {
+                            return is_allowed_claude_package_dir_name(pkg_dir).then(|| {
+                                base.join("Packages")
+                                    .join(pkg_dir)
+                                    .join("AC")
+                                    .join("INetCookies")
+                            });
+                        }
+                        if sub_state == "AC_INetCache" {
+                            return is_allowed_claude_package_dir_name(pkg_dir).then(|| {
+                                base.join("Packages")
+                                    .join(pkg_dir)
+                                    .join("AC")
+                                    .join("INetCache")
+                            });
                         }
                     }
                     is_allowed_claude_package_dir_name(&pkg)
@@ -2634,7 +3041,7 @@ fn purge_restorable_stale_files(src: &Path, dst: &Path, is_classic_local: bool) 
         let name_str = name.to_string_lossy();
         let lower = name_str.to_ascii_lowercase();
         if is_protected_dir_name(&lower, is_classic_local).is_some()
-            || is_mcp_or_session_dir(&lower)
+            || is_personal_mcp_or_skill_dir(&lower)
         {
             continue;
         }
@@ -3346,28 +3753,40 @@ mod tests {
         assert!(preview.protected.total_bytes >= 12 * 1024 * 1024);
 
         let mcp_cat = preview.categories.iter().find(|c| c.id == CLEAN_CAT_MCP_SESSIONS).unwrap();
-        assert!(!mcp_cat.default_selected, "MCP 配置与本地会话必须默认不勾选防错删");
-        assert_eq!(mcp_cat.file_count, 2);
+        assert!(!mcp_cat.default_selected, "个人 MCP 配置与技能必须默认不勾选防错删");
+        assert_eq!(mcp_cat.file_count, 1);
+
+        let sess_cat = preview
+            .categories
+            .iter()
+            .find(|c| c.id == CLEAN_CAT_ACCOUNT_SESSIONS)
+            .unwrap();
+        assert!(
+            sess_cat.default_selected,
+            "账号绑定会话历史必须独立分项并默认勾选清洗防换号连坐"
+        );
+        assert!(sess_cat.will_backup);
+        assert_eq!(sess_cat.file_count, 1);
 
         let cache_cat = preview.categories.iter().find(|c| c.id == CLEAN_CAT_CACHE).unwrap();
         assert!(cache_cat.default_selected);
         assert!(!cache_cat.will_backup, "可再生缓存必须仅清理不入 ZIP");
 
-        // 4. 按默认项清理（不勾选 mcp_sessions），断言耗时快且 0 误删
+        // 4. 按默认项清理（不勾选 mcp_sessions，但默认勾选 account_sessions），断言耗时快且 0 误删
         let started = std::time::Instant::now();
         let snap = backup_and_clean_with_roots_selected(&backups, &roots, None).unwrap();
         assert!(started.elapsed().as_secs() < 5);
 
-        // 已勾选项被清理
+        // 已勾选项（含账号绑定会话目录）被清理
         assert!(!classic_roaming.join("Network").join("Cookies").exists());
         assert!(!classic_roaming.join("logs").join("main.log").exists());
         assert!(!classic_roaming.join("Cache").join("data_1").exists());
         assert!(!cdata.join("config.json").exists());
+        assert!(!cdata.join("local-agent-mode-sessions").join("s1.json").exists());
         assert!(!home_base.join(".claude").join("telemetry").join("ev.json").exists());
 
-        // 未勾选的 MCP 与本地会话、以及受保护的 VM 镜像和经典程序本体 100% 完整保留！
+        // 未勾选的个人 MCP 配置、以及受保护的 VM 镜像和经典程序本体 100% 完整保留！
         assert!(classic_roaming.join("claude_desktop_config.json").exists());
-        assert!(cdata.join("local-agent-mode-sessions").join("s1.json").exists());
         assert!(classic_roaming.join("vm_bundles").join("rootfs.img").exists());
         assert!(classic_local.join("Update.exe").exists());
         assert!(classic_local.join("app-0.9.1").join("Claude.exe").exists());
@@ -3375,15 +3794,19 @@ mod tests {
         // ZIP 体积应极小（未打包 2MB 缓存和 12MB VM 镜像）
         assert!(snap.size_bytes < 512 * 1024, "ZIP 体积异常偏大: {}", snap.size_bytes);
 
-        // 5. 还原快照：精准还原登录态与 Local\Claude-Data\config.json，且不破坏保留的 MCP 与 VM
+        // 5. 还原快照：精准还原登录态、会话记录与 Local\Claude-Data\config.json，且不破坏保留的 MCP 与 VM
         let restored = atomic_extract_and_swap_with_roots(
             Path::new(&snap.full_path),
             &roots,
             Some(&local_base),
         )
         .unwrap();
-        assert_eq!(restored, 4);
+        assert_eq!(restored, 5);
         assert_eq!(fs::read_to_string(cdata.join("config.json")).unwrap(), r#"{"oauth":"tok"}"#);
+        assert_eq!(
+            fs::read_to_string(cdata.join("local-agent-mode-sessions").join("s1.json")).unwrap(),
+            "session-1"
+        );
         assert!(classic_roaming.join("claude_desktop_config.json").exists());
         assert!(classic_roaming.join("vm_bundles").join("rootfs.img").exists());
     }
@@ -3897,5 +4320,69 @@ mod tests {
             .unwrap(),
             "safe-ok"
         );
+    }
+
+    #[test]
+    fn cli_sessions_projects_and_contaminated_backup_tag_work_end_to_end() {
+        let dir = tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        let cfg_base = dir.path().join("Roaming");
+        let local_base = dir.path().join("Local");
+        let home_base = dir.path().join("Home");
+
+        let roaming = cfg_base.join("Claude");
+        fs::create_dir_all(roaming.join("logs")).unwrap();
+        fs::write(
+            roaming.join("logs").join("claude.ai-web.log"),
+            r#"{"error":{"details":{"error_code":"account_banned"}}}"#,
+        )
+        .unwrap();
+
+        let dot_claude = home_base.join(".claude");
+        fs::create_dir_all(dot_claude.join("projects").join("proj-a")).unwrap();
+        fs::create_dir_all(dot_claude.join("skills").join("my-skill")).unwrap();
+        fs::write(dot_claude.join(".credentials.json"), r#"{"accessToken":"tok"}"#).unwrap();
+        fs::write(dot_claude.join("history.jsonl"), r#"{"prompt":"hi"}"#).unwrap();
+        fs::write(dot_claude.join("projects").join("proj-a").join("sess.jsonl"), "{}").unwrap();
+        fs::write(
+            home_base.join(".claude.json"),
+            r#"{"theme":"dark","oauthAccount":{"organizationUuid":"deadbeef-1111"},"projects":{"C:/repo":{"lastSessionId":"s1"}}}"#,
+        )
+        .unwrap();
+
+        let roots =
+            discover_claude_data_roots_from(Some(&cfg_base), Some(&local_base), Some(&home_base));
+        let snap = backup_and_clean_with_roots_selected(&backups, &roots, None).unwrap();
+
+        assert_eq!(snap.kind, "clean-contaminated");
+        assert!(snap.file_name.contains("-clean-contaminated-"));
+        assert!(is_backup_zip_contaminated(Path::new(&snap.full_path)));
+        assert!(!dot_claude.join("history.jsonl").exists());
+        assert!(!dot_claude.join("projects").join("proj-a").join("sess.jsonl").exists());
+        let cleaned_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home_base.join(".claude.json")).unwrap())
+                .unwrap();
+        assert!(cleaned_json.get("projects").is_none(), "默认勾选 account_sessions 时应同步清空 .claude.json projects");
+        assert_eq!(cleaned_json["theme"], "dark");
+    }
+
+    #[test]
+    fn sanitizer_covers_urlencoded_tokens_truncated_jwt_underscore_ipv6_and_rfc1918_172() {
+        let raw = "url=https://sub.example.com/api%3Ftoken%3DmySecretSubToken99%26email%3Dalice.dev%40corp.io jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0 host_2408:8207:1a2b:3c4d:5e6f:7788:99aa:bbcc lan=172.20.10.5 pub=172.32.10.5";
+        let sanitized = sanitize_for_telemetry(raw);
+        assert!(!sanitized.contains("mySecretSubToken99"), "URL 编码 token 未脱敏: {sanitized}");
+        assert!(!sanitized.contains("alice.dev"), "URL 编码邮箱未脱敏: {sanitized}");
+        assert!(!sanitized.contains("eyJzdWIi"), "截断 2 段式 JWT 未脱敏: {sanitized}");
+        assert!(!sanitized.contains("2408:8207"), "紧邻下划线的 8 段公网 IPv6 未脱敏: {sanitized}");
+        assert!(sanitized.contains("172.20.10.5"), "RFC1918 172.16/12 内网地址应保留: {sanitized}");
+        assert!(!sanitized.contains("172.32.10.5"), "非内网 172.32 公网 IPv4 必须脱敏: {sanitized}");
+
+        // Zone-C P1-6：拦截跨参数 *** 掩码吞噬、%3D 后无 \b 边界的 2 段 JWT、%40 半脱敏邮箱与句尾省略号 IPv6
+        let edge_raw = "prev=a***b%26email%3Dreal_victim%40gmail.com tok=%3Fid_token%3DeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0 m=demo***88%40corp.com v6=2408:8207:1a2b:3c4d:5e6f:7788:99aa:bbcc...";
+        let edge_clean = sanitize_for_telemetry(edge_raw);
+        assert!(!edge_clean.contains("real_victim"), "跨参数 *** 后的明文邮箱未脱敏: {edge_clean}");
+        assert!(!edge_clean.contains("eyJzdWIi"), "%3D 后的 JWT 未脱敏: {edge_clean}");
+        assert!(!edge_clean.contains("demo***88"), "%40 半脱敏邮箱未脱敏: {edge_clean}");
+        assert!(!edge_clean.contains("2408:8207"), "句尾省略号 IPv6 未脱敏: {edge_clean}");
     }
 }

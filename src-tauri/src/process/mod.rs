@@ -151,17 +151,156 @@ impl KillHoldController {
     }
 }
 
-/// 判断进程名是否属于 Claude 关联主程序（刻意不含 `cowork-svc.exe` 系统服务，避免普通闲置态误报未关进程）
+/// 判断进程名是否属于 Claude 关联主程序（刻意不含 `cowork-svc.exe` 系统服务与易重名的 `cli-spawn-host.exe`）
 pub fn is_primary_claude_exe(exe_name: &str) -> bool {
     let lower = exe_name.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "claude.exe"
-            | "claude-code.exe"
-            | "claude-code"
-            | "claude_desktop.exe"
-            | "cli-spawn-host.exe"
+        "claude.exe" | "claude-code.exe" | "claude-code" | "claude_desktop.exe"
     )
+}
+
+/// 判断进程名是否属于可能承载 npm/bun 版 `@anthropic-ai/claude-code` 的脚本解释器
+pub fn is_cli_script_interpreter_exe(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "node.exe" | "node" | "bun.exe" | "bun")
+}
+
+/// 按 Win32 `CommandLineToArgvW` 反斜杠与引号规则拆分 Token（精确提取 node/bun 主入口脚本参数，忽略后续用户 Prompt 参数）
+fn split_win32_cmdline_tokens(cmdline: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = cmdline.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let mut bs_count = 1usize;
+            while chars.peek() == Some(&'\\') {
+                let _ = chars.next();
+                bs_count += 1;
+            }
+            if chars.peek() == Some(&'"') {
+                let _ = chars.next();
+                for _ in 0..(bs_count / 2) {
+                    cur.push('\\');
+                }
+                if bs_count.is_multiple_of(2) {
+                    in_quotes = !in_quotes;
+                } else {
+                    cur.push('"');
+                }
+            } else {
+                for _ in 0..bs_count {
+                    cur.push('\\');
+                }
+            }
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// 纯函数：精确识别 `node.exe` / `bun.exe` 命令行是否正在运行官方 `@anthropic-ai/claude-code` CLI 主进程
+/// 仅检查跳过解释器选项后的主入口脚本路径 Token，既绝不因用户 Prompt 含 `"vitest"`/`"mcp-server"` 漏杀，也绝不误杀把路径当普通参数的 Node 工具
+pub fn is_claude_code_cli_interpreter_cmdline(exe_name: &str, cmdline: &str) -> bool {
+    if !is_cli_script_interpreter_exe(exe_name) {
+        return false;
+    }
+    let exe_low = exe_name.trim().to_ascii_lowercase();
+    let is_bun = exe_low == "bun.exe" || exe_low == "bun";
+    let tokens = split_win32_cmdline_tokens(cmdline.trim());
+    if tokens.is_empty() {
+        return false;
+    }
+    let first_norm = tokens[0].replace('/', "\\").to_ascii_lowercase();
+    let start_idx = if first_norm.ends_with("node.exe")
+        || first_norm.ends_with("\\node")
+        || first_norm == "node"
+        || first_norm.ends_with("bun.exe")
+        || first_norm.ends_with("\\bun")
+        || first_norm == "bun"
+    {
+        1
+    } else {
+        0
+    };
+
+    let mut idx = start_idx;
+    let mut entry_script: Option<String> = None;
+    while idx < tokens.len() {
+        let tok = tokens[idx].trim();
+        if tok.is_empty() {
+            idx += 1;
+            continue;
+        }
+        if tok == "--" {
+            if idx + 1 < tokens.len() {
+                entry_script = Some(tokens[idx + 1].clone());
+            }
+            break;
+        }
+        if tok.starts_with('-') {
+            // `-e` / `--eval` / `-p` / `--print` 直接执行内联 JS 代码；`node -c/--check` 为语法检查退出（`bun -c` 则是 `--config <file>`）
+            if matches!(tok, "-e" | "--eval" | "-p" | "--print" | "--check")
+                || (!is_bun && tok == "-c")
+            {
+                return false;
+            }
+            // 带独立下一个参数值的 node/bun 解释器选项
+            if matches!(
+                tok,
+                "-r"
+                    | "--require"
+                    | "--import"
+                    | "--loader"
+                    | "--experimental-loader"
+                    | "--conditions"
+                    | "-C"
+                    | "--env-file"
+                    | "--env-file-if-exists"
+                    | "--watch-path"
+                    | "--input-type"
+                    | "--title"
+                    | "--cwd"
+                    | "--config"
+            ) || (is_bun && tok == "-c")
+            {
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        // `bun run <script>` 跳过子命令 `run` / `x`
+        if idx == start_idx && matches!(tok.to_ascii_lowercase().as_str(), "run" | "x") {
+            idx += 1;
+            continue;
+        }
+        entry_script = Some(tok.to_string());
+        break;
+    }
+
+    let Some(script_raw) = entry_script else {
+        return false;
+    };
+    let script = script_raw.replace('/', "\\").to_ascii_lowercase();
+    script.contains("\\@anthropic-ai\\claude-code\\")
+        || script.starts_with("@anthropic-ai\\claude-code\\")
+        || script.ends_with("\\@anthropic-ai\\claude-code")
+        || script == "@anthropic-ai\\claude-code"
+        || script.ends_with("\\claude-code\\cli.js")
+        || script.ends_with("\\claude-code\\cli.mjs")
+        || script.ends_with("\\claude-code\\bin\\claude.js")
 }
 
 /// 判断进程名是否属于 Claude 可能衍生的关联辅助进程（需配合父进程或官方安装路径校验防误杀）
@@ -170,6 +309,7 @@ pub fn is_claude_helper_exe(exe_name: &str) -> bool {
     matches!(
         lower.as_str(),
         "chrome-native-host.exe"
+            | "cli-spawn-host.exe"
             | "claude-ssh.exe"
             | "claude-helper.exe"
             | "update.exe"
@@ -194,6 +334,7 @@ pub fn is_claude_install_image_path(path: &str, include_cowork_svc: bool) -> boo
         || norm.contains("\\windowsapps\\claude_")
         || norm.contains("\\windowsapps\\anthropic")
         || norm.contains("\\.claude\\local\\")
+        || (norm.contains("\\anthropic.claude-code-") && norm.ends_with("\\claude.exe"))
 }
 
 /// 强杀后代进程树时需避开的系统壳、浏览器与常见宿主 IDE（防止意外强杀用户的终端、编辑器或浏览器窗口）
@@ -430,7 +571,30 @@ pub fn start_ip_interface_change_watcher(on_change: std::sync::Arc<dyn Fn() + Se
 }
 
 #[cfg(windows)]
-fn snapshot_all_processes_win32() -> Vec<(u32, u32, String)> {
+type ProcSnapshotCache = (Instant, Vec<(u32, u32, String)>);
+
+#[cfg(windows)]
+static PROC_SNAPSHOT_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<ProcSnapshotCache>>> =
+    std::sync::OnceLock::new();
+
+/// 220ms 极短 TTL 共享进程快照缓存（消除 500ms 进程雷达与 1s 慢周期并发重扫内核链表）
+#[cfg(windows)]
+const PROC_SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(220);
+
+#[cfg(windows)]
+pub fn invalidate_process_snapshot_cache() {
+    if let Some(lock) = PROC_SNAPSHOT_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn invalidate_process_snapshot_cache() {}
+
+#[cfg(windows)]
+fn snapshot_all_processes_win32_raw() -> Vec<(u32, u32, String)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -468,11 +632,173 @@ fn snapshot_all_processes_win32() -> Vec<(u32, u32, String)> {
 }
 
 #[cfg(windows)]
+fn snapshot_all_processes_win32_cached(force_fresh: bool) -> Vec<(u32, u32, String)> {
+    let lock = PROC_SNAPSHOT_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if !force_fresh {
+        if let Ok(guard) = lock.lock() {
+            if let Some((ts, ref cached)) = *guard {
+                if ts.elapsed() < PROC_SNAPSHOT_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+    let fresh = snapshot_all_processes_win32_raw();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+#[cfg(windows)]
+fn snapshot_all_processes_win32() -> Vec<(u32, u32, String)> {
+    snapshot_all_processes_win32_cached(false)
+}
+
+/// 通过 Win32 `NtQueryInformationProcess(ProcessCommandLineInformation = 60)` 读取解释器进程命令行，
+/// 并按 `(pid, creation_filetime)` 缓存，确保单进程生命周期仅执行 1 次内核查询（耗时 <5μs）。
+#[cfg(windows)]
+fn query_interpreter_is_claude_cli_cached(pid: u32, exe_name: &str) -> bool {
+    use std::collections::HashMap;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *const u16,
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: *mut core::ffi::c_void,
+            process_information_class: u32,
+            process_information: *mut core::ffi::c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    static CMDLINE_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(u32, u64), bool>>> =
+        std::sync::OnceLock::new();
+
+    if pid == 0 || !is_cli_script_interpreter_exe(exe_name) {
+        return false;
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut create_ft = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit_ft = create_ft;
+        let mut kernel_ft = create_ft;
+        let mut user_ft = create_ft;
+        let has_time = GetProcessTimes(
+            handle,
+            &mut create_ft,
+            &mut exit_ft,
+            &mut kernel_ft,
+            &mut user_ft,
+        ) != 0;
+        let create_key = if has_time {
+            ((create_ft.dwHighDateTime as u64) << 32) | (create_ft.dwLowDateTime as u64)
+        } else {
+            0
+        };
+
+        let cache = CMDLINE_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        if create_key != 0 {
+            if let Ok(guard) = cache.lock() {
+                if let Some(&hit) = guard.get(&(pid, create_key)) {
+                    CloseHandle(handle);
+                    return hit;
+                }
+            }
+        }
+
+        let mut ret_len: u32 = 0;
+        let _ = NtQueryInformationProcess(
+            handle,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut ret_len,
+        );
+        let matched = if ret_len > 0 && ret_len <= 65_536 {
+            let word_len = (ret_len as usize).div_ceil(8);
+            let mut aligned_words = vec![0u64; word_len];
+            let byte_capacity = word_len * 8;
+            let buf_ptr = aligned_words.as_mut_ptr() as *mut u8;
+            let status = NtQueryInformationProcess(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf_ptr as *mut core::ffi::c_void,
+                ret_len,
+                &mut ret_len,
+            );
+            if status >= 0 && byte_capacity >= std::mem::size_of::<UnicodeString>() {
+                let us = std::ptr::read_unaligned(buf_ptr as *const UnicodeString);
+                let char_len = (us.length as usize) / 2;
+                let buf_start = buf_ptr as usize;
+                let buf_end = buf_start + byte_capacity;
+                let str_ptr = us.buffer as usize;
+                if !us.buffer.is_null()
+                    && char_len > 0
+                    && str_ptr >= buf_start
+                    && str_ptr.saturating_add(char_len * 2) <= buf_end
+                {
+                    let raw_bytes =
+                        std::slice::from_raw_parts(us.buffer as *const u8, char_len * 2);
+                    let u16_vec: Vec<u16> = raw_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes)
+                        .collect();
+                    let cmd = String::from_utf16_lossy(&u16_vec);
+                    is_claude_code_cli_interpreter_cmdline(exe_name, &cmd)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        CloseHandle(handle);
+        if create_key != 0 {
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() > 512 {
+                    guard.clear();
+                }
+                guard.insert((pid, create_key), matched);
+            }
+        }
+        matched
+    }
+}
+
+#[cfg(windows)]
 fn list_claude_processes_win32() -> Vec<ClaudeProcessInfo> {
     let raw_entries = snapshot_all_processes_win32();
     let mut base = filter_claude_process_tree(&raw_entries);
     let mut seen: HashSet<u32> = base.iter().map(|p| p.pid).collect();
-    // 双维度补充：识别浏览器拉起的官方目录 chrome-native-host.exe 或其他官方安装目录下组件（排除 cowork-svc.exe 系统服务防闲置误报）
+    // 双维度补充：
+    // 1) 浏览器拉起的官方目录 chrome-native-host.exe / cli-spawn-host.exe 等组件（排除 cowork-svc.exe 防闲置误报）；
+    // 2) Windows 下通过 npm/bun 安装的 `@anthropic-ai/claude-code`（进程名为 node.exe / bun.exe，经 Win32 PEB 命令行精确识别）。
     for (pid, _ppid, name) in &raw_entries {
         if seen.contains(pid) {
             continue;
@@ -488,6 +814,15 @@ fn list_claude_processes_win32() -> Vec<ClaudeProcessInfo> {
                     });
                 }
             }
+        } else if is_cli_script_interpreter_exe(name)
+            && query_interpreter_is_claude_cli_cached(*pid, name)
+        {
+            seen.insert(*pid);
+            base.push(ClaudeProcessInfo {
+                pid: *pid,
+                name: name.clone(),
+                mem_kb: 0,
+            });
         }
     }
     base
@@ -575,7 +910,7 @@ pub fn filter_claude_process_tree_for_kill(
 
 #[cfg(windows)]
 fn list_claude_kill_targets_win32() -> Vec<ClaudeProcessInfo> {
-    let raw_entries = snapshot_all_processes_win32();
+    let raw_entries = snapshot_all_processes_win32_cached(true);
     let mut extra_seeds: HashSet<u32> = HashSet::new();
     for (pid, _ppid, name) in &raw_entries {
         if is_claude_helper_exe(name) || is_primary_claude_exe(name) {
@@ -584,6 +919,10 @@ fn list_claude_kill_targets_win32() -> Vec<ClaudeProcessInfo> {
                     extra_seeds.insert(*pid);
                 }
             }
+        } else if is_cli_script_interpreter_exe(name)
+            && query_interpreter_is_claude_cli_cached(*pid, name)
+        {
+            extra_seeds.insert(*pid);
         }
     }
     filter_claude_process_tree_for_kill(&raw_entries, &extra_seeds)
@@ -615,14 +954,21 @@ pub fn parse_tasklist_csv(csv: &str) -> Vec<ClaudeProcessInfo> {
     list
 }
 
+/// 强制跳过 220ms 进程快照缓存，立即采集内核实时存活 Claude 进程（供热熔断入口与强杀计数使用，杜绝 220ms 旧 0 缓存漏熔断）
+pub fn list_claude_processes_fresh() -> Vec<ClaudeProcessInfo> {
+    invalidate_process_snapshot_cache();
+    list_claude_processes()
+}
+
 /// 强杀 Claude 进程树（先用 Win32 原生毫秒级急杀完整后代树，再用 taskkill 兜底；跳过 onQuitCleanup 丢弃内存待传队列），可选清扫 ~/.claude/telemetry/
 pub fn kill_claude_process_tree(clean_telemetry: bool) -> KillReport {
-    let procs = list_claude_processes();
-    let before = procs.len() as u32;
+    let procs = list_claude_processes_fresh();
+    let mut before = procs.len() as u32;
 
     #[cfg(windows)]
     {
         let (fast_before, _fast_after) = terminate_claude_processes_fast();
+        before = before.max(fast_before);
         if fast_before > 0 || before > 0 {
             let remaining = list_claude_kill_targets_win32();
             if !remaining.is_empty() {
@@ -645,6 +991,7 @@ pub fn kill_claude_process_tree(clean_telemetry: bool) -> KillReport {
         0
     };
 
+    invalidate_process_snapshot_cache();
     let after = list_claude_processes().len() as u32;
     let message = if before == 0 && telemetry_cleared_bytes == 0 {
         "当前无运行中的 Claude 后台进程，离线遥测缓存已为 0 B。".into()
@@ -850,14 +1197,9 @@ pub fn resolve_all_claude_firewall_targets() -> Vec<(String, PathBuf)> {
         }
     }
 
-    // 3. 多路径独立安装的 Claude Code CLI 二进制（不提前 break，全量收集）
+    // 3. 多路径独立安装的 Claude Code CLI 二进制 + VS Code / Cursor / Windsurf 扩展内置二进制（不收集 node.exe 防误封开发环境）
     if let Some(home) = dirs::home_dir() {
-        let mut cli_candidates = vec![
-            home.join(".local").join("bin").join("claude.exe"),
-            home.join(".claude").join("local").join("claude.exe"),
-            home.join(".bun").join("bin").join("claude.exe"),
-            home.join("scoop").join("shims").join("claude.exe"),
-        ];
+        let mut cli_candidates = collect_known_cli_binary_candidates(&home);
         if let Some(roaming) = dirs::config_dir() {
             cli_candidates.push(roaming.join("npm").join("claude.exe"));
         }
@@ -869,9 +1211,46 @@ pub fn resolve_all_claude_firewall_targets() -> Vec<(String, PathBuf)> {
     }
 
     // 4. 动态运行态进程真实映像路径兜底（覆盖自定义安装路径或新版改目录结构）
+    append_running_claude_image_targets(&mut raw);
+
+    let final_targets = collect_claude_firewall_targets_from_candidates(raw);
+    update_cached_firewall_targets(&final_targets);
+    final_targets
+}
+
+fn collect_known_cli_binary_candidates(home: &Path) -> Vec<PathBuf> {
+    let mut out = vec![
+        home.join(".local").join("bin").join("claude.exe"),
+        home.join(".claude").join("local").join("claude.exe"),
+        home.join(".bun").join("bin").join("claude.exe"),
+        home.join("scoop").join("shims").join("claude.exe"),
+        home.join(".volta").join("bin").join("claude.exe"),
+    ];
+    for ide_dir in [".vscode", ".vscode-insiders", ".cursor", ".windsurf"] {
+        let ext_root = home.join(ide_dir).join("extensions");
+        if let Ok(rd) = fs::read_dir(&ext_root) {
+            for ent in rd.flatten() {
+                let fname = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if fname.starts_with("anthropic.claude-code-") {
+                    let p1 = ent
+                        .path()
+                        .join("resources")
+                        .join("native-binary")
+                        .join("claude.exe");
+                    let p2 = ent.path().join("bin").join("claude.exe");
+                    out.push(p1);
+                    out.push(p2);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn append_running_claude_image_targets(raw: &mut Vec<(String, PathBuf)>) {
     #[cfg(windows)]
     {
-        for (pid, _ppid, name) in snapshot_all_processes_win32() {
+        for (pid, _ppid, name) in snapshot_all_processes_win32_cached(true) {
             let low = name.to_ascii_lowercase();
             let slot = if is_primary_claude_exe(&name) {
                 Some("main")
@@ -879,12 +1258,16 @@ pub fn resolve_all_claude_firewall_targets() -> Vec<(String, PathBuf)> {
                 Some("cowork_svc")
             } else if low == "chrome-native-host.exe" {
                 Some("native_host")
+            } else if low == "cli-spawn-host.exe" {
+                Some("helper")
             } else {
                 None
             };
             if let Some(slot_name) = slot {
                 if let Some(img) = query_process_image_path_win32(pid) {
-                    if slot_name != "native_host" || is_claude_install_image_path(&img, true) {
+                    let require_official =
+                        slot_name == "native_host" || slot_name == "helper";
+                    if !require_official || is_claude_install_image_path(&img, true) {
                         let p = PathBuf::from(&img);
                         if p.exists() {
                             raw.push((slot_name.into(), p));
@@ -894,10 +1277,10 @@ pub fn resolve_all_claude_firewall_targets() -> Vec<(String, PathBuf)> {
             }
         }
     }
-
-    let final_targets = collect_claude_firewall_targets_from_candidates(raw);
-    update_cached_firewall_targets(&final_targets);
-    final_targets
+    #[cfg(not(windows))]
+    {
+        let _ = raw;
+    }
 }
 
 type FirewallTargetCache = (std::time::Instant, Vec<(String, PathBuf)>);
@@ -934,20 +1317,22 @@ pub fn prewarm_claude_firewall_targets_cache_async() {
     });
 }
 
-/// R2-P0-3 / P0-4：供 `PBT_APMSUSPEND` 2 秒硬超时窗口使用的 0ms 极速目标获取（仅读内存缓存或纯磁盘快速扫描，绝不拉起 PowerShell！）
+/// R2-P0-3 / P0-4 + NET-03：供 `PBT_APMSUSPEND` 2 秒硬超时窗口使用的 0ms 极速目标获取（仅读内存缓存 + 毫秒级运行中真实进程路径合并，绝不拉起 PowerShell！）
+/// 即使命中缓存也无条件合并当前活跃 Claude 进程镜像路径，彻底封死 MSIX 商店后台静默升级变目录名后的睡前/唤醒裸奔窗口。
 pub fn resolve_claude_firewall_targets_fast_no_ps() -> Vec<(String, PathBuf)> {
     if let Some(lock) = CACHED_FIREWALL_TARGETS.get() {
         if let Ok(guard) = lock.lock() {
             if let Some((updated_at, ref cached)) = *guard {
                 if !cached.is_empty() {
                     let expired = updated_at.elapsed() >= FIREWALL_TARGET_CACHE_TTL;
-                    let snapshot = cached.clone();
+                    let mut merged = cached.clone();
                     drop(guard);
+                    append_running_claude_image_targets(&mut merged);
                     if expired {
-                        // 超期仍立即返回快照保证 0ms 不卡死睡前窗口，同时后台异步刷新供下次使用
+                        // 超期仍立即返回合并后快照保证 0ms 不卡死睡前窗口，同时后台异步刷新供下次使用
                         prewarm_claude_firewall_targets_cache_async();
                     }
-                    return snapshot;
+                    return collect_claude_firewall_targets_from_candidates(merged);
                 }
             }
         }
@@ -965,39 +1350,13 @@ pub fn resolve_claude_firewall_targets_fast_no_ps() -> Vec<(String, PathBuf)> {
         }
     }
     if let Some(home) = dirs::home_dir() {
-        for cand in [
-            home.join(".local").join("bin").join("claude.exe"),
-            home.join(".claude").join("local").join("claude.exe"),
-            home.join(".bun").join("bin").join("claude.exe"),
-        ] {
+        for cand in collect_known_cli_binary_candidates(&home) {
             if cand.exists() {
                 raw.push(("cli".into(), cand));
             }
         }
     }
-    #[cfg(windows)]
-    for (pid, _ppid, name) in snapshot_all_processes_win32() {
-        let low = name.to_ascii_lowercase();
-        let slot = if is_primary_claude_exe(&name) {
-            Some("main")
-        } else if low == "cowork-svc.exe" {
-            Some("cowork_svc")
-        } else if low == "chrome-native-host.exe" {
-            Some("native_host")
-        } else {
-            None
-        };
-        if let Some(s) = slot {
-            if let Some(img) = query_process_image_path_win32(pid) {
-                if s != "native_host" || is_claude_install_image_path(&img, true) {
-                    let p = PathBuf::from(&img);
-                    if p.exists() {
-                        raw.push((s.into(), p));
-                    }
-                }
-            }
-        }
-    }
+    append_running_claude_image_targets(&mut raw);
     // 触发后台全量补齐（含 MSIX）供下次使用，但绝不把缺 MSIX 的残缺 fallback 回写覆盖完整缓存
     prewarm_claude_firewall_targets_cache_async();
     collect_claude_firewall_targets_from_candidates(raw)
@@ -1081,6 +1440,7 @@ pub fn terminate_claude_processes_fast() -> (u32, u32) {
             }
         }
     }
+    invalidate_process_snapshot_cache();
     (before, before.saturating_sub(terminated))
 }
 
@@ -1209,10 +1569,73 @@ pub fn list_clash_proxy_pids() -> Vec<(u32, String)> {
     Vec::new()
 }
 
+/// O(1) 校验指定 PID 仍处于 `STILL_ACTIVE` 且返回其精确 `CreationTime`（100ns 精度，彻底免疫 PID 复用误判）
+#[cfg(windows)]
+fn probe_pid_alive_creation_time_win32(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE_CODE: u32 = 259;
+
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut code: u32 = 0;
+        let ok_exit = GetExitCodeProcess(h, &mut code) != 0;
+        let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut exit_ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut kernel_ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut user_ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let ok_times = GetProcessTimes(
+            h,
+            &mut creation,
+            &mut exit_ft,
+            &mut kernel_ft,
+            &mut user_ft,
+        ) != 0;
+        CloseHandle(h);
+        if !ok_exit || code != STILL_ACTIVE_CODE || !ok_times {
+            return None;
+        }
+        let ct = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+        if ct > 0 { Some(ct) } else { None }
+    }
+}
+
 /// 快速判断本机是否仍有真正承载路由/TUN 的 Mihomo 内核进程存活
-/// 用于 0ms 秒断判定：即使 `clash-verge.exe` GUI 仍在收尾或内核单崩，内核已死即视为离线
+/// 用于 0ms 秒断判定：优先通过 `(PID, CreationTime)` O(1) 精确探活（单次 <0.01ms，避免单次 ~10ms 的 ToolHelp 全进程快照），失效时即时穿透全表复核
 pub fn has_live_mihomo_kernel_process() -> bool {
-    !list_mihomo_kernel_pids().is_empty()
+    #[cfg(windows)]
+    {
+        static CACHED_KERNEL_INSTANCE: std::sync::OnceLock<std::sync::Mutex<Option<(u32, u64)>>> =
+            std::sync::OnceLock::new();
+        let cache = CACHED_KERNEL_INSTANCE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((pid, expected_ct)) = *guard {
+                if probe_pid_alive_creation_time_win32(pid) == Some(expected_ct) {
+                    return true;
+                }
+            }
+        }
+        let pids = list_mihomo_kernel_pids();
+        let next_cached = pids
+            .first()
+            .and_then(|(pid, _)| probe_pid_alive_creation_time_win32(*pid).map(|ct| (*pid, ct)));
+        if let Ok(mut guard) = cache.lock() {
+            *guard = next_cached;
+        }
+        !pids.is_empty()
+    }
+    #[cfg(not(windows))]
+    {
+        !list_mihomo_kernel_pids().is_empty()
+    }
 }
 
 /// 快速判断本机是否仍有核心 Clash/Mihomo 代理进程存活（内核或 GUI 壳）
@@ -1220,10 +1643,35 @@ pub fn has_live_clash_proxy_process() -> bool {
     !list_clash_proxy_pids().is_empty()
 }
 
-/// 方案 A+：启动 Windows 原生进程退出内核事件守望线程（OpenProcess + WaitForMultipleObjects）
+/// O(1) 零快照判定指定 PID 是否仍在运行（兼容 SYSTEM 服务进程）：
+/// - 能打开 `PROCESS_QUERY_LIMITED_INFORMATION` 时检查 `GetExitCodeProcess == STILL_ACTIVE (259)`；
+/// - 若返回 `ERROR_ACCESS_DENIED (5)`，说明该 SYSTEM/PPL 内核对象依然存在于内核进程表中（已退出的 PID 必返回 `ERROR_INVALID_PARAMETER (87)`）。
+#[cfg(windows)]
+fn is_pid_alive_fast_win32(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE_CODE: u32 = 259;
+
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !h.is_null() {
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code) != 0;
+            CloseHandle(h);
+            return !ok || code == STILL_ACTIVE_CODE;
+        }
+        GetLastError() == ERROR_ACCESS_DENIED
+    }
+}
+
+/// 方案 A+ + PERF-01c：启动 Windows 原生进程退出内核事件守望线程（OpenProcess + WaitForMultipleObjects）
 /// - 正常提权态：句柄直接挂在 Mihomo 内核与 Clash GUI 进程上，任意核心进程退出 <1ms 立即唤醒雷达；
-/// - 非提权态面对 SYSTEM 权限 Service Mode 内核（`ERROR_ACCESS_DENIED`）：自动缩短轮询上限至 250ms，
-///   按 `prev_kernel_pids` 差集检测内核消失并立即唤醒，绝不漏盯内核；
+/// - 非提权态面对 SYSTEM 权限 Service Mode 内核（`ERROR_ACCESS_DENIED`）：采用 250ms `is_pid_alive_fast_win32` O(1) 零快照探活（每 2000ms 才刷一次全表吸收新 PID），彻底消除每秒 4 次全机进程快照；
 /// - 维护跨轮 PID 集合差集，彻底消除「GUI 先退、内核在 150ms 防抖窗内退出被静默吞掉」的竞态。
 #[cfg(windows)]
 pub fn start_clash_process_exit_watcher() {
@@ -1270,6 +1718,7 @@ pub fn start_clash_process_exit_watcher() {
                 let vanished_kernel = prev_kernel_pids.iter().any(|p| !cur_kernel_pids.contains(p));
                 prev_kernel_pids = cur_kernel_pids;
                 if vanished_kernel {
+                    invalidate_process_snapshot_cache();
                     logger::log_warn(
                         "radar",
                         "进程守望检测到已知 Mihomo 内核 PID 已消失，立即唤醒代理状态雷达",
@@ -1278,12 +1727,12 @@ pub fn start_clash_process_exit_watcher() {
                 }
 
                 if pids.is_empty() {
-                    std::thread::sleep(Duration::from_millis(1200));
+                    std::thread::sleep(Duration::from_millis(1500));
                     continue;
                 }
 
                 let mut guard = HandleGuard(Vec::new());
-                let mut denied_kernel_present = false;
+                let mut denied_kernel_pids: Vec<u32> = Vec::new();
                 let mut vanished_kernel_during_open = false;
                 // R3-P2-1 修复：内核进程严格置顶且放宽上限至 64 (MAXIMUM_WAIT_OBJECTS)，防止 Electron 多进程 GUI 挤掉内核句柄
                 let mut sorted_pids = pids;
@@ -1296,13 +1745,13 @@ pub fn start_clash_process_exit_watcher() {
                     } else {
                         let err = unsafe { GetLastError() };
                         if err == ERROR_ACCESS_DENIED && is_kernel {
-                            denied_kernel_present = true;
+                            denied_kernel_pids.push(pid);
                             if !logged_access_denied {
                                 logged_access_denied = true;
                                 logger::log_info(
                                     "radar",
                                     format!(
-                                        "Mihomo 内核 {name} (pid={pid}) 以高权限/SYSTEM 运行导致 OpenProcess(SYNCHRONIZE) 被拒，已自动启用 250ms PID 差集快检降级"
+                                        "Mihomo 内核 {name} (pid={pid}) 以高权限/SYSTEM 运行导致 OpenProcess(SYNCHRONIZE) 被拒，已自动启用 250ms O(1) 零快照探活"
                                     ),
                                 );
                             }
@@ -1315,6 +1764,7 @@ pub fn start_clash_process_exit_watcher() {
                 // P2-1 + R3-P2-1 修复：仅当内核进程恰在快照到 OpenProcess 间微秒窗口退出时立即唤醒，并清空 prev_kernel_pids 防下一轮重复触发
                 if vanished_kernel_during_open && !has_live_mihomo_kernel_process() {
                     prev_kernel_pids.clear();
+                    invalidate_process_snapshot_cache();
                     logger::log_warn(
                         "radar",
                         "Win32 进程守望在打开句柄瞬间确认 Mihomo 内核进程已消失，立即唤醒代理状态雷达",
@@ -1326,28 +1776,81 @@ pub fn start_clash_process_exit_watcher() {
                 }
 
                 if guard.0.is_empty() {
-                    let sleep_ms = if denied_kernel_present { 250 } else { 500 };
-                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                    if !denied_kernel_pids.is_empty() {
+                        // PERF-01c：8 × 250ms = 2000ms 内仅做 O(1) 单 PID 句柄探活，零 CreateToolhelp32Snapshot
+                        for _ in 0..8 {
+                            std::thread::sleep(Duration::from_millis(250));
+                            if denied_kernel_pids.iter().any(|&kp| !is_pid_alive_fast_win32(kp)) {
+                                prev_kernel_pids.clear();
+                                invalidate_process_snapshot_cache();
+                                logger::log_warn(
+                                    "radar",
+                                    "O(1) 探活捕获 SYSTEM Mihomo 内核进程已退出，毫秒级唤醒代理状态雷达",
+                                );
+                                notify.notify_one();
+                                break;
+                            }
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(800));
+                    }
                     continue;
                 }
 
                 let raw_handles: Vec<HANDLE> = guard.0.iter().map(|(h, _, _)| *h).collect();
-                // 若存在因权限受限未能挂句柄的 SYSTEM 内核，缩短等待上限至 250ms 以便快检 PID 差集；
-                // 正常提权态等待 2000ms 以定期吸收重载订阅后新生成的 Mihomo PID，并在任意句柄退出时 <1ms 立即返回
-                let wait_timeout_ms = if denied_kernel_present { 250 } else { 2000 };
-                let wait_res = unsafe {
-                    WaitForMultipleObjects(
-                        raw_handles.len() as u32,
-                        raw_handles.as_ptr(),
-                        0,
-                        wait_timeout_ms,
-                    )
-                };
                 let count = raw_handles.len() as u32;
+                if !denied_kernel_pids.is_empty() {
+                    // 同时存在可挂句柄的 GUI 与不可挂 SYNCHRONIZE 的 SYSTEM 内核：8 × 250ms 混合等待 + O(1) 探活，满 2s 才重扫全表
+                    let mut triggered = false;
+                    for _ in 0..8 {
+                        let wait_res = unsafe {
+                            WaitForMultipleObjects(count, raw_handles.as_ptr(), 0, 250)
+                        };
+                        if wait_res < count {
+                            let idx = wait_res as usize;
+                            let (_, exited_pid, ref exited_name) = guard.0[idx];
+                            prev_kernel_pids.remove(&exited_pid);
+                            invalidate_process_snapshot_cache();
+                            logger::log_warn(
+                                "radar",
+                                format!(
+                                    "Win32 内核进程退出事件捕获核心代理进程退出: {exited_name} (pid={exited_pid})，毫秒级唤醒代理状态雷达"
+                                ),
+                            );
+                            triggered = true;
+                            break;
+                        }
+                        if denied_kernel_pids.iter().any(|&kp| !is_pid_alive_fast_win32(kp)) {
+                            prev_kernel_pids.clear();
+                            invalidate_process_snapshot_cache();
+                            logger::log_warn(
+                                "radar",
+                                "O(1) 探活捕获 SYSTEM Mihomo 内核进程已退出，毫秒级唤醒代理状态雷达",
+                            );
+                            triggered = true;
+                            break;
+                        }
+                        if wait_res != WAIT_TIMEOUT {
+                            break;
+                        }
+                    }
+                    drop(guard);
+                    if triggered {
+                        notify.notify_one();
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    continue;
+                }
+
+                // 正常提权态等待 2000ms 以定期吸收重载订阅后新生成的 Mihomo PID，并在任意句柄退出时 <1ms 立即返回
+                let wait_res = unsafe {
+                    WaitForMultipleObjects(count, raw_handles.as_ptr(), 0, 2000)
+                };
                 if wait_res < count {
                     let idx = wait_res as usize;
                     let (_, exited_pid, ref exited_name) = guard.0[idx];
                     prev_kernel_pids.remove(&exited_pid);
+                    invalidate_process_snapshot_cache();
                     logger::log_warn(
                         "radar",
                         format!(
@@ -1356,8 +1859,6 @@ pub fn start_clash_process_exit_watcher() {
                     );
                     drop(guard);
                     notify.notify_one();
-                    // 短暂防抖，合并退出 Clash 时 GUI 与内核紧邻先后退出引发的重复唤醒；
-                    // 下一轮开头会自动比对 prev_kernel_pids，若防抖期间内核退出必会补发唤醒
                     std::thread::sleep(Duration::from_millis(120));
                 } else if wait_res == WAIT_TIMEOUT {
                     drop(guard);
@@ -1377,6 +1878,57 @@ pub fn start_clash_process_exit_watcher() {}
 
 /// ND-07 + NET-P0-6：Windows 关机/注销极速强杀 + 休眠前 0ms 预锁防火墙 + 唤醒即时通知守望线程
 #[cfg(windows)]
+#[cfg(windows)]
+static LAST_POWER_SUSPEND_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn handle_power_suspend_signal(source: &str) {
+    use std::sync::atomic::Ordering;
+    if !POWER_PREBLOCK_ENABLED.load(Ordering::SeqCst) {
+        return;
+    }
+    // 1.5s 去抖合并 S3 WM_POWERBROADCAST 与 S0 PowerRegisterSuspendResumeNotification 同次挂起双通知
+    let now_ms = crate::state::now_epoch_ms();
+    let prev_ms = LAST_POWER_SUSPEND_MS.load(Ordering::Acquire);
+    if now_ms.saturating_sub(prev_ms) < 1_500 {
+        return;
+    }
+    if LAST_POWER_SUSPEND_MS
+        .compare_exchange(prev_ms, now_ms, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    // 睡前 2 秒硬超时窗口内严禁同步拉起 PowerShell，使用内存缓存+实时运行路径极速立墙并受世代号保护
+    let applied = crate::killswitch::set_wake_preblock_rule_fast_for_suspend();
+    crate::logger::log_warn(
+        "wake_guard",
+        format!(
+            "NET-03 捕获系统即将进入待机/休眠 ({source})，已在睡前极速预挂防火墙出站锁 (fw={applied})"
+        ),
+    );
+}
+
+#[cfg(windows)]
+fn handle_power_resume_signal() {
+    // WAKE-01 修复：改用单调时钟 Instant 2500ms 去抖（免疫唤醒后 NTP w32time 向前跳钟），
+    // 且不在信号源头盲目 bump WAKE_RULE_GENERATION（世代号统一由雷达主循环确认启动新 1A 恢复协程时递增，彻底根除孤儿世代永久残墙死锁）
+    static LAST_RESUME_INSTANT: std::sync::OnceLock<std::sync::Mutex<Option<Instant>>> =
+        std::sync::OnceLock::new();
+    let lock = LAST_RESUME_INSTANT.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if let Some(prev) = *guard {
+            if prev.elapsed() < Duration::from_millis(2500) {
+                return;
+            }
+        }
+        *guard = Some(Instant::now());
+    }
+    LAST_POWER_RESUME_MS.store(crate::state::now_epoch_ms(), std::sync::atomic::Ordering::Release);
+    power_resume_notifier().notify_one();
+}
+
 pub fn start_windows_shutdown_claude_killer() {
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1389,9 +1941,70 @@ pub fn start_windows_shutdown_claude_killer() {
         WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
     };
 
+    #[repr(C)]
+    struct DeviceNotifySubscribeParameters {
+        callback: unsafe extern "system" fn(
+            context: *const core::ffi::c_void,
+            notify_type: u32,
+            setting: *const core::ffi::c_void,
+        ) -> u32,
+        context: *mut core::ffi::c_void,
+    }
+
+    #[link(name = "powrprof")]
+    extern "system" {
+        fn PowerRegisterSuspendResumeNotification(
+            flags: u32,
+            recipient: *const core::ffi::c_void,
+            registration_handle: *mut *mut core::ffi::c_void,
+        ) -> u32;
+    }
+
+    const DEVICE_NOTIFY_CALLBACK_FLAG: u32 = 2;
+
+    unsafe extern "system" fn modern_standby_power_callback(
+        _context: *const core::ffi::c_void,
+        notify_type: u32,
+        _setting: *const core::ffi::c_void,
+    ) -> u32 {
+        if notify_type == PBT_APMSUSPEND {
+            handle_power_suspend_signal("ModernStandby/PowerCallback");
+        } else if notify_type == PBT_APMRESUMEAUTOMATIC || notify_type == PBT_APMRESUMESUSPEND {
+            handle_power_resume_signal();
+        }
+        0
+    }
+
     static STARTED: AtomicBool = AtomicBool::new(false);
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
+    }
+
+    // WAKE-01：注册 Win8+/Win11 S0 Modern Standby（现代待机）系统级回调，彻底封堵合盖不发传统窗口 PBT_APMSUSPEND 的睡前零预锁盲区
+    unsafe {
+        let params = Box::new(DeviceNotifySubscribeParameters {
+            callback: modern_standby_power_callback,
+            context: null_mut(),
+        });
+        let raw_params = Box::into_raw(params);
+        let mut reg_handle: *mut core::ffi::c_void = null_mut();
+        let rc = PowerRegisterSuspendResumeNotification(
+            DEVICE_NOTIFY_CALLBACK_FLAG,
+            raw_params as *const core::ffi::c_void,
+            &mut reg_handle,
+        );
+        if rc == 0 {
+            crate::logger::log_info(
+                "wake_guard",
+                "已注册 Windows S0 Modern Standby (PowerRegisterSuspendResumeNotification) 挂起/唤醒双模保护",
+            );
+        } else {
+            let _ = Box::from_raw(raw_params);
+            crate::logger::log_warn(
+                "wake_guard",
+                format!("PowerRegisterSuspendResumeNotification 返回 code={rc}，使用传统 WM_POWERBROADCAST 守护"),
+            );
+        }
     }
 
     unsafe extern "system" fn shutdown_wnd_proc(
@@ -1416,39 +2029,11 @@ pub fn start_windows_shutdown_claude_killer() {
         if msg == WM_POWERBROADCAST {
             let event = wparam as u32;
             if event == PBT_APMSUSPEND {
-                if POWER_PREBLOCK_ENABLED.load(Ordering::SeqCst) {
-                    // R2-P0-3：睡前 2 秒硬超时窗口内严禁同步拉起 PowerShell，使用内存缓存极速写入并受世代号保护
-                    let applied = crate::killswitch::set_wake_preblock_rule_fast_for_suspend();
-                    crate::logger::log_warn(
-                        "wake_guard",
-                        format!(
-                            "NET-P0-6 捕获系统即将休眠 (PBT_APMSUSPEND)，已在睡前极速预挂防火墙出站锁 (fw={applied})"
-                        ),
-                    );
-                }
+                handle_power_suspend_signal("WM_POWERBROADCAST/PBT_APMSUSPEND");
                 return 1;
             }
             if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
-                // 2 秒去抖合并 Windows 连续发出的双唤醒广播，防止第二条广播翻新世代号打断刚启动的恢复协程
-                let now_ms = crate::state::now_epoch_ms();
-                let prev_ms = LAST_POWER_RESUME_MS.load(std::sync::atomic::Ordering::Acquire);
-                if now_ms.saturating_sub(prev_ms) < 2_000 {
-                    return 1;
-                }
-                if LAST_POWER_RESUME_MS
-                    .compare_exchange(
-                        prev_ms,
-                        now_ms,
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
-                    )
-                    .is_err()
-                {
-                    return 1;
-                }
-                // R2-P0-3 / P0-5：系统唤醒第一时间递增世代号并无条件唤醒恢复协程（即使开关随后被关闭，若仍有残留唤醒锁也必须清理）
-                crate::killswitch::bump_wake_rule_generation();
-                power_resume_notifier().notify_one();
+                handle_power_resume_signal();
                 return 1;
             }
         }
@@ -1808,6 +2393,35 @@ pub fn is_windows_explorer_running() -> bool {
     }
 }
 
+/// ENV-01：在委托 `explorer.exe` 降权派生子进程前，定向向当前会话桌面外壳窗口（`GetShellWindow` 与 `Shell_TrayWnd`）
+/// 同步发送 `WM_SETTINGCHANGE("Environment")`，强制常驻 `explorer.exe` 刷新其内存环境块，彻底杜绝外部已删注册表但未广播导致的脏代理/反代变量遗传。
+pub fn refresh_shell_environment_sync() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, GetShellWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+        };
+        let env_wide: Vec<u16> = "Environment\0".encode_utf16().collect();
+        let tray_cls: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+        let shell_hwnd = GetShellWindow();
+        let tray_hwnd = FindWindowW(tray_cls.as_ptr(), std::ptr::null());
+        for hwnd in [shell_hwnd, tray_hwnd] {
+            if !hwnd.is_null() {
+                let mut res: usize = 0;
+                let _ = SendMessageTimeoutW(
+                    hwnd,
+                    WM_SETTINGCHANGE,
+                    0,
+                    env_wide.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    1200,
+                    &mut res,
+                );
+            }
+        }
+    }
+}
+
 /// 通过当前会话普通权限桌面外壳 `%SystemRoot%\explorer.exe` 降权启动 Claude Desktop：
 /// - 彻底杜绝管理员进程直接 `Command::new(claude.exe).spawn()` 继承 High IL 权限或 CWD 劫持；
 /// - 解决 Windows UIPI 拦截普通权限浏览器 `claude://` 授权回调与拖拽文件失效问题；
@@ -1823,6 +2437,9 @@ pub fn launch_claude_desktop_unelevated(target: &ClaudeLaunchTarget) -> Result<S
         let explorer_exe = resolve_system_explorer_exe().ok_or_else(|| {
             "无法定位受系统保护的 %SystemRoot%\\explorer.exe，已中止降权拉起 Claude Desktop。".to_string()
         })?;
+        // 启动前强制定向刷新 explorer.exe 内存环境块，杜绝陈旧 HTTP_PROXY / ANTHROPIC_BASE_URL 遗传
+        refresh_shell_environment_sync();
+        invalidate_process_snapshot_cache();
         let arg = build_unelevated_explorer_arg(target);
         Command::new(&explorer_exe)
             .arg(&arg)
@@ -2101,5 +2718,80 @@ mod tests {
         assert!(is_clash_proxy_core_exe("mihomo-party.exe"));
         assert!(!is_clash_proxy_core_exe("clash-verge-service.exe"));
         assert!(!is_clash_proxy_core_exe("Claude.exe"));
+    }
+
+    #[test]
+    fn proc01_identifies_npm_and_bun_claude_code_cli_without_touching_dev_servers() {
+        // 正例：Windows npm / bun / nvm 安装的 @anthropic-ai/claude-code
+        assert!(is_claude_code_cli_interpreter_cmdline(
+            "node.exe",
+            r#""C:\Program Files\nodejs\node.exe" "C:\Users\demo\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js" --resume"#
+        ));
+        assert!(is_claude_code_cli_interpreter_cmdline(
+            "bun.exe",
+            r#"C:\Users\demo\.bun\bin\bun.exe C:/Users/demo/.bun/install/global/node_modules/@anthropic-ai/claude-code/cli.mjs"#
+        ));
+
+        // 负例：绝不可误杀 Vite / Vitest / MCP Server / 本工具构建或其他 AI CLI
+        assert!(!is_claude_code_cli_interpreter_cmdline(
+            "node.exe",
+            r#""C:\Program Files\nodejs\node.exe" "C:\workspace\fd-claude-guard\node_modules\vite\bin\vite.js""#
+        ));
+        assert!(!is_claude_code_cli_interpreter_cmdline(
+            "node.exe",
+            r#"node C:\project\node_modules\vitest\vitest.mjs run"#
+        ));
+        assert!(!is_claude_code_cli_interpreter_cmdline(
+            "node.exe",
+            r#"node C:\Users\demo\AppData\Local\npm-cache\_npx\123\node_modules\@modelcontextprotocol\server-filesystem\dist\index.js"#
+        ));
+        assert!(!is_claude_code_cli_interpreter_cmdline(
+            "python.exe",
+            r#"python C:\scripts\@anthropic-ai\claude-code\cli.js"#
+        ));
+        // Zone-A P1-4：用户 Prompt 参数含 "vitest" / "mcp-server" / "fd-claude-guard" 时绝不可豁免漏杀活跃 Claude Code CLI；
+        // 普通 Node 工具将 @anthropic-ai\claude-code 作为后续数据参数读取时也绝不可误杀！
+        assert!(is_claude_code_cli_interpreter_cmdline(
+            "node.exe",
+            r#""C:\Program Files\nodejs\node.exe" --no-warnings "C:\Users\demo\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js" -p "fix vitest and mcp-server in fd-claude-guard""#
+        ));
+        assert!(!is_claude_code_cli_interpreter_cmdline(
+            "node.exe",
+            r#"node C:\tools\read-pkg.js "C:\Users\demo\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\package.json""#
+        ));
+
+        // cli-spawn-host.exe 移出无条件 primary，仅在 Claude 父树或官方安装路径下匹配，防误杀无关同名进程
+        assert!(!is_primary_claude_exe("cli-spawn-host.exe"));
+        assert!(is_claude_helper_exe("cli-spawn-host.exe"));
+        let entries = vec![
+            (50, 1, "other-ide.exe".to_string()),
+            (51, 50, "cli-spawn-host.exe".to_string()),
+            (60, 1, "Claude.exe".to_string()),
+            (61, 60, "cli-spawn-host.exe".to_string()),
+        ];
+        let matched = filter_claude_process_tree(&entries);
+        let pids: HashSet<u32> = matched.iter().map(|p| p.pid).collect();
+        assert!(!pids.contains(&51), "无关工具下的同名 cli-spawn-host.exe 绝不误判");
+        assert!(pids.contains(&61), "Claude 父树下的 cli-spawn-host.exe 正常捕获");
+
+        // VS Code / Cursor 扩展内置 native-binary/claude.exe 识别为官方安装路径
+        assert!(is_claude_install_image_path(
+            r"C:\Users\demo\.vscode\extensions\anthropic.claude-code-1.0.24\resources\native-binary\claude.exe",
+            false
+        ));
+
+        // Win32 CommandLineToArgvW 双反斜杠结尾引号与 bun -c/--cwd 选项精确识别
+        assert!(is_claude_code_cli_interpreter_cmdline(
+            "node.exe",
+            r#"node -C "C:\custom cond\\" "C:\Users\demo\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js""#
+        ));
+        assert!(!is_claude_code_cli_interpreter_cmdline(
+            "node.exe",
+            r#"node "C:\workspace\tool.js" "C:\dir\\" "C:\Users\demo\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\package.json""#
+        ));
+        assert!(is_claude_code_cli_interpreter_cmdline(
+            "bun.exe",
+            r#"bun -c bunfig.toml --cwd "C:\proj\\" "C:\Users\demo\.bun\install\global\node_modules\@anthropic-ai\claude-code\cli.js""#
+        ));
     }
 }

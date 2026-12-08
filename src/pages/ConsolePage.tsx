@@ -506,6 +506,18 @@ export function ConsolePage() {
           }
         },
       }
+    : snapshot.nodeDriftWarn
+    ? {
+        dotClass: "guard-dot warn",
+        label: "出口漂移预警",
+        color: "var(--warning-fg)",
+        cursor: "pointer" as const,
+        title: "检测到代理落地出口 IP 发生静默漂移，点击前往节点页核查并切回固定静态节点",
+        onClick: () => {
+          setActiveTab("nodes");
+          useGuardStore.getState().setNodesSubTab("quality");
+        },
+      }
     : {
         dotClass: "guard-dot",
         label: "守护正常",
@@ -890,7 +902,7 @@ export function ConsolePage() {
             <span>{checking ? "实测中..." : "重新实测"}</span>
           </button>
 
-          {/* 熔断态最高优先级直出「解除熔断保护」 */}
+          {/* 熔断态最高优先级直出「解除熔断保护」；其次当节点异常且 Claude 仍在运行时优先直出「安全退出 Claude」防被批量修复按钮截胡 */}
           {snapshot.killSwitchActive ? (
             <button
               type="button"
@@ -905,6 +917,25 @@ export function ConsolePage() {
                 <Lock size={13} strokeWidth={1.55} />
               )}
               <span>{releasingKs ? "正在解除熔断..." : "解除熔断保护"}</span>
+            </button>
+          ) : snapshot.bgClaudeProcs > 0 && snapshot.nodeDown ? (
+            <button
+              type="button"
+              data-testid="btn-safe-exit-claude"
+              className="guard-btn guard-btn-danger-soft"
+              disabled={exitingClaude || checking || fixing}
+              onClick={() => void safeExitClaude()}
+            >
+              {exitingClaude ? (
+                <Loader2 size={13} strokeWidth={1.85} className="guard-spin" />
+              ) : (
+                <Power size={13} strokeWidth={1.55} />
+              )}
+              <span>
+                {exitingClaude
+                  ? "正在安全退出..."
+                  : `安全退出 Claude（节点异常 · ${snapshot.bgClaudeProcs} 进程）`}
+              </span>
             </button>
           ) : mustPending >= 2 && autoFixableCount >= 1 ? (
             <button
@@ -930,7 +961,7 @@ export function ConsolePage() {
                 核验节点中 ({deepAudit.currentIndex}/{deepAudit.total || "?"}) · 暂禁启动
               </span>
             </button>
-          ) : snapshot.bgClaudeProcs > 0 && hardFailCount === 0 && !snapshot.nodeDown ? (
+          ) : snapshot.bgClaudeProcs > 0 && hardFailCount === 0 ? (
             <button
               type="button"
               data-testid="btn-safe-exit-claude"

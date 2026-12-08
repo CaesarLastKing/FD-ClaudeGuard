@@ -102,6 +102,9 @@ pub struct AppConfig {
     /// CLI 实时额度 statusLine 桥接是否已完成首次自动初始化（避免用户在「清理恢复」主动撤回后下次重启被静默重注入）
     #[serde(default)]
     pub statusline_bridge_auto_init_done: bool,
+    /// 企业双 VPN 内网兼容豁免：开启后允许保留 Clash `tun.route-exclude-address` / `strict-route: false`（默认关闭，强制硬化防物理网卡旁路泄漏）
+    #[serde(default)]
+    pub allow_tun_route_exclude: bool,
 }
 
 fn default_true() -> bool {
@@ -145,6 +148,7 @@ impl Default for AppConfig {
             custom_claude_domains: Vec::new(),
             custom_reject_domains: Vec::new(),
             statusline_bridge_auto_init_done: false,
+            allow_tun_route_exclude: false,
         }
     }
 }
@@ -174,6 +178,7 @@ pub struct AppConfigPatch {
     pub telemetry_tool_diag_enabled: Option<bool>,
     pub telemetry_claude_summary_enabled: Option<bool>,
     pub lock_cf_and_stripe_to_claude: Option<bool>,
+    pub allow_tun_route_exclude: Option<bool>,
 }
 
 impl AppConfig {
@@ -253,6 +258,9 @@ impl AppConfig {
         }
         if let Some(v) = patch.telemetry_claude_summary_enabled {
             self.telemetry_claude_summary_enabled = v;
+        }
+        if let Some(v) = patch.allow_tun_route_exclude {
+            self.allow_tun_route_exclude = v;
         }
     }
 }

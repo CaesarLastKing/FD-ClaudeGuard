@@ -1355,7 +1355,25 @@ pub fn strip_claude_from_clash_yaml_with_baseline(
             .map_err(|e| format!("解析 clash-verge.yaml 失败: {e}"))?;
     let mut changed = false;
 
-    // 预先收集订阅可用节点名用于防止移除 Claude-Fixed 后出现空 select 组（如原 Google-Fixed 被合组后 proxies 仅剩 ["Claude-Fixed"]）
+    // 预先收集订阅全部存活节点名及合规海外节点名（用于防空 select 组及过滤 Google-Fixed 基线中的已下架幽灵节点）
+    let all_live_proxy_names: std::collections::HashSet<String> = doc
+        .get("proxies")
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter_map(|p| p.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let all_live_provider_names: std::collections::HashSet<String> = doc
+        .get("proxy-providers")
+        .and_then(|v| v.as_mapping())
+        .map(|m| {
+            m.keys()
+                .filter_map(|k| k.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
     let fallback_nodes: Vec<String> = doc
         .get("proxies")
         .and_then(|v| v.as_sequence())
@@ -1401,11 +1419,65 @@ pub fn strip_claude_from_clash_yaml_with_baseline(
                 }
             }
         }
-        // v5 撤回对称：若首次基线存在用户原 Google-Fixed 策略组（合组时被合并/移除），完整恢复原组定义
+        // v5 撤回对称 + RB-02：若首次基线存在用户原 Google-Fixed 策略组（合组时被合并/移除），恢复前先剔除订阅更新后已下架的幽灵节点名，防止 Mihomo 热重载报 HTTP 400 死锁
         if let Some(bl) = baseline {
             if bl.original_had_google_fixed_group {
                 if let Some(ref orig_g_yaml) = bl.original_google_fixed_group_yaml {
-                    if let Ok(orig_g_val) = serde_yaml::from_str::<serde_yaml::Value>(orig_g_yaml) {
+                    if let Ok(mut orig_g_val) = serde_yaml::from_str::<serde_yaml::Value>(orig_g_yaml) {
+                        let other_group_names: std::collections::HashSet<String> = groups
+                            .iter()
+                            .filter_map(|g| g.get("name").and_then(|v| v.as_str()))
+                            .filter(|n| {
+                                !n.eq_ignore_ascii_case("google-fixed")
+                                    && !n.eq_ignore_ascii_case("claude-fixed")
+                            })
+                            .map(ToString::to_string)
+                            .collect();
+                        let mut has_live_use = false;
+                        if let Some(use_seq) = orig_g_val
+                            .get_mut("use")
+                            .and_then(|v| v.as_sequence_mut())
+                        {
+                            use_seq.retain(|u| {
+                                u.as_str()
+                                    .is_some_and(|name| all_live_provider_names.contains(name))
+                            });
+                            has_live_use = !use_seq.is_empty();
+                        }
+                        let mut proxies_empty = true;
+                        if let Some(p_seq) = orig_g_val
+                            .get_mut("proxies")
+                            .and_then(|v| v.as_sequence_mut())
+                        {
+                            p_seq.retain(|p| {
+                                let Some(name) = p.as_str() else {
+                                    return false;
+                                };
+                                matches!(
+                                    name,
+                                    "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+                                ) || all_live_proxy_names.contains(name)
+                                    || other_group_names.contains(name)
+                            });
+                            proxies_empty = p_seq.is_empty();
+                        }
+                        if proxies_empty && !has_live_use {
+                            let fill: Vec<serde_yaml::Value> = if !fallback_nodes.is_empty() {
+                                fallback_nodes
+                                    .iter()
+                                    .map(|n| serde_yaml::Value::String(n.clone()))
+                                    .collect()
+                            } else {
+                                // 严禁从 all_live_proxy_names 盲捞已被 fallback_nodes 排除的禁区节点！
+                                vec![serde_yaml::Value::String("DIRECT".into())]
+                            };
+                            if let Some(map) = orig_g_val.as_mapping_mut() {
+                                map.insert(
+                                    serde_yaml::Value::String("proxies".into()),
+                                    serde_yaml::Value::Sequence(fill),
+                                );
+                            }
+                        }
                         if let Some(pos) = groups.iter().position(|g| {
                             g.get("name")
                                 .and_then(|v| v.as_str())
@@ -1684,7 +1756,10 @@ pub async fn inspect_rollback_status() -> RollbackOverview {
                     .unwrap_or(false);
                 let has_script = script_raw
                     .as_deref()
-                    .map(|s| s.contains("Claude-Fixed"))
+                    .map(|s| {
+                        s.contains("Claude-Fixed")
+                            && !s.contains("// [FD-CLAUDE-GUARD-NEUTRALIZED]")
+                    })
                     .unwrap_or(false);
                 let yaml_deadlock = runtime_raw
                     .as_deref()
@@ -1891,6 +1966,139 @@ pub async fn inspect_rollback_status() -> RollbackOverview {
 
 // ==================== 6 项精准单项撤回实现 ====================
 
+const NEUTRALIZED_SCRIPT_TAG: &str = "// [FD-CLAUDE-GUARD-NEUTRALIZED]";
+
+/// RB-01：无损停用用户自定义 `Script.js` 中的 `CLAUDE_RULES`、`TUN-HARDEN` 与 `Claude-Fixed` 建组注入（保持 JS 语法 100% 合法，保护用户手写扩展代码不丢失且消除未撤回假残留）
+fn neutralize_fd_guard_markers_in_custom_script(raw: &str) -> Option<String> {
+    const RULES_BEGIN: &str = "// === FD-CLAUDE-GUARD:CLAUDE-RULES:BEGIN ===";
+    const RULES_END: &str = "// === FD-CLAUDE-GUARD:CLAUDE-RULES:END ===";
+    const TUN_BEGIN: &str = "// === FD-CLAUDE-GUARD:TUN-HARDEN:BEGIN ===";
+    const TUN_END: &str = "// === FD-CLAUDE-GUARD:TUN-HARDEN:END ===";
+    let clean_raw = raw
+        .strip_prefix(NEUTRALIZED_SCRIPT_TAG)
+        .map(|s| s.trim_start_matches(['\r', '\n']))
+        .unwrap_or(raw);
+    let (s_idx, e_rel) = (clean_raw.find(RULES_BEGIN)?, clean_raw.find(RULES_END)?);
+    if s_idx >= e_rel {
+        return None;
+    }
+    let end_idx = e_rel + RULES_END.len();
+    let mut out = String::with_capacity(clean_raw.len() + 256);
+    out.push_str(NEUTRALIZED_SCRIPT_TAG);
+    out.push('\n');
+    out.push_str(&clean_raw[..s_idx]);
+    out.push_str(RULES_BEGIN);
+    out.push_str("\n// [FD Claude Guard] 已撤回 Claude-Fixed 规则块（保留起止标记壳以便后续一键无损恢复，完整保留用户自定义扩展脚本）\nconst CLAUDE_RULES = [];\n");
+    out.push_str(RULES_END);
+    out.push_str(&clean_raw[end_idx..]);
+    if let (Some(ts), Some(te)) = (out.find(TUN_BEGIN), out.find(TUN_END)) {
+        if ts < te {
+            let te_end = te + TUN_END.len();
+            let mut stripped_tun = String::with_capacity(out.len());
+            stripped_tun.push_str(&out[..ts]);
+            stripped_tun.push_str("  ");
+            stripped_tun.push_str(TUN_BEGIN.trim());
+            stripped_tun.push_str("\n  // [FD Claude Guard] 已撤回 TUN 路由硬化块\n  ");
+            stripped_tun.push_str(TUN_END.trim());
+            stripped_tun.push_str(&out[te_end..]);
+            out = stripped_tun;
+        }
+    }
+    // 停用模板内置的 Claude-Fixed 自动建组，防止撤回后仍继续在订阅更新时生成空 Claude-Fixed 策略组
+    out = out
+        .replace(
+            "if (existingIdx >= 0) {\n    config[\"proxy-groups\"][existingIdx] = claudeGroup;\n  } else {\n    config[\"proxy-groups\"].unshift(claudeGroup);\n  }",
+            "/* [FD-CLAUDE-GUARD-NEUTRALIZED: skip Claude-Fixed group injection] */",
+        );
+    Some(out)
+}
+
+/// RB-01：安全撤回或剥离 `profiles/Script.js`（修改/删除前强制落盘 `.pre-rollback-{ts}.bak` 快照，备份失败立即报错中止，绝不盲覆或硬删用户后增的自定义扩展代码）
+pub(crate) fn safe_rollback_script_js_file(
+    script_path: &Path,
+    cfg: Option<&ClashRulesBaseline>,
+) -> Result<Option<String>, String> {
+    let current_raw_opt = fs::read_to_string(script_path).ok();
+    let save_pre_rollback_bak = |raw_content: &str| -> Result<(), String> {
+        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let bak_path = script_path.with_file_name(format!("Script.js.pre-rollback-{ts}.bak"));
+        crate::config::atomic_write_text_safe(
+            &bak_path,
+            raw_content,
+            "创建 Script.js 撤回前安全备份失败，已中止删改以保护用户脚本",
+        )
+    };
+
+    if let Some(c) = cfg {
+        if c.script_existed {
+            if let Some(ref orig) = c.original_script {
+                if let Some(ref cur) = current_raw_opt {
+                    if cur != orig {
+                        save_pre_rollback_bak(cur)?;
+                        let user_added_custom_later =
+                            crate::preflight::is_custom_user_override_script(cur)
+                                && !crate::preflight::is_custom_user_override_script(orig);
+                        if user_added_custom_later {
+                            if let Some(neutralized) =
+                                neutralize_fd_guard_markers_in_custom_script(cur)
+                            {
+                                crate::config::atomic_write_text_safe(
+                                    script_path,
+                                    &neutralized,
+                                    "无损剥离自定义 Script.js 中的规则块失败",
+                                )?;
+                                return Ok(Some(
+                                    "已无损清空 Script.js 中的本工具规则块并完整保留你新增的自定义代码（已备份 .pre-rollback.bak）".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                crate::config::atomic_write_text_safe(script_path, orig, "还原原 Script.js 失败")?;
+                return Ok(Some("已恢复用户原有 Script.js（原运行态已留存 .pre-rollback.bak）".into()));
+            }
+        } else if let Some(ref cur) = current_raw_opt {
+            save_pre_rollback_bak(cur)?;
+            if crate::preflight::is_custom_user_override_script(cur) {
+                if let Some(neutralized) = neutralize_fd_guard_markers_in_custom_script(cur) {
+                    crate::config::atomic_write_text_safe(
+                        script_path,
+                        &neutralized,
+                        "无损剥离自定义 Script.js 中的规则块失败",
+                    )?;
+                    return Ok(Some(
+                        "检测到你在 Script.js 中新增了自定义代码，已仅剥离本工具规则块并完整保留自定义脚本（已备份 .pre-rollback.bak）".into(),
+                    ));
+                }
+            }
+            fs::remove_file(script_path).map_err(|e| {
+                format!("移除本工具写入的 Script.js 失败（请确认未被占用后重试）: {e}")
+            })?;
+            return Ok(Some("已移除本工具写入的 Script.js（已备份 .pre-rollback.bak）".into()));
+        }
+    } else if let Some(ref cur) = current_raw_opt {
+        if cur.contains("Claude-Fixed") && !cur.contains(NEUTRALIZED_SCRIPT_TAG) {
+            save_pre_rollback_bak(cur)?;
+            if crate::preflight::is_custom_user_override_script(cur) {
+                if let Some(neutralized) = neutralize_fd_guard_markers_in_custom_script(cur) {
+                    crate::config::atomic_write_text_safe(
+                        script_path,
+                        &neutralized,
+                        "无损剥离自定义 Script.js 中的规则块失败",
+                    )?;
+                    return Ok(Some(
+                        "已无损剥离全局 Script.js 中的 Claude-Fixed 规则块并保留用户自定义代码".into(),
+                    ));
+                }
+            }
+            fs::remove_file(script_path)
+                .map_err(|e| format!("移除含 Claude-Fixed 的全局 Script.js 失败: {e}"))?;
+            return Ok(Some("已移除含 Claude-Fixed 的全局 Script.js（已备份 .pre-rollback.bak）".into()));
+        }
+    }
+    Ok(None)
+}
+
 async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "未检测到 Clash Verge Rev 配置目录，无法撤回 Clash 规则。".to_string())?;
@@ -1898,33 +2106,10 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
     let mut actions: Vec<String> = Vec::new();
     let cfg = bl.clash_rules.as_ref();
 
-    // 1. 恢复或删除 profiles/Script.js
+    // 1. RB-01：安全恢复、标记块无损剥离或删除 profiles/Script.js（带 .pre-rollback.bak 安全快照）
     let script_path = dir.join("profiles").join("Script.js");
-    if let Some(c) = cfg {
-        if c.script_existed {
-            if let Some(ref orig) = c.original_script {
-                crate::config::atomic_write_text_safe(
-                    &script_path,
-                    orig,
-                    "还原原 Script.js 失败",
-                )?;
-                actions.push("已恢复用户原有 Script.js".into());
-            }
-        } else if script_path.exists() {
-            fs::remove_file(&script_path)
-                .map_err(|e| format!("移除本工具写入的 Script.js 失败（请确认未被占用后重试）: {e}"))?;
-            actions.push("已移除本工具写入的 Script.js".into());
-        }
-    } else if script_path.exists() {
-        // 即使无基线，仅当脚本确由本工具生成才移除
-        if fs::read_to_string(&script_path)
-            .map(|s| s.contains("Claude-Fixed"))
-            .unwrap_or(false)
-        {
-            fs::remove_file(&script_path)
-                .map_err(|e| format!("移除含 Claude-Fixed 的全局 Script.js 失败: {e}"))?;
-            actions.push("已移除含 Claude-Fixed 的全局 Script.js".into());
-        }
+    if let Some(msg) = safe_rollback_script_js_file(&script_path, cfg)? {
+        actions.push(msg);
     }
 
     // 2. 精准清理 profiles.yaml（绝不整文件覆盖，100% 保留用户后续新增订阅）
@@ -2241,6 +2426,8 @@ pub fn validate_webrtc_rollback_entry(
         r"Software\Policies\Microsoft\Edge",
         r"Software\Policies\BraveSoftware\Brave",
         r"Software\Policies\Vivaldi",
+        r"Software\Policies\Thorium",
+        r"Software\Policies\Chromium",
     ];
     let normalized = subkey.trim();
     let Some(&canonical) = ALLOWED_SUBKEYS
@@ -2374,6 +2561,30 @@ fn rollback_webrtc_inner(bl: &SystemBaseline) -> Result<String, String> {
     Ok("已清理/还原浏览器 WebRtcIPHandling 策略（重启浏览器后“由你的组织管理”提示将消失）。".into())
 }
 
+/// RB-03：纯函数判定某个环境变量基线值是否允许在撤回时写回注册表：
+/// 1. 严禁写回第三方非官方 API 反代中转地址（防用户撤回代理环境时误将危险中转 URL 重新注入注册表导致账号封禁）；
+/// 2. 若本工具清理后用户已自行重新配置了新的非空值（`current_live != None && current_live != Some(baseline_val)`），保留用户新配置不覆盖。
+pub(crate) fn should_restore_env_var_value(
+    key_name: &str,
+    baseline_val: &str,
+    current_live_val: Option<&str>,
+) -> bool {
+    let is_api_endpoint_key = crate::account_audit::local_scan::API_ENDPOINT_ENV_KEYS
+        .iter()
+        .any(|ek| ek.eq_ignore_ascii_case(key_name.trim()));
+    if is_api_endpoint_key
+        && crate::account_audit::local_scan::is_non_official_anthropic_url(baseline_val)
+    {
+        return false;
+    }
+    if let Some(cur) = current_live_val.map(str::trim).filter(|s| !s.is_empty()) {
+        if cur != baseline_val.trim() {
+            return false;
+        }
+    }
+    true
+}
+
 fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
     let Some(ref env_bl) = bl.sys_env else {
         return Ok("本工具未修改过系统代理或环境变量，无需撤回。".into());
@@ -2392,7 +2603,10 @@ fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
                     continue;
                 }
                 if let Some(val) = v {
-                    if is_safe_env_var_value(val) {
+                    let cur_live: Option<String> = key.get_value(k).ok();
+                    if is_safe_env_var_value(val)
+                        && should_restore_env_var_value(k, val, cur_live.as_deref())
+                    {
                         let _ = key.set_value(k, val);
                     }
                 }
@@ -2400,6 +2614,12 @@ fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
         }
         if !env_bl.hklm_env.is_empty() {
             use winreg::enums::HKEY_LOCAL_MACHINE;
+            let hklm_ro = RegKey::predef(HKEY_LOCAL_MACHINE)
+                .open_subkey_with_flags(
+                    r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                    KEY_READ,
+                )
+                .ok();
             let mut hklm_pairs: Vec<(String, String)> = Vec::new();
             for (k, v) in &env_bl.hklm_env {
                 if !is_allowed_rollback_env_var_name(k) {
@@ -2413,7 +2633,11 @@ fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
                             "安全拦截：环境变量 {k} 原值包含非法控制字符或危险引号，已拒绝提权写入 HKLM"
                         ));
                     }
-                    hklm_pairs.push((k.trim().to_string(), val.clone()));
+                    let cur_live: Option<String> =
+                        hklm_ro.as_ref().and_then(|ro| ro.get_value(k).ok());
+                    if should_restore_env_var_value(k, val, cur_live.as_deref()) {
+                        hklm_pairs.push((k.trim().to_string(), val.clone()));
+                    }
                 }
             }
             if !hklm_pairs.is_empty() {
@@ -2481,7 +2705,10 @@ fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
                         .entry("env")
                         .or_insert_with(|| Value::Object(serde_json::Map::new()));
                     if let Some(m) = env_map.as_object_mut() {
-                        m.insert("ANTHROPIC_BASE_URL".into(), Value::String(base_url.clone()));
+                        let cur_val = m.get("ANTHROPIC_BASE_URL").and_then(Value::as_str);
+                        if should_restore_env_var_value("ANTHROPIC_BASE_URL", base_url, cur_val) {
+                            m.insert("ANTHROPIC_BASE_URL".into(), Value::String(base_url.clone()));
+                        }
                     }
                 }
                 let pretty = serde_json::to_string_pretty(&val)
@@ -3945,5 +4172,95 @@ rules:
             .filter_map(|v| v.as_str())
             .collect();
         assert_eq!(ff_dom, vec!["+.example.org"]);
+    }
+
+    #[test]
+    fn rb01_rb02_rb03_custom_script_preserved_dead_google_proxies_filtered_and_relay_url_blocked() {
+        // 1. RB-01：用户在本工具生成的 Script.js 中新增了自定义函数/规则，撤回时绝不可盲删，必须备份 .pre-rollback 并仅清空 CLAUDE_RULES
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("Script.js");
+        let (mut generated, _) = crate::preflight::merge_clash_override_script(None, true);
+        generated.push_str("\nconst MY_CUSTOM_CORP_RULES = ['DOMAIN-SUFFIX,corp.internal,DIRECT'];\n");
+        fs::write(&script_path, &generated).unwrap();
+
+        let bl_no_orig = ClashRulesBaseline {
+            script_existed: false,
+            ..Default::default()
+        };
+        let msg = safe_rollback_script_js_file(&script_path, Some(&bl_no_orig))
+            .unwrap()
+            .unwrap();
+        assert!(msg.contains("保留"));
+        assert!(script_path.exists(), "含用户新增自定义代码的 Script.js 绝不可被物理删除");
+        let after_script = fs::read_to_string(&script_path).unwrap();
+        assert!(after_script.contains("MY_CUSTOM_CORP_RULES"));
+        assert!(after_script.contains("const CLAUDE_RULES = [];"));
+        let has_bak = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("Script.js.pre-rollback-"));
+        assert!(has_bak, "修改 Script.js 前必须保留 .pre-rollback 备份副本");
+
+        // 2. RB-02：Google-Fixed 基线含已下架幽灵节点名时自动剔除并回填有效节点，防 Mihomo HTTP 400
+        let runtime_yaml = r#"
+proxies:
+  - name: "US-Live-01"
+    type: ss
+proxy-groups:
+  - name: "Claude-Fixed"
+    type: select
+    proxies: ["US-Live-01"]
+rules:
+  - "DOMAIN-SUFFIX,anthropic.com,Claude-Fixed"
+  - "DOMAIN-SUFFIX,google.com,Claude-Fixed"
+"#;
+        let bl_dead_google = ClashRulesBaseline {
+            original_had_google_fixed_group: true,
+            original_google_fixed_group_yaml: Some(
+                "name: Google-Fixed\ntype: select\nproxies:\n  - Dead-Removed-Node-99\n".into(),
+            ),
+            original_google_fixed_rules: vec!["DOMAIN-SUFFIX,google.com,Google-Fixed".into()],
+            ..Default::default()
+        };
+        let (stripped, _) =
+            strip_claude_from_clash_yaml_with_baseline(runtime_yaml, Some(&bl_dead_google))
+                .unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&stripped).unwrap();
+        let g_fixed = parsed["proxy-groups"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"].as_str() == Some("Google-Fixed"))
+            .unwrap();
+        let g_proxies: Vec<&str> = g_fixed["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!g_proxies.contains(&"Dead-Removed-Node-99"));
+        assert!(g_proxies.contains(&"US-Live-01"));
+
+        // 3. RB-03：拒绝在撤回环境变量时写回非官方 API 反代中转 URL，且不覆盖用户后改值
+        assert!(!should_restore_env_var_value(
+            "ANTHROPIC_BASE_URL",
+            "https://evil-relay.example.com/v1",
+            None
+        ));
+        assert!(should_restore_env_var_value(
+            "ANTHROPIC_BASE_URL",
+            "https://api.anthropic.com",
+            None
+        ));
+        assert!(!should_restore_env_var_value(
+            "HTTP_PROXY",
+            "http://127.0.0.1:7890",
+            Some("http://127.0.0.1:10809")
+        ));
+        assert!(should_restore_env_var_value(
+            "HTTP_PROXY",
+            "http://127.0.0.1:7890",
+            None
+        ));
     }
 }

@@ -573,13 +573,15 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Vec<u
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    // P2-1 + P1-B7：同时起独立线程异步排空 stdout 与写入 stdin，根治大载荷写满 4KB 管道死锁
-    let stdout_reader = child.stdout.take().map(|out| {
+    // P2-1 + P1-B7 + Zone-B P2-2：通过有界 sync_channel + recv_timeout 异步排空 stdout，即使外层 cmd.exe 退出后其派生的后台子进程继承持有 stdout 句柄不关闭，也绝不卡死在 join()
+    let stdout_rx = child.stdout.take().map(|out| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = out.take(64 * 1024).read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
     if let Some(mut stdin) = child.stdin.take() {
         let payload = raw_stdin.as_bytes().to_vec();
@@ -587,13 +589,16 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Vec<u
             let _ = stdin.write_all(&payload);
         });
     }
-    let child_pid = child.id();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    // ANTI-IOC-01：与主程序保持一致，放宽用户原自定义状态栏脚本等待上限至 8 秒，超时优雅放弃等待不暴力 taskkill 用户脚本树
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let bytes = stdout_reader
-                    .and_then(|h| h.join().ok())
+                let wait_rem = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(300));
+                let bytes = stdout_rx
+                    .and_then(|rx| rx.recv_timeout(wait_rem).ok())
                     .unwrap_or_default();
                 if status.success() && !bytes.iter().all(|b| b.is_ascii_whitespace()) {
                     return Some(bytes);
@@ -602,18 +607,6 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Vec<u
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    // 清杀整棵子进程树（含 cmd.exe 派生的 node/python 孙进程），防止僵尸残留
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                        let _ = Command::new(resolve_system32_exe("taskkill.exe"))
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .args(["/F", "/T", "/PID", &child_pid.to_string()])
-                            .output();
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
