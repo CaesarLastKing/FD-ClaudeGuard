@@ -43,6 +43,8 @@ export interface AppConfig {
   customClaudeDomains?: string[];
   /** ND-05：用户从「未收录新域雷达」加入 REJECT 的自定义遥测拦截域名 */
   customRejectDomains?: string[];
+  /** 用户在控制台确认「已知悉风险，继续使用当前节点」的节点名列表（静音同节点非禁区动态池提醒） */
+  ackedExitAdvisoryNodes?: string[];
   /** 主窗口持久化边界（只读透传） */
   mainWindowBounds?: { x: number; y: number; width: number; height: number; maximized?: boolean } | null;
   /** 是否已完成 statusLine 桥接自动初始化（只读透传） */
@@ -58,7 +60,7 @@ export interface CustomDomainUpdateResult {
   config: AppConfig;
 }
 
-/** 严格对齐后端 Rust AppConfigPatch（仅允许传入后端实际消费的 22 个配置项，防止误传只读字段被静默丢弃） */
+/** 严格对齐后端 Rust AppConfigPatch（仅允许传入后端实际消费的 23 个配置项，防止误传只读字段被静默丢弃） */
 export type AppConfigPatch = Pick<
   Partial<AppConfig>,
   | "theme"
@@ -83,6 +85,7 @@ export type AppConfigPatch = Pick<
   | "telemetryClaudeSummaryEnabled"
   | "lockCfAndStripeToClaude"
   | "allowTunRouteExclude"
+  | "ackedExitAdvisoryNodes"
 >;
 
 export interface PreflightItem {
@@ -285,6 +288,16 @@ export interface NodeItem {
   ipv6LeakRisk?: boolean;
   /** ND-06：远程 IPv6 逃逸详细说明 */
   ipv6LeakDetail?: string;
+  /** 实测脱敏出口 IP（如 "140.235.xx.xx"） */
+  maskedIp?: string;
+  /** 四维评分拆解：网络传输基础分 */
+  baseScore?: number;
+  /** 四维评分拆解：IP 类型加减分 */
+  ipDelta?: number;
+  /** 四维评分拆解：出口属性加减分 */
+  attrDelta?: number;
+  /** 四维评分拆解：平台可达与网页弹盾加减分 */
+  platDelta?: number;
 }
 
 export interface NodeReport {

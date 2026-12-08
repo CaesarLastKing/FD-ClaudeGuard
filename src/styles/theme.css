@@ -845,11 +845,11 @@ body.hud-window-body,
 .node-col-head,
 .node-row-grid {
   display: grid;
-  grid-template-columns: 186px 142px 92px 138px 114px 76px;
+  grid-template-columns: 196px 114px 84px 118px 118px 106px 72px;
   justify-content: space-between;
   align-items: center;
-  column-gap: 12px;
-  min-width: 820px;
+  column-gap: 10px;
+  min-width: 900px;
 }
 
 .conn-col-head,

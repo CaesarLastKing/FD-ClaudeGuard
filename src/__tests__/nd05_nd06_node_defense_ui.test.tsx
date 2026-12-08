@@ -1,11 +1,12 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_CONFIG, FALLBACK_SNAPSHOT, ipc } from "@/lib/ipc";
+import { DEFAULT_CONFIG, FALLBACK_SNAPSHOT, FALLBACK_PREFLIGHT, ipc } from "@/lib/ipc";
+import { ConsolePage } from "@/pages/ConsolePage";
 import { NodesTrafficPage } from "@/pages/NodesTrafficPage";
 import { useGuardStore } from "@/stores/guardStore";
 import type { ClaudeConn, NodeItem } from "@/types/guard";
 
-describe("ND-05 未收录新域一键收编/拦截 & ND-06 节点动态池/远程 IPv6 逃逸渲染", () => {
+describe("ND-05 未收录新域收编/拦截 & ND-06 正交 7 列出口属性与控制台风险自主确认", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     useGuardStore.setState({
@@ -13,9 +14,11 @@ describe("ND-05 未收录新域一键收编/拦截 & ND-06 节点动态池/远�
         ...DEFAULT_CONFIG,
         customClaudeDomains: [],
         customRejectDomains: [],
+        ackedExitAdvisoryNodes: [],
       },
       snapshot: { ...FALLBACK_SNAPSHOT, clashOnline: true, bgClaudeProcs: 2 },
       nodesSubTab: "traffic",
+      nodesQualityFilter: "usable",
       nodeReport: {
         connected: true,
         endpoint: "pipe",
@@ -132,20 +135,25 @@ describe("ND-05 未收录新域一键收编/拦截 & ND-06 节点动态池/远�
     });
   });
 
-  it("ND-06：节点质量页准确高亮「动态池 (3 IP)」与「远程 IPv6 逃逸」，健康节点保持静默", async () => {
+  it("ND-06 & SCORE-02：正交 7 列在专属「出口属性」列展示固定单 IP / 动态解锁池 / 动态轮询池，且「固定单 IP」胶囊精准筛选", async () => {
     const nodes: NodeItem[] = [
       {
         name: "🇺🇸美国1|原生住宅",
         regionCode: "US",
         regionLabel: "美国 · VLESS",
         nodeType: "VLESS",
+        maskedIp: "64.176.xx.xx",
         delayMs: 141,
         jitterMs: 6,
         dropRatePct: 0,
         blocked: false,
         isCurrent: true,
         score: 96,
-        recommendation: "推荐主节点",
+        baseScore: 86,
+        ipDelta: 5,
+        attrDelta: 3,
+        platDelta: 2,
+        recommendation: "固定首选",
         asnShort: "ISP 住宅",
         riskLevel: "isp",
         riskDetail: "无代理标记",
@@ -161,13 +169,18 @@ describe("ND-05 未收录新域一键收编/拦截 & ND-06 节点动态池/远�
         regionCode: "US",
         regionLabel: "美国 · Trojan",
         nodeType: "Trojan",
+        maskedIp: "104.28.xx.xx",
         delayMs: 156,
         jitterMs: 11,
         dropRatePct: 0,
         blocked: false,
         isCurrent: false,
-        score: 72,
-        recommendation: "动态轮询池 · 慎选",
+        score: 84,
+        baseScore: 90,
+        ipDelta: 0,
+        attrDelta: -6,
+        platDelta: 0,
+        recommendation: "同区动态池",
         asnShort: "常规机房",
         riskLevel: "hosting",
         riskDetail: "0 滥用记录",
@@ -179,26 +192,31 @@ describe("ND-05 未收录新域一键收编/拦截 & ND-06 节点动态池/远�
         ipv6LeakDetail: "",
       },
       {
-        name: "🇯🇵日本1|东京双栈",
-        regionCode: "JP",
-        regionLabel: "日本 · VLESS",
+        name: "🇺🇸美国3|流媒体AI",
+        regionCode: "US",
+        regionLabel: "美国 · VLESS",
         nodeType: "VLESS",
-        delayMs: 78,
-        jitterMs: 5,
+        maskedIp: "140.235.xx.xx",
+        delayMs: 142,
+        jitterMs: 7,
         dropRatePct: 0,
         blocked: false,
         isCurrent: false,
-        score: 64,
-        recommendation: "远程 IPv6 风险",
+        score: 82,
+        baseScore: 91,
+        ipDelta: 0,
+        attrDelta: -9,
+        platDelta: 0,
+        recommendation: "合规动态池",
         asnShort: "常规机房",
         riskLevel: "hosting",
         riskDetail: "0 滥用记录",
         claudeStatus: "ok",
         geminiStatus: "ok",
-        multiIpPool: false,
-        multiIpSampleCount: 1,
+        multiIpPool: true,
+        multiIpSampleCount: 3,
         ipv6LeakRisk: true,
-        ipv6LeakDetail: "远程 IPv6 出口落入禁区 HK",
+        ipv6LeakDetail: "Claude 出口(TW) 与常规出口(US) 跨区分流",
       },
     ];
 
@@ -216,11 +234,90 @@ describe("ND-05 未收录新域一键收编/拦截 & ND-06 节点动态池/远�
     });
 
     render(<NodesTrafficPage />);
-    expect(screen.getByText("抖动 ±11 ms · 动态池 (3 IP)")).toBeInTheDocument();
-    expect(screen.getByText("动态轮询池 · 慎选")).toBeInTheDocument();
-    expect(screen.getByText("远程 IPv6 逃逸")).toBeInTheDocument();
-    expect(screen.getByText("远程 IPv6 风险")).toBeInTheDocument();
-    // 健康节点保持静默 0 漂移
-    expect(screen.getByText("抖动 ±6 ms · 0 漂移")).toBeInTheDocument();
+    const evalTable = screen.getByTestId("nodes-eval-table");
+
+    // 7 列表头包含「IP 类型」「出口属性」「网络质量」
+    expect(within(evalTable).getByText("IP 类型")).toBeInTheDocument();
+    expect(within(evalTable).getByText("出口属性")).toBeInTheDocument();
+    expect(within(evalTable).getByText("网络质量")).toBeInTheDocument();
+
+    // 专属「出口属性」列准确展示三种拓扑，不污染第 3 列与第 5 列
+    expect(within(evalTable).getByText("直出一致")).toBeInTheDocument();
+    expect(within(evalTable).getByText("动态轮询池")).toBeInTheDocument();
+    expect(within(evalTable).getByText("同区多 IP (3 个)")).toBeInTheDocument();
+    expect(within(evalTable).getByText("动态解锁池")).toBeInTheDocument();
+    expect(within(evalTable).getByText("Claude 分流 → TW")).toBeInTheDocument();
+    expect(within(evalTable).getByText("抖动 ±11 ms · 0 漂移")).toBeInTheDocument();
+    expect(within(evalTable).queryByText("远程 IPv6 逃逸")).toBeNull();
+
+    // 点击「固定单 IP」筛选胶囊应精确过滤掉动态轮询池与跨区动态解锁池，仅保留直出固定单 IP 节点
+    const fixedTab = screen.getByTestId("tab-nodes-fixed");
+    expect(fixedTab).toHaveTextContent("固定单 IP");
+    expect(fixedTab).toHaveTextContent("1");
+    fireEvent.click(fixedTab);
+
+    expect(within(evalTable).getByText(/原生住宅/)).toBeInTheDocument();
+    expect(within(evalTable).queryByText(/洛杉矶多线/)).toBeNull();
+    expect(within(evalTable).queryByText(/流媒体AI/)).toBeNull();
+  });
+
+  it("DRIFT-02b：控制台 opt_exit_geo 展示「风险提示」与差异化跳转文案，并支持「已知悉风险，继续使用当前节点」确认闭环", async () => {
+    const updateCfgSpy = vi.spyOn(ipc, "updateConfig").mockImplementation(async (patch) => ({
+      ...useGuardStore.getState().config,
+      ...patch,
+    }));
+    const refreshSpy = vi.spyOn(ipc, "runPreflightChecks").mockResolvedValue(FALLBACK_PREFLIGHT);
+
+    const items = FALLBACK_PREFLIGHT.items.map((it) =>
+      it.id === "opt_exit_geo"
+        ? {
+            ...it,
+            status: "warn" as const,
+            summary: "常规出口 US（140.235.xx.xx）与 Claude 实际出口 TW 不一致（机场动态解锁池）",
+            evidence:
+              "真实出口地址: US · 140.235.xx.xx（常规机房）\nClaude 实际出口: TW · 动态解锁池（跨区分流）\n24h 落地稳定性: 按连接动态轮换（无本机泄漏）\n网页端登录入口: 无 CF 弹盾 (OK)",
+            guide:
+              "机场在服务端将 Claude 分流至 TW 合规出口（无本机泄漏风险）。你可以确认继续使用当前节点，或前往更换出口属地一致的节点。",
+            fixLabel: "前往「节点流量」更换属地一致节点 →",
+          }
+        : { ...it, status: "ok" as const }
+    );
+
+    useGuardStore.setState({
+      activeTab: "console",
+      selectedCheckId: "opt_exit_geo",
+      preflight: { ...FALLBACK_PREFLIGHT, items },
+      snapshot: {
+        ...FALLBACK_SNAPSHOT,
+        healthLevel: "ok",
+        statusLabel: "守护正常",
+        clashOnline: true,
+        currentNode: "🇺🇸美国1|流媒体AI",
+        mustPassed: 12,
+        mustTotal: 12,
+      },
+    });
+
+    render(<ConsolePage />);
+
+    // 保持标准「风险提示」标签（绝不显示“待确认”），保留差异化跳转按钮文案
+    expect(screen.getAllByText("风险提示").length).toBeGreaterThan(0);
+    expect(screen.queryByText("待确认")).toBeNull();
+    expect(screen.getByTestId("btn-opt-exit-goto-nodes")).toHaveTextContent(
+      "前往「节点流量」更换属地一致节点 →"
+    );
+
+    // 点击「已知悉风险，继续使用当前节点」将当前节点写入 ackedExitAdvisoryNodes 并触发预检刷新
+    const ackBtn = screen.getByTestId("btn-ack-current-exit-node");
+    expect(ackBtn).toHaveTextContent("已知悉风险，继续使用当前节点");
+    fireEvent.click(ackBtn);
+
+    await waitFor(() => {
+      expect(updateCfgSpy).toHaveBeenCalledWith({
+        ackedExitAdvisoryNodes: ["🇺🇸美国1|流媒体AI"],
+      });
+      expect(refreshSpy).toHaveBeenCalled();
+    });
   });
 });
+

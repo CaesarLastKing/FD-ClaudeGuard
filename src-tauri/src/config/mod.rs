@@ -105,6 +105,9 @@ pub struct AppConfig {
     /// 企业双 VPN 内网兼容豁免：开启后允许保留 Clash `tun.route-exclude-address` / `strict-route: false`（默认关闭，强制硬化防物理网卡旁路泄漏）
     #[serde(default)]
     pub allow_tun_route_exclude: bool,
+    /// 用户在控制台建议项「出口节点合规性与属地一致性」中已主动确认继续使用的节点名列表（确认后该节点不再提示非禁区动态池/分流黄灯与 90s 换 IP 弹窗；禁区仍 0ms 熔断）
+    #[serde(default)]
+    pub acked_exit_advisory_nodes: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -149,6 +152,7 @@ impl Default for AppConfig {
             custom_reject_domains: Vec::new(),
             statusline_bridge_auto_init_done: false,
             allow_tun_route_exclude: false,
+            acked_exit_advisory_nodes: Vec::new(),
         }
     }
 }
@@ -179,6 +183,7 @@ pub struct AppConfigPatch {
     pub telemetry_claude_summary_enabled: Option<bool>,
     pub lock_cf_and_stripe_to_claude: Option<bool>,
     pub allow_tun_route_exclude: Option<bool>,
+    pub acked_exit_advisory_nodes: Option<Vec<String>>,
 }
 
 impl AppConfig {
@@ -261,6 +266,20 @@ impl AppConfig {
         }
         if let Some(v) = patch.allow_tun_route_exclude {
             self.allow_tun_route_exclude = v;
+        }
+        if let Some(list) = patch.acked_exit_advisory_nodes {
+            let mut dedup = Vec::new();
+            for item in list {
+                let s = item;
+                if !s.trim().is_empty() && !dedup.contains(&s) {
+                    dedup.push(s);
+                }
+            }
+            if dedup.len() > 64 {
+                let excess = dedup.len() - 64;
+                dedup.drain(0..excess);
+            }
+            self.acked_exit_advisory_nodes = dedup;
         }
     }
 }

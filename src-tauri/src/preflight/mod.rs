@@ -1415,12 +1415,14 @@ async fn probe_exit_geo(
             None
         }
     };
-    let (probe_res, anthropic_probe, web_cf_challenge, pure_rtt) = tokio::join!(
-        probe_geo_via_proxy(&proxy_url),
-        probe_anthropic_reachability(&proxy_url),
-        probe_claude_web_cf_challenge(&proxy_url),
-        pure_rtt_fut,
-    );
+    let (probe_res, anthropic_probe, web_cf_challenge, pure_rtt, claude_trace_samples) =
+        tokio::join!(
+            probe_geo_via_proxy(&proxy_url),
+            probe_anthropic_reachability(&proxy_url),
+            probe_claude_web_cf_challenge(&proxy_url),
+            pure_rtt_fut,
+            crate::mihomo::collect_claude_trace_samples(&proxy_url, 2, 140),
+        );
     let elapsed_ms = pure_rtt.unwrap_or_else(|| start.elapsed().as_millis() as u32);
 
     match probe_res {
@@ -1447,7 +1449,37 @@ async fn probe_exit_geo(
                 (true, true) => String::new(),
             };
             let masked = mask_ip_address(&ip);
-            let blocked = is_blocked_country(&country);
+            let ipv4_blocked = is_blocked_country(&country);
+            let (known_pool, known_pool_cnt, known_split, known_split_detail) =
+                if group_ok && !current_node.trim().is_empty() {
+                    crate::mihomo::get_known_node_integrity_observation(current_node)
+                } else {
+                    (false, 0, false, String::new())
+                };
+            let trace_check =
+                crate::mihomo::summarize_claude_trace_samples(&claude_trace_samples, &country);
+            let trace_blocked = trace_check
+                .as_ref()
+                .map(|t| t.blocked_country)
+                .unwrap_or(false);
+            let trace_split = trace_check
+                .as_ref()
+                .map(|t| t.split_risk && !t.blocked_country)
+                .unwrap_or(false);
+            let dual_stack_split =
+                !trace_blocked && (trace_split || (known_split && !known_split_detail.contains("禁区")));
+            let trace_pool = trace_check
+                .as_ref()
+                .map(|t| t.multi_ip_pool)
+                .unwrap_or(false);
+            let multi_ip_pool = trace_pool || known_pool;
+            let multi_ip_count = trace_check
+                .as_ref()
+                .map(|t| t.sample_count)
+                .unwrap_or(0)
+                .max(known_pool_cnt)
+                .max(if multi_ip_pool { 2 } else { 0 });
+            let blocked = ipv4_blocked || trace_blocked;
             let lat_label = format!("{elapsed_ms} ms");
 
             let (asn_purity, risk_level, risk_detail) = classify_ip_purity_and_risk(
@@ -1467,6 +1499,18 @@ async fn probe_exit_geo(
                 blocked,
                 group_ok,
             );
+            // 必须在 record_verified_node_geo_guarded 之后写入本轮动态池/双栈分裂观测，防止 IPv4 变更触发的 invalidate 抹除刚写入的风险观测
+            if group_ok && (multi_ip_pool || dual_stack_split || trace_blocked) {
+                if let Some(ref t) = trace_check {
+                    crate::mihomo::record_runtime_node_integrity_observation(
+                        current_node,
+                        t.multi_ip_pool,
+                        t.sample_count,
+                        t.split_risk,
+                        &t.split_detail,
+                    );
+                }
+            }
 
             let landing_sig = format!("{country}:{masked}");
             let baseline_changed = matches!(
@@ -1474,7 +1518,9 @@ async fn probe_exit_geo(
                 (Some(prev_node), Some(prev_sig))
                     if prev_node == current_node && prev_sig != &landing_sig
             );
-            let landing_drifted = drift_24h > 0 || baseline_changed;
+            let ipv4_landing_drifted = drift_24h > 0 || baseline_changed;
+            // 合规动态解锁池 / 跨区分流仅在建议项 opt_exit_geo 展示风险提示，不污染顶栏「守护正常」与 node_drift_warn
+            let landing_drifted = ipv4_landing_drifted && !multi_ip_pool;
             if landing_drifted {
                 crate::logger::log_event(
                     "WARN",
@@ -1487,7 +1533,7 @@ async fn probe_exit_geo(
                     Some(serde_json::json!({
                         "node": current_node,
                         "current": landing_sig,
-                        "driftCount24h": drift_24h
+                        "driftCount24h": drift_24h,
                     })),
                 );
             }
@@ -1496,7 +1542,7 @@ async fn probe_exit_geo(
             let high_risk_ip = matches!(risk_level, "abuser" | "proxy");
 
             // 必须项 `node_geo`（出口节点真实可达性）仅校验 4 条硬底线：
-            // 非禁区、非 CF 403 拉黑、非高危滥用/公共代理、api.anthropic.com 真实可达。
+            // 非禁区（含 claude.ai 双栈/分流出口非禁区）、非 CF 403 拉黑、非高危滥用/公共代理、api.anthropic.com 真实可达。
             let passed = !blocked && !cf_blocked && anthropic_ok && !high_risk_ip;
 
             if group_ok {
@@ -1514,6 +1560,14 @@ async fn probe_exit_geo(
                 format!("策略组尚未锁死，当前走了默认/直连路由（{country} · {masked}），请先完成上方「策略组与全家桶规则锁死」后再复测")
             } else if cf_blocked {
                 format!("当前出口被 Cloudflare 403 拉黑（{country} · {masked}），请立即前往节点流量更换纯净节点")
+            } else if trace_blocked && !ipv4_blocked {
+                let (t_loc, t_ip) = trace_check
+                    .as_ref()
+                    .map(|t| (t.trace_loc.as_str(), t.trace_masked_ip.as_str()))
+                    .unwrap_or(("禁区", "*"));
+                format!(
+                    "[{FD_ERR_RULE_DRIFT}] claude.ai 实际双栈/分流出口落入禁区 {t_loc}（{t_ip}，常规 IPv4 为 {country}）！禁止启动 Claude"
+                )
             } else if blocked {
                 format!("[{FD_ERR_RULE_DRIFT}] 真实探测出口落入禁区 {country}（{masked}）！禁止启动 Claude")
             } else if high_risk_ip {
@@ -1526,8 +1580,28 @@ async fn probe_exit_geo(
                 )
             };
 
+            let trace_evidence_line = if let Some(ref t) = trace_check {
+                format!(
+                    "\nClaude Edge Trace (claude.ai): {} ({}) | Multi-IP Pool: {} | Split: {}",
+                    t.trace_masked_ip,
+                    t.trace_loc,
+                    if t.multi_ip_pool {
+                        format!("YES ({} distinct IPs in 2 probes)", t.sample_count)
+                    } else {
+                        "NO (Fixed single IP)".into()
+                    },
+                    if t.split_risk {
+                        t.split_detail.as_str()
+                    } else {
+                        "Consistent"
+                    }
+                )
+            } else {
+                String::new()
+            };
+
             let reach_evidence = format!(
-                "Source: {source} (via {proxy_url}) | Latency: {elapsed_ms} ms\nExit IP: {masked} ({country}{loc_detail} · {})\nASN / Org: {} → {asn_purity} ({risk_detail})\nAnthropic API (api.anthropic.com): {anthropic_label}\n说明：账号属地一致性与 24h IP 稳定性已独立移至下方「二、建议优化 → 出口节点合规性与属地一致性」（不阻断启动）。",
+                "Source: {source} (via {proxy_url}) | Latency: {elapsed_ms} ms\nExit IP: {masked} ({country}{loc_detail} · {})\nASN / Org: {} → {asn_purity} ({risk_detail})\nAnthropic API (api.anthropic.com): {anthropic_label}{trace_evidence_line}\n说明：账号属地一致性、双栈动态池预警与 24h IP 稳定性已独立移至下方「二、建议优化 → 出口节点合规性与属地一致性」（不阻断启动）。",
                 if blocked { format!("BLOCKED ({FD_ERR_RULE_DRIFT})") } else { "Whitelisted".into() },
                 if asn_org.is_empty() { "Unknown".into() } else { asn_org.clone() },
             );
@@ -1577,21 +1651,32 @@ async fn probe_exit_geo(
             let geo_cross_mismatch =
                 geo_cons == crate::account_audit::GeoConsistency::CrossContinentMismatch;
             let has_advisory_cross_ip = !advisory_conflicts.is_empty();
-            let opt_has_warn =
-                geo_cross_mismatch || landing_drifted || web_cf_challenge || has_advisory_cross_ip;
+            let node_advisory_acked = !current_node.trim().is_empty()
+                && cfg
+                    .acked_exit_advisory_nodes
+                    .iter()
+                    .any(|n| n.trim() == current_node.trim());
+            let unacked_node_exit_advisory = !node_advisory_acked
+                && (geo_cross_mismatch || dual_stack_split || multi_ip_pool);
+            let opt_has_warn = blocked
+                || high_risk_ip
+                || unacked_node_exit_advisory
+                || has_advisory_cross_ip
+                || landing_drifted
+                || web_cf_challenge;
 
             let bound_geo_line = match &bound_geo {
                 Some(g) if geo_cross_mismatch => format!(
-                    "Bound Account Geo vs Exit: 属地 {g} × 出口 {country}（跨洲错配 · 高风险诱因）"
+                    "属地与出口比对: 属地 {g} × 出口 {country}（跨洲错配）"
                 ),
                 Some(g)
                     if geo_cons
                         == crate::account_audit::GeoConsistency::SameContinentDiffCountry =>
                 {
-                    format!("Bound Account Geo vs Exit: 属地 {g} × 出口 {country}（同洲异国 · 温和兼容）")
+                    format!("属地与出口比对: 属地 {g} × 出口 {country}（同洲兼容）")
                 }
-                Some(g) => format!("Bound Account Geo vs Exit: 属地 {g} × 出口 {country}（同区一致）"),
-                None => "Bound Account Geo vs Exit: 尚未在「账户审计」绑定注册属地（待按需核验）".into(),
+                Some(g) => format!("属地与出口比对: 属地 {g} × 出口 {country}（同区一致）"),
+                None => String::new(),
             };
 
             let advisory_summary_line = advisory_conflicts
@@ -1604,58 +1689,123 @@ async fn probe_exit_geo(
                 })
                 .unwrap_or_default();
 
-            let opt_summary = if geo_cross_mismatch {
+            let trace_loc_disp = trace_check
+                .as_ref()
+                .map(|t| t.trace_loc.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    known_split_detail
+                        .split("出口(")
+                        .nth(1)
+                        .and_then(|rest| rest.split(')').next())
+                        .filter(|cc| cc.len() == 2)
+                        .map(|cc| cc.to_string())
+                })
+                .unwrap_or_else(|| country.clone());
+
+            let opt_summary = if blocked {
+                if trace_blocked && !ipv4_blocked {
+                    format!("常规出口 {country}，但 Claude 实际出口落入禁区 {trace_loc_disp}（请先在上方必过项更换合规海外节点）")
+                } else {
+                    format!("当前出口 {country} 属于禁区（请先在上方必过项更换合规海外节点）")
+                }
+            } else if high_risk_ip {
+                format!("{country} · {asn_purity} · 命中高危共享代理或滥用标记，请更换纯净节点")
+            } else if landing_drifted {
+                format!("{country} · {asn_purity} · 24h 落地 IP 漂移 {drift_24h} 次预警（{masked}）")
+            } else if web_cf_challenge {
+                format!("{country} · {asn_purity} · claude.ai 网页触发 CF 人机盾（API 畅通，不阻断启动）")
+            } else if !node_advisory_acked && geo_cross_mismatch {
                 format!(
                     "账号绑定属地 {} 与当前出口 {country} 跨洲错配（{masked}），建议前往节点流量切回同区节点",
                     bound_geo.as_deref().unwrap_or("?")
                 )
-            } else if landing_drifted {
-                format!("{country} · {asn_purity} · 24h 落地 IP 漂移 {drift_24h} 次预警（{masked}）")
+            } else if !node_advisory_acked && dual_stack_split {
+                let mode_tag = if multi_ip_pool { "机场动态解锁池" } else { "机场跨区分流" };
+                format!(
+                    "常规出口 {country}（{masked}）与 Claude 实际出口 {trace_loc_disp} 不一致（{mode_tag}）"
+                )
+            } else if !node_advisory_acked && multi_ip_pool {
+                format!(
+                    "{country} · {asn_purity} · 当前节点为同区多 IP 动态轮询池（每次连接轮换出口 IP）"
+                )
             } else if has_advisory_cross_ip {
                 advisory_summary_line.clone()
-            } else if web_cf_challenge {
-                format!("{country} · {asn_purity} · claude.ai 网页触发 CF 人机盾（API 畅通，不阻断启动）")
+            } else if node_advisory_acked && (geo_cross_mismatch || dual_stack_split || multi_ip_pool) {
+                format!("已确认继续使用当前节点（{country} · 已静默该节点动态换 IP 提醒）")
             } else if let Some(ref g) = bound_geo {
-                format!("属地 {g} × 出口 {country} 一致 · {asn_purity} · 24h 0 漂移 · 无 CF 弹盾")
+                format!("属地 {g} × 出口 {country} 一致 · {asn_purity} · 固定单 IP · 24h 0 漂移")
             } else {
-                format!("{country} · {asn_purity} · 24h 0 漂移 · 无 CF 弹盾（注册属地可在账户审计按需绑定）")
+                format!("{country} · {asn_purity} · 固定单 IP · 24h 0 漂移 · 无 CF 弹盾")
             };
 
             let cross_ip_evidence = if has_advisory_cross_ip {
                 let details: Vec<String> = advisory_conflicts
                     .iter()
-                    .map(|c| {
-                        format!(
-                            "{}: {}({}) ≠ Claude-Fixed({})",
-                            c.domain, c.matched_group, c.matched_node, c.claude_fixed_node
-                        )
-                    })
+                    .map(|c| format!("{}: {}", c.domain, c.matched_group))
                     .collect();
-                format!("\nCross-Group CF/Stripe Advisory: {}", details.join(" | "))
+                format!("\n跨组冲突提示: {}", details.join(" / "))
             } else {
                 String::new()
             };
 
+            let claude_exit_kv = if trace_blocked {
+                format!("\nClaude 实际出口: {trace_loc_disp} · 落入禁区（禁止使用）")
+            } else if dual_stack_split && multi_ip_pool {
+                format!("\nClaude 实际出口: {trace_loc_disp} · 动态解锁池（跨区分流）")
+            } else if dual_stack_split {
+                format!("\nClaude 实际出口: {trace_loc_disp} · 跨区分流")
+            } else if multi_ip_pool {
+                format!("\n出口属性: 同区动态轮询池（{multi_ip_count} 个不同 IP）")
+            } else {
+                "\n出口属性: 固定单 IP（直出一致）".into()
+            };
+
+            let bound_prefix = if bound_geo_line.is_empty() {
+                String::new()
+            } else {
+                format!("{bound_geo_line}\n")
+            };
+
             let opt_evidence = format!(
-                "{bound_geo_line}\nExit IP & Purity: {masked} ({country}{loc_detail}) · {} → {asn_purity} ({risk_detail})\n24h Landing IP Drift: {} (count={drift_24h})\nClaude Web (claude.ai/login): {}{cross_ip_evidence}",
-                if asn_org.is_empty() { "Unknown".into() } else { asn_org },
-                if landing_drifted { "DRIFT DETECTED (机场后台切换落地 IP)" } else { "Stable (24h 内未漂移)" },
-                if web_cf_challenge { "触发 CF 人机盾（网页端可能反复弹人机验证）" } else { "无 CF 弹盾 (OK)" }
+                "{bound_prefix}真实出口地址: {country} · {masked}（{asn_purity}）{claude_exit_kv}\n24h 落地稳定性: {}\n网页端登录入口: {}{cross_ip_evidence}",
+                if landing_drifted {
+                    format!("DRIFT DETECTED（切换 {drift_24h} 次）")
+                } else if multi_ip_pool {
+                    if node_advisory_acked {
+                        "动态轮换（已确认静默）".into()
+                    } else {
+                        "按连接动态轮换（无本机泄漏）".into()
+                    }
+                } else {
+                    "稳定未漂移（0 次）".into()
+                },
+                if web_cf_challenge { "触发 CF 人机盾" } else { "无 CF 弹盾 (OK)" }
             );
 
-            let opt_guide = if geo_cross_mismatch {
+            let opt_guide = if blocked || high_risk_ip {
+                "当前节点出口已触发上方核心安全红线阻断，请前往「节点流量」切换至合规海外节点。".into()
+            } else if landing_drifted {
+                "同一节点 24 小时内落地 IP 发生静默变更。若确认新 IP 已稳定可点击下方重置漂移基准，或前往更换稳定节点。".into()
+            } else if web_cf_challenge {
+                "Anthropic API 畅通且不阻断启动，但 claude.ai 网页登录入口触发了 Cloudflare 人机盾；如频繁弹验证可前往更换无弹盾节点。".into()
+            } else if !node_advisory_acked && geo_cross_mismatch {
                 format!(
-                    "你在「账户审计」已绑定账号注册属地 {}，但当前出口位于 {country}（跨洲错配）。本项位于建议优化区不阻断启动，但为降低长期风控概率，仍建议前往「节点流量」切回与属地一致的稳定节点。",
+                    "你在「账户审计」已绑定注册属地 {}，但当前节点出口位于 {country}。本项不阻断启动，可按需切回同区节点，或确认继续使用当前节点。",
                     bound_geo.as_deref().unwrap_or("?")
                 )
-            } else if landing_drifted {
-                "同一节点 24 小时内落地 IP 发生静默漂移（机场后台换了出口 IP）。若确认新 IP 已稳定可点击下方重置漂移基准，或前往「节点流量」更换更稳定的静态/ISP 节点。".into()
+            } else if !node_advisory_acked && dual_stack_split {
+                format!(
+                    "机场在服务端将 Claude 分流至 {trace_loc_disp} 合规出口（无本机泄漏风险）。你可以确认继续使用当前节点，或前往更换出口属地一致的节点。"
+                )
+            } else if !node_advisory_acked && multi_ip_pool {
+                "当前节点属地一致且无泄漏风险，但出口 IP 会在同区池内轮换。可确认继续使用，或按需切换固定单 IP 节点。".into()
             } else if has_advisory_cross_ip {
-                "你当前在「系统设置 → 安全策略」关闭了 CF 盾与 Stripe 同步锁定，但浏览器访问这些域名的主代理组节点与 Claude-Fixed 不一致。建议在 Clash 将主组选到同一节点，或前往「系统设置 → 安全策略」重新开启同步锁定（本提示不阻断启动）。".into()
-            } else if web_cf_challenge {
-                "Anthropic API 畅通且不阻断启动，但 claude.ai 网页登录入口触发了 Cloudflare 人机盾；如频繁弹验证可前往「节点流量」更换无弹盾节点。".into()
+                "主代理组节点与 Claude-Fixed 不一致（本提示不阻断启动）。建议在 Clash 将主组选到同一节点。".into()
+            } else if node_advisory_acked && (geo_cross_mismatch || dual_stack_split || multi_ip_pool) {
+                "你已确认继续使用当前节点；运行期仅在出口落入禁区时执行熔断保护，不再重复弹出换 IP 提醒。".into()
             } else {
-                "当前出口合规性、IP 纯净度、24h 稳定性与网页端无弹盾状态均表现良好。".into()
+                "当前出口合规性、单 IP 固定度与网页端无弹盾状态均表现良好。".into()
             };
 
             let item_opt_compliance = PreflightItem {
@@ -1673,10 +1823,16 @@ async fn probe_exit_geo(
                 summary: opt_summary,
                 evidence: opt_evidence,
                 guide: opt_guide,
-                fix_label: if geo_cross_mismatch {
-                    Some("前往「节点流量」切回同区节点 →".into())
+                fix_label: if blocked || high_risk_ip {
+                    Some("前往「节点流量」更换合规海外节点 →".into())
                 } else if landing_drifted || web_cf_challenge {
                     Some("前往「节点流量」更换稳定节点 →".into())
+                } else if !node_advisory_acked && geo_cross_mismatch {
+                    Some("前往「节点流量」切回同区节点 →".into())
+                } else if !node_advisory_acked && dual_stack_split {
+                    Some("前往「节点流量」更换属地一致节点 →".into())
+                } else if !node_advisory_acked && multi_ip_pool {
+                    Some("前往「节点流量」更换固定单 IP 节点 →".into())
                 } else {
                     None
                 },
@@ -1761,6 +1917,7 @@ pub struct GeoProbeInfo {
 }
 
 /// 综合 ASN 机构名与 IP 情报标记输出 4 档纯净度：(展示名, risk_level, 紧凑说明)
+/// SCORE-02 严格分级：封堵廉价 VPS / 伪原生空壳 LLC 冒充「ISP 住宅」，以及 `ipinfo.io` 缺失 `is_datacenter` 字段时的盲赠漏洞
 pub fn classify_ip_purity_and_risk(
     org: &str,
     is_datacenter: Option<bool>,
@@ -1779,15 +1936,111 @@ pub fn classify_ip_purity_and_risk(
     }
     let l = org.to_lowercase();
     let hosting_kw = [
-        "amazon", "aws", "google", "microsoft", "azure", "digitalocean", "linode", "akamai",
-        "vultr", "hetzner", "ovh", "oracle", "alibaba", "tencent", "choopa", "m247", "datacamp",
-        "hosting", "cloud", "vps", "server",
+        "amazon",
+        "aws",
+        "google",
+        "microsoft",
+        "azure",
+        "digitalocean",
+        "linode",
+        "akamai",
+        "vultr",
+        "hetzner",
+        "ovh",
+        "oracle",
+        "alibaba",
+        "tencent",
+        "choopa",
+        "m247",
+        "datacamp",
+        "hosting",
+        "cloud",
+        "vps",
+        "server",
+        "datacenter",
+        "data center",
+        "colocation",
+        "dmit",
+        "xtom",
+        "misaka",
+        "bandwagon",
+        "it7 ",
+        "racknerd",
+        "spartan",
+        "contabo",
+        "leaseweb",
+        "cogent",
+        "zenlayer",
+        "gcore",
+        "bunny",
+        "fastly",
+        "cloudflare",
+        "kamatera",
+        "hostinger",
+        "ionos",
+        "interserver",
+        "frantech",
+        "buyvm",
+        "wap.ac",
+        "komi llc",
+        "melbikomas",
+        "sharktech",
+        "psychz",
+        "multacom",
+        "quadranet",
+        "colocrossing",
+        "hivelocity",
+        "equinix",
+        "megaport",
+        "worldstream",
+        "hosthatch",
+        "virtono",
+        "clouvider",
+        "hybula",
+        "anexia",
     ];
     if hosting_kw.iter().any(|k| l.contains(k)) {
         return ("常规机房", "hosting", "0 滥用记录");
     }
-    if is_datacenter == Some(false) || !l.is_empty() {
+    if is_datacenter == Some(false) {
         return ("ISP 住宅", "isp", "无代理标记");
+    }
+    let residential_isp_kw = [
+        "residential",
+        "telecom",
+        "telekom",
+        "broadband",
+        "cable",
+        "comcast",
+        "verizon",
+        "at&t",
+        "charter",
+        "spectrum",
+        "t-mobile",
+        "vodafone",
+        "orange",
+        "chunghwa",
+        "hinet",
+        "taiwan mobile",
+        "far eastone",
+        "kddi",
+        "softbank",
+        "ntt",
+        "so-net",
+        "kt corp",
+        "sk broadband",
+        "lg uplus",
+        "singtel",
+        "starhub",
+        "telstra",
+        "optus",
+        "virgin media",
+    ];
+    if residential_isp_kw.iter().any(|k| l.contains(k)) {
+        return ("ISP 住宅", "isp", "无代理标记");
+    }
+    if !l.is_empty() {
+        return ("常规机房", "hosting", "0 滥用记录");
     }
     ("待验 IP", "unknown", "未识别 ASN")
 }
@@ -1937,6 +2190,23 @@ pub async fn probe_geo_via_proxy(proxy_url: &str) -> Result<GeoProbeInfo, String
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    let asn_type_hosting = val
+                        .get("asn")
+                        .and_then(|a| a.get("type"))
+                        .and_then(|v| v.as_str())
+                        .map(|t| t.eq_ignore_ascii_case("hosting"))
+                        .unwrap_or(false);
+                    let company_type_hosting = val
+                        .get("company")
+                        .and_then(|c| c.get("type"))
+                        .and_then(|v| v.as_str())
+                        .map(|t| t.eq_ignore_ascii_case("hosting"))
+                        .unwrap_or(false);
+                    let is_dc = match val.get("is_datacenter").and_then(|v| v.as_bool()) {
+                        Some(true) => Some(true),
+                        Some(false) if asn_type_hosting || company_type_hosting => Some(true),
+                        other => other,
+                    };
                     return Ok(GeoProbeInfo {
                         ip: ip.to_string(),
                         country: country.to_uppercase(),
@@ -1945,7 +2215,7 @@ pub async fn probe_geo_via_proxy(proxy_url: &str) -> Result<GeoProbeInfo, String
                         timezone,
                         asn_org: org,
                         source: "api.ipapi.is",
-                        is_datacenter: val.get("is_datacenter").and_then(|v| v.as_bool()),
+                        is_datacenter: is_dc,
                         is_vpn: val.get("is_vpn").and_then(|v| v.as_bool()),
                         is_proxy: val.get("is_proxy").and_then(|v| v.as_bool()),
                         is_abuser: val.get("is_abuser").and_then(|v| v.as_bool()),
@@ -9210,6 +9480,20 @@ mod tests {
         assert_eq!(
             classify_ip_purity_and_risk("Any Org", Some(true), Some(false), Some(false), Some(true)),
             ("高危滥用", "abuser", "命中滥用黑名单")
+        );
+        // SCORE-02：伪原生 VPS 托管商（如 WAP.AC / Komi LLC / Melbikomas / DMIT）即便上游库返回 hosting=false，也必须诚实归入常规机房而非虚标 ISP 住宅
+        assert_eq!(
+            classify_ip_purity_and_risk("AS401443 WAP.AC LLC", Some(false), Some(false), Some(false), Some(false)),
+            ("常规机房", "hosting", "0 滥用记录")
+        );
+        assert_eq!(
+            classify_ip_purity_and_risk("AS401243 Komi LLC", None, None, None, None),
+            ("常规机房", "hosting", "0 滥用记录")
+        );
+        // 真民用宽带运营商在无 is_datacenter 字段时依然准确识别为 ISP 住宅
+        assert_eq!(
+            classify_ip_purity_and_risk("AS3462 Chunghwa Telecom Co., Ltd.", None, None, None, None),
+            ("ISP 住宅", "isp", "无代理标记")
         );
 
         assert_eq!(compute_timezone_hour_gap(8, "AU"), Some((0, "UTC+8 ~ UTC+11")));

@@ -219,6 +219,16 @@ fn is_recent_intentional_node_switch(node_name: &str) -> bool {
     false
 }
 
+fn is_any_recent_intentional_node_switch() -> bool {
+    let lock = LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((_, ts)) = *guard {
+            return ts.elapsed() <= Duration::from_secs(18);
+        }
+    }
+    false
+}
+
 /// v0.4.27：防裸奔入口分级决策原语（区分「真实裸奔致命红灯」与「单号待确认/脚本升级等软性黄灯」，杜绝重启后误杀正常 Claude 会话）
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AntiNakedLaunchAction {
@@ -3066,12 +3076,11 @@ fn spawn_deep_node_audit_task(
                     cancelled = true;
                     break;
                 }
-                let run_integrity = target_node.is_some();
-                // P1-8：单节点探测接入实时取消监听，用户手动切节点或点击停止时百毫秒内中止当前探测，避免 5~15s 探测完成后反覆写用户选定的节点
+                // v0.4.37 SCORE-02：全量/范围/单点深度核验统一开启 3 次独立连接单 IP 稳定性与双栈逃逸检测，杜绝批量核验漏检动态轮询池或双栈禁区
                 let probe_fut = probe_single_node_deep_via_proxy_with_integrity(
                     node_name,
                     mixed_port,
-                    run_integrity,
+                    true,
                 );
                 let cancel_fut = async {
                     loop {
@@ -4873,7 +4882,13 @@ fn recompute_snapshot_health_after_ks_clear(snap: &mut GuardSnapshot) {
         snap.status_label = format!("{must_fail} 项待办");
     } else if snap.node_drift_warn {
         snap.health_level = "warn".into();
-        snap.status_label = "落地 IP 静默漂移".into();
+        if !snap.status_label.contains("双栈")
+            && !snap.status_label.contains("轮询池")
+            && !snap.status_label.contains("动态池")
+            && !snap.status_label.contains("外部变更")
+        {
+            snap.status_label = "落地 IP 静默漂移".into();
+        }
     } else {
         snap.health_level = "ok".into();
         snap.status_label = "守护正常".into();
@@ -7149,6 +7164,12 @@ fn spawn_background_engines(app: AppHandle) {
         let mut ticker = tokio::time::interval(Duration::from_secs(90));
         ticker.tick().await;
         let mut last_node_trace_fp: Option<(String, String, String)> = None; // (node_name, ip_fp, loc)
+        let mut per_node_drift_notify_at: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
+        let mut per_node_seen_fps: std::collections::HashMap<
+            String,
+            std::collections::HashSet<String>,
+        > = std::collections::HashMap::new();
         loop {
             ticker.tick().await;
             if is_deep_audit_running() || is_within_safe_launch_guard_window() {
@@ -7157,7 +7178,7 @@ fn spawn_background_engines(app: AppHandle) {
             let Some(st) = app_drift.try_state::<AppState>() else {
                 continue;
             };
-            let (bg_procs, ks_active, clash_online, mixed_port, cur_node) = st
+            let (bg_procs, ks_active, clash_online, mixed_port, cur_node, snap_region, already_drift_warn) = st
                 .snapshot
                 .read()
                 .map(|s| {
@@ -7167,17 +7188,31 @@ fn spawn_background_engines(app: AppHandle) {
                         s.clash_online,
                         s.clash_port,
                         s.current_node.clone(),
+                        s.region_code.clone(),
+                        s.node_drift_warn,
                     )
                 })
-                .unwrap_or((0, false, false, 7890, String::new()));
+                .unwrap_or((0, false, false, 7890, String::new(), String::new(), false));
             if bg_procs == 0 || ks_active || !clash_online || mixed_port == 0 {
                 continue;
             }
-            let calm_24h = st
+            // P1 切节点竞态保护：预检/切节点过渡窗口内跳过非禁区节点归因，并在探测前后复核 Mihomo 实时选中节点一致
+            let in_switch_or_preflight =
+                st.preflight_gate.try_lock().is_err() || is_any_recent_intentional_node_switch();
+            let live_node_before =
+                crate::mihomo::fetch_current_claude_fixed_selected_node().await;
+            let (calm_24h, node_acked) = st
                 .config
                 .read()
-                .map(|c| c.calm_24h)
-                .unwrap_or(false);
+                .map(|c| {
+                    (
+                        c.calm_24h,
+                        c.acked_exit_advisory_nodes
+                            .iter()
+                            .any(|n| n.trim() == cur_node.trim()),
+                    )
+                })
+                .unwrap_or((false, false));
             let Some((masked_ip, ip_fp, loc)) =
                 crate::mihomo::probe_exit_trace_lightweight(mixed_port).await
             else {
@@ -7273,49 +7308,138 @@ fn spawn_background_engines(app: AppHandle) {
                 .await;
                 continue;
             }
+
+            // 非禁区归因前校验节点未处于切换过渡态（禁区 0ms 热熔断已在上方优先执行，绝不受影响）
+            let live_node_after =
+                crate::mihomo::fetch_current_claude_fixed_selected_node().await;
+            let node_stable_across_probe = !in_switch_or_preflight
+                && !cur_node.is_empty()
+                && live_node_before.as_deref() == Some(cur_node.as_str())
+                && live_node_after.as_deref() == Some(cur_node.as_str());
+            if !node_stable_across_probe {
+                continue;
+            }
+
+            let is_valid_cc = |cc: &str| {
+                !cc.is_empty()
+                    && !cc.eq_ignore_ascii_case("GL")
+                    && !cc.eq_ignore_ascii_case("XX")
+                    && !cc.eq_ignore_ascii_case("T1")
+                    && !cc.eq_ignore_ascii_case("UNKNOWN")
+            };
+
+            if !cur_node.is_empty() {
+                let entry = per_node_seen_fps.entry(cur_node.clone()).or_default();
+                if entry.len() < 8 {
+                    entry.insert(ip_fp.clone());
+                }
+            }
+            let seen_ip_cnt = per_node_seen_fps
+                .get(&cur_node)
+                .map(|s| s.len().min(u8::MAX as usize) as u8)
+                .unwrap_or(1);
+
+            let snap_split = is_valid_cc(&snap_region)
+                && is_valid_cc(&loc)
+                && !snap_region.eq_ignore_ascii_case(&loc);
+            if snap_split {
+                let split_detail = format!("Claude 出口位于 {loc}（常规出口 {snap_region}）");
+                crate::mihomo::record_runtime_node_integrity_observation(
+                    &cur_node,
+                    seen_ip_cnt >= 2,
+                    seen_ip_cnt,
+                    true,
+                    &split_detail,
+                );
+            }
+
             if let Some((ref prev_node, ref prev_fp, ref prev_loc)) = last_node_trace_fp {
                 if !cur_node.is_empty() && prev_node == &cur_node && prev_fp != &ip_fp {
-                    let cross_country = !prev_loc.is_empty() && !loc.is_empty() && prev_loc != &loc;
-                    logger::log_warn(
-                        "radar",
-                        format!(
-                            "90s 轻量漂移哨兵检测到锁定节点后台静默换 IP (prev_loc={prev_loc} -> now_loc={loc}, now_ip={masked_ip}, calm_24h={calm_24h})"
-                        ),
-                    );
-                    if calm_24h || cross_country {
-                        let title = if cross_country {
-                            "FD Claude Guard 警告：节点后台跨国漂移"
+                    let cross_country = (is_valid_cc(prev_loc) && is_valid_cc(&loc) && prev_loc != &loc)
+                        || snap_split;
+                    let split_detail = if cross_country {
+                        let base_cc = if snap_split {
+                            snap_region.as_str()
                         } else {
-                            "FD Claude Guard 24h 冷静期警告：出口 IP 静默变更"
+                            prev_loc.as_str()
                         };
+                        format!("Claude 出口位于 {loc}（常规出口 {base_cc}）")
+                    } else {
+                        String::new()
+                    };
+                    crate::mihomo::record_runtime_node_integrity_observation(
+                        &cur_node,
+                        true,
+                        seen_ip_cnt.max(2),
+                        cross_country,
+                        &split_detail,
+                    );
+
+                    // 用户已在控制台点击「已知悉风险，继续使用当前节点」时完全静默非禁区换 IP 弹窗；未确认时按节点 30 分钟冷却防轰炸
+                    let should_popup = !node_acked
+                        && (calm_24h || cross_country)
+                        && should_notify_non_blocked_node_drift(
+                            &mut per_node_drift_notify_at,
+                            &cur_node,
+                            Instant::now(),
+                        );
+
+                    if should_popup {
+                        logger::log_warn(
+                            "radar",
+                            format!(
+                                "90s 轻量漂移哨兵检测到锁定节点动态轮换/跨区出口 (node={cur_node}, prev_loc={prev_loc} -> now_loc={loc}, now_ip={masked_ip}, seen_ips={}, calm_24h={calm_24h})，已触发首次提示并启动 30 分钟同节点提醒冷却",
+                                seen_ip_cnt.max(2)
+                            ),
+                        );
+                        let title = "FD Claude Guard 提示：当前节点采用动态轮换出口";
                         let body = if cross_country {
                             format!(
-                                "当前节点在未改名的情况下出口从 {prev_loc} 漂移至 {loc} ({masked_ip})，未强杀你的当前对话，建议保存回复后切换固定静态住宅节点。"
+                                "节点「{cur_node}」访问 Claude 走 {loc} 动态解锁池 ({masked_ip})，无本机泄漏且未中断对话。同节点提醒已静默 30 分钟，也可在控制台点击「已知悉风险，继续使用当前节点」不再提醒。"
                             )
                         } else {
                             format!(
-                                "24h 冷静保护期内检测到节点后台更换了落地 IP ({masked_ip})，未中断你的当前对话，建议避免高频并发并留意节点稳定性。"
+                                "节点「{cur_node}」在同区动态池内轮换了出口 IP ({masked_ip})，未中断当前对话。同节点提醒已静默 30 分钟，也可在控制台确认继续使用当前节点。"
                             )
                         };
                         dispatch_native_alert(
                             &app_drift,
                             &st,
-                            "drift_90s_watch",
+                            &format!("drift_90s_watch:{cur_node}"),
                             true,
                             title,
                             &body,
                         );
                     }
-                    last_node_trace_fp = Some((cur_node, ip_fp, loc));
-                    run_background_preflight_refresh_once(
-                        &app_drift,
-                        "90s 漂移哨兵检出同节点出口 IP 静默变更",
-                    )
-                    .await;
+
+                    last_node_trace_fp = Some((cur_node.clone(), ip_fp, loc));
+                    if should_popup {
+                        run_background_preflight_refresh_once(
+                            &app_drift,
+                            "90s 漂移哨兵首次检出同节点动态轮询池/出口变更",
+                        )
+                        .await;
+                    }
                     continue;
                 }
             }
+            let sync_key = format!("__preflight_sync_split_once__:{cur_node}");
             last_node_trace_fp = Some((cur_node, ip_fp, loc));
+            if snap_split
+                && !node_acked
+                && !already_drift_warn
+                && should_notify_non_blocked_node_drift(
+                    &mut per_node_drift_notify_at,
+                    &sync_key,
+                    Instant::now(),
+                )
+            {
+                run_background_preflight_refresh_once(
+                    &app_drift,
+                    "90s 漂移哨兵首次同步跨区分流属性",
+                )
+                .await;
+            }
         }
     });
 
@@ -7329,6 +7453,27 @@ fn spawn_background_engines(app: AppHandle) {
         }
         let _ = spawn_deep_node_audit_task(app_preaudit, false, None, None, true);
     });
+}
+
+/// DRIFT-02a：非禁区同节点 IP 漂移 / 动态轮询池桌面提醒 30 分钟冷却门禁（纯函数，供生产与单测共用）
+const DRIFT_NON_BLOCKED_ALERT_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+
+fn should_notify_non_blocked_node_drift(
+    cooldown_map: &mut std::collections::HashMap<String, Instant>,
+    node_name: &str,
+    now: Instant,
+) -> bool {
+    let key = node_name.trim();
+    if key.is_empty() {
+        return false;
+    }
+    if let Some(prev) = cooldown_map.get(key) {
+        if now.saturating_duration_since(*prev) < DRIFT_NON_BLOCKED_ALERT_COOLDOWN {
+            return false;
+        }
+    }
+    cooldown_map.insert(key.to_string(), now);
+    true
 }
 
 /// Windows 单实例互斥锁 + 跨进程唤醒事件（兼容开机仅显 HUD 懒创建主窗口模式，双击图标 100% 唤出主控制台）
@@ -9401,5 +9546,40 @@ mod window_size_tests {
             new_kernel_ms < old_kernel_ms * 0.35,
             "PERF-01 内核态 CPU 应压降至少 65%+: old={old_kernel_ms:.2}ms vs new={new_kernel_ms:.2}ms"
         );
+    }
+
+    #[test]
+    fn drift02a_non_blocked_drift_alert_cooldown_throttles_90s_spam_per_node() {
+        let mut map = std::collections::HashMap::new();
+        let t0 = std::time::Instant::now();
+        // 首次在节点 A 检出动态轮询池：应放行弹窗
+        assert!(super::should_notify_non_blocked_node_drift(
+            &mut map,
+            "🇺🇸美国1|流媒体AI",
+            t0
+        ));
+        // 90 秒后同一节点再次轮换 IP：必须在 30 分钟冷却期内静默，不再弹窗轰炸
+        assert!(!super::should_notify_non_blocked_node_drift(
+            &mut map,
+            "🇺🇸美国1|流媒体AI",
+            t0 + std::time::Duration::from_secs(90)
+        ));
+        assert!(!super::should_notify_non_blocked_node_drift(
+            &mut map,
+            "🇺🇸美国1|流媒体AI",
+            t0 + std::time::Duration::from_secs(29 * 60 + 59)
+        ));
+        // 若用户切换到另一节点 B 发生漂移：不受节点 A 冷却影响，立即提醒
+        assert!(super::should_notify_non_blocked_node_drift(
+            &mut map,
+            "🇯🇵日本1|多线节点",
+            t0 + std::time::Duration::from_secs(120)
+        ));
+        // 满 30 分钟后若仍停留在节点 A 且继续漂移：允许再次温和提醒一次
+        assert!(super::should_notify_non_blocked_node_drift(
+            &mut map,
+            "🇺🇸美国1|流媒体AI",
+            t0 + std::time::Duration::from_secs(30 * 60 + 1)
+        ));
     }
 }

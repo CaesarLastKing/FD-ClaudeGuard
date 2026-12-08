@@ -323,11 +323,11 @@ export function parseEvidenceKv(evidence: string): EvidenceKvRow[] | null {
       /^(ok|pass|true|enabled|online|clean|0\s*(?:项|条|个)?[^。\n]*冲突|0\s*(?:命中|项|命中（干净）|\(clean\))|已通过|正常|在线|无泄漏|官方默认|管理员直写就绪|未登录|未登录（环境纯净）|已确认继续使用当前号|已核实放行（本次会话）|无)$/i.test(
         v
       ) ||
-      /\(OK\)|（安全）|（就绪）|已阻断|无直连豁免|原生直连|已开启降噪|已豁免|已禁用非代理|全部物理网卡已禁用|稳定未漂移|已拦截/i.test(
+      /\(OK\)|（安全）|（就绪）|已阻断|无直连豁免|原生直连|已开启降噪|已豁免|已禁用非代理|全部物理网卡已禁用|稳定未漂移|直出一致|已确认静默|已拦截/i.test(
         `${rawV} ${v}`
       );
     const isSoftNotice =
-      /非封号|不阻断启动|待确认当前号|仍为上次污染节点|存在旧凭据或会话残留|warn|drift|待实测|待探测|待审计|待实查|待检测|待核对|待扫描|警告/i.test(
+      /非封号|不阻断启动|待确认当前号|仍为上次污染节点|存在旧凭据或会话残留|动态解锁池|动态轮询池|跨区分流|跨洲错配|按连接动态轮换|触发 CF 人机盾|warn|drift|待实测|待探测|待审计|待实查|待检测|待核对|待扫描|警告/i.test(
         `${rawV} ${v}`
       );
 
@@ -413,6 +413,7 @@ export function ConsolePage() {
   const [resettingDrift, setResettingDrift] = useState(false);
   const [confirmingAcct, setConfirmingAcct] = useState(false);
   const [ackingBanWarn, setAckingBanWarn] = useState(false);
+  const [ackingExitNode, setAckingExitNode] = useState(false);
   const [showRawEvidence, setShowRawEvidence] = useState(false);
   const [copiedEvidence, setCopiedEvidence] = useState(false);
 
@@ -421,10 +422,12 @@ export function ConsolePage() {
     setCopiedEvidence(false);
   }, [selectedId]);
   const config = useGuardStore((s) => s.config);
+  const updateConfig = useGuardStore((s) => s.updateConfig);
   const deepAudit = useGuardStore((s) => s.deepAudit);
   const cancelDeepNodeAudit = useGuardStore((s) => s.cancelDeepNodeAudit);
   const setActiveTab = useGuardStore((s) => s.setActiveTab);
   const setNodesSubTab = useGuardStore((s) => s.setNodesSubTab);
+  const setNodesQualityFilter = useGuardStore((s) => s.setNodesQualityFilter);
 
   const [remainSec, setRemainSec] = useState<number>(() =>
     Math.max(1, Math.round(FULL_AUDIT_INTERVAL_MS / 1000))
@@ -636,6 +639,13 @@ export function ConsolePage() {
     if (item.id === "node_geo" || item.id === "opt_exit_geo") {
       setActiveTab("nodes");
       setNodesSubTab("quality");
+      if (item.fixLabel?.includes("切回同区")) {
+        setNodesQualityFilter("same");
+      } else if (item.fixLabel?.includes("固定单 IP")) {
+        setNodesQualityFilter("fixed");
+      } else {
+        setNodesQualityFilter("usable");
+      }
       return;
     }
     if (item.id === "claude_ban") {
@@ -1538,7 +1548,11 @@ export function ConsolePage() {
                             className="guard-btn guard-btn-flat"
                             disabled={fixing || checking || resettingDrift}
                             style={{ width: "100%" }}
-                            onClick={() => setActiveTab("nodes")}
+                            onClick={() => {
+                              setActiveTab("nodes");
+                              setNodesSubTab("quality");
+                              setNodesQualityFilter("usable");
+                            }}
                           >
                             <span>前往「节点流量」更换稳定节点 →</span>
                           </button>
@@ -1658,6 +1672,66 @@ export function ConsolePage() {
                               <span>{selectedItem.fixLabel || "清理登录状态（先备份）"}</span>
                             </button>
                           )}
+                        </>
+                      ) : selectedItem.id === "opt_exit_geo" &&
+                        selectedItem.status === "warn" &&
+                        Boolean(snapshot.currentNode.trim()) &&
+                        snapshot.clashOnline &&
+                        !selectedItem.evidence.includes("跨组冲突提示:") &&
+                        Boolean(
+                          selectedItem.fixLabel &&
+                            (selectedItem.fixLabel.includes("切回同区节点") ||
+                              selectedItem.fixLabel.includes("更换属地一致节点") ||
+                              selectedItem.fixLabel.includes("更换固定单 IP 节点"))
+                        ) ? (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="btn-opt-exit-goto-nodes"
+                            className="guard-btn guard-btn-primary"
+                            disabled={fixing || checking || ackingExitNode}
+                            style={{ width: "100%", height: 32 }}
+                            onClick={() => handleFixItemClick(selectedItem)}
+                          >
+                            <span>{selectedItem.fixLabel}</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="btn-ack-current-exit-node"
+                            className="guard-btn guard-btn-flat"
+                            disabled={fixing || checking || ackingExitNode}
+                            style={{ width: "100%" }}
+                            onClick={async () => {
+                              const rawNode = snapshot.currentNode;
+                              if (!rawNode.trim()) return;
+                              setAckingExitNode(true);
+                              try {
+                                const nextList = Array.from(
+                                  new Set([...(config.ackedExitAdvisoryNodes ?? []), rawNode])
+                                );
+                                await updateConfig({ ackedExitAdvisoryNodes: nextList });
+                                await refreshPreflight(true);
+                                pushToast(
+                                  "已确认继续使用当前节点",
+                                  `已静默「${rawNode.trim()}」的非禁区动态换 IP 提醒（若出口落入禁区仍保持 0ms 自动熔断）。`,
+                                  "ok"
+                                );
+                              } catch (err) {
+                                pushToast("保存节点确认状态失败", String(err), "danger");
+                              } finally {
+                                setAckingExitNode(false);
+                              }
+                            }}
+                          >
+                            {ackingExitNode && (
+                              <Loader2 size={13} strokeWidth={1.85} className="guard-spin" />
+                            )}
+                            <span>
+                              {ackingExitNode
+                                ? "正在保存并复测..."
+                                : "已知悉风险，继续使用当前节点"}
+                            </span>
+                          </button>
                         </>
                       ) : selectedItem.fixLabel ? (
                         <button

@@ -74,6 +74,7 @@ interface GuardStore {
   activeTab: NavTab;
   auditSubTab: AuditSubTab;
   nodesSubTab: "quality" | "traffic";
+  nodesQualityFilter: "usable" | "fixed" | "same" | "quarantine";
   accountAudit: AccountAuditReport | null;
   accountAuditLoading: boolean;
   accountAuditError: string | null;
@@ -117,6 +118,7 @@ interface GuardStore {
   setActiveTab: (tab: NavTab) => void;
   setAuditSubTab: (sub: AuditSubTab) => void;
   setNodesSubTab: (sub: "quality" | "traffic") => void;
+  setNodesQualityFilter: (filter: "usable" | "fixed" | "same" | "quarantine") => void;
   refreshStartupAudit: () => Promise<void>;
   setStartupAudit: (report: StartupAuditReport) => void;
   refreshAccountAudit: (silent?: boolean) => Promise<void>;
@@ -220,6 +222,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   activeTab: "console",
   auditSubTab: "audit",
   nodesSubTab: "quality",
+  nodesQualityFilter: "usable",
   accountAudit: null,
   accountAuditLoading: false,
   accountAuditError: null,
@@ -713,6 +716,10 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
 
   setNodesSubTab(sub) {
     set({ nodesSubTab: sub });
+  },
+
+  setNodesQualityFilter(filter) {
+    set({ nodesQualityFilter: filter });
   },
 
   setSelectedCheckId(id) {

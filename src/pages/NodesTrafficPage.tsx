@@ -12,7 +12,7 @@ import {
 import { useGuardStore } from "@/stores/guardStore";
 import type { ClaudeConn, CustomDomainAction, NodeItem } from "@/types/guard";
 
-type NodeFilterTab = "usable" | "same" | "quarantine";
+type NodeFilterTab = "usable" | "fixed" | "same" | "quarantine";
 type FlowFilterTab = "all" | "client" | "web" | "anomaly" | "rejected" | "unlisted";
 type ClientSurfaceKind = "desktop" | "cli" | "web" | "unknown";
 
@@ -249,10 +249,176 @@ function isSameRegionNode(
   return isSameRegionSwitch(curName, targetName);
 }
 
+/** 严格判定节点是否已通过 v3 深度核验且属于「固定单 IP」（无禁区、无拉黑、无多 IP 动态轮询池、无跨区分流、24h 0 漂移、真实 ASN 已核验） */
+export function isVerifiedFixedSingleIpNode(n: NodeItem): boolean {
+  if (n.blocked || n.cfBlocked) return false;
+  if (n.claudeStatus !== "ok") return false;
+  if (n.recommendation === "待深度核验" || n.claudeLabel === "待核验") return false;
+  if (n.multiIpPool || n.ipv6LeakRisk || n.webCfChallenge) return false;
+  if ((n.driftCount24h ?? 0) > 0) return false;
+  const r = (n.riskLevel ?? "").toLowerCase();
+  const short = n.asnShort ?? "";
+  if (
+    r === "unknown" ||
+    r === "proxy" ||
+    r === "abuser" ||
+    r === "blocked" ||
+    (!r && (short.includes("待验") || short.includes("标称原生")))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export const isVerifiedPureFixedNode = isVerifiedFixedSingleIpNode;
+
+function extractSplitTargetCc(detail?: string): string {
+  const raw = (detail || "").trim();
+  if (!raw) return "";
+  const m =
+    raw.match(/出口\(([A-Z]{2})\)/) ||
+    raw.match(/IPv6\(([A-Z]{2})\)/) ||
+    raw.match(/禁区\s*([A-Z]{2})/);
+  return m?.[1] || "";
+}
+
+/** 正交第 4 列「出口属性」解析器：将单连接 IP 恒定度、服务端跨区分流与 24h 漂移统一收敛至专属列，绝不污染「IP 类型」与「网络质量」列 */
+function resolveNodeExitAttribute(
+  n: NodeItem,
+  isQ: boolean
+): {
+  title: string;
+  sub: string;
+  titleColor: string;
+  subColor: string;
+  tip: string;
+} {
+  const multiIpPool = Boolean(n.multiIpPool);
+  const multiIpCount = n.multiIpSampleCount && n.multiIpSampleCount >= 2 ? n.multiIpSampleCount : 2;
+  const ipv6LeakRisk = Boolean(n.ipv6LeakRisk);
+  const detail = (n.ipv6LeakDetail || "").trim();
+  const targetCc = extractSplitTargetCc(detail);
+  const driftCount = n.driftCount24h ?? 0;
+
+  if (isQ) {
+    if (ipv6LeakRisk && detail.includes("禁区")) {
+      return {
+        title: "分流落入禁区",
+        sub: targetCc ? `Claude 出口 → ${targetCc}` : "已隔离",
+        titleColor: "var(--bad-fg)",
+        subColor: "var(--bad-fg)",
+        tip: `${detail}\n说明：虽然常规出口看似在海外，但访问 Claude 时实际出口落入禁区国家，已自动归入隔离区。`,
+      };
+    }
+    return {
+      title: "已阻断隔离",
+      sub: n.recommendation || "不可切换",
+      titleColor: "var(--text-2)",
+      subColor: "var(--text-3)",
+      tip: "该节点因禁区落地、CF 403 拉黑、高危共享代理或离线超时已被隔离保护。",
+    };
+  }
+
+  if (multiIpPool && ipv6LeakRisk) {
+    return {
+      title: "动态解锁池",
+      sub: targetCc ? `Claude 分流 → ${targetCc}` : `跨区多 IP (${multiIpCount} 个)`,
+      titleColor: "var(--text-1)",
+      subColor: "var(--warning-fg)",
+      tip: `机场服务端已将 Claude 流量分流至 ${targetCc || "海外"} 合规解锁池（独立采样命中 ${multiIpCount} 个出口 IP）。\n安全性：均为海外合规支持区，无本机真实 IP 泄漏风险；如需出口 IP 长期恒定不轮换，可筛选「固定单 IP」节点。`,
+    };
+  }
+
+  if (multiIpPool) {
+    return {
+      title: "动态轮询池",
+      sub: `同区多 IP (${multiIpCount} 个)`,
+      titleColor: "var(--text-1)",
+      subColor: "var(--warning-fg)",
+      tip: `3 次独立连接采样命中 ${multiIpCount} 个同地区不同出口 IP，属于机场负载均衡池。\n安全性：属地一致且无本机真实 IP 泄漏风险；如需严格单 IP 恒定可筛选「固定单 IP」节点。`,
+    };
+  }
+
+  if (ipv6LeakRisk) {
+    return {
+      title: "跨区分流",
+      sub: targetCc ? `Claude 出口 → ${targetCc}` : "与常规出口不同区",
+      titleColor: "var(--text-1)",
+      subColor: "var(--warning-fg)",
+      tip: `${detail || "Claude 实际出口与常规出口属地不一致"}\n安全性：出口固定且位于海外支持区，无本机真实 IP 泄漏风险；如需常规出口与 Claude 出口同国一致，可筛选「固定单 IP」节点。`,
+    };
+  }
+
+  const r = (n.riskLevel ?? "").toLowerCase();
+  const unverified =
+    n.claudeStatus === "unknown" ||
+    n.recommendation === "待深度核验" ||
+    n.claudeLabel === "待核验" ||
+    (r === "unknown" || (!r && (n.asnShort ?? "").includes("待验")));
+
+  if (unverified) {
+    return {
+      title: "待深度核验",
+      sub: "点击重测核验",
+      titleColor: "var(--text-2)",
+      subColor: "var(--text-3)",
+      tip: "尚未执行 3 次独立连接单 IP 恒定度与 Claude 实际出口核验；点击上方批量重测即可完成核验。",
+    };
+  }
+
+  if (driftCount > 0) {
+    return {
+      title: "近期漂移",
+      sub: `24h 切换 ${driftCount} 次`,
+      titleColor: "var(--warning-fg)",
+      subColor: "var(--warning-fg)",
+      tip: `最近 24 小时检测到该节点落地 IP 切换 ${driftCount} 次，建议留意稳定性或切换至固定单 IP 节点。`,
+    };
+  }
+
+  return {
+    title: "固定单 IP",
+    sub: "直出一致",
+    titleColor: "var(--ok-fg)",
+    subColor: "var(--text-3)",
+    tip: "3 次独立连接采样出口 IP 100% 恒定，且常规出口与 Claude 实际出口同国直出一致、24h 0 漂移。",
+  };
+}
+
+function fmtSignedDelta(v: number): string {
+  return v > 0 ? `+${v}` : `${v}`;
+}
+
+function buildScoreBreakdownTip(
+  n: NodeItem,
+  asnShort: string,
+  exitAttrTitle: string,
+  isQ: boolean
+): string {
+  if (isQ) {
+    return `安全隔离封顶：${n.score} 分（${n.recommendation || "不可用"}）\n说明：命中禁区、CF 403 拉黑、高危代理或离线断连的节点均强制压至低分并移入隔离区。`;
+  }
+  if (typeof n.baseScore === "number") {
+    const ipD = n.ipDelta ?? 0;
+    const attrD = n.attrDelta ?? 0;
+    const platD = n.platDelta ?? 0;
+    return [
+      `四维安全质量评分：${n.score} 分（${n.recommendation || "可用"}）`,
+      `1. 网络传输基础分：${n.baseScore} 分（延迟 / 抖动 / 断连率）`,
+      `2. IP 类型修正：${fmtSignedDelta(ipD)} 分（${asnShort}）`,
+      `3. 出口属性修正：${fmtSignedDelta(attrD)} 分（${exitAttrTitle}）`,
+      `4. 平台与弹盾修正：${fmtSignedDelta(platD)} 分`,
+      "说明：合规动态池无本机 IP 泄漏风险，仅在出口稳定性维度适度微扣分。",
+    ].join("\n");
+  }
+  return `综合安全质量评分：${n.score} 分（${n.recommendation || "可用"}）\n由网络传输质量、IP 类型、出口属性与平台可达性四维综合计算。`;
+}
+
 export function NodesTrafficPage() {
   const subTab = useGuardStore((s) => s.nodesSubTab);
   const setSubTab = useGuardStore((s) => s.setNodesSubTab);
-  const [nodeFilter, setNodeFilter] = useState<NodeFilterTab>("usable");
+  const nodeFilter: NodeFilterTab = useGuardStore((s) => s.nodesQualityFilter);
+  const setNodeFilter = useGuardStore((s) => s.setNodesQualityFilter);
   const [flowFilter, setFlowFilter] = useState<FlowFilterTab>("all");
   const [conns, setConns] = useState<ClaudeConn[]>([]);
   const [connsError, setConnsError] = useState<string | null>(null);
@@ -503,6 +669,7 @@ export function NodesTrafficPage() {
 
   // ---- 节点分类统计 ----
   const usableNodes = nodeReport.nodes.filter((n) => !n.blocked && !n.cfBlocked);
+  const fixedSingleIpNodes = usableNodes.filter(isVerifiedFixedSingleIpNode);
   const unusableNodes = nodeReport.nodes.filter((n) => n.blocked || n.cfBlocked);
   const curNodeItem = nodeReport.nodes.find((n) => n.isCurrent);
   const curRegionCode =
@@ -529,9 +696,11 @@ export function NodesTrafficPage() {
       ? nodeReport.subscriptionTotalNodes
       : nodeReport.nodes.length + nameBlockedCount;
 
-  const displayedNodes =
+  const displayedNodes: NodeItem[] =
     nodeFilter === "usable"
       ? usableNodes
+      : nodeFilter === "fixed"
+      ? fixedSingleIpNodes
       : nodeFilter === "same"
       ? sameRegionUsableNodes
       : unusableNodes;
@@ -539,6 +708,8 @@ export function NodesTrafficPage() {
   const scopeRetestLabel =
     nodeFilter === "usable"
       ? "重测可用节点"
+      : nodeFilter === "fixed"
+      ? "重测固定单 IP"
       : nodeFilter === "same"
       ? "重测同区热备"
       : "重测隔离区";
@@ -653,55 +824,46 @@ export function NodesTrafficPage() {
         : isQ
         ? "落地禁区"
         : "待验 IP");
-    const multiIpPool = Boolean(n.multiIpPool);
-    const multiIpCount = n.multiIpSampleCount && n.multiIpSampleCount >= 2 ? n.multiIpSampleCount : 2;
-    const ipv6LeakRisk = Boolean(n.ipv6LeakRisk);
-    const ipv6LeakDetail = (n.ipv6LeakDetail || "").trim();
-
     const riskDetail =
-      !isQ && ipv6LeakRisk
-        ? "远程 IPv6 逃逸"
-        : n.riskDetail ??
-          (riskLevel === "abuser"
-            ? "命中滥用黑名单"
-            : riskLevel === "proxy"
-            ? "公共 VPN / 代理段"
-            : riskLevel === "isp"
-            ? "无代理标记"
-            : riskLevel === "hosting"
-            ? "0 滥用记录"
-            : isQ
-            ? "已隔离"
-            : "切入后实测 IP");
-    const nodeTypeTip =
-      !isQ && ipv6LeakRisk
-        ? `${ipv6LeakDetail || "远程节点自带异常 IPv6 出口"}\n说明：虽然本机已禁用 IPv6，但该远程节点服务器自带双栈 IPv6 出口且归属地异常，建议更换纯净单栈或同国出口节点。`
-        : getNodeTypeTip(riskLevel, asnShort);
+      n.riskDetail ??
+      (riskLevel === "abuser"
+        ? "命中滥用黑名单"
+        : riskLevel === "proxy"
+        ? "公共 VPN / 代理段"
+        : riskLevel === "isp"
+        ? "无代理标记"
+        : riskLevel === "hosting"
+        ? "0 滥用记录"
+        : isQ
+        ? "已隔离"
+        : "切入后实测 IP");
+    const nodeTypeTip = getNodeTypeTip(riskLevel, asnShort);
     const isTypeWarn = !isQ && riskLevel === "proxy";
+
+    const exitAttr = resolveNodeExitAttribute(n, Boolean(isQ));
 
     const driftCount = n.driftCount24h ?? 0;
     const dropFail = n.dropRatePct >= DROP_RATE_REDLINE;
     const dropWarn = !isQ && !dropFail && n.dropRatePct > 0.5;
-    const stabWarn = !isQ && (multiIpPool || driftCount > 0 || n.jitterMs >= 25);
+    const stabWarn = !isQ && (driftCount > 0 || n.jitterMs >= 25);
     const stabilityTip =
-      !isQ && multiIpPool
-        ? `3 次独立连接采样命中 ${multiIpCount} 个不同出口 IP，属于机场动态轮询池；长期对话易触发出口漂移风控，不建议作为固定主力。`
-        : driftCount > 0
-        ? `最近 24 小时检测到该节点落地 IP 静默切换 ${driftCount} 次（抖动 ±${n.jitterMs} ms），会话中途变 IP 易触发风控。`
-        : `多轮实测延迟抖动 ±${n.jitterMs} ms，最近 24 小时落地 IP 稳定（0 次漂移）。`;
+      driftCount > 0
+        ? `最近 24 小时检测到该节点落地 IP 切换 ${driftCount} 次（抖动 ±${n.jitterMs} ms）。`
+        : `多轮实测延迟抖动 ±${n.jitterMs} ms，最近 24 小时网络传输稳定。`;
 
-    const boxCls = isQ
+    const isBlockedLeak = Boolean(!isQ && n.ipv6LeakRisk && (n.ipv6LeakDetail || "").includes("禁区"));
+    const boxCls = isQ || isBlockedLeak
       ? "is-bad"
       : n.isCurrent
       ? "is-cur"
-      : ipv6LeakRisk
-      ? "is-bad"
-      : claudeIsWarn || isTypeWarn || multiIpPool
+      : claudeIsWarn || isTypeWarn
       ? "is-warn"
       : "";
-    const scoreBad = !isQ && ipv6LeakRisk;
+    const scoreBad = isBlockedLeak;
     const scoreWarn =
-      !isQ && !scoreBad && (n.score < 75 || claudeIsWarn || driftCount > 0 || isTypeWarn || multiIpPool);
+      !isQ &&
+      !scoreBad &&
+      (n.score < 76 || claudeIsWarn || isTypeWarn);
     const scoreColor = isQ
       ? "var(--text-3)"
       : scoreBad
@@ -714,6 +876,8 @@ export function NodesTrafficPage() {
       : scoreWarn
       ? "var(--warning-dot)"
       : "var(--ok-dot)";
+    const scoreBreakdownTip = buildScoreBreakdownTip(n, asnShort, exitAttr.title, Boolean(isQ));
+
     const nameRegionCode = extractRegionCode(n.name);
     const regionMismatch =
       n.regionCode &&
@@ -723,16 +887,16 @@ export function NodesTrafficPage() {
     const baseSubRegion = n.regionLabel ?? `${n.regionCode} · ${n.nodeType}`;
     const regionOnly = baseSubRegion.split("·")[0]?.trim() || n.regionCode;
     const protoOnly = baseSubRegion.split("·")[1]?.trim() || n.nodeType;
-    const subRegion = regionMismatch
-      ? isQ
-        ? `实测${regionOnly}（名标 ${nameRegionCode}）· ${protoOnly}`
-        : `实测${regionOnly}（名标 ${nameRegionCode}）· ${protoOnly}`
-      : baseSubRegion;
-    const subRegionTip = regionMismatch
-      ? isQ
-        ? `实测落地 ${baseSubRegion}（节点名标 ${nameRegionCode} · 已归入禁区隔离）`
-        : `实测出口 ${baseSubRegion}（节点名标 ${nameRegionCode}）`
-      : baseSubRegion;
+    const maskedIpSuffix = n.maskedIp && n.maskedIp.trim() ? ` · ${n.maskedIp.trim()}` : "";
+    const subRegion = (regionMismatch
+      ? `实测${regionOnly}（名标 ${nameRegionCode}）· ${protoOnly}`
+      : baseSubRegion) + maskedIpSuffix;
+    const subRegionTip =
+      (regionMismatch
+        ? isQ
+          ? `实测落地 ${baseSubRegion}（节点名标 ${nameRegionCode} · 已归入禁区隔离）`
+          : `实测出口 ${baseSubRegion}（节点名标 ${nameRegionCode}）`
+        : baseSubRegion) + maskedIpSuffix;
     const displayNodeName = formatCleanNodeName(n.name);
 
     return (
@@ -775,7 +939,7 @@ export function NodesTrafficPage() {
         </div>
 
         {/* 列 2：平台支持 / 阻断原因 */}
-        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
           {isAuditingThis ? (
             <span className="guard-chip guard-chip-warn" style={{ height: 19, fontSize: 10.5 }}>
               <Loader2 size={10} strokeWidth={2} className="guard-spin" />
@@ -832,7 +996,7 @@ export function NodesTrafficPage() {
           )}
         </div>
 
-        {/* 列 3：节点类型 */}
+        {/* 列 3：IP 类型（保持纯粹 ASN / 住宅 / 机房性质） */}
         <div style={{ minWidth: 0 }}>
           <div
             style={{ display: "inline-block", maxWidth: "100%", cursor: "help" }}
@@ -860,7 +1024,7 @@ export function NodesTrafficPage() {
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
-                color: !isQ && ipv6LeakRisk ? "var(--bad-fg)" : "var(--text-3)",
+                color: "var(--text-3)",
               }}
             >
               {riskDetail}
@@ -868,7 +1032,39 @@ export function NodesTrafficPage() {
           </div>
         </div>
 
-        {/* 列 4：延迟 / 断连 / 稳定性 */}
+        {/* 列 4：出口属性（固定单 IP / 动态解锁池 / 动态轮询池 / 跨区分流） */}
+        <div style={{ minWidth: 0 }}>
+          <div
+            style={{ display: "inline-block", maxWidth: "100%", cursor: "help" }}
+            onMouseEnter={(e) => showTip(e, exitAttr.tip)}
+            onMouseLeave={hideTip}
+          >
+            <div
+              className="row-main"
+              style={{
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                color: exitAttr.titleColor,
+              }}
+            >
+              {exitAttr.title}
+            </div>
+            <div
+              className="row-sub"
+              style={{
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                color: exitAttr.subColor,
+              }}
+            >
+              {exitAttr.sub}
+            </div>
+          </div>
+        </div>
+
+        {/* 列 5：网络质量（纯网络延迟 / 断连 / 抖动） */}
         <div style={{ minWidth: 0 }}>
           <div
             className="row-main"
@@ -890,7 +1086,7 @@ export function NodesTrafficPage() {
                   : "var(--text-2)",
               }}
             >
-              {n.dropRatePct.toFixed(1)}% 断连
+              {n.dropRatePct.toFixed(1)}%
             </span>
           </div>
           <div
@@ -907,14 +1103,16 @@ export function NodesTrafficPage() {
             onMouseEnter={(e) => showTip(e, stabilityTip)}
             onMouseLeave={hideTip}
           >
-            {!isQ && multiIpPool
-              ? `抖动 ±${n.jitterMs} ms · 动态池 (${multiIpCount} IP)`
-              : `抖动 ±${n.jitterMs} ms · ${driftCount > 0 ? `漂移 ${driftCount} 次` : "0 漂移"}`}
+            {`抖动 ±${n.jitterMs} ms · ${driftCount > 0 ? `${driftCount} 漂移` : "0 漂移"}`}
           </div>
         </div>
 
-        {/* 列 5：质量评分 */}
-        <div style={{ minWidth: 0 }}>
+        {/* 列 6：质量评分（悬停可查看四维加减分构成） */}
+        <div
+          style={{ minWidth: 0, cursor: "help" }}
+          onMouseEnter={(e) => showTip(e, scoreBreakdownTip)}
+          onMouseLeave={hideTip}
+        >
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span style={{ fontSize: 12.5, fontWeight: 500, color: scoreColor }}>
               {n.score}{" "}
@@ -1257,6 +1455,18 @@ export function NodesTrafficPage() {
                   </button>
                   <button
                     type="button"
+                    data-testid="tab-nodes-fixed"
+                    className={`filter-tab ${nodeFilter === "fixed" ? "active" : ""}`}
+                    onClick={() => setNodeFilter("fixed")}
+                    title="仅显示已通过深度核验、出口单 IP 恒定（非动态轮询池）、常规出口与 Claude 出口直出一致且 24h 0 漂移的节点"
+                  >
+                    <span>固定单 IP</span>
+                    <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
+                      {fixedSingleIpNodes.length}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
                     data-testid="tab-nodes-same"
                     className={`filter-tab ${nodeFilter === "same" ? "active" : ""}`}
                     onClick={() => setNodeFilter("same")}
@@ -1323,14 +1533,15 @@ export function NodesTrafficPage() {
                 </div>
               </div>
 
-              {/* 6 列实宽紧贴 + space-between 等距列表 */}
+              {/* 7 列正交实宽紧贴 + space-between 等距列表 */}
               <div className="guard-card">
                 <div className="table-scroll-x" data-testid="nodes-eval-table">
                   <div className="node-col-head">
                     <span>{nodeFilter === "quarantine" ? "隔离节点 / 协议" : "节点 / 出口 IP"}</span>
                     <span>{nodeFilter === "quarantine" ? "阻断原因" : "平台支持"}</span>
-                    <span>节点类型</span>
-                    <span>延迟 / 断连 / 稳定性</span>
+                    <span>IP 类型</span>
+                    <span>出口属性</span>
+                    <span>网络质量</span>
                     <span>质量评分</span>
                     <span style={{ textAlign: "right" }}>
                       {nodeFilter === "quarantine" ? "状态" : "操作"}
@@ -1350,6 +1561,8 @@ export function NodesTrafficPage() {
                         ? "尚未检测到在线的 Clash Verge Mihomo 命名管道，请先启动 Clash Verge Rev。"
                         : nodeFilter === "quarantine"
                         ? "当前隔离区为空，所有已评估节点均处于可用状态。"
+                        : nodeFilter === "fixed"
+                        ? "暂未检出通过深度核验的固定单 IP 节点（需出口单 IP 恒定、直出一致且 24h 0 漂移）。请点击右上角「重新核验」执行全量实测。"
                         : nodeFilter === "same"
                         ? "当前策略组内暂无同区热备节点。"
                         : nodeReport.nodes.length > 0

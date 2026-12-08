@@ -70,12 +70,38 @@ pub struct VerifiedNodeRecord {
     #[serde(default)]
     pub ipv6_leak_detail: String,
     pub verified_at_unix: i64,
-    /// 缓存探针算法版本（v2 引入 google.com hkredirect AGY 送中真探针与纯净单次 RTT，旧版 v0/v1 自动失效重测）
+    /// 缓存探针算法版本（v3 强制全量深度核验执行 3 次独立连接单 IP 稳定性 + 双栈 IPv6/分流一致性检测，淘汰旧版未跑轻验伤的假阴性缓存）
     #[serde(default)]
     pub probe_schema_version: u8,
 }
 
-const CURRENT_PROBE_SCHEMA_VERSION: u8 = 2;
+const CURRENT_PROBE_SCHEMA_VERSION: u8 = 3;
+
+/// `claude.ai/cdn-cgi/trace` 多样本一致性快照（供控制台预检并发快检与深度核验共用）
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeTraceDualSampleResult {
+    pub trace_loc: String,
+    pub trace_masked_ip: String,
+    pub is_ipv6_exit: bool,
+    pub blocked_country: bool,
+    pub multi_ip_pool: bool,
+    pub sample_count: u8,
+    pub split_risk: bool,
+    pub split_detail: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RuntimeIntegrityObs {
+    multi_ip_pool: bool,
+    multi_ip_sample_count: u8,
+    ipv6_leak_risk: bool,
+    ipv6_leak_detail: String,
+}
+
+fn runtime_integrity_cache() -> &'static RwLock<HashMap<String, RuntimeIntegrityObs>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, RuntimeIntegrityObs>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
 /// 后台逐个节点深度核验实时进度（前端节点流量页与控制台启动门禁共享）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,9 +334,104 @@ pub fn save_verified_node_record(node_name: &str, rec: VerifiedNodeRecord) {
             },
         );
     }
+    if let Ok(mut rt) = runtime_integrity_cache().write() {
+        rt.insert(
+            node_name.to_string(),
+            RuntimeIntegrityObs {
+                multi_ip_pool: rec.multi_ip_pool,
+                multi_ip_sample_count: rec.multi_ip_sample_count,
+                ipv6_leak_risk: rec.ipv6_leak_risk,
+                ipv6_leak_detail: rec.ipv6_leak_detail.clone(),
+            },
+        );
+    }
     if let Ok(mut map) = verified_disk_cache().write() {
         map.insert(node_name.to_string(), rec);
         persist_verified_disk_map(&map);
+    }
+}
+
+/// 运行期（控制台预检或 90s 漂移哨兵）捕获到节点的动态轮询池或双栈跨国分裂风险时，立即同步写入内存与持久化核验缓存
+pub fn record_runtime_node_integrity_observation(
+    node_name: &str,
+    multi_ip_pool: bool,
+    sample_count: u8,
+    ipv6_leak_risk: bool,
+    ipv6_leak_detail: &str,
+) {
+    if node_name.trim().is_empty() || (!multi_ip_pool && !ipv6_leak_risk) {
+        return;
+    }
+    if let Ok(mut rt) = runtime_integrity_cache().write() {
+        let entry = rt.entry(node_name.to_string()).or_default();
+        if multi_ip_pool {
+            entry.multi_ip_pool = true;
+            entry.multi_ip_sample_count = entry.multi_ip_sample_count.max(sample_count.max(2));
+        }
+        if ipv6_leak_risk {
+            entry.ipv6_leak_risk = true;
+            if !ipv6_leak_detail.trim().is_empty() {
+                entry.ipv6_leak_detail = ipv6_leak_detail.trim().to_string();
+            }
+        }
+    }
+    if let Ok(mut map) = verified_disk_cache().write() {
+        if let Some(rec) = map.get_mut(node_name) {
+            let mut changed = false;
+            if multi_ip_pool && (!rec.multi_ip_pool || sample_count > rec.multi_ip_sample_count) {
+                rec.multi_ip_pool = true;
+                rec.multi_ip_sample_count = rec.multi_ip_sample_count.max(sample_count.max(2));
+                changed = true;
+            }
+            if ipv6_leak_risk
+                && (!rec.ipv6_leak_risk
+                    || (!ipv6_leak_detail.trim().is_empty()
+                        && rec.ipv6_leak_detail != ipv6_leak_detail.trim()))
+            {
+                rec.ipv6_leak_risk = true;
+                if !ipv6_leak_detail.trim().is_empty() {
+                    rec.ipv6_leak_detail = ipv6_leak_detail.trim().to_string();
+                }
+                changed = true;
+            }
+            if changed {
+                persist_verified_disk_map(&map);
+            }
+        }
+    }
+}
+
+/// 读取节点已知的动态轮询池 / 跨区分流观测（合并运行期内存观测与有效持久化核验缓存）
+pub fn get_known_node_integrity_observation(node_name: &str) -> (bool, u8, bool, String) {
+    let rt = runtime_integrity_cache()
+        .read()
+        .ok()
+        .and_then(|m| m.get(node_name).cloned());
+    let disk = get_fresh_verified_record(node_name);
+    match (disk, rt) {
+        (Some(r), Some(o)) => (
+            r.multi_ip_pool || o.multi_ip_pool,
+            r.multi_ip_sample_count.max(o.multi_ip_sample_count),
+            r.ipv6_leak_risk || o.ipv6_leak_risk,
+            if !o.ipv6_leak_detail.is_empty() {
+                o.ipv6_leak_detail
+            } else {
+                r.ipv6_leak_detail
+            },
+        ),
+        (Some(r), None) => (
+            r.multi_ip_pool,
+            r.multi_ip_sample_count,
+            r.ipv6_leak_risk,
+            r.ipv6_leak_detail,
+        ),
+        (None, Some(o)) => (
+            o.multi_ip_pool,
+            o.multi_ip_sample_count,
+            o.ipv6_leak_risk,
+            o.ipv6_leak_detail,
+        ),
+        (None, None) => (false, 0, false, String::new()),
     }
 }
 
@@ -323,6 +444,9 @@ pub fn invalidate_verified_node_record(node_name: &str) {
     }
     if let Ok(mut ai) = dual_ai_cache().write() {
         ai.remove(node_name);
+    }
+    if let Ok(mut rt) = runtime_integrity_cache().write() {
+        rt.remove(node_name);
     }
 }
 
@@ -455,9 +579,22 @@ fn sanitize_stability_map(map: &mut HashMap<String, NodeStabilityRecord>) -> boo
     cleaned_any
 }
 
-/// 从候选合规节点中优先挑出已深度核验且综合最优（无禁区/非拉黑/非高危代理/无 CF 盾/Claude+AGY 双通优先/ISP 住宅优先/低延迟）的节点
+/// 判断节点名是否带有明显的流媒体动态解锁池 / 负载均衡特征词
+pub fn has_streaming_pool_name_hint(node_name: &str) -> bool {
+    let lower = node_name.to_lowercase();
+    lower.contains("流媒体")
+        || lower.contains("解锁")
+        || lower.contains("负载均衡")
+        || lower.contains("轮询")
+        || lower.contains("动态池")
+}
+
+/// 从候选合规节点中优先挑出已深度核验且真正纯净固定（无禁区/非拉黑/非高危代理/真实 ASN 已验明/无动态轮询池/无双栈分裂/0 漂移/无 CF 盾/ISP 住宅优先/双 AI 通优先/低延迟）的节点
 pub fn pick_best_verified_node(candidates: &[String]) -> Option<String> {
-    let mut best: Option<(u8, u8, u8, u32, String)> = None;
+    let now_secs = chrono::Utc::now().timestamp();
+    let stab_snapshot = stability_cache().read().ok().map(|m| m.clone());
+    let rt_snapshot = runtime_integrity_cache().read().ok().map(|m| m.clone());
+    let mut best: Option<(u8, u8, u8, u8, u8, u32, String)> = None;
     for name in candidates {
         if is_blocked_node_name(name)
             || name.eq_ignore_ascii_case("DIRECT")
@@ -466,30 +603,52 @@ pub fn pick_best_verified_node(candidates: &[String]) -> Option<String> {
             continue;
         }
         if let Some(rec) = get_fresh_verified_record(name) {
+            let (rt_multi, rt_v6) = rt_snapshot
+                .as_ref()
+                .and_then(|m| m.get(name))
+                .map(|r| (r.multi_ip_pool, r.ipv6_leak_risk))
+                .unwrap_or((false, false));
             if rec.blocked_country
                 || rec.cf_blocked
                 || rec.claude_status != "ok"
                 || rec.multi_ip_pool
+                || rt_multi
                 || rec.ipv6_leak_risk
-                || matches!(rec.risk_level.as_str(), "abuser" | "proxy")
+                || rt_v6
+                || matches!(rec.risk_level.as_str(), "abuser" | "proxy" | "unknown" | "")
             {
                 continue;
             }
+            let drift_cnt = stab_snapshot
+                .as_ref()
+                .and_then(|m| m.get(name))
+                .map(|r| count_24h_landing_drifts(&r.landing_history, now_secs))
+                .unwrap_or(0);
+            let drift_tier: u8 = if drift_cnt == 0 { 0 } else if drift_cnt == 1 { 1 } else { 2 };
             let cf_tier: u8 = if rec.web_cf_challenge { 1 } else { 0 };
-            let agy_tier: u8 = if rec.gemini_status == "ok" { 0 } else { 1 };
             let isp_tier: u8 = if rec.risk_level == "isp" { 0 } else { 1 };
+            let agy_tier: u8 = if rec.gemini_status == "ok" { 0 } else { 1 };
+            let clean_name_tier: u8 = if has_streaming_pool_name_hint(name) { 1 } else { 0 };
             let rtt = rec.claude_delay_ms.unwrap_or(9999);
-            let key = (cf_tier, agy_tier, isp_tier, rtt, name.clone());
+            let key = (
+                drift_tier,
+                cf_tier,
+                isp_tier,
+                agy_tier,
+                clean_name_tier,
+                rtt,
+                name.clone(),
+            );
             if best
                 .as_ref()
-                .map(|b| (key.0, key.1, key.2, key.3) < (b.0, b.1, b.2, b.3))
+                .map(|b| (key.0, key.1, key.2, key.3, key.4, key.5) < (b.0, b.1, b.2, b.3, b.4, b.5))
                 .unwrap_or(true)
             {
                 best = Some(key);
             }
         }
     }
-    best.map(|b| b.4)
+    best.map(|b| b.6)
 }
 
 fn stability_cache() -> &'static RwLock<HashMap<String, NodeStabilityRecord>> {
@@ -675,16 +834,33 @@ pub fn record_verified_node_geo_guarded(
         return 0;
     }
 
-    // 若同一节点本次实测出的脱敏 IP 与持久化深度核验记录不同（真实同国换 IP 漂移），作废旧深度缓存以触发重测
+    // 若同一节点本次实测出的脱敏 IP 与持久化深度核验记录不同（真实同国换 IP 漂移），作废旧深度缓存以触发重测；
+    // 但若该节点已被实锤为多 IP 动态轮询池且未落禁区，保留运行期动态池观测，防止池内正常换 IP 抹空动态池标记导致误报意外漂移
     if !masked_ip.is_empty() {
-        let ip_changed_from_verified = verified_disk_cache()
+        let (ip_changed_from_verified, known_pool_disk) = verified_disk_cache()
             .read()
             .ok()
-            .and_then(|m| m.get(node_name).map(|r| r.masked_ip.clone()))
-            .map(|prev_ip| !prev_ip.is_empty() && prev_ip != masked_ip)
-            .unwrap_or(false);
+            .and_then(|m| {
+                m.get(node_name)
+                    .map(|r| (!r.masked_ip.is_empty() && r.masked_ip != masked_ip, r.multi_ip_pool))
+            })
+            .unwrap_or((false, false));
+        let prev_rt = runtime_integrity_cache()
+            .read()
+            .ok()
+            .and_then(|m| m.get(node_name).cloned());
+        let known_pool = known_pool_disk || prev_rt.as_ref().map(|o| o.multi_ip_pool).unwrap_or(false);
         if ip_changed_from_verified {
             invalidate_verified_node_record(node_name);
+            if known_pool && !blocked_country {
+                if let Some(obs) = prev_rt {
+                    if let Ok(mut rt) = runtime_integrity_cache().write() {
+                        rt.insert(node_name.to_string(), obs);
+                    }
+                } else {
+                    record_runtime_node_integrity_observation(node_name, true, 2, false, "");
+                }
+            }
         }
     }
     if let Ok(mut cache) = verified_geo_cache().write() {
@@ -1121,7 +1297,7 @@ pub fn evaluate_multi_ip_pool_samples(samples: &[(String, String)]) -> (bool, u8
     (cnt >= 2, cnt)
 }
 
-/// ND-06 纯函数：评估节点远程 IPv6 出口是否存在禁区逃逸或与 IPv4 跨国分裂风险
+/// ND-06 纯函数：评估节点远程 IPv6 出口是否存在禁区或与常规出口跨区分流
 pub fn evaluate_remote_ipv6_leak(ipv4_cc: &str, ipv6_cc: Option<&str>) -> (bool, String) {
     let Some(v6_raw) = ipv6_cc else {
         return (false, String::new());
@@ -1131,11 +1307,11 @@ pub fn evaluate_remote_ipv6_leak(ipv4_cc: &str, ipv6_cc: Option<&str>) -> (bool,
         return (false, String::new());
     }
     if is_blocked_country(&v6) {
-        return (true, format!("远程 IPv6 出口落入禁区 {v6}"));
+        return (true, format!("Claude 出口落入禁区 {v6}"));
     }
     let v4 = ipv4_cc.trim().to_ascii_uppercase();
     if !v4.is_empty() && v4 != "GL" && v4 != v6 {
-        return (true, format!("远程 IPv6({v6}) 与 IPv4({v4}) 跨国分裂"));
+        return (true, format!("Claude 出口({v6}) 与常规出口({v4}) 跨区分流"));
     }
     (false, String::new())
 }
@@ -1195,55 +1371,123 @@ pub async fn probe_exit_trace_lightweight(mixed_port: u16) -> Option<(String, St
     Some((masked, fp, loc))
 }
 
-/// ND-06：单主力节点按需轻验伤（约 2~3 秒）：
-/// 1) 连续 3 次禁用连接复用的独立采样抓取机场「同节点名多 IP 轮询池」；
-/// 2) 1.5s 超时探测节点远程 IPv6 出口是否落入禁区或与 IPv4 跨国分裂。
+/// ND-06 + SCORE-02 纯函数：统一评估 `claude.ai/cdn-cgi/trace` 真实出口（双栈 IPv6 或服务端 IPv4 域名分流）是否存在禁区或与常规出口跨区分流
+pub fn evaluate_claude_trace_exit_split(
+    ipv4_cc: &str,
+    trace_ip: &str,
+    trace_loc: &str,
+) -> (bool, String) {
+    if trace_ip.contains(':') {
+        return evaluate_remote_ipv6_leak(ipv4_cc, Some(trace_loc));
+    }
+    let loc = trace_loc.trim().to_ascii_uppercase();
+    if loc.is_empty() || loc == "XX" || loc == "T1" {
+        return (false, String::new());
+    }
+    if is_blocked_country(&loc) {
+        return (true, format!("Claude 出口落入禁区 {loc}"));
+    }
+    let v4 = ipv4_cc.trim().to_ascii_uppercase();
+    if !v4.is_empty() && v4 != "GL" && v4 != loc {
+        return (true, format!("Claude 出口({loc}) 与常规出口({v4}) 跨区分流"));
+    }
+    (false, String::new())
+}
+
+/// 纯函数：汇总多次独立连接 `claude.ai/cdn-cgi/trace` 采样结果，识别动态轮询池、禁区逃逸与双栈跨国分裂
+pub fn summarize_claude_trace_samples(
+    samples: &[(String, String)],
+    ipv4_cc: &str,
+) -> Option<ClaudeTraceDualSampleResult> {
+    let first = samples.first()?;
+    let (multi_ip_pool, sample_count) = evaluate_multi_ip_pool_samples(samples);
+    let mut blocked_country = false;
+    let mut split_risk = false;
+    let mut split_detail = String::new();
+    let mut chosen_ip = first.0.clone();
+    let mut chosen_loc = first.1.trim().to_ascii_uppercase();
+
+    for (ip, loc_raw) in samples {
+        let loc = loc_raw.trim().to_ascii_uppercase();
+        if is_blocked_country(&loc) {
+            blocked_country = true;
+            chosen_ip = ip.clone();
+            chosen_loc = loc.clone();
+        }
+        let (is_split, detail) = evaluate_claude_trace_exit_split(ipv4_cc, ip, &loc);
+        if is_split && (!split_risk || detail.contains("禁区")) {
+            split_risk = true;
+            split_detail = detail;
+            chosen_ip = ip.clone();
+            chosen_loc = loc;
+        }
+    }
+
+    let (trace_masked_ip, _) = mask_ip_and_fingerprint(&chosen_ip);
+    Some(ClaudeTraceDualSampleResult {
+        trace_loc: chosen_loc,
+        trace_masked_ip,
+        is_ipv6_exit: chosen_ip.contains(':'),
+        blocked_country,
+        multi_ip_pool,
+        sample_count,
+        split_risk,
+        split_detail,
+    })
+}
+
+/// 连续发起 `rounds` 次禁用连接复用的独立短连接采样 `https://claude.ai/cdn-cgi/trace`
+pub async fn collect_claude_trace_samples(
+    proxy_url: &str,
+    rounds: usize,
+    gap_ms: u64,
+) -> Vec<(String, String)> {
+    let mut samples: Vec<(String, String)> = Vec::new();
+    let total_rounds = rounds.clamp(1, 5);
+    for idx in 0..total_rounds {
+        let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
+            break;
+        };
+        let Ok(client) = reqwest::Client::builder()
+            .proxy(proxy)
+            .timeout(Duration::from_millis(1800))
+            .pool_max_idle_per_host(0)
+            .user_agent(NEUTRAL_PROBE_USER_AGENT)
+            .build()
+        else {
+            break;
+        };
+        if let Ok(resp) = client
+            .get("https://claude.ai/cdn-cgi/trace")
+            .header("Connection", "close")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    if let Some((ip, loc)) = parse_cloudflare_trace_ip_and_loc(&text) {
+                        samples.push((ip, loc));
+                    }
+                }
+            }
+        }
+        if idx + 1 < total_rounds && gap_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+        }
+    }
+    samples
+}
+
+/// ND-06：单节点一致性与纯净度轻验伤（约 1.8~2.5 秒）：
+/// 1) 连续 3 次禁用连接复用的独立采样抓取机场「同节点名多 IP 动态轮询池」与 `claude.ai` 双栈/分流跨国分裂；
+/// 2) 1.5s 超时并发探测节点远程纯 IPv6 出口是否落入禁区或与 IPv4 跨国分裂。
 pub async fn probe_node_light_integrity(
     proxy_url: &str,
     ipv4_cc: &str,
 ) -> (bool, u8, bool, String) {
     let sample_fut = async {
-        let mut samples: Vec<(String, String)> = Vec::new();
-        let mut trace_ipv6_leak: Option<(bool, String)> = None;
-        for idx in 0..3 {
-            let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
-                break;
-            };
-            let Ok(client) = reqwest::Client::builder()
-                .proxy(proxy)
-                .timeout(Duration::from_millis(1800))
-                .pool_max_idle_per_host(0)
-                .user_agent(NEUTRAL_PROBE_USER_AGENT)
-                .build()
-            else {
-                break;
-            };
-            if let Ok(resp) = client
-                .get("https://claude.ai/cdn-cgi/trace")
-                .header("Connection", "close")
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(text) = resp.text().await {
-                        if let Some((ip, loc)) = parse_cloudflare_trace_ip_and_loc(&text) {
-                            // 若远端代理节点通过双栈域名直接走了 IPv6 出口（即便本机 ipv6:false），立刻捕获属地分裂风险
-                            if ip.contains(':') && trace_ipv6_leak.is_none() {
-                                let eval = evaluate_remote_ipv6_leak(ipv4_cc, Some(&loc));
-                                if eval.0 {
-                                    trace_ipv6_leak = Some(eval);
-                                }
-                            }
-                            samples.push((ip, loc));
-                        }
-                    }
-                }
-            }
-            if idx < 2 {
-                tokio::time::sleep(Duration::from_millis(220)).await;
-            }
-        }
-        (evaluate_multi_ip_pool_samples(&samples), trace_ipv6_leak)
+        let samples = collect_claude_trace_samples(proxy_url, 3, 180).await;
+        summarize_claude_trace_samples(&samples, ipv4_cc)
     };
 
     let ipv6_fut = async {
@@ -1278,15 +1522,25 @@ pub async fn probe_node_light_integrity(
         (false, String::new())
     };
 
-    let (((multi_ip_pool, multi_ip_sample_count), trace_v6), (literal_v6_risk, literal_v6_detail)) =
-        tokio::join!(sample_fut, ipv6_fut);
-    let (ipv6_leak_risk, ipv6_leak_detail) = if literal_v6_risk {
-        (true, literal_v6_detail)
-    } else if let Some((risk, detail)) = trace_v6 {
-        (risk, detail)
-    } else {
-        (false, String::new())
-    };
+    let (trace_summary, (literal_v6_risk, literal_v6_detail)) = tokio::join!(sample_fut, ipv6_fut);
+    let (multi_ip_pool, multi_ip_sample_count, trace_split_risk, trace_split_detail) =
+        if let Some(s) = trace_summary {
+            (s.multi_ip_pool, s.sample_count, s.split_risk, s.split_detail)
+        } else {
+            (false, 0, false, String::new())
+        };
+    let (ipv6_leak_risk, ipv6_leak_detail) =
+        if trace_split_risk && trace_split_detail.contains("禁区") {
+            (true, trace_split_detail)
+        } else if literal_v6_risk && literal_v6_detail.contains("禁区") {
+            (true, literal_v6_detail)
+        } else if trace_split_risk {
+            (true, trace_split_detail)
+        } else if literal_v6_risk {
+            (true, literal_v6_detail)
+        } else {
+            (false, String::new())
+        };
     (
         multi_ip_pool,
         multi_ip_sample_count,
@@ -1295,12 +1549,12 @@ pub async fn probe_node_light_integrity(
     )
 }
 
-/// 对单个已切入代理的节点发起 100% 真实 HTTP 深度核验（ip-api 真实出口类型 + Anthropic API + claude.ai 防盾 + Google 送中 AGY 限区 + 纯净单次 RTT），并永久落盘缓存
+/// 对单个已切入代理的节点发起 100% 真实 HTTP 深度核验（真实出口类型 + Anthropic API + claude.ai 防盾 + 3 次独立连接单 IP 稳定性 + 双栈 IPv6/分流一致性 + AGY 限区 + 纯净单次 RTT），并永久落盘缓存
 pub async fn probe_single_node_deep_via_proxy(
     node_name: &str,
     mixed_port: u16,
 ) -> VerifiedNodeRecord {
-    probe_single_node_deep_via_proxy_with_integrity(node_name, mixed_port, false).await
+    probe_single_node_deep_via_proxy_with_integrity(node_name, mixed_port, true).await
 }
 
 /// ND-06 扩展版单节点深度核验：`run_integrity=true` 时（单节点锁定/单行重测）额外执行 2~3 秒多 IP 轮询池与远程 IPv6 逃逸轻验伤
@@ -1409,12 +1663,14 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
         )
     };
 
+    let mut integrity_verified = blocked_country || claude_status == "offline";
     let (multi_ip_pool, multi_ip_sample_count, ipv6_leak_risk, ipv6_leak_detail) =
         if run_integrity && !blocked_country && claude_status != "offline" {
+            integrity_verified = true;
             probe_node_light_integrity(&proxy_url, &country_code).await
         } else if let Some(prev) = get_fresh_verified_record(node_name) {
-            // 全量核验未重跑轻验伤且出口 IP 未变时，继承已有的动态多 IP 池与 IPv6 逃逸检测结论
             if !masked_ip.is_empty() && prev.masked_ip == masked_ip {
+                integrity_verified = true;
                 (
                     prev.multi_ip_pool,
                     prev.multi_ip_sample_count,
@@ -1428,6 +1684,26 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
             (false, 0, false, String::new())
         };
 
+    // 若远程双栈 IPv6 或 claude.ai 分流出口直接落入了禁区（如 IPv4 在 US 但 claude.ai 双栈走 HK），立即升级为硬禁区阻断
+    let dual_stack_blocked = ipv6_leak_risk && ipv6_leak_detail.contains("禁区");
+    let final_blocked_country = blocked_country || dual_stack_blocked;
+    let (final_claude_status, final_claude_label, final_cf_blocked, final_claude_detail) =
+        if dual_stack_blocked && !blocked_country {
+            (
+                "blocked".to_string(),
+                "双栈禁区".to_string(),
+                true,
+                ipv6_leak_detail.clone(),
+            )
+        } else {
+            (
+                claude_status,
+                claude_label,
+                cf_blocked,
+                claude_probe_detail,
+            )
+        };
+
     let rec = VerifiedNodeRecord {
         country_code,
         masked_ip,
@@ -1435,13 +1711,13 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
         asn_purity,
         risk_level,
         risk_detail,
-        blocked_country,
-        claude_status,
-        claude_label,
-        claude_probe_detail,
+        blocked_country: final_blocked_country,
+        claude_status: final_claude_status,
+        claude_label: final_claude_label,
+        claude_probe_detail: final_claude_detail,
         gemini_status: ai_res.gemini_status,
         gemini_label: ai_res.gemini_label,
-        cf_blocked,
+        cf_blocked: final_cf_blocked,
         web_cf_challenge: ai_res.web_cf_challenge,
         claude_delay_ms: effective_rtt,
         multi_ip_pool,
@@ -1449,7 +1725,11 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
         ipv6_leak_risk,
         ipv6_leak_detail,
         verified_at_unix: chrono::Utc::now().timestamp(),
-        probe_schema_version: CURRENT_PROBE_SCHEMA_VERSION,
+        probe_schema_version: if integrity_verified {
+            CURRENT_PROBE_SCHEMA_VERSION
+        } else {
+            2
+        },
     };
 
     save_verified_node_record(node_name, rec.clone());
@@ -1771,9 +2051,24 @@ pub struct NodeItem {
     /// ND-06：节点远程 IPv6 出口存在禁区或跨国分裂风险
     #[serde(default)]
     pub ipv6_leak_risk: bool,
-    /// ND-06：远程 IPv6 逃逸说明
+    /// ND-06：出口分流说明
     #[serde(default)]
     pub ipv6_leak_detail: String,
+    /// 实测脱敏出口 IP（如 "140.235.xx.xx"）
+    #[serde(default)]
+    pub masked_ip: String,
+    /// 四维评分拆解：网络传输基础分（0~100）
+    #[serde(default)]
+    pub base_score: u32,
+    /// 四维评分拆解：IP 类型加减分
+    #[serde(default)]
+    pub ip_delta: i32,
+    /// 四维评分拆解：出口属性加减分
+    #[serde(default)]
+    pub attr_delta: i32,
+    /// 四维评分拆解：平台可达与网页弹盾加减分
+    #[serde(default)]
+    pub plat_delta: i32,
 }
 
 /// 将两字国码映射为紧凑中文地区标签
@@ -2675,6 +2970,19 @@ pub async fn fetch_rules_raw(endpoint: &MihomoEndpoint) -> Result<Vec<Value>, St
         .unwrap_or_default())
 }
 
+/// 超轻量读取 Mihomo 当前 `Claude-Fixed` 策略组实时选中的节点名（供 90s 漂移哨兵在探测前后做一致性核对，杜绝切节点窗口串线污染）
+pub async fn fetch_current_claude_fixed_selected_node() -> Option<String> {
+    let ep = discover_endpoint().await?;
+    let (status, body) = mihomo_request(&ep, "GET", "/proxies/Claude-Fixed", None).await.ok()?;
+    if status != 200 {
+        return None;
+    }
+    serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("now").and_then(|n| n.as_str()).map(|s| s.to_string()))
+        .filter(|s| !s.is_empty())
+}
+
 pub async fn select_proxy_in_group(
     endpoint: &MihomoEndpoint,
     group_name: &str,
@@ -3039,99 +3347,63 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             "待验 IP".to_string()
         };
 
-        let purity_bonus: i32 = match risk_level.as_str() {
-            "isp" => 5,
-            "hosting" => -2,
-            "proxy" => -14,
-            "abuser" => -28,
-            _ => 0,
-        };
+        let has_fresh_verified = disk_verified.is_some();
+        let rt_obs = runtime_integrity_cache()
+            .read()
+            .ok()
+            .and_then(|m| m.get(name).cloned());
         let (multi_ip_pool, multi_ip_sample_count, ipv6_leak_risk, ipv6_leak_detail) =
-            get_fresh_verified_record(name)
-                .map(|r| {
-                    (
-                        r.multi_ip_pool,
-                        r.multi_ip_sample_count,
-                        r.ipv6_leak_risk,
-                        r.ipv6_leak_detail,
-                    )
-                })
-                .unwrap_or((false, 0, false, String::new()));
+            match (disk_verified.as_ref(), rt_obs.as_ref()) {
+                (Some(r), Some(rt)) => (
+                    r.multi_ip_pool || rt.multi_ip_pool,
+                    r.multi_ip_sample_count.max(rt.multi_ip_sample_count),
+                    r.ipv6_leak_risk || rt.ipv6_leak_risk,
+                    if !r.ipv6_leak_detail.is_empty() {
+                        r.ipv6_leak_detail.clone()
+                    } else {
+                        rt.ipv6_leak_detail.clone()
+                    },
+                ),
+                (Some(r), None) => (
+                    r.multi_ip_pool,
+                    r.multi_ip_sample_count,
+                    r.ipv6_leak_risk,
+                    r.ipv6_leak_detail.clone(),
+                ),
+                (None, Some(rt)) => (
+                    rt.multi_ip_pool,
+                    rt.multi_ip_sample_count,
+                    rt.ipv6_leak_risk,
+                    rt.ipv6_leak_detail.clone(),
+                ),
+                (None, None) => (false, 0, false, String::new()),
+            };
 
-        let web_cf_penalty: i32 = if web_cf_challenge { -22 } else { 0 };
-        let multi_ip_penalty: i32 = if multi_ip_pool { -18 } else { 0 };
-        let ipv6_leak_penalty: i32 = if ipv6_leak_risk { -25 } else { 0 };
-        let drift_penalty: i32 = if drift_count_24h >= 3 {
-            -16
-        } else if drift_count_24h > 0 {
-            -8
-        } else {
-            0
-        };
-        let dual_ai_bonus: i32 = if dual_ai_ok { 4 } else { 0 };
+        let masked_ip = verified_geo
+            .as_ref()
+            .map(|g| g.masked_ip.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+
         let raw_score = compute_node_score_weighted(delay_ms, jitter_ms as f64, drop_rate_pct, stability);
-        // 唯一真源：仅以下 4 类硬故障判定为「节点不可用」（禁止切换）；高断连需至少 4 次样本防单次抖动误拉黑
-        let node_unusable = asn_verified_blocked
-            || cf_blocked
-            || claude_status == "offline"
-            || high_drop_unusable
-            || matches!(risk_level.as_str(), "abuser" | "proxy");
-
-        let score = if node_unusable {
-            raw_score.min(35)
-        } else {
-            (raw_score as i32
-                + purity_bonus
-                + web_cf_penalty
-                + multi_ip_penalty
-                + ipv6_leak_penalty
-                + drift_penalty
-                + dual_ai_bonus)
-                .clamp(50, 100) as u32
-        };
-
-        let recommendation = if asn_verified_blocked {
-            "禁区不可用"
-        } else if cf_blocked {
-            "拉黑不可用"
-        } else if high_drop_unusable {
-            "高断连不可用"
-        } else if claude_status == "offline" {
-            if delay_ms.is_some() {
-                "Anthropic 超时"
-            } else {
-                "离线不可用"
-            }
-        } else if risk_level == "abuser" {
-            "高危滥用不可用"
-        } else if risk_level == "proxy" {
-            "共享代理不可用"
-        } else if ipv6_leak_risk {
-            "远程 IPv6 风险"
-        } else if multi_ip_pool {
-            "动态轮询池 · 慎选"
-        } else if web_cf_challenge && drift_count_24h > 0 {
-            "弹盾且有漂移风险"
-        } else if web_cf_challenge {
-            "网页弹盾 · 可用"
-        } else if drift_count_24h >= 2 {
-            "频繁漂移 · 有风险"
-        } else if drift_count_24h > 0 {
-            "漂移风险 · 可用"
-        } else if dual_ai_ok && score >= 90 {
-            "推荐主节点"
-        } else if claude_status == "ok" && matches!(gemini_status.as_str(), "restricted" | "cn_redirect") {
-            "仅 Claude 推荐"
-        } else if score >= 85 {
-            "稳定可用"
-        } else if delay_ms.map(|d| d > crate::protocol::LATENCY_WARN_MS).unwrap_or(false) {
-            "高延迟备选"
-        } else if claude_status == "unknown" {
-            "待深度核验"
-        } else {
-            "可用备选"
-        }
-        .to_string();
+        let grade = evaluate_strict_node_grade(
+            name,
+            raw_score,
+            delay_ms,
+            has_fresh_verified,
+            asn_verified_blocked,
+            cf_blocked,
+            &claude_status,
+            &gemini_status,
+            dual_ai_ok,
+            high_drop_unusable,
+            &risk_level,
+            web_cf_challenge,
+            multi_ip_pool,
+            ipv6_leak_risk,
+            &ipv6_leak_detail,
+            drift_count_24h,
+        );
 
         nodes.push(NodeItem {
             name: name.clone(),
@@ -3141,10 +3413,10 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             delay_ms,
             jitter_ms,
             drop_rate_pct,
-            blocked: node_unusable,
+            blocked: grade.node_unusable,
             is_current,
-            score,
-            recommendation,
+            score: grade.score,
+            recommendation: grade.recommendation,
             asn_purity,
             asn_short,
             anthropic_probe: if asn_verified_blocked {
@@ -3167,6 +3439,11 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             multi_ip_sample_count,
             ipv6_leak_risk,
             ipv6_leak_detail,
+            masked_ip,
+            base_score: grade.base_score,
+            ip_delta: grade.ip_delta,
+            attr_delta: grade.attr_delta,
+            plat_delta: grade.plat_delta,
         });
     }
 
@@ -3216,6 +3493,201 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
         filtered_blocked_count,
         nodes,
         current_exit_summary,
+    }
+}
+
+/// 四维安全锚定节点评分拆解明细（供前端质量评分悬浮提示透明展示加减分构成）
+#[derive(Debug, Clone)]
+pub struct NodeGradeBreakdown {
+    pub node_unusable: bool,
+    pub score: u32,
+    pub recommendation: String,
+    pub base_score: u32,
+    pub ip_delta: i32,
+    pub attr_delta: i32,
+    pub plat_delta: i32,
+}
+
+/// SCORE-02 四维安全锚定节点分级纯函数（不修改底层 4 项网络 RTT/抖动/丢包/稳定度权重契约）：
+/// 1) 安全红线优先：禁区（含双栈出口落禁区 `<= 25`）、CF 403 拉黑、离线/高断连、共享代理/高危滥用（`<= 35`）直接归入隔离区；
+/// 2) 固定单 IP 优先：通过 v3 深度核验（3 次独立连接单 IP 恒定 + 直出一致 + 0 漂移）获稳定加分（ISP 住宅 `88~98` 分，常规机房 `88~95` 分）；
+/// 3) 合规动态池理性分级：机场服务端分流的海外合规动态解锁池/轮询池无本地真实 IP 泄漏风险，仅在出口属性维适度扣 `-6 ~ -9` 分（典型 `78~86` 分绿色高可用），绝不压至低分红条；
+/// 4) 未深度核验节点封顶 `<= 82` 分，自然排在已核验固定单 IP 节点之后。
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_strict_node_grade(
+    node_name: &str,
+    raw_score: u32,
+    delay_ms: Option<u32>,
+    has_fresh_verified: bool,
+    asn_verified_blocked: bool,
+    cf_blocked: bool,
+    claude_status: &str,
+    gemini_status: &str,
+    dual_ai_ok: bool,
+    high_drop_unusable: bool,
+    risk_level: &str,
+    web_cf_challenge: bool,
+    multi_ip_pool: bool,
+    ipv6_leak_risk: bool,
+    ipv6_leak_detail: &str,
+    drift_count_24h: u32,
+) -> NodeGradeBreakdown {
+    let ipv6_blocked_leak = ipv6_leak_risk && ipv6_leak_detail.contains("禁区");
+    let node_unusable = asn_verified_blocked
+        || ipv6_blocked_leak
+        || cf_blocked
+        || claude_status == "offline"
+        || high_drop_unusable
+        || matches!(risk_level, "abuser" | "proxy");
+
+    if node_unusable {
+        let cap = if asn_verified_blocked || ipv6_blocked_leak {
+            25
+        } else {
+            35
+        };
+        let rec = if ipv6_blocked_leak {
+            "双栈禁区不可用"
+        } else if asn_verified_blocked {
+            "禁区不可用"
+        } else if cf_blocked {
+            "拉黑不可用"
+        } else if high_drop_unusable {
+            "高断连不可用"
+        } else if claude_status == "offline" {
+            if delay_ms.is_some() {
+                "Anthropic 超时"
+            } else {
+                "离线不可用"
+            }
+        } else if risk_level == "abuser" {
+            "高危滥用不可用"
+        } else {
+            "共享代理不可用"
+        };
+        let capped = raw_score.min(cap);
+        return NodeGradeBreakdown {
+            node_unusable: true,
+            score: capped,
+            recommendation: rec.to_string(),
+            base_score: raw_score,
+            ip_delta: 0,
+            attr_delta: (capped as i32) - (raw_score as i32),
+            plat_delta: 0,
+        };
+    }
+
+    let is_verified_known =
+        has_fresh_verified && claude_status != "unknown" && !matches!(risk_level, "unknown" | "");
+    let is_fixed_single_ip = is_verified_known
+        && claude_status == "ok"
+        && !multi_ip_pool
+        && !ipv6_leak_risk
+        && drift_count_24h == 0;
+
+    let ip_delta: i32 = match risk_level {
+        "isp" => 5,
+        "hosting" => 0,
+        _ => -2,
+    };
+
+    let has_realtime_topology_obs =
+        claude_status == "ok" && (multi_ip_pool || ipv6_leak_risk);
+    let attr_delta: i32 = if !is_verified_known && !has_realtime_topology_obs {
+        0
+    } else if is_fixed_single_ip {
+        3
+    } else {
+        let topology_pen = if multi_ip_pool && ipv6_leak_risk {
+            -9
+        } else if multi_ip_pool || ipv6_leak_risk {
+            -6
+        } else {
+            0
+        };
+        let drift_pen = if !multi_ip_pool {
+            if drift_count_24h >= 2 {
+                -12
+            } else if drift_count_24h == 1 {
+                -6
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        topology_pen + drift_pen
+    };
+
+    let plat_delta: i32 = (if web_cf_challenge { -12 } else { 0 })
+        + (if is_fixed_single_ip && dual_ai_ok && !web_cf_challenge {
+            2
+        } else {
+            0
+        });
+
+    let mut computed =
+        (raw_score as i32 + ip_delta + attr_delta + plat_delta).clamp(45, 100) as u32;
+
+    if web_cf_challenge {
+        computed = computed.min(75);
+    }
+    if !multi_ip_pool && drift_count_24h >= 2 {
+        computed = computed.min(76);
+    }
+    if !is_verified_known {
+        computed = computed.min(if has_streaming_pool_name_hint(node_name) {
+            80
+        } else {
+            82
+        });
+    }
+
+    let recommendation = if web_cf_challenge {
+        "网页弹盾"
+    } else if multi_ip_pool && ipv6_leak_risk {
+        "合规动态池"
+    } else if multi_ip_pool {
+        "同区动态池"
+    } else if ipv6_leak_risk {
+        "合规跨区分流"
+    } else if !is_verified_known {
+        "待深度核验"
+    } else if drift_count_24h >= 2 {
+        "近期多次漂移"
+    } else if drift_count_24h == 1 {
+        "近期偶发漂移"
+    } else if is_fixed_single_ip && risk_level == "isp" {
+        if dual_ai_ok {
+            "固定首选"
+        } else {
+            "固定单 IP · 仅 Claude"
+        }
+    } else if is_fixed_single_ip {
+        if dual_ai_ok && computed >= 88 {
+            "固定推荐"
+        } else if matches!(gemini_status, "restricted" | "cn_redirect") {
+            "固定单 IP · 仅 Claude"
+        } else {
+            "固定单 IP"
+        }
+    } else if delay_ms
+        .map(|d| d > crate::protocol::LATENCY_WARN_MS)
+        .unwrap_or(false)
+    {
+        "高延迟备选"
+    } else {
+        "可用备选"
+    };
+
+    NodeGradeBreakdown {
+        node_unusable: false,
+        score: computed,
+        recommendation: recommendation.to_string(),
+        base_score: raw_score,
+        ip_delta,
+        attr_delta,
+        plat_delta,
     }
 }
 
@@ -4728,6 +5200,11 @@ mod tests {
                 multi_ip_sample_count: 1,
                 ipv6_leak_risk: false,
                 ipv6_leak_detail: String::new(),
+                masked_ip: "140.235.xx.xx".into(),
+                base_score: 88,
+                ip_delta: 5,
+                attr_delta: 3,
+                plat_delta: 2,
             },
             NodeItem {
                 name: "🇨🇳台湾1|流媒体AI".into(),
@@ -4739,7 +5216,7 @@ mod tests {
                 drop_rate_pct: 0.0,
                 blocked: true,
                 is_current: false,
-                score: 35,
+                score: 25,
                 recommendation: "禁区不可用".into(),
                 asn_purity: "ISP 住宅".into(),
                 asn_short: "落地禁区".into(),
@@ -4759,6 +5236,11 @@ mod tests {
                 multi_ip_sample_count: 1,
                 ipv6_leak_risk: false,
                 ipv6_leak_detail: String::new(),
+                masked_ip: "203.198.xx.xx".into(),
+                base_score: 90,
+                ip_delta: 0,
+                attr_delta: -65,
+                plat_delta: 0,
             },
         ];
 
@@ -5081,6 +5563,142 @@ mod tests {
         assert!(evaluate_remote_ipv6_leak("US", Some("JP")).0);
         assert!(!evaluate_remote_ipv6_leak("US", Some("US")).0);
         assert!(!evaluate_remote_ipv6_leak("US", None).0);
+    }
+
+    #[test]
+    fn score02_strict_purity_grading_rewards_pure_fixed_and_caps_rotating_or_unverified() {
+        // 1. 已核验固定单 IP ISP 住宅节点（美西 175ms 延迟基础分 84，+5 ISP +3 固定单IP +2 双平台 = 94 分，「固定首选」）
+        let g_isp = evaluate_strict_node_grade(
+            "🇺🇸美国|原生住宅静态",
+            84,
+            Some(175),
+            true,
+            false,
+            false,
+            "ok",
+            "ok",
+            true,
+            false,
+            "isp",
+            false,
+            false,
+            false,
+            "",
+            0,
+        );
+        assert!(!g_isp.node_unusable);
+        assert_eq!((g_isp.ip_delta, g_isp.attr_delta, g_isp.plat_delta), (5, 3, 2));
+        assert!(g_isp.score >= 94, "固定单 IP ISP 节点得分应 >= 94，实际 {}", g_isp.score);
+        assert_eq!(g_isp.recommendation, "固定首选");
+
+        // 2. 已核验固定单 IP 常规机房节点（140ms 基础分 86，+0 机房 +3 固定单IP +2 双平台 = 91 分，「固定推荐」）
+        let g_fixed = evaluate_strict_node_grade(
+            "🇯🇵日本|东京专线01",
+            86,
+            Some(140),
+            true,
+            false,
+            false,
+            "ok",
+            "ok",
+            true,
+            false,
+            "hosting",
+            false,
+            false,
+            false,
+            "",
+            0,
+        );
+        assert!(!g_fixed.node_unusable);
+        assert!(g_fixed.score >= 90, "固定单 IP 机房得分应 >= 90，实际 {}", g_fixed.score);
+        assert_eq!(g_fixed.recommendation, "固定推荐");
+
+        // 3. 未深度核验的超低延迟节点（45ms 基础分高达 96，封顶 <= 82 分，自然排在已核验固定单 IP 节点之后）
+        let g_unv = evaluate_strict_node_grade(
+            "🇸🇬狮城1|高速节点",
+            96,
+            Some(45),
+            false,
+            false,
+            false,
+            "unknown",
+            "unknown",
+            false,
+            false,
+            "unknown",
+            false,
+            false,
+            false,
+            "",
+            0,
+        );
+        assert!(!g_unv.node_unusable);
+        assert!(g_unv.score <= 82, "未核验节点得分必须 <= 82，实际 {}", g_unv.score);
+        assert_eq!(g_unv.recommendation, "待深度核验");
+        assert!(g_isp.score > g_fixed.score && g_fixed.score > g_unv.score);
+
+        // 4. 合规跨区动态解锁池节点（如 US IPv4 + TW IPv6 轮询池）：无本地真实 IP 泄漏，适度扣 -9 分落在 80~86 安全可用区间
+        let samples_us_tw_pool = vec![
+            ("2602:fa4f:1d9:fc0f::5117".to_string(), "TW".to_string()),
+            ("2602:fa4f:1cb:609e::80f3".to_string(), "TW".to_string()),
+        ];
+        let summary = summarize_claude_trace_samples(&samples_us_tw_pool, "US").unwrap();
+        assert!(summary.multi_ip_pool);
+        assert_eq!(summary.sample_count, 2);
+        assert!(summary.split_risk);
+        assert!(summary.split_detail.contains("跨区分流"));
+
+        let g_pool = evaluate_strict_node_grade(
+            "🇺🇸美国1|流媒体AI",
+            92,
+            Some(120),
+            true,
+            false,
+            false,
+            "ok",
+            "ok",
+            true,
+            false,
+            "hosting",
+            false,
+            summary.multi_ip_pool,
+            summary.split_risk,
+            &summary.split_detail,
+            0,
+        );
+        assert!(!g_pool.node_unusable);
+        assert_eq!(g_pool.attr_delta, -9);
+        assert!(
+            (80..=86).contains(&g_pool.score),
+            "合规动态解锁池得分应落在 80~86 安全区间，实际 {}",
+            g_pool.score
+        );
+        assert!(g_fixed.score > g_pool.score, "固定单 IP 得分应高于动态池节点");
+        assert_eq!(g_pool.recommendation, "合规动态池");
+
+        // 5. 双栈漏入香港禁区（IPv4 在 US，但 claude.ai 双栈走 HK）：直接判不可用并移入隔离区（<= 25 分）
+        let g_hk = evaluate_strict_node_grade(
+            "🇺🇸美国|异常双栈",
+            90,
+            Some(110),
+            true,
+            false,
+            false,
+            "ok",
+            "ok",
+            true,
+            false,
+            "hosting",
+            false,
+            false,
+            true,
+            "Claude 出口落入禁区 HK",
+            0,
+        );
+        assert!(g_hk.node_unusable);
+        assert!(g_hk.score <= 25);
+        assert_eq!(g_hk.recommendation, "双栈禁区不可用");
     }
 
     #[test]
@@ -5482,5 +6100,104 @@ mod tests {
             is_cross_country_glitch("🇺🇸 美国01", "SG", &hist),
             "合法异国单次首跳允许作毛刺候选（连续 2 次由上层升级为真漂移）"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "Gate 2 真机节点纯净度 v3 全量实测与预检双栈预警验收（要求 Claude 0 进程，自动恢复原锁定节点）"]
+    async fn live_v0437_node_purity_benchmark_and_preflight_dual_stack_warn() {
+        assert!(
+            crate::process::list_claude_processes_fresh().is_empty(),
+            "安全门禁：真机切换节点评测必须在 Claude 0 进程时运行"
+        );
+        let ep = discover_endpoint()
+            .await
+            .expect("Clash Verge Mihomo 必须在线");
+        let rep0 = build_node_report_with_options(false).await;
+        assert!(rep0.connected, "NodeReport 应已连接");
+        let group_name = rep0.group_name.clone();
+        let orig_node = rep0.current_node.clone();
+        let mixed_port = fetch_configs(&ep)
+            .await
+            .ok()
+            .map(|c| c.mixed_port)
+            .filter(|&p| p > 0)
+            .unwrap_or(7890);
+
+        // 1) 先在原锁定节点上实测新版 preflight 双栈动态池快检预警
+        let pf = crate::preflight::run_all_preflight_checks(
+            &crate::config::AppConfig::default(),
+            0,
+        )
+        .await;
+        let item_geo = pf.report.items.iter().find(|i| i.id == "node_geo").unwrap();
+        let item_opt = pf
+            .report
+            .items
+            .iter()
+            .find(|i| i.id == "opt_exit_geo")
+            .unwrap();
+        println!(
+            "[PREFLIGHT-LIVE] orig_node={} | status_label={} | node_drift_warn={}\n  node_geo => {:?}: {}\n  opt_exit_geo => {:?}: {}",
+            orig_node,
+            pf.snapshot.status_label,
+            pf.snapshot.node_drift_warn,
+            item_geo.status,
+            item_geo.summary,
+            item_opt.status,
+            item_opt.summary
+        );
+
+        // 2) 对组内全部候选合规节点执行 v3 严格深度核验（并在结束后 100% 切回原锁定节点）
+        let candidate_names: Vec<String> = rep0.nodes.iter().map(|n| n.name.clone()).collect();
+        for (idx, name) in candidate_names.iter().enumerate() {
+            if !crate::process::list_claude_processes_fresh().is_empty() {
+                let _ = select_proxy_in_group(&ep, &group_name, &orig_node).await;
+                panic!("检测到中途启动了 Claude，已立即恢复原节点并中止评测");
+            }
+            if select_proxy_in_group(&ep, &group_name, name).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let rec = probe_single_node_deep_via_proxy(name, mixed_port).await;
+                println!(
+                    "  [{}/{}] {} => cc={} ip={} risk={} claude={} multi_pool={}({} ips) v6_split={}({}) rtt={:?}",
+                    idx + 1,
+                    candidate_names.len(),
+                    name,
+                    rec.country_code,
+                    rec.masked_ip,
+                    rec.risk_level,
+                    rec.claude_status,
+                    rec.multi_ip_pool,
+                    rec.multi_ip_sample_count,
+                    rec.ipv6_leak_risk,
+                    rec.ipv6_leak_detail,
+                    rec.claude_delay_ms
+                );
+            }
+        }
+        select_proxy_in_group(&ep, &group_name, &orig_node)
+            .await
+            .expect("必须 100% 恢复用户原锁定节点");
+
+        // 3) 汇总输出新版严格评分榜单
+        let final_rep = build_node_report_with_options(false).await;
+        assert_eq!(final_rep.current_node, orig_node);
+        println!("=== v0.4.37 严格节点纯净度评分排行榜 (共 {} 个节点) ===", final_rep.nodes.len());
+        for (rank, n) in final_rep.nodes.iter().enumerate() {
+            println!(
+                "  #{:02} [{:3}分 | {:<12}] {:<24} | cc={} asn={} rtt={:?}ms pool={}({}) split={}({}) blocked={}",
+                rank + 1,
+                n.score,
+                n.recommendation,
+                n.name,
+                n.region_code,
+                n.asn_short,
+                n.delay_ms,
+                n.multi_ip_pool,
+                n.multi_ip_sample_count,
+                n.ipv6_leak_risk,
+                n.ipv6_leak_detail,
+                n.blocked
+            );
+        }
     }
 }
