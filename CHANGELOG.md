@@ -7,6 +7,20 @@
 
 ---
 
+## [0.4.38] - 2026-12-08
+
+### [修复][系统对时与提权稳定性] 根治 Windows 管理员一键 NTP 对时报错、PowerShell CLIXML 原始异常清洗与官网免限流下载兜底
+- **修复「管理员一键 NTP 校准对时」因服务已启动触发中断（`opt_ntp`）**：
+  - 将原有的 `net start w32time 2>$null; w32tm /resync /force` 替换为幂等 PowerShell 脚本 `NTP_RESYNC_PS_SCRIPT`：仅在 `w32time` 为 `Disabled` 时切为 `Manual`，仅在非 `Running` 时调用 `Start-Service`，彻底消除 Windows PowerShell 5.1 在 `$ErrorActionPreference = 'Stop'` 下因服务已运行抛出 `NativeCommandError` 并跳过 `w32tm` 的问题；
+  - 在局部 `$ErrorActionPreference = 'Continue'` 作用域执行 `w32tm /resync /force` 并显式校验 `$LASTEXITCODE`，确保真实对时结果准确反馈。
+- **消除同源 `netsh ... 2>$null` 误中断隐患与 CLIXML 错误文本清洗**：
+  - 同步修复 IPv6 禁用与撤回流程中两处 `netsh interface teredo ... 2>$null` 在 `$ErrorActionPreference = 'Stop'` 下的潜在中断风险；
+  - 在 `run_ps_elevated_checked` 统一接入 `sanitize_powershell_error_output`，自动解析并清洗 PowerShell `-EncodedCommand` 失败时的 `#< CLIXML` 包装与噪音栈行，避免弹窗透传满屏 XML 源码。
+- **官网下载站 `/api/releases` 免限流兜底与下载白名单加固**：
+  - GitHub REST API 触发 403 匿名限流时自动回退至 `latest.json` 静态直链，结合 HEAD 包体大小探测与 24h stale 缓存合并复用 SHA-256 及历史版本，同时强校验官方仓库下载前缀与 NSIS 安装器后缀（Fail-Closed 防外部域名篡改）。
+
+---
+
 ## [0.4.37] - 2026-12-08
 
 ### [优化][节点出口属性体系 & 风险提示去噪] 节点流量正交 7 列「出口属性」+ 四维安全质量评分 + 控制台风险自主确认 + 90s 漂移提醒 30m 静默

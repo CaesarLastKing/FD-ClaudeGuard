@@ -673,6 +673,111 @@ describe("diag-dashboard 分源同步、4h 增量与调度单测", { skip: !HAS_
     assert.equal(deltaShowQa.wish.uniqueDevicesDelta, 1);
   });
 
+  it("UT-20: buildGrowthFromD1Rows 聚合总在线/守护时长并将当前在线与今日在线设备排在最上方", () => {
+    const nowUnix = 1796600000;
+    const onlineCutoff = nowUnix - 35 * 60;
+    const res = mod.buildGrowthFromD1Rows({
+      kpiRow: {
+        total_installs: 3,
+        online_35m: 1,
+        dau_today: 2,
+        wau_7d: 2,
+        mau_30d: 3,
+        total_guard_min: 760,
+        total_claude_min: 390,
+        today_guard_min: 195,
+        today_claude_min: 105,
+        total_active_days: 9,
+      },
+      dailyRows: [
+        { day: "2026-12-06", dau: 2, avg_guard_min: 97.5, avg_claude_min: 52.5, total_guard_min: 195, total_claude_min: 105 },
+      ],
+      devRows: [
+        {
+          // 历史离线设备（虽然累计时长最高，但今日未上线，必须排在今日在线设备之后）
+          install_id_hash: "dev-offline-heavy",
+          first_version: "0.4.13",
+          last_version: "0.4.32",
+          os_arch: "windows/x86_64",
+          install_country: "SG",
+          install_event: "stop",
+          install_last_unix: nowUnix - 3 * 86400,
+          latest_act_event: "stop",
+          latest_act_unix: nowUnix - 3 * 86400,
+          today_guard_min: 0,
+          today_claude_min: 0,
+          has_today_row: 0,
+          total_guard_min: 500,
+          total_claude_min: 260,
+          active_days: 5,
+          active_7d: 1,
+          active_30d: 1,
+        },
+        {
+          // 今日在线过但目前已退出（stop），应排在第二顺位（高于历史离线）
+          install_id_hash: "dev-today-exited",
+          first_version: "0.4.30",
+          last_version: "0.4.34",
+          os_arch: "windows/x86_64",
+          install_country: "US",
+          install_event: "stop",
+          install_last_unix: nowUnix - 600,
+          latest_act_event: "stop",
+          latest_act_unix: nowUnix - 600,
+          today_guard_min: 35,
+          today_claude_min: 15,
+          has_today_row: 1,
+          total_guard_min: 100,
+          total_claude_min: 40,
+          active_days: 2,
+          active_7d: 1,
+          active_30d: 1,
+        },
+        {
+          // 当前实时在线，应排在第一顺位
+          install_id_hash: "dev-online-now",
+          first_version: "0.4.32",
+          last_version: "0.4.34",
+          os_arch: "windows/x86_64",
+          install_country: "US",
+          install_event: "tick",
+          install_last_unix: nowUnix - 120,
+          latest_act_event: "tick",
+          latest_act_unix: nowUnix - 120,
+          today_guard_min: 160,
+          today_claude_min: 90,
+          has_today_row: 1,
+          total_guard_min: 160,
+          total_claude_min: 90,
+          active_days: 2,
+          active_7d: 1,
+          active_30d: 1,
+        },
+      ],
+      onlineCutoff,
+      todayUtc: "2026-12-06",
+    });
+
+    assert.equal(res.summary.totalGuardMinutes, 760);
+    assert.equal(res.summary.totalClaudeMinutes, 390);
+    assert.equal(res.summary.todayGuardMinutesTotal, 195);
+    assert.equal(res.summary.todayClaudeMinutesTotal, 105);
+    assert.equal(res.summary.totalActiveDays, 9);
+
+    assert.deepEqual(
+      res.devices.map((d) => d.installIdHash),
+      ["dev-online-now", "dev-today-exited", "dev-offline-heavy"],
+      "排序顺序必须为：当前在线 -> 今日在线(已离线) -> 今日未上线"
+    );
+    assert.equal(res.devices[0].onlineNow, true);
+    assert.equal(res.devices[0].activeToday, true);
+    assert.equal(res.devices[1].onlineNow, false);
+    assert.equal(res.devices[1].activeToday, true);
+    assert.equal(res.devices[2].activeToday, false);
+    assert.equal(res.devices[2].totalGuardMin, 500);
+    assert.equal(res.devices[2].totalClaudeMin, 260);
+  });
+
   it("L-01: 查看线上工单与日志.cmd 使用 Start-Process -WindowStyle Hidden 脱离启动并轮询就绪", () => {
     const cmdPath = path.join(REPO_ROOT, ".local-private", "查看线上工单与日志.cmd");
     const cmdText = fs.readFileSync(cmdPath, "utf8");

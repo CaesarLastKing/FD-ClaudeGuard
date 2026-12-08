@@ -4729,6 +4729,15 @@ async fn probe_ntp_drift() -> PreflightItem {
     }
 }
 
+/// Windows 管理员一键 NTP 校准脚本：
+/// 1. 绝不使用 `net start w32time 2>$null`，避免 PowerShell 5.1 在 `$ErrorActionPreference = 'Stop'`
+///    下因服务已启动触发 `NativeCommandError` 导致中断且跳过 `w32tm`；
+/// 2. 服务处于 Disabled 时先切为 Manual，再仅在非 Running 时调用幂等 `Start-Service`；
+/// 3. 在局部 `Continue` + 系统默认 OEM 编码下捕获 `w32tm /resync /force`（防中文 Windows 乱码与 ErrorRecord 噪音），
+///    再恢复 UTF-8 输出并显式校验 `$LASTEXITCODE`。
+#[cfg(any(windows, test))]
+const NTP_RESYNC_PS_SCRIPT: &str = "$svc = Get-Service -Name w32time -ErrorAction Stop; if ($svc.StartType -eq 'Disabled') { Set-Service -Name w32time -StartupType Manual -ErrorAction Stop }; if ($svc.Status -ne 'Running') { Start-Service -Name w32time -ErrorAction Stop }; $oldEap = $ErrorActionPreference; $oldEnc = [Console]::OutputEncoding; $ErrorActionPreference = 'Continue'; [Console]::OutputEncoding = [System.Text.Encoding]::Default; $lines = @(& w32tm /resync /force 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { \"$_\" } }); $code = $LASTEXITCODE; [Console]::OutputEncoding = $oldEnc; $ErrorActionPreference = $oldEap; if ($code -ne 0) { $msg = ($lines -join ' ').Trim(); [Console]::Error.WriteLine($(if ($msg) { $msg } else { \"w32tm exit code $code\" })); exit $code }";
+
 fn query_sntp_drift() -> Result<(f64, &'static str), String> {
     let servers = ["time.cloudflare.com:123", "pool.ntp.org:123", "time.windows.com:123"];
     let mut packet = [0u8; 48];
@@ -5829,7 +5838,7 @@ pub async fn execute_fix_item(
                 crate::rollback::capture_ipv6_baseline_if_needed();
                 // 仅操作 Windows 物理网卡 IPv6 绑定 + DisabledComponents=0x21 (33：IPv4 优先 + 禁 Teredo/6to4/ISATAP 隧道)，不误伤虚拟网卡
                 let res = crate::rollback::run_ps_elevated_checked(
-                    "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object {$_.Enabled} | Disable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:$false; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -Value 33 -Type DWord -ErrorAction SilentlyContinue; netsh interface teredo set state disabled 2>$null | Out-Null",
+                    "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object {$_.Enabled} | Disable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:$false; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -Value 33 -Type DWord -ErrorAction SilentlyContinue; & { $ErrorActionPreference = 'Continue'; netsh interface teredo set state disabled 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }",
                     "禁用物理网卡 IPv6 绑定与 Teredo 隧道",
                 );
                 if res.is_err() && !had_ipv6_baseline {
@@ -5872,7 +5881,7 @@ pub async fn execute_fix_item(
             #[cfg(windows)]
             let ntp_res = tokio::task::spawn_blocking(|| {
                 crate::rollback::run_ps_elevated_checked(
-                    "net start w32time 2>$null; w32tm /resync /force",
+                    NTP_RESYNC_PS_SCRIPT,
                     "同步 Windows 系统时间",
                 )
             })
@@ -9447,6 +9456,22 @@ mod tests {
         pkt[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
         let drift = parse_ntp_drift_seconds(&pkt, unix_now as f64 + 0.25).unwrap();
         assert!((drift - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn ntp_resync_ps_script_avoids_net_start_and_stderr_trap() {
+        assert!(
+            !NTP_RESYNC_PS_SCRIPT.contains("net start w32time"),
+            "不得使用 net start w32time，服务已启动时会在 ErrorActionPreference=Stop 下触发 NativeCommandError"
+        );
+        assert!(
+            !NTP_RESYNC_PS_SCRIPT.contains("2>$null"),
+            "在 PowerShell 5.1 ErrorActionPreference=Stop 下不得对原生命令使用 2>$null"
+        );
+        assert!(NTP_RESYNC_PS_SCRIPT.contains("Get-Service -Name w32time"));
+        assert!(NTP_RESYNC_PS_SCRIPT.contains("Start-Service -Name w32time"));
+        assert!(NTP_RESYNC_PS_SCRIPT.contains("w32tm /resync /force"));
+        assert!(NTP_RESYNC_PS_SCRIPT.contains("$LASTEXITCODE"));
     }
 
     #[test]

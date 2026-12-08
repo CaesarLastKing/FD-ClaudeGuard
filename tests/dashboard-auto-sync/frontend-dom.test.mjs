@@ -658,4 +658,143 @@ describe("diag-template.html 前端 DOM、交互与 UI 规范测试", { skip: !H
       dom.window.close();
     }
   });
+
+  it("GROWTH-DEV-01: 设备装机与在线清单支持总在线/守护时长、今日在线置顶、多维筛选及实时联动统计", () => {
+    const payload = createSamplePayload({
+      initialState: { ops: {}, wish: {}, hideQa: true, activeWs: "growth", theme: "light" },
+    });
+    payload.growth.summary = {
+      totalInstalls: 3,
+      online35m: 1,
+      dauToday: 2,
+      wau7d: 2,
+      mau30d: 3,
+      avgGuardMinutesToday: 98,
+      avgClaudeMinutesToday: 53,
+      todayGuardMinutesTotal: 195,
+      todayClaudeMinutesTotal: 105,
+      totalGuardMinutes: 640,
+      totalClaudeMinutes: 310,
+      totalActiveDays: 8,
+    };
+    // 故意以乱序传入：历史离线在前、今日在线在后，验证前端自动将今日在线置顶
+    payload.growth.devices = [
+      {
+        installIdHash: "875640a6",
+        firstVersion: "0.4.13",
+        lastVersion: "0.4.13",
+        osArch: "windows/x86_64",
+        clientCountry: "SG",
+        lastEvent: "stop",
+        totalHeartbeats: 12,
+        todayGuardMin: 0,
+        todayClaudeMin: 0,
+        totalGuardMin: 360,
+        totalClaudeMin: 180,
+        activeDays: 4,
+        onlineNow: false,
+        activeToday: false,
+        active7d: false,
+        active30d: true,
+        firstSeenBj: "2026-11-20 10:00:00",
+        lastSeenUnix: 1763600000,
+        lastSeenBj: "2026-11-25 12:00:00",
+      },
+      {
+        installIdHash: "c483bc4c",
+        firstVersion: "0.4.30",
+        lastVersion: "0.4.32",
+        osArch: "windows/x86_64",
+        clientCountry: "US",
+        lastEvent: "stop",
+        totalHeartbeats: 6,
+        todayGuardMin: 35,
+        todayClaudeMin: 15,
+        totalGuardMin: 120,
+        totalClaudeMin: 40,
+        activeDays: 2,
+        onlineNow: false,
+        activeToday: true,
+        active7d: true,
+        active30d: true,
+        firstSeenBj: "2026-12-01 09:00:00",
+        lastSeenUnix: 1764740000,
+        lastSeenBj: "2026-12-03 13:30:00",
+      },
+      {
+        installIdHash: "750339fc",
+        firstVersion: "0.4.32",
+        lastVersion: "0.4.34",
+        osArch: "windows/x86_64",
+        clientCountry: "US",
+        lastEvent: "tick",
+        totalHeartbeats: 8,
+        todayGuardMin: 160,
+        todayClaudeMin: 90,
+        totalGuardMin: 160,
+        totalClaudeMin: 90,
+        activeDays: 2,
+        onlineNow: true,
+        activeToday: true,
+        active7d: true,
+        active30d: true,
+        firstSeenBj: "2026-12-02 08:00:00",
+        lastSeenUnix: 1764741600,
+        lastSeenBj: "2026-12-03 14:00:00",
+      },
+    ];
+
+    const dom = mountTemplate(payload);
+    try {
+      const { document } = dom.window;
+
+      // 1) 顶部 5 段全盘统计条展示总注册人数、日活 DAU、累计总在线时长(10h 40m)、累计总守护时长(5h 10m)
+      const stripText = document.getElementById("growth-stat-strip").textContent;
+      assert.match(stripText, /总注册人数/);
+      assert.match(stripText, /今日日活 \(DAU\)/);
+      assert.match(stripText, /10h 40m/);
+      assert.match(stripText, /5h 10m/);
+
+      // 2) 切换到「设备装机与在线清单」，筛选栏显示且默认将当前在线 -> 今日在线排在最上方
+      assert.equal(document.getElementById("growth-device-filters").style.display, "none");
+      document.querySelector('.sub-tab[data-tab="growth-devices"]').click();
+      assert.equal(document.getElementById("growth-device-filters").style.display, "");
+
+      const getRenderedHashes = () =>
+        Array.from(document.querySelectorAll("#growth-dev-tbody tr td:first-child .mono")).map((el) => el.textContent);
+      assert.deepEqual(getRenderedHashes(), ["750339fc", "c483bc4c", "875640a6"]);
+
+      // 首行显示今日在线 2h 40m / 今日守护 1h 30m
+      const firstRowText = document.querySelector("#growth-dev-tbody tr").textContent;
+      assert.match(firstRowText, /2h 40m/);
+      assert.match(firstRowText, /1h 30m/);
+      assert.match(firstRowText, /在线/);
+
+      // 3) 按地区筛选 US -> 筛选联动统计带实时重算为 2 / 3 人 (占比 67%)，累计在线 4h 40m (280m)，累计守护 2h 10m (130m)
+      const regSel = document.getElementById("growth-region-filter");
+      regSel.value = "US";
+      regSel.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      assert.deepEqual(getRenderedHashes(), ["750339fc", "c483bc4c"]);
+      const sumUsText = document.getElementById("growth-filter-summary").textContent;
+      assert.match(sumUsText, /2 \/ 3 人/);
+      assert.match(sumUsText, /占比 67%/);
+      assert.match(sumUsText, /1 在线/);
+      assert.match(sumUsText, /2 日活/);
+      assert.match(sumUsText, /4h 40m/);
+      assert.match(sumUsText, /2h 10m/);
+      assert.equal(document.getElementById("btn-growth-filter-reset").style.display, "");
+
+      // 4) 一键重置筛选并切换排序为「总在线时长 ↓」，验证离线大户 875640a6 (6h) 排第一
+      document.getElementById("btn-growth-filter-reset").click();
+      assert.equal(document.getElementById("btn-growth-filter-reset").style.display, "none");
+      assert.deepEqual(getRenderedHashes(), ["750339fc", "c483bc4c", "875640a6"]);
+
+      const sortSel = document.getElementById("growth-sort");
+      sortSel.value = "total_guard_desc";
+      sortSel.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+      assert.deepEqual(getRenderedHashes(), ["875640a6", "750339fc", "c483bc4c"]);
+    } finally {
+      dom.window.close();
+    }
+  });
 });

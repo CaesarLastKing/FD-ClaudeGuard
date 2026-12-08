@@ -535,6 +535,90 @@ fn encode_ps_utf16le_base64(script: &str) -> String {
     out
 }
 
+/// 清洗 PowerShell `-EncodedCommand` 失败时输出到 stderr 的 `#< CLIXML` 包装，
+/// 提取核心人类可读错误信息，避免把满屏 XML 源码透传给前端弹窗。
+pub(crate) fn sanitize_powershell_error_output(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !trimmed.contains("#< CLIXML") && !trimmed.contains("<Objs ") {
+        return trimmed.to_string();
+    }
+
+    // 提取所有 <S S="Error">...</S> 片段（PowerShell CLIXML 错误流格式）
+    let mut extracted = String::new();
+    let mut rest = trimmed;
+    while let Some(start_idx) = rest.find("<S S=\"Error\">") {
+        let after_open = &rest[start_idx + "<S S=\"Error\">".len()..];
+        if let Some(end_idx) = after_open.find("</S>") {
+            extracted.push_str(&after_open[..end_idx]);
+            rest = &after_open[end_idx + "</S>".len()..];
+        } else {
+            break;
+        }
+    }
+
+    if !extracted.is_empty() {
+        let decoded = extracted
+            .replace("_x000D__x000A_", "\n")
+            .replace("_x000D_", "\n")
+            .replace("_x000A_", "\n")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+
+        let mut meaningful: Vec<String> = Vec::new();
+        for line in decoded.lines() {
+            let l = line.trim();
+            if l.is_empty()
+                || l.starts_with("所在位置 ")
+                || l.starts_with("At line:")
+                || l.starts_with("+ ")
+                || l.starts_with("CategoryInfo")
+                || l.starts_with("FullyQualifiedErrorId")
+            {
+                continue;
+            }
+            meaningful.push(l.to_string());
+        }
+
+        if !meaningful.is_empty() {
+            return meaningful.join(" | ");
+        }
+
+        let fallback_decoded = decoded
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !fallback_decoded.is_empty() {
+            return fallback_decoded;
+        }
+    }
+
+    // stderr 中可能仅有 progress/information/空白 Error CLIXML 块叠加 [Console]::Error.WriteLine 纯文本：
+    // 剥离所有 <Objs ...>...</Objs> 块与 #< CLIXML 头，保留外部可读错误信息。
+    let mut stripped = trimmed.replace("#< CLIXML", "");
+    while let Some(open_idx) = stripped.find("<Objs ") {
+        if let Some(close_rel) = stripped[open_idx..].find("</Objs>") {
+            let close_end = open_idx + close_rel + "</Objs>".len();
+            stripped.replace_range(open_idx..close_end, "\n");
+        } else {
+            break;
+        }
+    }
+    stripped
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// 执行需要管理员权限的 PowerShell 命令：
 /// - 管理员态直接经 `-EncodedCommand` 执行（零 UAC 弹窗、免疫单双引号与中文转义）；
 /// - 非管理员态交互提权并严格校验取消 UAC 与真实退出码，绝不静默假成功。
@@ -543,7 +627,7 @@ pub fn run_ps_elevated_checked(script: &str, action_label: &str) -> Result<Strin
     use std::os::windows::process::CommandExt;
 
     let wrapped = format!(
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; {script}"
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'; {script}"
     );
     let encoded = encode_ps_utf16le_base64(&wrapped);
     if is_current_process_elevated() {
@@ -553,7 +637,7 @@ pub fn run_ps_elevated_checked(script: &str, action_label: &str) -> Result<Strin
             .output()
             .map_err(|e| format!("执行 {action_label} 失败: {e}"))?;
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stderr = sanitize_powershell_error_output(&String::from_utf8_lossy(&out.stderr));
         if out.status.success() {
             return Ok(stdout);
         }
@@ -575,7 +659,7 @@ pub fn run_ps_elevated_checked(script: &str, action_label: &str) -> Result<Strin
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stderr = sanitize_powershell_error_output(&String::from_utf8_lossy(&out.stderr));
         Err(format!(
             "当前未获得管理员权限或用户取消了授权，无法完成{action_label}（请以管理员身份运行本工具后重试{}）。",
             if stderr.is_empty() {
@@ -2321,7 +2405,7 @@ fn rollback_ipv6_inner(bl: &SystemBaseline) -> Result<String, String> {
                 );
             }
         }
-        cmds.push("netsh interface teredo set state default 2>$null | Out-Null".into());
+        cmds.push("& { $ErrorActionPreference = 'Continue'; netsh interface teredo set state default 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }".into());
         if !cmds.is_empty() {
             run_ps_elevated_checked(&cmds.join("; "), "恢复物理网卡 IPv6 与 Teredo 原状")?;
         }
@@ -4262,5 +4346,35 @@ rules:
             "http://127.0.0.1:7890",
             None
         ));
+    }
+
+    #[test]
+    fn sanitizes_powershell_clixml_error_output() {
+        let clixml = r#"#< CLIXML
+<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S S="Error">net : The requested service has already been started._x000D__x000A_</S><S S="Error">所在位置 行:1 字符: 92_x000D__x000A_</S><S S="Error">+ ... 8; $ErrorActionPreference = 'Stop'; net start w32time 2&gt;$null; w32tm ..._x000D__x000A_</S><S S="Error">+                                         ~~~~~~~~~~~~~~~~~~~~~~~~~_x000D__x000A_</S><S S="Error">    + CategoryInfo          : NotSpecified: (The requested s...y been started.:String) [], RemoteException_x000D__x000A_</S><S S="Error">    + FullyQualifiedErrorId : NativeCommandError_x000D__x000A_</S><S S="Error"> _x000D__x000A_</S></Objs>"#;
+        let cleaned = sanitize_powershell_error_output(clixml);
+        assert_eq!(
+            cleaned,
+            "net : The requested service has already been started."
+        );
+        assert!(!cleaned.contains("CLIXML"));
+        assert!(!cleaned.contains("<Objs"));
+
+        // 普通纯文本错误应保持原样（仅去除首尾空白）
+        assert_eq!(
+            sanitize_powershell_error_output("  w32tm 同步失败: 0x80070426  "),
+            "w32tm 同步失败: 0x80070426"
+        );
+
+        // progress CLIXML 噪音夹杂 Console.Error 纯文本时应剥离 XML 保留真实报错
+        let mixed = "#< CLIXML\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><Obj S=\"progress\" RefId=\"0\"><MS><PR N=\"Record\"><AV>Preparing modules for first use.</AV></PR></MS></Obj></Objs>\nw32tm: The computer did not resync because no time data was available.";
+        assert_eq!(
+            sanitize_powershell_error_output(mixed),
+            "w32tm: The computer did not resync because no time data was available."
+        );
+
+        // 空白 <S S="Error"> 与外部纯文本混排时不得误吞真实错误
+        let blank_err_mixed = "#< CLIXML\n<Objs Version=\"1.1.0.1\"><S S=\"Error\"> _x000D__x000A_</S></Objs>\nw32tm failed";
+        assert_eq!(sanitize_powershell_error_output(blank_err_mixed), "w32tm failed");
     }
 }
