@@ -33,6 +33,8 @@ struct StatusLineChainConfig {
 const FIVE_HOUR_MAX_FUTURE_MS: i64 = 5 * 3_600_000 + 15 * 60_000;
 /// 7d 滚动窗口最大允许超前时长（7 天 + 1 小时时钟误差宽限）
 const SEVEN_DAY_MAX_FUTURE_MS: i64 = 7 * 86_400_000 + 60 * 60_000;
+/// 同数值心跳续期写盘间隔（5 分钟）：与主程序 statusline_bridge.rs 保持 100% 契约一致，杜绝 CLI 重绘高频写盘
+const SAME_VALUE_REFRESH_MS: i64 = 5 * 60_000;
 /// 测试隔离目录环境变量（仅非提权态生效，防止发版冒烟/自动化测试污染用户生产数据目录）
 const DATA_DIR_OVERRIDE_ENV: &str = "FD_QUOTA_BRIDGE_DATA_DIR";
 
@@ -616,6 +618,50 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Vec<u
     }
 }
 
+fn opt_pct_same(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() < 1e-6,
+        _ => false,
+    }
+}
+
+/// 低频去重写盘判定（与主程序 statusline_bridge.rs 保持 100% 一致）：
+/// 仅当首次写入、核心额度字段变化、时钟回拨或满 5 分钟心跳续期时才执行原子落盘
+fn should_persist_quota(
+    existing: Option<&StatusLineQuotaFile>,
+    incoming: &StatusLineQuotaFile,
+) -> bool {
+    let Some(prev) = existing else {
+        return true;
+    };
+    let same_core = prev.org_prefix8 == incoming.org_prefix8
+        && opt_pct_same(prev.five_hour_pct, incoming.five_hour_pct)
+        && prev.five_hour_resets_at == incoming.five_hour_resets_at
+        && opt_pct_same(prev.seven_day_pct, incoming.seven_day_pct)
+        && prev.seven_day_resets_at == incoming.seven_day_resets_at
+        && prev.model_display_name == incoming.model_display_name;
+    if !same_core {
+        return true;
+    }
+    let elapsed_ms = incoming.captured_at_ms.saturating_sub(prev.captured_at_ms);
+    !(0..SAME_VALUE_REFRESH_MS).contains(&elapsed_ms)
+}
+
+fn load_existing_quota(path: &Path) -> Option<StatusLineQuotaFile> {
+    if is_reparse_or_symlink_path(path) {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(256 * 1024 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > 256 * 1024 {
+        return None;
+    }
+    let raw = String::from_utf8(buf).ok()?;
+    serde_json::from_str::<StatusLineQuotaFile>(raw.trim_start_matches('\u{feff}')).ok()
+}
+
 fn main() {
     let mut raw = String::new();
     let _ = io::stdin().take(256 * 1024).read_to_string(&mut raw);
@@ -625,8 +671,11 @@ fn main() {
 
     if !raw.trim().is_empty() {
         if let Some(parsed) = parse_stdin_payload(&raw, now_epoch_ms_i64()) {
-            if let Ok(json_text) = serde_json::to_string_pretty(&parsed) {
-                atomic_write_text(&quota_path, &json_text);
+            let existing = load_existing_quota(&quota_path);
+            if should_persist_quota(existing.as_ref(), &parsed) {
+                if let Ok(json_text) = serde_json::to_string_pretty(&parsed) {
+                    atomic_write_text(&quota_path, &json_text);
+                }
             }
         }
         if let Some(forwarded) = forward_to_original_chain(&chain_path, &raw) {
@@ -748,5 +797,33 @@ mod tests {
                 "异常 resets_at 载荷必须端到端整份拒收: {bad_payload}"
             );
         }
+    }
+
+    #[test]
+    fn should_persist_quota_throttles_unchanged_redraws() {
+        let base = StatusLineQuotaFile {
+            version: 1,
+            captured_at_ms: 1_796_800_000_000,
+            org_prefix8: Some("a4722ea6".into()),
+            five_hour_pct: Some(28.0),
+            five_hour_resets_at: Some("2026-12-09T10:30:00Z".into()),
+            seven_day_pct: Some(28.0),
+            seven_day_resets_at: Some("2026-12-12T18:00:00Z".into()),
+            model_display_name: Some("Claude Opus".into()),
+        };
+        assert!(should_persist_quota(None, &base));
+
+        let mut redraw = base.clone();
+        redraw.captured_at_ms += 10_000;
+        assert!(!should_persist_quota(Some(&base), &redraw));
+
+        let mut changed = base.clone();
+        changed.captured_at_ms += 10_000;
+        changed.five_hour_pct = Some(30.0);
+        assert!(should_persist_quota(Some(&base), &changed));
+
+        let mut heartbeat = base.clone();
+        heartbeat.captured_at_ms += SAME_VALUE_REFRESH_MS;
+        assert!(should_persist_quota(Some(&base), &heartbeat));
     }
 }

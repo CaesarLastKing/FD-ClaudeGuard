@@ -3569,10 +3569,21 @@ fn build_quota_summary(
         } else {
             "缓存".into()
         };
-        let tooltip = if fetched_ms > 0 {
-            format!("{} · {}{}", best.source_label, short, best.action_verb)
-        } else {
-            format!("{}{}", best.source_label, best.action_verb)
+        let tooltip = match (best.source_label, fetched_ms > 0) {
+            ("桌面端缓存", true) => format!(
+                "桌面端缓存 · {short}采样（官方约每15分落盘，变更后低频同步）"
+            ),
+            ("桌面端缓存", false) => {
+                "桌面端缓存采样（官方约每15分落盘，变更后低频同步）".to_string()
+            }
+            ("状态栏实时", true) => format!(
+                "状态栏实时 · {short}同步（CLI 零外网被动桥接，安静20秒后同步）"
+            ),
+            ("状态栏实时", false) => {
+                "状态栏实时同步（CLI 零外网被动桥接，安静20秒后同步）".to_string()
+            }
+            (_, true) => format!("{} · {}{}", best.source_label, short, best.action_verb),
+            (_, false) => format!("{}{}", best.source_label, best.action_verb),
         };
 
         // 跨端活跃联判：不仅看 CLI .jsonl，还叠加 Desktop 主日志最近写入时间（复用 checked 时间原语杜绝未来时间戳误判）

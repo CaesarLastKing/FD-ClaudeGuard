@@ -1913,7 +1913,7 @@ pub fn scan_statusline_quota_from(path: &Path) -> Option<CachedUsageSummary> {
     })
 }
 
-/// 极轻量额度本地文件指纹（仅 `stat` 取 `mtime/len`，不读文件、不发网，专供后台 20s 监听）
+/// 极轻量额度本地文件指纹（仅 `stat` 取 `mtime/len`，不读文件、不发网，供 OS 事件过滤与低频兜底比对）
 pub fn quota_files_fingerprint(ctx: &ProfileContext) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut push_stat = |tag: &str, p: &Path| {
@@ -1938,6 +1938,46 @@ pub fn quota_files_fingerprint(ctx: &ProfileContext) -> String {
         push_stat(&format!("dp{idx}"), &root.dir.join("plan-usage-history.json"));
     }
     parts.join("|")
+}
+
+/// 收集本地额度关键文件所在的非递归监控目录列表（去重且仅保留当前存在的真实目录，
+/// 专供 Windows `FindFirstChangeNotificationW` 零轮询内核事件监听使用，避免递归子目录高频噪音唤醒）
+pub fn quota_watch_dirs(ctx: &ProfileContext) -> Vec<PathBuf> {
+    let mut dirs_out: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: &Path| {
+        if !dir.is_dir() {
+            return;
+        }
+        let norm = dir
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if norm.is_empty() {
+            return;
+        }
+        let exists = dirs_out.iter().any(|existing| {
+            existing
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .eq_ignore_ascii_case(&norm)
+        });
+        if !exists {
+            dirs_out.push(dir.to_path_buf());
+        }
+    };
+
+    if let Some(sl_dir) = super::statusline_bridge::default_statusline_quota_path().parent() {
+        push_unique(sl_dir);
+    }
+    if let Some(cj_dir) = ctx.claude_json_path.as_deref().and_then(Path::parent) {
+        push_unique(cj_dir);
+    }
+    for root in &ctx.desktop_data_dirs {
+        push_unique(&root.dir);
+    }
+    dirs_out
 }
 
 /// R2-P0-4：解析日志行首时间戳为 epoch 毫秒。

@@ -710,7 +710,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   patchAccountQuota(quota) {
-    // 后台 20s 轻量本地额度同步只就地合并 quota，绝不递增 accountAuditReqSeq 防止锁死并发中的 refreshAccountAudit
+    // 后台事件驱动（+20s静默防抖）本地额度同步只就地合并 quota，绝不递增 accountAuditReqSeq 防止锁死并发中的 refreshAccountAudit
     set((s) => (s.accountAudit ? { accountAudit: { ...s.accountAudit, quota } } : s));
   },
 

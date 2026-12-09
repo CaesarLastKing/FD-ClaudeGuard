@@ -26,6 +26,8 @@ pub const UNINSTALL_CLEANUP_ARG: &str = "--uninstall-cleanup";
 
 /// 最大读取 `stdin` 字节上限（256KB），防止异常超大流拖慢退出
 const MAX_STDIN_BYTES: u64 = 256 * 1024;
+/// 同数值心跳续期写盘间隔（5 分钟）：CLI 终端重绘频繁触发 statusLine 时，数值未变则跳过写盘，彻底杜绝无意义磁盘抖动与 OS 假唤醒
+pub const STATUSLINE_SAME_VALUE_REFRESH_MS: i64 = 5 * 60_000;
 /// 5h 滚动窗口最大允许超前时长（5 小时 + 15 分钟时钟误差宽限，拦截异常或脏重置时间）
 pub const FIVE_HOUR_MAX_FUTURE_MS: i64 = 5 * 3_600_000 + 15 * 60_000;
 /// 7d 滚动窗口最大允许超前时长（7 天 + 1 小时时钟误差宽限）
@@ -306,7 +308,44 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
     }
 }
 
-/// 命令行无窗入口：由 `main.rs` 在 GUI 初始化前调用，`<10ms` 完成落盘并安全退出
+fn opt_pct_same(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() < 1e-6,
+        _ => false,
+    }
+}
+
+/// 纯函数：判定新收到的 `statusLine` 额度快照是否需要原子落盘（低频去重节流）：
+/// - 首次落盘，或组织/百分比/重置时间/模型名任一核心字段发生变化 → 立即落盘；
+/// - 核心字段完全一致且距上次落盘不足 5 分钟（且无时钟回拨）→ 跳过写盘，避免 CLI 重绘刷屏写盘与唤醒后台监听；
+/// - 距上次落盘已满 5 分钟 → 续期时间戳 1 次。
+pub fn should_persist_statusline_quota(
+    existing: Option<&StatusLineQuotaFile>,
+    incoming: &StatusLineQuotaFile,
+) -> bool {
+    let Some(prev) = existing else {
+        return true;
+    };
+    let same_core = prev.org_prefix8 == incoming.org_prefix8
+        && opt_pct_same(prev.five_hour_pct, incoming.five_hour_pct)
+        && prev.five_hour_resets_at == incoming.five_hour_resets_at
+        && opt_pct_same(prev.seven_day_pct, incoming.seven_day_pct)
+        && prev.seven_day_resets_at == incoming.seven_day_resets_at
+        && prev.model_display_name == incoming.model_display_name;
+    if !same_core {
+        return true;
+    }
+    let elapsed_ms = incoming.captured_at_ms.saturating_sub(prev.captured_at_ms);
+    !(0..STATUSLINE_SAME_VALUE_REFRESH_MS).contains(&elapsed_ms)
+}
+
+fn load_existing_statusline_quota(path: &Path) -> Option<StatusLineQuotaFile> {
+    let raw = crate::config::read_text_bounded_safe(path, 256 * 1024).ok()?;
+    serde_json::from_str::<StatusLineQuotaFile>(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+/// 命令行无窗入口：由 `main.rs` 在 GUI 初始化前调用，`<10ms` 完成去重落盘并安全退出
 pub fn run_statusline_bridge_cli() {
     let mut buf = String::new();
     let stdin = std::io::stdin();
@@ -316,9 +355,12 @@ pub fn run_statusline_bridge_cli() {
         let now_ms = now_epoch_ms_i64();
         let org_prefix8 = read_current_cli_org_prefix8();
         if let Some(parsed) = parse_statusline_stdin_payload(&buf, now_ms, org_prefix8) {
-            if let Ok(text) = serde_json::to_string_pretty(&parsed) {
-                let target = default_statusline_quota_path();
-                let _ = atomic_write_text(&target, &text, "写入 statusline-quota.json 失败");
+            let target = default_statusline_quota_path();
+            let existing = load_existing_statusline_quota(&target);
+            if should_persist_statusline_quota(existing.as_ref(), &parsed) {
+                if let Ok(text) = serde_json::to_string_pretty(&parsed) {
+                    let _ = atomic_write_text(&target, &text, "写入 statusline-quota.json 失败");
+                }
             }
         }
         forward_chained_statusline(&buf, &default_statusline_chain_path());
@@ -387,6 +429,19 @@ pub fn inspect_statusline_bridge_state(
         })
         .unwrap_or(false);
     (true, stale)
+}
+
+/// 检测 `~/.claude/settings.json` 当前 `statusLine` 是否指向第三方命令（如 Orca `claude-statusline.cmd` 或用户自定义脚本），
+/// 用于区分“未配置”与“已被第三方接管（可一键以链式透传方式共存挂载）”
+pub fn detect_external_statusline_command(settings_raw: Option<&str>) -> Option<String> {
+    let raw = settings_raw?;
+    let val = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok()?;
+    let sl = val.get("statusLine")?;
+    let cmd = extract_statusline_command(sl)?;
+    if cmd.contains(STATUSLINE_BRIDGE_ARG) || cmd.to_ascii_lowercase().contains("fd-quota-bridge") {
+        return None;
+    }
+    Some(cmd)
 }
 
 /// 纯函数：无损在 `settings.json` 中启用 `statusLine` 桥接，返回 `(新 JSON, 修改前原始 statusLine 值)`
@@ -542,10 +597,25 @@ pub fn set_claude_statusline_quota_bridge(
         }
 
         atomic_write_text(&settings_path, &patched, "写入 settings.json 失败")?;
-        Ok(
-            "已开启 Claude Code 实时额度桥接（零额外网络请求，下次对话即秒级同步，可随时一键关闭还原）。"
-                .into(),
-        )
+        let has_chained_orig = orig_opt
+            .as_ref()
+            .and_then(extract_statusline_command)
+            .map(|c| {
+                !c.contains(STATUSLINE_BRIDGE_ARG)
+                    && !c.to_ascii_lowercase().contains("fd-quota-bridge")
+            })
+            .unwrap_or(false);
+        if has_chained_orig {
+            Ok(
+                "已开启 Claude Code 实时额度桥接（零额外网络请求，会话安静 20 秒后自动低频同步，原有 statusLine 已链式无损透传，可随时一键关闭还原）。"
+                    .into(),
+            )
+        } else {
+            Ok(
+                "已开启 Claude Code 实时额度桥接（零额外网络请求，会话安静 20 秒后自动低频同步，可随时一键关闭还原）。"
+                    .into(),
+            )
+        }
     } else {
         let bl = crate::rollback::load_baseline();
         let orig_val = bl
@@ -715,5 +785,56 @@ mod tests {
                 "非空畸形/溢出 resets_at 必须端到端整份拒收: {malformed}"
             );
         }
+    }
+
+    #[test]
+    fn statusline_bridge_dedup_throttle_and_external_detector() {
+        let base = StatusLineQuotaFile {
+            version: 1,
+            captured_at_ms: 1_796_800_000_000,
+            org_prefix8: Some("a4722ea6".into()),
+            five_hour_pct: Some(12.0),
+            five_hour_resets_at: Some("2026-12-09T10:30:00Z".into()),
+            seven_day_pct: Some(26.0),
+            seven_day_resets_at: Some("2026-12-12T18:00:00Z".into()),
+            model_display_name: Some("Claude Opus 4".into()),
+        };
+
+        // 首次落盘必须允许
+        assert!(should_persist_statusline_quota(None, &base));
+
+        // 30 秒内同值重复触发必须跳过写盘，避免 TUI 重绘高频抖动
+        let mut same_fast = base.clone();
+        same_fast.captured_at_ms += 30_000;
+        assert!(
+            !should_persist_statusline_quota(Some(&base), &same_fast),
+            "5 分钟内核心额度未变时必须跳过写盘"
+        );
+
+        // 百分比发生变化时必须立即落盘
+        let mut pct_changed = base.clone();
+        pct_changed.captured_at_ms += 5_000;
+        pct_changed.five_hour_pct = Some(14.0);
+        assert!(
+            should_persist_statusline_quota(Some(&base), &pct_changed),
+            "额度百分比变化时必须立即落盘"
+        );
+
+        // 满 5 分钟同值心跳续期允许写盘
+        let mut heartbeat = base.clone();
+        heartbeat.captured_at_ms += STATUSLINE_SAME_VALUE_REFRESH_MS;
+        assert!(
+            should_persist_statusline_quota(Some(&base), &heartbeat),
+            "满 5 分钟心跳周期允许低频续期写盘"
+        );
+
+        // 识别第三方（如 Orca）接管，同时排除本工具自身桥接命令
+        let orca_settings = r#"{"statusLine":{"type":"command","command":"C:/Users/demo/.orca/agent-hooks/claude-statusline.cmd"}}"#;
+        assert_eq!(
+            detect_external_statusline_command(Some(orca_settings)).as_deref(),
+            Some("C:/Users/demo/.orca/agent-hooks/claude-statusline.cmd")
+        );
+        let ours_settings = r#"{"statusLine":{"type":"command","command":"\"C:\\Program Files\\FD\\fd-quota-bridge.exe\" --statusline-bridge"}}"#;
+        assert_eq!(detect_external_statusline_command(Some(ours_settings)), None);
     }
 }
