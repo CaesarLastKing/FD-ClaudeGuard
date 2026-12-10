@@ -2,6 +2,7 @@ use crate::config::AppConfig;
 use crate::killswitch::KillSwitchState;
 use crate::process::KillHoldController;
 use crate::protocol::FULL_AUDIT_INTERVAL_MS;
+use crate::snapshot_store::SnapshotStore;
 use crate::watchdog::LogEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -79,6 +80,8 @@ pub struct HudEventLine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuardSnapshot {
+    #[serde(default)]
+    pub rev: u64,
     pub health_level: String,
     pub status_label: String,
     pub current_node: String,
@@ -151,7 +154,7 @@ pub struct NavigatePayload {
 pub struct AppState {
     pub config_path: PathBuf,
     pub config: RwLock<AppConfig>,
-    pub snapshot: RwLock<GuardSnapshot>,
+    pub snapshot: SnapshotStore,
     pub last_report: RwLock<PreflightReport>,
     pub last_preflight_at: RwLock<Option<Instant>>,
     pub preflight_gate: tokio::sync::Mutex<()>,
@@ -183,7 +186,7 @@ impl AppState {
         Self {
             config_path,
             config: RwLock::new(config),
-            snapshot: RwLock::new(snapshot),
+            snapshot: SnapshotStore::new(snapshot),
             last_report: RwLock::new(report),
             last_preflight_at: RwLock::new(None),
             preflight_gate: tokio::sync::Mutex::new(()),
@@ -218,6 +221,7 @@ pub fn build_initial_snapshot(cfg: &AppConfig) -> GuardSnapshot {
     let now = chrono::Local::now().format("%H:%M").to_string();
 
     GuardSnapshot {
+        rev: 0,
         health_level: "warn".to_string(),
         status_label: "正在实测".to_string(),
         current_node: "正在探测".to_string(),

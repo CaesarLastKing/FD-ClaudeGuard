@@ -788,9 +788,8 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         0
     };
     let live_flow_ms = t_live_flow.elapsed().as_millis() as u64;
-
     let snapshot = GuardSnapshot {
-        health_level,
+        rev: 0, health_level,
         status_label,
         current_node,
         region_code,

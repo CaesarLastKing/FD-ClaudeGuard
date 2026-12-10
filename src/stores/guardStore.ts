@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { resolveNextSnapshotByRev } from "@/stores/snapshotRev";
 import {
   DEFAULT_CONFIG,
   FALLBACK_PREFLIGHT,
@@ -190,7 +191,6 @@ let nodesRefreshInFlight = false;
 let preflightReqSeq = 0;
 let preflightInFlightCount = 0;
 let preflightEventGen = 0;
-let snapshotEventGen = 0;
 let nodesReqSeq = 0;
 let ackLogReqSeq = 0;
 let ackFlowReqSeq = 0;
@@ -261,12 +261,11 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         ipc.getNodesAndQuality(),
         ipc.getDeepAuditStatus(),
       ]);
-      // 等 runPreflightChecks 就绪后再拉取账户审计，再捕获 snapshotEventGen 拉取最新快照（防冷启动事件被旧快照倒灌）
+      // 等 runPreflightChecks 就绪后再拉取账户审计，并按单调 rev 合并最新快照（防旧快照倒灌）
       const accountAudit = await ipc.auditAccountLocal().catch((e) => {
         auditErr = String(e);
         return null;
       });
-      const startSnapEventGen = snapshotEventGen;
       const snapshot = await ipc.getSnapshot();
       applyThemeToDom(config.theme);
       const firstFail =
@@ -274,10 +273,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         preflight.items[0];
       const canApplyPreflight =
         seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
-      const canApplySnapshot = snapshotEventGen === startSnapEventGen;
       set((state) => ({
         config: seqCfg === configReqSeq ? config : state.config,
-        snapshot: canApplySnapshot ? snapshot : state.snapshot,
+        snapshot: resolveNextSnapshotByRev(state.snapshot, snapshot),
         preflight: canApplyPreflight ? preflight : state.preflight,
         startupAudit,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
@@ -316,14 +314,12 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         ipc.auditStartupItems(),
         ipc.getNodesAndQuality(),
       ]);
-      const startSnapEventGen = snapshotEventGen;
       const snapshot = await ipc.getSnapshot();
       if (seq !== preflightReqSeq) return;
       const eventArrivedDuringCall = preflightEventGen !== startEventGen;
-      const canApplySnapshot = snapshotEventGen === startSnapEventGen;
       set((state) => ({
         preflight: eventArrivedDuringCall ? state.preflight : preflight,
-        snapshot: canApplySnapshot ? snapshot : state.snapshot,
+        snapshot: resolveNextSnapshotByRev(state.snapshot, snapshot),
         startupAudit,
         // 仅当期间未发生更新的切节点/节点刷新请求时才写入 nodeReport，防旧节点快照倒灌
         nodeReport: nodeSeq === nodesReqSeq ? nodeReport : state.nodeReport,
@@ -351,7 +347,6 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
-    const startSnapEventGen = snapshotEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, fixingItemId: itemId });
     try {
@@ -362,10 +357,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       ]);
       const canApplyPreflight =
         seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
-      const canApplySnapshot = snapshotEventGen === startSnapEventGen;
       set((state) => ({
         preflight: canApplyPreflight ? res.report : state.preflight,
-        snapshot: canApplySnapshot ? res.snapshot : state.snapshot,
+        snapshot: resolveNextSnapshotByRev(state.snapshot, res.snapshot),
         startupAudit,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
         fixing: false,
@@ -388,7 +382,6 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
-    const startSnapEventGen = snapshotEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, fixingItemId: "__all__" });
     try {
@@ -399,10 +392,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       ]);
       const canApplyPreflight =
         seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
-      const canApplySnapshot = snapshotEventGen === startSnapEventGen;
       set((state) => ({
         preflight: canApplyPreflight ? res.report : state.preflight,
-        snapshot: canApplySnapshot ? res.snapshot : state.snapshot,
+        snapshot: resolveNextSnapshotByRev(state.snapshot, res.snapshot),
         startupAudit,
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
         selectedCheckId: res.skippedManualId ?? state.selectedCheckId,
@@ -530,7 +522,6 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
-    const startSnapEventGen = snapshotEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, switchingNodeName: name });
     try {
@@ -538,10 +529,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       const nodeReport = await ipc.getNodesAndQuality();
       const canApplyPreflight =
         seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
-      const canApplySnapshot = snapshotEventGen === startSnapEventGen;
       set((state) => ({
         preflight: canApplyPreflight ? res.report : state.preflight,
-        snapshot: canApplySnapshot ? res.snapshot : state.snapshot,
+        snapshot: resolveNextSnapshotByRev(state.snapshot, res.snapshot),
         nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
         fixing: false,
         switchingNodeName: null,
@@ -757,15 +747,14 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const uniq = Array.from(new Set(ids.filter(Boolean)));
     if (uniq.length === 0) return true;
     const seq = ++ackLogReqSeq;
-    const startSnapEventGen = snapshotEventGen;
     const prevAcked = get().ackedLogIds;
     set((state) => ({
       ackedLogIds: Array.from(new Set([...state.ackedLogIds, ...uniq])),
     }));
     try {
       const snap = await ipc.ackLogEvents(uniq);
-      if (seq === ackLogReqSeq && snapshotEventGen === startSnapEventGen) {
-        set({ snapshot: snap });
+      if (seq === ackLogReqSeq) {
+        set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
       }
       return true;
     } catch (err) {
@@ -780,9 +769,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   async ackAllLogIds(ids) {
     const uniq = Array.from(new Set(ids.filter(Boolean)));
     const seq = ++ackLogReqSeq;
-    const startSnapEventGen = snapshotEventGen;
     const prevAcked = get().ackedLogIds;
     const prevSnap = get().snapshot;
+    const prevRev = prevSnap.rev ?? 0;
     set((state) => ({
       ackedLogIds: Array.from(new Set([...state.ackedLogIds, ...uniq])),
       snapshot: {
@@ -792,20 +781,18 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         unreadLogWarnings: 0,
       },
     }));
-    // 统一走后端 ack_all_log_events，将 watchdog 真实未读事件及折叠子 ID 一次性持久化标为已读并广播归零快照
     try {
       const snap = await ipc.ackAllLogEvents();
-      if (seq === ackLogReqSeq && snapshotEventGen === startSnapEventGen) {
-        set({ snapshot: snap });
+      if (seq === ackLogReqSeq) {
+        set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
       }
       return true;
     } catch (err) {
       if (seq === ackLogReqSeq) {
-        // 仅在异步期间未到达更新的 snapshot 事件时才回滚未读计数，防旧快照覆盖新到达的高危告警
         set((state) => ({
           ackedLogIds: prevAcked,
           snapshot:
-            snapshotEventGen === startSnapEventGen
+            (state.snapshot.rev ?? 0) === prevRev
               ? {
                   ...state.snapshot,
                   unreadLogAnomalies: prevSnap.unreadLogAnomalies,
@@ -823,15 +810,14 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   async ackAllFlowIds(ids) {
     const uniq = Array.from(new Set(ids.filter(Boolean)));
     const seq = ++ackFlowReqSeq;
-    const startSnapEventGen = snapshotEventGen;
     const prevAcked = get().ackedFlowIds;
     set((state) => ({
       ackedFlowIds: Array.from(new Set([...state.ackedFlowIds, ...uniq])),
     }));
     try {
       const snap = await ipc.ackFlowAnomalies(uniq);
-      if (seq === ackFlowReqSeq && snapshotEventGen === startSnapEventGen) {
-        set({ snapshot: snap });
+      if (seq === ackFlowReqSeq) {
+        set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
       }
       return true;
     } catch (err) {
@@ -912,8 +898,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   setSnapshot(snap) {
-    snapshotEventGen += 1;
-    set({ snapshot: snap });
+    set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
   },
 
   setPreflightFromEvent(report) {

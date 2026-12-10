@@ -78,6 +78,7 @@ export const DEFAULT_CONFIG: AppConfig = {
 };
 
 export const FALLBACK_SNAPSHOT: GuardSnapshot = {
+  rev: 0,
   healthLevel: "warn",
   statusLabel: "12 项待办",
   currentNode: "等待连接 Mihomo",
@@ -120,7 +121,6 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
     },
   ],
 };
-
 export const FALLBACK_PREFLIGHT: PreflightReport = {
   checkedAt: "",
   stage: "v0.4.39",

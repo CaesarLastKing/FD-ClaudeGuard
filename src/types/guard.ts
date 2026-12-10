@@ -130,6 +130,7 @@ export interface HudEventLine {
 }
 
 export interface GuardSnapshot {
+  rev?: number;
   healthLevel: "ok" | "warn" | "danger";
   statusLabel: string;
   currentNode: string;
@@ -174,7 +175,6 @@ export interface GuardSnapshot {
   quotaStampShort?: string;
   quotaStampTooltip?: string;
 }
-
 export interface NavigatePayload {
   tab: NavTab;
   subTab?: string | null;
