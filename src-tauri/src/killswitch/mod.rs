@@ -1,4 +1,5 @@
 mod conn_parse;
+pub(crate) mod safety;
 pub use conn_parse::{
     mihomo_connections_need_local_port_lookup, mihomo_connections_value_need_local_port_lookup,
     parse_claude_connections_value_with_options, parse_claude_connections_with_options,
@@ -1067,9 +1068,8 @@ static DYNAMIC_GUARD_RULES: std::sync::OnceLock<std::sync::Mutex<std::collection
 
 fn remember_dynamic_guard_rule(rule_name: &str) {
     let lock = DYNAMIC_GUARD_RULES.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    if let Ok(mut set) = lock.lock() {
-        set.insert(rule_name.to_string());
-    }
+    let mut set = safety::lock_mutex_recover(lock, "killswitch", "DYNAMIC_GUARD_RULES");
+    set.insert(rule_name.to_string());
 }
 
 fn slot_base_rule_name(slot: &str, is_wake: bool) -> String {
@@ -1368,7 +1368,7 @@ pub fn set_wake_preblock_rule_fast_for_suspend_with_gen() -> (bool, u64) {
     WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
     let my_gen = bump_wake_rule_generation();
     let targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
-    let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(my_gen), false);
+    let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, my_gen, false, true);
     // 安全红队 P0-4 修复：仅当世代号仍属于本次睡前操作时才写入，绝不覆写新一轮唤醒已设定的完整锁状态
     if current_wake_rule_generation() == my_gen {
         WAKE_SUSPEND_ALL_APPLIED.store(all_ok, std::sync::atomic::Ordering::Release);
@@ -1386,7 +1386,7 @@ pub fn ensure_wake_preblock_rules_all_targets_for_gen(expected_gen: u64) -> bool
     if !is_wake_suspend_lock_complete() {
         let fast_targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
         let (p1_any, p1_all) =
-            apply_wake_preblock_rules_for_targets(&fast_targets, Some(expected_gen), false);
+            apply_wake_preblock_rules_for_targets(&fast_targets, expected_gen, false, true);
         fast_any_ok = p1_any;
         if p1_all && current_wake_rule_generation() == expected_gen {
             WAKE_SUSPEND_ALL_APPLIED.store(true, std::sync::atomic::Ordering::Release);
@@ -1396,7 +1396,7 @@ pub fn ensure_wake_preblock_rules_all_targets_for_gen(expected_gen: u64) -> bool
         return fast_any_ok;
     }
     let targets = resolve_all_claude_firewall_targets();
-    let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, Some(expected_gen), true);
+    let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, expected_gen, true, false);
     if all_ok && current_wake_rule_generation() == expected_gen {
         WAKE_SUSPEND_ALL_APPLIED.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -1409,27 +1409,23 @@ pub fn ensure_wake_preblock_rules_all_targets() -> bool {
 
 fn apply_wake_preblock_rules_for_targets(
     targets: &[(String, std::path::PathBuf)],
-    expected_gen: Option<u64>,
+    expected_gen: u64,
     skip_existing: bool,
+    fast_no_ps_window: bool,
 ) -> (bool, bool) {
     let lock = WAKE_RULE_OP_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let gen_aborted = || {
-        expected_gen
-            .map(|g| WAKE_RULE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) != g)
-            .unwrap_or(false)
-    };
+    let _guard = safety::lock_mutex_recover(lock, "killswitch", "WAKE_RULE_OP_LOCK");
+    let gen_aborted = || !safety::should_allow_gen_gated_release(Some(expected_gen), current_wake_rule_generation());
     if gen_aborted() {
         return (false, false);
     }
     // R6-P1-1：WAKE_PHASE1_TARGETS 的读/写/清全部严格收口在 WAKE_RULE_OP_LOCK 临界区内，杜绝锁外读写与旧释放清空竞态
     let phase1_lock = WAKE_PHASE1_TARGETS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     let prior_phase1_targets = if skip_existing {
-        phase1_lock.lock().map(|g| g.clone()).unwrap_or_default()
+        safety::lock_mutex_recover(phase1_lock, "killswitch", "WAKE_PHASE1_TARGETS").clone()
     } else {
-        if let Ok(mut g) = phase1_lock.lock() {
-            *g = targets.to_vec();
-        }
+        *safety::lock_mutex_recover(phase1_lock, "killswitch", "WAKE_PHASE1_TARGETS") =
+            targets.to_vec();
         Vec::new()
     };
     if targets.is_empty() && prior_phase1_targets.is_empty() {
@@ -1437,8 +1433,8 @@ fn apply_wake_preblock_rules_for_targets(
             FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME,
             ANTHROPIC_DIRECT_BLOCK_CIDRS,
         );
-        // 睡前 2 秒硬超时窗口内（expected_gen.is_some() && !skip_existing）严禁同步调用含 PowerShell 的 resolve_claude_exe_path
-        if expected_gen.is_some() && !skip_existing {
+        // 睡前 2 秒硬超时窗口内严禁同步调用含 PowerShell 的 resolve_claude_exe_path
+        if fast_no_ps_window && !skip_existing {
             return (cidr_ok, cidr_ok);
         }
         let target_exe = resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string());
@@ -1535,7 +1531,7 @@ pub fn set_wake_preblock_rule_release_if_gen(expected_gen: u64) -> Result<bool, 
         if current_wake_rule_generation() != expected_gen {
             return Ok(false);
         }
-        let ok = set_wake_preblock_rule_inner_release(Some(expected_gen));
+        let ok = set_wake_preblock_rule_inner_release(safety::WakeReleasePolicy::IfGen(expected_gen));
         if ok {
             return Ok(true);
         }
@@ -1549,17 +1545,18 @@ pub fn set_wake_preblock_rule_release_if_gen(expected_gen: u64) -> Result<bool, 
     Err("唤醒预阻断防火墙规则释放失败（可能因非管理员权限不足），请前往「系统设置 → 清理恢复 → 一键网络急救」清理。".into())
 }
 
-fn set_wake_preblock_rule_inner_release(expected_gen: Option<u64>) -> bool {
+fn set_wake_preblock_rule_inner_release(policy: safety::WakeReleasePolicy) -> bool {
     let lock = WAKE_RULE_OP_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(g) = expected_gen {
-        if current_wake_rule_generation() != g {
-            // 世代已变更放弃释放，明确返回 false 让上层识别为“未释放（交由新世代接管）”
-            return false;
+    let _guard = safety::lock_mutex_recover(lock, "killswitch", "WAKE_RULE_OP_LOCK");
+    let effective_gen = match policy {
+        safety::WakeReleasePolicy::IfGen(g) => {
+            if !safety::should_allow_gen_gated_release(Some(g), current_wake_rule_generation()) {
+                return false;
+            }
+            Some(g)
         }
-    } else {
-        let _ = bump_wake_rule_generation();
-    }
+        safety::WakeReleasePolicy::ForceReleaseAll => Some(bump_wake_rule_generation()),
+    };
     let mut to_remove: Vec<String> = vec![
         FIREWALL_WAKE_RULE_NAME.to_string(),
         FIREWALL_WAKE_RULE_NATIVE_HOST_NAME.to_string(),
@@ -1570,17 +1567,16 @@ fn set_wake_preblock_rule_inner_release(expected_gen: Option<u64>) -> bool {
         LEGACY_WAKE_HELPER_RULE_NAME.to_string(),
     ];
     if let Some(dlock) = DYNAMIC_GUARD_RULES.get() {
-        if let Ok(mut set) = dlock.lock() {
-            let wake_names: Vec<String> = set
-                .iter()
-                .filter(|name| name.contains("WakeWindow") || name.contains("WakePreBlock"))
-                .cloned()
-                .collect();
-            for name in wake_names {
-                set.remove(&name);
-                if !to_remove.contains(&name) {
-                    to_remove.push(name);
-                }
+        let mut set = safety::lock_mutex_recover(dlock, "killswitch", "DYNAMIC_GUARD_RULES");
+        let wake_names: Vec<String> = set
+            .iter()
+            .filter(|name| name.contains("WakeWindow") || name.contains("WakePreBlock"))
+            .cloned()
+            .collect();
+        for name in wake_names {
+            set.remove(&name);
+            if !to_remove.contains(&name) {
+                to_remove.push(name);
             }
         }
     }
@@ -1602,18 +1598,15 @@ fn set_wake_preblock_rule_inner_release(expected_gen: Option<u64>) -> bool {
             ])
             .output();
     }
-    // R6-P1-1：仅当仍处于调用方预期世代内才清空阶段 1 缓存（已在 WAKE_RULE_OP_LOCK 临界区内）
-    let still_my_gen = expected_gen
-        .map(|g| WAKE_RULE_GENERATION.load(std::sync::atomic::Ordering::SeqCst) == g)
-        .unwrap_or(true);
-    if still_my_gen {
+    // Fail-Closed：仅当世代仍与本次有效世代一致时才清空阶段 1 缓存（杜绝 None 放行及 ForceReleaseAll 期间新世代竞态清空）
+    if safety::should_allow_gen_gated_release(effective_gen, current_wake_rule_generation()) {
         WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
-        if let Ok(mut guard) = WAKE_PHASE1_TARGETS
-            .get_or_init(|| std::sync::Mutex::new(Vec::new()))
-            .lock()
-        {
-            guard.clear();
-        }
+        safety::lock_mutex_recover(
+            WAKE_PHASE1_TARGETS.get_or_init(|| std::sync::Mutex::new(Vec::new())),
+            "killswitch",
+            "WAKE_PHASE1_TARGETS",
+        )
+        .clear();
     }
     !has_active_wake_rules()
 }
@@ -1623,14 +1616,13 @@ pub fn set_wake_preblock_rule(enable: bool) -> bool {
     if enable {
         let my_gen = current_wake_rule_generation();
         let targets = resolve_all_claude_firewall_targets();
-        let (any_ok, all_ok) =
-            apply_wake_preblock_rules_for_targets(&targets, Some(my_gen), false);
+        let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, my_gen, false, false);
         if current_wake_rule_generation() == my_gen {
             WAKE_SUSPEND_ALL_APPLIED.store(all_ok, std::sync::atomic::Ordering::Release);
         }
         any_ok
     } else {
-        set_wake_preblock_rule_inner_release(None)
+        set_wake_preblock_rule_inner_release(safety::WakeReleasePolicy::ForceReleaseAll)
     }
 }
 
@@ -1758,16 +1750,15 @@ fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
             .collect()
     };
     if let Some(dlock) = DYNAMIC_GUARD_RULES.get() {
-        if let Ok(set) = dlock.lock() {
-            for rule in set.iter() {
-                let match_kind = if wake_only {
-                    rule.contains("WakeWindow") || rule.contains("WakePreBlock")
-                } else {
-                    true
-                };
-                if match_kind && !candidates.contains(rule) {
-                    candidates.push(rule.clone());
-                }
+        let set = safety::lock_mutex_recover(dlock, "killswitch", "DYNAMIC_GUARD_RULES");
+        for rule in set.iter() {
+            let match_kind = if wake_only {
+                rule.contains("WakeWindow") || rule.contains("WakePreBlock")
+            } else {
+                true
+            };
+            if match_kind && !candidates.contains(rule) {
+                candidates.push(rule.clone());
             }
         }
     }
@@ -1892,10 +1883,9 @@ pub fn cleanup_all_guard_firewall_rules() -> Result<String, String> {
         let _ = remove_defender_rule_by_name(FIREWALL_PROBE_RULE_NAME);
         // 清理全部动态多路径哈希规则，并按前缀兜底扫描一次防止跨重启残留自锁
         if let Some(lock) = DYNAMIC_GUARD_RULES.get() {
-            if let Ok(mut set) = lock.lock() {
-                for rule in set.drain() {
-                    let _ = remove_defender_rule_by_name(&rule);
-                }
+            let mut set = safety::lock_mutex_recover(lock, "killswitch", "DYNAMIC_GUARD_RULES");
+            for rule in set.drain() {
+                let _ = remove_defender_rule_by_name(&rule);
             }
         }
         // P1-9：先通过纯 netsh 枚举并删除全部跨重启残留动态哈希规则（摆脱对 PowerShell NetSecurity 模块的单点依赖）
@@ -1952,9 +1942,7 @@ pub fn cleanup_all_guard_firewall_rules_elevated() -> Result<String, String> {
                     );
                     crate::rollback::run_ps_elevated_checked(&ps, "提权清除本工具残留防火墙规则")?;
                     if let Some(lock) = DYNAMIC_GUARD_RULES.get() {
-                        if let Ok(mut set) = lock.lock() {
-                            set.clear();
-                        }
+                        safety::lock_mutex_recover(lock, "killswitch", "DYNAMIC_GUARD_RULES").clear();
                     }
                     if !has_active_guard_firewall_rules() {
                         crate::rollback::invalidate_rollback_overview_cache();

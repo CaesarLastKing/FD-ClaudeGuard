@@ -1971,11 +1971,10 @@ fn handle_power_resume_signal() {
     static LAST_RESUME_INSTANT: std::sync::OnceLock<std::sync::Mutex<Option<Instant>>> =
         std::sync::OnceLock::new();
     let lock = LAST_RESUME_INSTANT.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        if let Some(prev) = *guard {
-            if prev.elapsed() < Duration::from_millis(2500) {
-                return;
-            }
+    {
+        let mut guard = crate::killswitch::safety::lock_mutex_recover(lock, "wake_guard", "LAST_RESUME_INSTANT");
+        if guard.is_some_and(|prev| prev.elapsed() < Duration::from_millis(2500)) {
+            return;
         }
         *guard = Some(Instant::now());
     }
