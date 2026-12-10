@@ -9,6 +9,7 @@ pub mod preflight;
 pub mod process;
 pub mod protocol;
 pub mod rollback;
+pub mod snapshot_store;
 pub mod startup_audit;
 pub mod state;
 pub mod telemetry;
@@ -19,6 +20,7 @@ use crate::config::{
     default_config_path, load_config, save_config, should_start_hud_only, AppConfig,
     AppConfigPatch, MainWindowBounds, WindowPos,
 };
+use crate::killswitch::safety::{read_rwlock_recover, write_rwlock_recover};
 use crate::killswitch::{
     auto_cut_severe_leaks_on, cleanup_all_guard_firewall_rules,
     close_all_live_claude_connections_on, close_mihomo_connection, get_live_claude_connections,
@@ -356,11 +358,9 @@ async fn sync_residual_killswitch_firewall_if_present(app: &AppHandle, state: &A
         "killswitch",
         "冷启动检测到 Windows 防火墙仍存在残留 FDClaudeGuard_KillSwitch_BlockOut* 阻断规则，已自动拉齐为熔断态以提供「解除熔断并放行出站」入口",
     );
-    if let Ok(mut guard) = state.killswitch.write() {
-        *guard = ks.clone();
-    }
+    *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
     acquire_killswitch_tx_once(app, state, "检测到残留防火墙阻断规则，锁定防复活直到解除熔断");
-    let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+    let _ = state.snapshot.mutate_and_emit_with_killswitch(app, &ks, |snap| {
         snap.kill_switch_active = true;
         snap.health_level = "danger".into();
         snap.status_label = "防火墙阻断生效中".into();
@@ -374,15 +374,7 @@ async fn sync_residual_killswitch_firewall_if_present(app: &AppHandle, state: &A
             },
         );
         snap.hud_events.truncate(4);
-        Some(snap.clone())
-    } else {
-        None
-    };
-    if let Some(ref s) = snap_emit {
-        emit_killswitch_and_snapshot(app, &ks, s);
-    } else {
-        let _ = app.emit("guard://killswitch", ks);
-    }
+    });
     true
 }
 
@@ -720,7 +712,7 @@ async fn apply_post_preflight_runtime_risk(
         .read()
         .map(|c| (c.auto_kill_switch, c.anti_upload_flush))
         .unwrap_or((true, true));
-    let already_ks = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+    let already_ks = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active;
     let action = evaluate_preflight_runtime_risk(
         report,
         snapshot.clash_online,
@@ -737,7 +729,7 @@ async fn apply_post_preflight_runtime_risk(
                 logger::log_warn("killswitch", "预检 A 级熔断跳过：已有并发熔断流程正在执行");
                 return;
             };
-            if state.killswitch.read().map(|k| k.active).unwrap_or(false) {
+            if read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active {
                 return;
             }
             logger::log_event(
@@ -755,9 +747,7 @@ async fn apply_post_preflight_runtime_risk(
             })
             .await
             .unwrap_or(0);
-            if let Ok(mut guard) = state.killswitch.write() {
-                *guard = ks.clone();
-            }
+            *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
             snapshot.kill_switch_active = true;
             snapshot.health_level = "danger".into();
             snapshot.status_label = "已自动熔断".into();
@@ -3516,20 +3506,15 @@ fn release_kill_hold_cmd(
 ) -> Result<KillHoldSnapshot, String> {
     ensure_main_window_caller(&window, "release_kill_hold_cmd")?;
     // 熔断激活期间或备份/还原事务锁持有期间，严禁外部单独拆掉盯防锁
-    let ks_active = state
-        .killswitch
-        .read()
-        .map(|k| k.active)
-        .unwrap_or(false);
-    let tx_locked = state
-        .kill_hold
-        .write()
-        .map(|mut kh| kh.snapshot_and_sweep(Instant::now()).tx_locked)
-        .unwrap_or(false);
+    let ks_active = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active;
+    let tx_locked = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
+        .snapshot_and_sweep(Instant::now())
+        .tx_locked;
     if ks_active || tx_locked {
-        if let Ok(mut kh) = state.kill_hold.write() {
-            return Ok(kh.snapshot_and_sweep(Instant::now()));
-        }
+        return Ok(
+            write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
+                .snapshot_and_sweep(Instant::now()),
+        );
     }
     Ok(release_kill_hold_internal(
         &app,
@@ -3569,25 +3554,18 @@ async fn trigger_killswitch(
     // 增量 17 + BUG-P0-05：熔断激活期间保持幂等事务级防复活锁定，防止并发/重复熔断泄漏引用计数
     acquire_killswitch_tx_once(&app, &state, &format!("熔断事务锁定: {reason_str}"));
 
-    if let Ok(mut guard) = state.killswitch.write() {
-        *guard = ks.clone();
-    }
+    *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
     let bg_after = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
         .await
         .unwrap_or(0);
-    let hs_now = state
-        .kill_hold
-        .write()
-        .ok()
-        .map(|mut kh| kh.snapshot_and_sweep(Instant::now()));
-    let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+    let hs_now = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
+        .snapshot_and_sweep(Instant::now());
+    let _ = state.snapshot.mutate_and_emit_with_killswitch(&app, &ks, |snap| {
         snap.kill_switch_active = ks.active;
         snap.health_level = "danger".into();
         snap.status_label = "已自动熔断".into();
         snap.bg_claude_procs = bg_after;
-        if let Some(ref hs) = hs_now {
-            apply_kill_hold_to_snapshot(&mut snap, hs);
-        }
+        apply_kill_hold_to_snapshot(snap, &hs_now);
         snap.hud_events.insert(
             0,
             HudEventLine {
@@ -3601,15 +3579,7 @@ async fn trigger_killswitch(
             },
         );
         snap.hud_events.truncate(2);
-        Some(snap.clone())
-    } else {
-        None
-    };
-    if let Some(ref s) = snap_emit {
-        emit_killswitch_and_snapshot(&app, &ks, s);
-    } else {
-        let _ = app.emit("guard://killswitch", ks.clone());
-    }
+    });
     dispatch_killswitch_alert(
         &app,
         &state,
@@ -4783,12 +4753,11 @@ fn start_kill_hold_internal(
     duration_secs: u32,
     reason: &str,
 ) -> KillHoldSnapshot {
-    let hs = if let Ok(mut kh) = state.kill_hold.write() {
+    let hs = {
+        let mut kh = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold");
         let now = Instant::now();
         kh.start_hold(duration_secs, reason, now);
         kh.snapshot_and_sweep(now)
-    } else {
-        KillHoldSnapshot::default()
     };
     logger::log_event(
         "INFO",
@@ -4798,20 +4767,16 @@ fn start_kill_hold_internal(
         format!("启动防复活持续盯防锁: {}s ({reason})", hs.remaining_secs),
         Some(serde_json::json!({ "durationSecs": hs.remaining_secs, "reason": reason })),
     );
-    if let Ok(mut snap) = state.snapshot.write() {
-        apply_kill_hold_to_snapshot(&mut snap, &hs);
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+    let _ = state.snapshot.mutate_and_emit(app, |snap| apply_kill_hold_to_snapshot(snap, &hs));
     hs
 }
 
 fn acquire_kill_hold_tx(app: &AppHandle, state: &AppState, reason: &str) {
-    let hs = if let Ok(mut kh) = state.kill_hold.write() {
+    let hs = {
+        let mut kh = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold");
         let now = Instant::now();
         kh.acquire_tx_lock(reason, now);
         kh.snapshot_and_sweep(now)
-    } else {
-        KillHoldSnapshot::default()
     };
     logger::log_event(
         "INFO",
@@ -4821,24 +4786,17 @@ fn acquire_kill_hold_tx(app: &AppHandle, state: &AppState, reason: &str) {
         format!("开启事务级防复活锁定: {reason}"),
         None,
     );
-    if let Ok(mut snap) = state.snapshot.write() {
-        apply_kill_hold_to_snapshot(&mut snap, &hs);
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+    let _ = state.snapshot.mutate_and_emit(app, |snap| apply_kill_hold_to_snapshot(snap, &hs));
 }
 
 fn release_kill_hold_tx(app: &AppHandle, state: &AppState, post_hold_secs: Option<u32>) {
-    let hs = if let Ok(mut kh) = state.kill_hold.write() {
+    let hs = {
+        let mut kh = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold");
         let now = Instant::now();
         kh.release_tx_lock(post_hold_secs, now);
         kh.snapshot_and_sweep(now)
-    } else {
-        KillHoldSnapshot::default()
     };
-    if let Ok(mut snap) = state.snapshot.write() {
-        apply_kill_hold_to_snapshot(&mut snap, &hs);
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+    let _ = state.snapshot.mutate_and_emit(app, |snap| apply_kill_hold_to_snapshot(snap, &hs));
 }
 
 fn acquire_killswitch_tx_once(app: &AppHandle, state: &AppState, reason: &str) {
@@ -4866,16 +4824,11 @@ fn release_kill_hold_internal(
     state: &AppState,
     reason: &str,
 ) -> KillHoldSnapshot {
-    let was_active = state
-        .kill_hold
-        .read()
-        .map(|kh| kh.is_active_at(Instant::now()))
-        .unwrap_or(false);
-    let hs = if let Ok(mut kh) = state.kill_hold.write() {
+    let (was_active, hs) = {
+        let mut kh = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold");
+        let was = kh.is_active_at(Instant::now());
         kh.release();
-        kh.snapshot_and_sweep(Instant::now())
-    } else {
-        KillHoldSnapshot::default()
+        (was, kh.snapshot_and_sweep(Instant::now()))
     };
     if was_active {
         logger::log_event(
@@ -4887,10 +4840,7 @@ fn release_kill_hold_internal(
             None,
         );
     }
-    if let Ok(mut snap) = state.snapshot.write() {
-        apply_kill_hold_to_snapshot(&mut snap, &hs);
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+    let _ = state.snapshot.mutate_and_emit(app, |snap| apply_kill_hold_to_snapshot(snap, &hs));
     hs
 }
 
@@ -4931,9 +4881,7 @@ async fn finalize_killswitch_cleared(
     post_hold: Option<u32>,
     restore_cowork_vm: bool,
 ) {
-    if let Ok(mut guard) = state.killswitch.write() {
-        *guard = ks.clone();
-    }
+    *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
     reset_killswitch_alert_dedup(state);
     crate::rollback::invalidate_rollback_overview_cache();
     if restore_cowork_vm {
@@ -4941,18 +4889,10 @@ async fn finalize_killswitch_cleared(
             .await;
     }
     release_killswitch_tx_once(app, state, post_hold);
-    let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+    let _ = state.snapshot.mutate_and_emit_with_killswitch(app, &ks, |snap| {
         snap.kill_switch_active = false;
-        recompute_snapshot_health_after_ks_clear(&mut snap);
-        Some(snap.clone())
-    } else {
-        None
-    };
-    if let Some(ref s) = snap_emit {
-        emit_killswitch_and_snapshot(app, &ks, s);
-    } else {
-        let _ = app.emit("guard://killswitch", ks);
-    }
+        recompute_snapshot_health_after_ks_clear(snap);
+    });
 }
 
 /// 当网络急救或系统撤回已清空本工具防火墙规则时，同步复位内存中的熔断态与事务盯防锁，杜绝“规则已删但界面仍假红熔断”
@@ -5027,23 +4967,18 @@ async fn sync_quota_and_logs_into_snapshot(
         return;
     };
 
-    let ks_active = state.killswitch.read().map(|k| k.active).unwrap_or(false);
-    let kill_hold_snap = state
-        .kill_hold
-        .write()
-        .ok()
-        .map(|mut kh| kh.snapshot_and_sweep(Instant::now()));
+    let ks_active = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active;
+    let kill_hold_snap = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
+        .snapshot_and_sweep(Instant::now());
 
-    let updated = if let Ok(mut snap) = state.snapshot.write() {
-        apply_quota_to_snapshot(&mut snap, quota);
+    let _ = state.snapshot.mutate_and_emit(app, |snap| {
+        apply_quota_to_snapshot(snap, quota);
         snap.kill_switch_active = ks_active;
         if ks_active {
             snap.health_level = "danger".into();
             snap.status_label = "已自动熔断".into();
         }
-        if let Some(ref hs) = kill_hold_snap {
-            apply_kill_hold_to_snapshot(&mut snap, hs);
-        }
+        apply_kill_hold_to_snapshot(snap, &kill_hold_snap);
         snap.unread_log_anomalies = stats.total_anomalies;
         snap.unread_log_critical = stats.critical_count;
         snap.unread_log_warnings = stats.warning_count;
@@ -5054,14 +4989,7 @@ async fn sync_quota_and_logs_into_snapshot(
                 }
             }
         }
-        Some(snap.clone())
-    } else {
-        None
-    };
-
-    if let Some(snap) = updated {
-        let _ = app.emit("guard://snapshot", snap);
-    }
+    });
 }
 
 fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot) {
@@ -5081,14 +5009,17 @@ fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot)
             }
         }
     }
-    if let Ok(ks) = state.killswitch.read() {
+    snap.rev = snap.rev.max(state.snapshot.current_rev());
+    {
+        let ks = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch");
         snap.kill_switch_active = ks.active;
         if ks.active {
             snap.health_level = "danger".into();
             snap.status_label = "已自动熔断".into();
         }
     }
-    if let Ok(mut kh) = state.kill_hold.write() {
+    {
+        let mut kh = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold");
         let hs = kh.snapshot_and_sweep(Instant::now());
         apply_kill_hold_to_snapshot(snap, &hs);
     }
@@ -5414,11 +5345,8 @@ fn spawn_background_engines(app: AppHandle) {
             };
 
             let now = Instant::now();
-            let mut cur_snap = if let Ok(mut kh) = state.kill_hold.write() {
-                kh.snapshot_and_sweep(now)
-            } else {
-                continue;
-            };
+            let mut cur_snap = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
+                .snapshot_and_sweep(now);
 
             if !cur_snap.active {
                 extend_times = 0;
@@ -5439,22 +5367,16 @@ fn spawn_background_engines(app: AppHandle) {
                         unkillable_logged = false;
                         if cur_snap.tx_locked {
                             // 熔断事务锁下累计拦截次数，但不额外叠倒计时
-                            cur_snap = if let Ok(mut kh) = state.kill_hold.write() {
-                                let t_now = Instant::now();
-                                kh.record_tx_respawn_blocked(killed);
-                                kh.snapshot_and_sweep(t_now)
-                            } else {
-                                cur_snap
-                            };
+                            let mut kh = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold");
+                            let t_now = Instant::now();
+                            kh.record_tx_respawn_blocked(killed);
+                            cur_snap = kh.snapshot_and_sweep(t_now);
                         } else if extend_times < 6 {
                             extend_times += 1;
-                            cur_snap = if let Ok(mut kh) = state.kill_hold.write() {
-                                let t_now = Instant::now();
-                                kh.record_respawn_blocked(killed, t_now);
-                                kh.snapshot_and_sweep(t_now)
-                            } else {
-                                cur_snap
-                            };
+                            let mut kh = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold");
+                            let t_now = Instant::now();
+                            kh.record_respawn_blocked(killed, t_now);
+                            cur_snap = kh.snapshot_and_sweep(t_now);
                         }
                         logger::log_event(
                             "WARN",
@@ -5501,18 +5423,12 @@ fn spawn_background_engines(app: AppHandle) {
                 } else {
                     None
                 };
-                let snap_to_emit = if let Ok(mut snap) = state.snapshot.write() {
-                    apply_kill_hold_to_snapshot(&mut snap, &cur_snap);
+                let _ = state.snapshot.mutate_and_emit(&app_kh, |snap| {
+                    apply_kill_hold_to_snapshot(snap, &cur_snap);
                     if let Some(real_procs) = real_procs_opt {
                         snap.bg_claude_procs = real_procs;
                     }
-                    Some(snap.clone())
-                } else {
-                    None
-                };
-                if let Some(s) = snap_to_emit {
-                    let _ = app_kh.emit("guard://snapshot", s);
-                }
+                });
                 last_emitted = cur_snap;
             }
         }
@@ -6066,27 +5982,19 @@ fn spawn_background_engines(app: AppHandle) {
                                             })
                                             .await
                                             .unwrap_or(0);
-                                            if let Ok(mut guard) = st_wake.killswitch.write() {
-                                                *guard = ks.clone();
-                                            }
-                                            let snap_emit =
-                                                if let Ok(mut snap) = st_wake.snapshot.write() {
+                                            *write_rwlock_recover(&st_wake.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
+                                            let _ = st_wake.snapshot.mutate_and_emit_with_killswitch(
+                                                &app_wake,
+                                                &ks,
+                                                |snap| {
                                                     snap.kill_switch_active = true;
                                                     snap.health_level = "danger".into();
                                                     snap.status_label = "已自动熔断".into();
                                                     snap.bg_claude_procs = live_procs_after_ks;
                                                     snap.kill_hold_active = true;
                                                     snap.kill_hold_tx_locked = true;
-                                                    Some(snap.clone())
-                                                } else {
-                                                    None
-                                                };
-                                            if let Some(ref s) = snap_emit {
-                                                emit_killswitch_and_snapshot(&app_wake, &ks, s);
-                                            } else {
-                                                let _ =
-                                                    app_wake.emit("guard://killswitch", ks.clone());
-                                            }
+                                                },
+                                            );
                                             dispatch_killswitch_alert(
                                                 &app_wake,
                                                 &st_wake,
@@ -6887,7 +6795,7 @@ fn spawn_background_engines(app: AppHandle) {
 
                             if confirmed_fault {
                                 if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
-                                    let already_now = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+                                    let already_now = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active;
                                     if !already_now {
                                         hot_ks_triggered = true;
                                         logger::log_event(
@@ -6923,10 +6831,8 @@ fn spawn_background_engines(app: AppHandle) {
                                         })
                                         .await
                                         .unwrap_or(0);
-                                        if let Ok(mut guard) = state.killswitch.write() {
-                                            *guard = ks.clone();
-                                        }
-                                        let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+                                        *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
+                                        let snap_tel = state.snapshot.mutate_and_emit_with_killswitch(&app_radar, &ks, |snap| {
                                             snap.kill_switch_active = true;
                                             snap.health_level = "danger".into();
                                             snap.status_label = "已自动熔断".into();
@@ -6943,38 +6849,29 @@ fn spawn_background_engines(app: AppHandle) {
                                                 },
                                             );
                                             snap.hud_events.truncate(4);
-                                            Some(snap.clone())
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(ref s) = snap_emit {
-                                            emit_killswitch_and_snapshot(&app_radar, &ks, s);
-                                            // L2 低频高价值遥测：记录真实运行中热熔断事件
-                                            let cfg_tel = state.config.read().map(|c| c.clone()).unwrap_or_default();
-                                            let api_ep = telemetry_api_endpoint();
-                                            let inst = anonymous_install_short_id();
-                                            let snap_tel = s.clone();
-                                            let tev = serde_json::json!({
-                                                "category": "tool_diag",
-                                                "event_type": "runtime_hot_killswitch",
-                                                "level": "error",
-                                                "tag": "killswitch",
-                                                "signature": hot_reason,
-                                                "repeat_count": 1,
-                                                "pre_ban_factors": [],
-                                                "env": {
-                                                    "clashPort": snap_tel.clash_port,
-                                                    "region": snap_tel.region_code,
-                                                    "claudeProcs": cur_procs_hot,
-                                                },
-                                                "client_event_id": format!("ks:hot:{}", chrono::Utc::now().format("%Y%m%d%H")),
-                                            });
-                                            tauri::async_runtime::spawn(async move {
-                                                flush_telemetry_events_if_enabled(&cfg_tel, api_ep.as_deref(), &inst, &snap_tel, &[], vec![tev]).await;
-                                            });
-                                        } else {
-                                            let _ = app_radar.emit("guard://killswitch", ks.clone());
-                                        }
+                                        });
+                                        // L2 低频高价值遥测：记录真实运行中热熔断事件
+                                        let cfg_tel = state.config.read().map(|c| c.clone()).unwrap_or_default();
+                                        let api_ep = telemetry_api_endpoint();
+                                        let inst = anonymous_install_short_id();
+                                        let tev = serde_json::json!({
+                                            "category": "tool_diag",
+                                            "event_type": "runtime_hot_killswitch",
+                                            "level": "error",
+                                            "tag": "killswitch",
+                                            "signature": hot_reason,
+                                            "repeat_count": 1,
+                                            "pre_ban_factors": [],
+                                            "env": {
+                                                "clashPort": snap_tel.clash_port,
+                                                "region": snap_tel.region_code,
+                                                "claudeProcs": cur_procs_hot,
+                                            },
+                                            "client_event_id": format!("ks:hot:{}", chrono::Utc::now().format("%Y%m%d%H")),
+                                        });
+                                        tauri::async_runtime::spawn(async move {
+                                            flush_telemetry_events_if_enabled(&cfg_tel, api_ep.as_deref(), &inst, &snap_tel, &[], vec![tev]).await;
+                                        });
                                         dispatch_killswitch_alert(
                                             &app_radar,
                                             &state,
@@ -7026,7 +6923,7 @@ fn spawn_background_engines(app: AppHandle) {
                                 UnexpectedNodeSwitchAction::HotKillSwitch(ks_msg) => {
                                     skip_baseline_overwrite = true;
                                     if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
-                                        let already_now = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+                                        let already_now = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active;
                                         if !already_now {
                                             hot_ks_triggered = true;
                                             logger::log_event(
@@ -7052,10 +6949,8 @@ fn spawn_background_engines(app: AppHandle) {
                                             })
                                             .await
                                             .unwrap_or(0);
-                                            if let Ok(mut guard) = state.killswitch.write() {
-                                                *guard = ks.clone();
-                                            }
-                                            let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+                                            *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
+                                            let _ = state.snapshot.mutate_and_emit_with_killswitch(&app_radar, &ks, |snap| {
                                                 snap.kill_switch_active = true;
                                                 snap.health_level = "danger".into();
                                                 snap.status_label = "已自动熔断".into();
@@ -7072,15 +6967,7 @@ fn spawn_background_engines(app: AppHandle) {
                                                     },
                                                 );
                                                 snap.hud_events.truncate(4);
-                                                Some(snap.clone())
-                                            } else {
-                                                None
-                                            };
-                                            if let Some(ref s) = snap_emit {
-                                                emit_killswitch_and_snapshot(&app_radar, &ks, s);
-                                            } else {
-                                                let _ = app_radar.emit("guard://killswitch", ks.clone());
-                                            }
+                                            });
                                             dispatch_killswitch_alert(
                                                 &app_radar,
                                                 &state,
@@ -7381,7 +7268,7 @@ fn spawn_background_engines(app: AppHandle) {
                     );
                     if auto_ks {
                         if let Some(_ks_guard) = try_acquire_killswitch_trigger_lock() {
-                            let already = state.killswitch.read().map(|k| k.active).unwrap_or(false);
+                            let already = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active;
                             if !already {
                                 let ks_reason = format!(
                                     "防裸奔自动接管：检测到致命未就绪项（{fatal_reason}）下直接启动 Claude"
@@ -7393,10 +7280,8 @@ fn spawn_background_engines(app: AppHandle) {
                                 })
                                 .await
                                 .unwrap_or(0);
-                                if let Ok(mut guard) = state.killswitch.write() {
-                                    *guard = ks.clone();
-                                }
-                                let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+                                *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
+                                let _ = state.snapshot.mutate_and_emit_with_killswitch(&app_proc_radar, &ks, |snap| {
                                     snap.kill_switch_active = true;
                                     snap.health_level = "danger".into();
                                     snap.status_label = "已自动熔断".into();
@@ -7413,15 +7298,7 @@ fn spawn_background_engines(app: AppHandle) {
                                         },
                                     );
                                     snap.hud_events.truncate(4);
-                                    Some(snap.clone())
-                                } else {
-                                    None
-                                };
-                                if let Some(ref s) = snap_emit {
-                                    emit_killswitch_and_snapshot(&app_proc_radar, &ks, s);
-                                } else {
-                                    let _ = app_proc_radar.emit("guard://killswitch", ks);
-                                }
+                                });
                             }
                         }
                     }
@@ -7653,10 +7530,8 @@ fn spawn_background_engines(app: AppHandle) {
                             })
                             .await
                             .unwrap_or(0);
-                            if let Ok(mut guard) = st.killswitch.write() {
-                                *guard = ks.clone();
-                            }
-                            let snap_emit = if let Ok(mut snap) = st.snapshot.write() {
+                            *write_rwlock_recover(&st.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
+                            let _ = st.snapshot.mutate_and_emit_with_killswitch(&app_drift, &ks, |snap| {
                                 snap.kill_switch_active = true;
                                 snap.health_level = "danger".into();
                                 snap.status_label = "已自动熔断".into();
@@ -7673,13 +7548,7 @@ fn spawn_background_engines(app: AppHandle) {
                                     },
                                 );
                                 snap.hud_events.truncate(4);
-                                Some(snap.clone())
-                            } else {
-                                None
-                            };
-                            if let Some(ref s) = snap_emit {
-                                emit_killswitch_and_snapshot(&app_drift, &ks, s);
-                            }
+                            });
                             dispatch_native_alert(
                                 &app_drift,
                                 &st,
