@@ -1896,23 +1896,58 @@ pub(crate) fn matches_guard_firewall_rule_record(rule_record: &str, wake_only: b
     }
 }
 
-/// R2-P0-1 & PERF-02：优先毫秒级直读 Windows 防火墙注册表规则库（<5ms，与 netsh 100% 同源真源，覆盖全部动态 `_<hash8>` 与跨重启残留）；
-/// 仅在注册表键不可读时自动回退至 `netsh advfirewall firewall show rule name=all`，绝不降低检测严格度。
+/// 纯函数：将注册表 `REG_SZ` / `REG_EXPAND_SZ` 原始字节按 UTF-16LE 解码（`RegEnumValueW` 返回的就是 UTF-16LE，
+/// 绝不能用 `from_utf8_lossy`，否则每个 ASCII 字符后夹 `\0`，规则名永远匹配不上）。尾部 `\0` 终止符会被去掉。
+pub(crate) fn decode_reg_sz_utf16le(bytes: &[u8]) -> String {
+    let words: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    let mut s = String::from_utf16_lossy(&words);
+    while s.ends_with('\u{0}') {
+        s.pop();
+    }
+    s
+}
+
+/// R2-P0-1 & PERF-02：优先毫秒级直读 Windows 防火墙注册表规则库（<5ms，与 netsh 同源，覆盖全部动态 `_<hash8>` 与跨重启残留）；
+/// 注册表键不可读、或一条规则都没解出来（系统默认就有数百条规则，0 条必属异常）时，回退至
+/// `netsh advfirewall firewall show rule name=all`，绝不降低检测严格度。
 #[cfg(windows)]
 fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
-    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, REG_SZ};
     use winreg::RegKey;
 
     if let Ok(fw_key) = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules")
     {
+        let mut decoded_rules = 0usize;
         for (_val_name, val) in fw_key.enum_values().flatten() {
-            let record = String::from_utf8_lossy(&val.bytes);
+            if !matches!(val.vtype, REG_SZ | REG_EXPAND_SZ) {
+                continue;
+            }
+            let record = decode_reg_sz_utf16le(&val.bytes);
+            if !record.contains("|Name=") {
+                continue;
+            }
+            decoded_rules += 1;
             if matches_guard_firewall_rule_record(&record, wake_only) {
                 return true;
             }
         }
-        return false;
+        if decoded_rules > 0 {
+            return false;
+        }
+        crate::logger::log_event(
+            "WARN",
+            "killswitch",
+            "firewall_registry_scan_empty",
+            None,
+            "防火墙注册表规则库未解析出任何规则，回退 netsh 全量扫描",
+            Some(serde_json::json!({ "wakeOnly": wake_only })),
+        );
     }
 
     use std::os::windows::process::CommandExt;
@@ -3193,5 +3228,64 @@ mod tests {
         // 普通第三方规则不误命中
         let other_rec = "v2.31|Action=Allow|Active=TRUE|Dir=In|Name=Microsoft Edge|";
         assert!(!matches_guard_firewall_rule_record(other_rec, false));
+    }
+
+    /// 按 RegEnumValueW 的真实存储格式构造 REG_SZ 原始字节：UTF-16LE + `\0` 终止符
+    fn reg_sz_utf16le_bytes(s: &str) -> Vec<u8> {
+        s.encode_utf16()
+            .chain(std::iter::once(0u16))
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn firewall_registry_raw_utf16le_bytes_decode_and_match_without_false_negative() {
+        let block_rec = "v2.31|Action=Block|Active=TRUE|Dir=Out|App=C:\\Users\\用户\\AppData\\Local\\AnthropicClaude\\claude.exe|Name=FDClaudeGuard_KillSwitch_BlockOut_deadbeef|";
+        let raw = reg_sz_utf16le_bytes(block_rec);
+
+        // 反向证伪：旧实现 from_utf8_lossy 会在每个 ASCII 字符后夹 \0，永远漏判活跃阻断规则
+        let wrong = String::from_utf8_lossy(&raw).into_owned();
+        assert!(!matches_guard_firewall_rule_record(&wrong, false));
+
+        // 正确 UTF-16LE 解码：去掉终止符、中文路径无损、规则命中
+        let decoded = decode_reg_sz_utf16le(&raw);
+        assert_eq!(decoded, block_rec);
+        assert!(decoded.contains("|Name="));
+        assert!(matches_guard_firewall_rule_record(&decoded, false));
+        assert!(!matches_guard_firewall_rule_record(&decoded, true));
+
+        let wake_raw = reg_sz_utf16le_bytes(
+            "v2.31|Action=Block|Active=TRUE|Dir=Out|Name=FDClaudeGuard_KillSwitch_WakePreBlock_12345678|",
+        );
+        assert!(matches_guard_firewall_rule_record(&decode_reg_sz_utf16le(&wake_raw), true));
+
+        let disabled_raw = reg_sz_utf16le_bytes(
+            "v2.31|Action=Block|Active=FALSE|Dir=Out|Name=FDClaudeGuard_KillSwitch_BlockOut|",
+        );
+        assert!(!matches_guard_firewall_rule_record(&decode_reg_sz_utf16le(&disabled_raw), false));
+
+        // 奇数长度截断字节不 panic
+        assert_eq!(decode_reg_sz_utf16le(&[0x41, 0x00, 0x42]), "A");
+    }
+
+    /// 真机只读校验：注册表路径必须能解出系统默认规则（数百条），否则说明解码再次失效
+    #[cfg(windows)]
+    #[test]
+    fn firewall_registry_live_store_decodes_real_rules() {
+        use winreg::enums::{HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, REG_SZ};
+        use winreg::RegKey;
+        let Ok(fw_key) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(
+            r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules",
+        ) else {
+            return;
+        };
+        let decoded = fw_key
+            .enum_values()
+            .flatten()
+            .filter(|(_, v)| matches!(v.vtype, REG_SZ | REG_EXPAND_SZ))
+            .map(|(_, v)| decode_reg_sz_utf16le(&v.bytes))
+            .filter(|r| r.contains("|Name="))
+            .count();
+        assert!(decoded > 0, "防火墙注册表规则库应能解出系统默认规则");
     }
 }
