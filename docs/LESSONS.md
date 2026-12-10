@@ -23,14 +23,14 @@
    - 严禁后台定时轮询官方 `/usage` 或解密 DPAPI Cookie；`cloud_probe` 禁止 `curl.exe --location` 跟随跨站重定向，明文 `sessionKey` 与代理账密用完即焚零落盘（由 `scripts/check-contracts.mjs` 守卫）。
 
 ## 三、Windows 系统层、Clash 与可逆性
-6. **编码、原子落盘与异步管道**：
-   - `schtasks` / `netsh` 在中文 Windows 下必须使用 `MultiByteToWideChar(CP_ACP)` 或 UTF-8 输出编码，避免 GBK 乱码；
-   - 关键配置/缓存统一使用 Win32 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 或唯一临时文件名原子替换，严禁固定 `.json.tmp` 竞态（由 `check-contracts.mjs` 守卫）；
-   - Mihomo 命名管道使用异步 IOCP，防止超时阻塞线程泄漏。
-7. **撤回可逆性与 First-Write-Wins**：
-   - 首次系统改写前保留基线快照；CLI `statusLine` 桥接仅首次自动初始化一次，用户在「清理恢复」主动撤回后重启绝不静默写回；
-   - 禁止对 `clash-verge.exe` 执行 `taskkill /F`；
-   - **UTF-8 切片防 Panic**：处理含中文/Emoji 的 Clash 规则后缀（如 `,google-fixed`）时严禁裸用 `s[s.len() - N..]`，必须先对 `s.as_bytes()` 匹配 ASCII 字节再切片，并用中文/Emoji 策略组名回归单测兜底。
+6. **Windows 文本解码（OEM/UTF-16LE 零漏报）**（2026-12-10）：
+   - `netsh`（OEM/GBK）与注册表 `REG_SZ`（UTF-16LE）裸用 `from_utf8_lossy` 或 `format!("{:?}")` 会乱码/夹 `\0` 致静默漏报；单测直喂 `&str` 会绕过解码层。
+   - 命令输出统一用 `startup_audit::decode_windows_cmd_output`，注册表优先 `get_value::<String>` 或 `killswitch::decode_reg_sz_utf16le`（由 `check-contracts.mjs` 禁止对 `.stdout/.stderr/.bytes` 裸调 `from_utf8*`）。
+   - 解码单测必须用真实 GBK/UTF-16LE 字节夹具加反向证伪；发版前在管理员 PowerShell 实跑 `npm run check:realmachine`。
+7. **原子落盘、异步管道与可逆性**：
+   - 关键配置/缓存用 Win32 `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 或唯一临时文件原子替换（禁固定 `.json.tmp`）；Mihomo 管道用异步 IOCP；
+   - 首次改写前留基线快照，CLI `statusLine` 仅首次初始化，用户撤回后绝不回写；禁对 `clash-verge.exe` 执行 `taskkill /F`；
+   - **UTF-8 切片防 Panic**：含中文/Emoji 规则后缀严禁裸用 `s[s.len() - N..]`，须对 `s.as_bytes()` 匹配 ASCII 后再切片。
 
 ## 四、UI 视觉、文案纯洁性与实体验收底线
 8. **注意力与层级克制**：正常态统一绿点 + 主白字，仅异常项上色，禁止满屏彩框；展开面板「只读置顶、操作固定原位」；抽屉禁卡片套卡片。

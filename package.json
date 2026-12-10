@@ -12,6 +12,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "check:contracts": "node scripts/check-contracts.mjs && node --test tests/check-contracts-security.test.mjs",
+    "check:realmachine": "node scripts/check-realmachine.mjs",
     "test:security": "node --test tests/check-contracts-security.test.mjs",
     "check:docs": "node --test tests/docs-guard.test.mjs",
     "tauri": "tauri"

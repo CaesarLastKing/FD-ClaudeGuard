@@ -40,6 +40,7 @@
 
 | 序号 | 验收项 | 具体核验动作与通过标准 | 对应防复发 | 结果 |
 | :---: | :--- | :--- | :---: | :---: |
+| B-00 | **管理员真机自动化检查（发版前必跑）** | 在管理员 PowerShell 中运行 `npm run check:realmachine`（执行 `cargo test --lib ... -- --ignored --exact` 真机安全子集）：全部 6 项 `passed`，且其中 `live_firewall_rule_detect_and_cleanup_e2e` 必须端到端通过「新建无害 `FDClaudeGuard_KillSwitch_*` 测试规则 → `has_active_guard_firewall_rules()` 返回 `true` → 删除后返回 `false`」且零残留 | Windows 解码 / 防火墙漏报 | [ ] |
 | B-01 | 4 处应用图标一致性 | 逐一肉眼核验：**桌面快捷方式 & 任务栏图标**、**系统托盘小图标**、**主控制台顶栏左上角**、**悬浮窗顶栏左侧** 均为最新统一版应用图标，无模糊或默认蓝箭头 | `ISS-031` | [ ] |
 | B-02 | Windows 130% 文本缩放 + 高 DPI | 在 Windows `设置 → 辅助功能 → 文本大小` 调至 **130%**（以及高 DPI `125%/150%`）下启动软件：验证悬浮窗右侧 5 按钮与底部 3 微卡片/行动栏**完整无裁切**、双击顶栏可快捷展开/收起 | `ISS-018`/`028` | [ ] |
 | B-03 | 零闪黑窗验收 | 依次点击重新实测、IPv6 修复、NTP 校时、定位服务开关、防火墙规则探针、强杀进程：全程**不得闪现任何 cmd / PowerShell 黑窗** | `ISS-031` | [ ] |
@@ -91,7 +92,9 @@
   - Rust 商业版 `cargo test --lib`：___ / ___ 通过（0 警告）
   - Rust 开源版 `cargo test --lib --no-default-features`：___ / ___ 通过（0 警告）
   - 前端 `npm test`：___ / ___ 通过
-  - 真机探针 / E2E（`--ignored`）：通过 / 节点真测 ___ 节点 0 待测
+  - 静态契约与文档守卫：`npm run check:contracts` + `npm run check:docs` 通过
+  - 管理员真机自动化检查：`npm run check:realmachine`（___ / ___ 通过，含防火墙端到端新建→检测→清理）
+  - 真机节点测速（`--ignored`）：通过 / 节点真测 ___ 节点 0 待测
 - **G3 关卡 A（Web 1:1 视觉与弹窗特写）**：✅ 全部通过（`console.error = 0`）
 - **G4 关卡 B（真机运行态 + 130% 文本缩放 + 外部扰动 + 退出 <1s）**：✅ 全部通过（常驻内存 ___ MB）
 - **G4/G5 关卡 C（未激活脱敏 + 失败报错持久 + 云端真码核销 + 离线重验）**：✅ 全部通过
