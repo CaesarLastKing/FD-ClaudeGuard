@@ -2998,7 +2998,10 @@ unsafe fn pstr_to_string(ptr: *const u8) -> String {
     while len < 256 && *ptr.add(len) != 0 {
         len += 1;
     }
-    String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+    crate::startup_audit::decode_windows_bytes_with_code_page(
+        std::slice::from_raw_parts(ptr, len),
+        windows_sys::Win32::Globalization::CP_ACP,
+    )
 }
 
 #[cfg(windows)]
@@ -3153,7 +3156,7 @@ fn detect_physical_adapters_with_loopback_dns() -> Vec<(u32, String)> {
     let Ok(o) = out else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&o.stdout)
+    crate::startup_audit::decode_windows_cmd_output(&o.stdout)
         .lines()
         .filter_map(|line| {
             let trimmed = line.trim();
@@ -4102,7 +4105,8 @@ fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Optio
     let mut ps_teredo_decision: Option<bool> = None;
     if let Ok(out) = output {
         if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let stdout = crate::startup_audit::decode_windows_cmd_output(&out.stdout);
+            for line in stdout.lines() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -4440,7 +4444,9 @@ fn inspect_wintun_adapter() -> Option<String> {
         ])
         .output()
         .ok()?;
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let name = crate::startup_audit::decode_windows_cmd_output(&output.stdout)
+        .trim()
+        .to_string();
     if name.is_empty() {
         None
     } else {

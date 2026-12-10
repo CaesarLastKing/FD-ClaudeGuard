@@ -702,7 +702,8 @@ pub fn detect_loopback_dns_physical_adapters() -> Vec<(u32, String)> {
             return Vec::new();
         };
         let mut res = Vec::new();
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let stdout = crate::startup_audit::decode_windows_cmd_output(&o.stdout);
+        for line in stdout.lines() {
             let trimmed = line.trim();
             let Some((idx_raw, alias_raw)) = trimmed.split_once('|') else {
                 continue;
@@ -759,7 +760,8 @@ pub fn capture_ipv6_baseline_if_needed() {
                 .output();
             let mut adapters = Vec::new();
             if let Ok(o) = out {
-                for line in String::from_utf8_lossy(&o.stdout).lines() {
+                let stdout = crate::startup_audit::decode_windows_cmd_output(&o.stdout);
+                for line in stdout.lines() {
                     let parts: Vec<&str> = line.trim().split('|').collect();
                     if parts.len() == 3 {
                         if let Ok(idx) = parts[0].trim().parse::<u32>() {
@@ -4384,5 +4386,35 @@ rules:
         // 空白 <S S="Error"> 与外部纯文本混排时不得误吞真实错误
         let blank_err_mixed = "#< CLIXML\n<Objs Version=\"1.1.0.1\"><S S=\"Error\"> _x000D__x000A_</S></Objs>\nw32tm failed";
         assert_eq!(sanitize_powershell_error_output(blank_err_mixed), "w32tm failed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decodes_gbk_and_utf16le_powershell_error_and_adapter_bytes() {
+        // 1) 真实 GBK 字节：中文网卡名 "12|以太网\r\n"
+        let gbk_adapter: Vec<u8> = [
+            &b"12|"[..],
+            &[0xD2u8, 0xD4, 0xCC, 0xAB, 0xCD, 0xF8], // 以太网
+            b"\r\n",
+        ]
+        .concat();
+        assert!(String::from_utf8_lossy(&gbk_adapter).contains('\u{FFFD}'));
+        let decoded_adapter =
+            crate::startup_audit::decode_windows_bytes_with_code_page(&gbk_adapter, 936);
+        let (idx, alias) = decoded_adapter.trim().split_once('|').expect("split adapter");
+        assert_eq!(idx, "12");
+        assert_eq!(alias, "以太网");
+
+        // 2) 真实 UTF-16LE BOM 字节：PowerShell CLIXML 错误流
+        let xml_err = "#< CLIXML\n<Objs Version=\"1.1.0.1\"><S S=\"Error\">拒绝访问_x000D__x000A_</S></Objs>";
+        let mut utf16le_bytes = Vec::with_capacity(2 + xml_err.len() * 2);
+        utf16le_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for u in xml_err.encode_utf16() {
+            utf16le_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let wrong = String::from_utf8_lossy(&utf16le_bytes);
+        assert_ne!(sanitize_powershell_error_output(&wrong), "拒绝访问");
+        let decoded_err = crate::startup_audit::decode_windows_cmd_output(&utf16le_bytes);
+        assert_eq!(sanitize_powershell_error_output(&decoded_err), "拒绝访问");
     }
 }

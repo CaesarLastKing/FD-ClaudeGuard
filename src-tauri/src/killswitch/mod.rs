@@ -2551,6 +2551,66 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "真机管理员端到端校验：新建无害 FDClaudeGuard_KillSwitch_ 测试规则 -> has_active_guard_firewall_rules() 返回 true -> 删除后返回 false（RAII 必清理）"]
+    fn live_firewall_rule_detect_and_cleanup_e2e() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const TEST_RULE: &str = "FDClaudeGuard_KillSwitch_RealMachineE2E_Temp";
+
+        struct TestRuleCleanupGuard(&'static str);
+        impl Drop for TestRuleCleanupGuard {
+            fn drop(&mut self) {
+                let _ = remove_defender_rule_by_name(self.0);
+            }
+        }
+
+        // 先确保历史同名测试残留已清除，并注册 RAII 守卫：无论中途断言成败或 panic 均无条件删除测试规则
+        let _ = remove_defender_rule_by_name(TEST_RULE);
+        let _guard = TestRuleCleanupGuard(TEST_RULE);
+
+        assert!(
+            !has_active_guard_firewall_rules(),
+            "测试前置条件失败：当前系统已存在活跃的 FDClaudeGuard_KillSwitch_* 防火墙规则，请先释放后再运行真机 E2E"
+        );
+
+        // 指向 RFC 5737 TEST-NET-1 文档保留地址 192.0.2.254，零业务影响、不碰 Claude/Clash
+        let add_out = crate::config::system_command("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                &format!("name={TEST_RULE}"),
+                "dir=out",
+                "action=block",
+                "remoteip=192.0.2.254",
+                "enable=yes",
+            ])
+            .output()
+            .expect("调用 netsh 添加测试防火墙规则失败");
+        assert!(
+            add_out.status.success(),
+            "添加测试防火墙规则失败（请在管理员 PowerShell 中运行）: stdout={} stderr={}",
+            crate::startup_audit::decode_windows_cmd_output(&add_out.stdout).trim(),
+            crate::startup_audit::decode_windows_cmd_output(&add_out.stderr).trim()
+        );
+
+        assert!(
+            has_active_guard_firewall_rules(),
+            "新建 {TEST_RULE} 后 has_active_guard_firewall_rules() 必须返回 true"
+        );
+
+        let removed = remove_defender_rule_by_name(TEST_RULE);
+        assert!(removed, "删除测试防火墙规则 {TEST_RULE} 必须成功");
+        assert!(
+            !has_active_guard_firewall_rules(),
+            "删除测试防火墙规则 {TEST_RULE} 后 has_active_guard_firewall_rules() 必须返回 false"
+        );
+    }
+
     #[test]
     fn identifies_anomalous_and_normal_claude_connections() {
         let sample = r#"{
@@ -3287,5 +3347,44 @@ mod tests {
             .filter(|r| r.contains("|Name="))
             .count();
         assert!(decoded > 0, "防火墙注册表规则库应能解出系统默认规则");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn netsh_advfirewall_gbk_bytes_decode_and_extract_rule_name() {
+        // 真实中文 Windows (CP936/GBK) 下 `netsh advfirewall firewall show rule name=all` 输出字节夹具：
+        // "规则名称:                           FDClaudeGuard_KillSwitch_BlockOut\r\n已启用:                             是\r\n"
+        let gbk: Vec<u8> = [
+            &[0xB9u8, 0xE6, 0xD4, 0xF2, 0xC3, 0xFB, 0xB3, 0xC6][..], // 规则名称
+            b":                           FDClaudeGuard_KillSwitch_BlockOut\r\n",
+            &[0xD2, 0xD1, 0xC6, 0xF4, 0xD3, 0xC3], // 已启用
+            b":                             ",
+            &[0xCA, 0xC7], // 是
+            b"\r\n",
+        ]
+        .concat();
+
+        // 反向证伪：from_utf8_lossy 会将中文键名/状态解成 U+FFFD 乱码
+        let wrong = String::from_utf8_lossy(&gbk);
+        assert!(wrong.contains('\u{FFFD}'));
+        assert!(!wrong.contains("规则名称"));
+
+        let decoded = crate::startup_audit::decode_windows_bytes_with_code_page(&gbk, 936);
+        assert!(decoded.contains("规则名称:"));
+        assert!(decoded.contains("已启用:"));
+        assert!(decoded.contains("是"));
+        let extracted: Vec<String> = decoded
+            .lines()
+            .filter_map(|line| line.split_once(':').map(|(_, v)| v.trim().to_string()))
+            .filter(|name| name.starts_with(FIREWALL_RULE_PREFIX))
+            .collect();
+        assert_eq!(extracted, vec![FIREWALL_RULE_NAME.to_string()]);
+
+        let oem_cp = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+        if oem_cp == 936 {
+            let live_decoded = crate::startup_audit::decode_windows_cmd_output(&gbk);
+            assert!(live_decoded.contains("规则名称:"));
+            assert!(live_decoded.contains(FIREWALL_RULE_NAME));
+        }
     }
 }

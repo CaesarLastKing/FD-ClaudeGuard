@@ -14,6 +14,7 @@ import {
   findUnsafeInlineScriptsInHtml,
   validateCspDirectives,
   checkNsisHooksSafety,
+  findDirectUtf8OnWinBytes,
 } from "../scripts/contract-lexer.mjs";
 import { extractChangelogSection } from "../scripts/extract-release-notes.mjs";
 import worker from "../diag-worker/src/index.js";
@@ -777,4 +778,54 @@ test("负例证伪 16：diag-worker telemetry/batch 基于唯一索引原子 UPS
     store.get("e2bb3c9b|fix:node_dns:20261210").last_seen_at > 1700000000,
     "冲突更新时 last_seen_at 应刷新为最新时间戳"
   );
+});
+
+test("负例证伪 17：WinBytesUtf8Guard 拦截对 .stdout/.stderr/.bytes 直接使用 from_utf8_lossy / from_utf8（含跨行与切片），并验证白名单理由约束", () => {
+  const badRust = `
+fn probe() {
+    let a = String::from_utf8_lossy(&out.stdout);
+    let b = std::str::from_utf8(
+        &o.stderr[..]
+    );
+    let c = String::from_utf8(val.bytes.clone());
+    let d = String::from_utf8_lossy(&raw_val.bytes);
+    // 合法原语与普通 UTF-8/迭代器方法不应误报
+    let ok1 = crate::startup_audit::decode_windows_cmd_output(&out.stdout);
+    let ok2 = crate::killswitch::decode_reg_sz_utf16le(&val.bytes);
+    let ok3 = String::from_utf8_lossy(&file_buf);
+    let ok4 = String::from_utf8_lossy(s.as_bytes());
+    let ok5 = s.bytes().count();
+}
+
+#[cfg(test)]
+mod tests {
+    fn proof_negative() {
+        let _ = String::from_utf8_lossy(&out.stdout);
+        let _ = String::from_utf8_lossy(&val.bytes);
+    }
+}
+`;
+  const prod = stripRustTestsAndComments(badRust);
+  const violations = findDirectUtf8OnWinBytes(prod, "src-tauri/src/sample.rs", []);
+  assert.equal(
+    violations.length,
+    4,
+    `4 处生产代码对 .stdout/.stderr/.bytes 直接 UTF-8 解码必须全部检出，且 #[cfg(test)] 与合法原语零误报，实际=${JSON.stringify(violations)}`
+  );
+  assert.deepEqual(
+    violations.map((v) => v.field),
+    [".stdout", ".stderr", ".bytes", ".bytes"]
+  );
+
+  // 白名单缺失 reason 必须无效（不得放行）
+  const emptyReasonViolations = findDirectUtf8OnWinBytes(prod, "src-tauri/src/sample.rs", [
+    { file: "src-tauri/src/sample.rs", argPattern: /^&out\.stdout$/, reason: "   " },
+  ]);
+  assert.equal(emptyReasonViolations.length, 4, "无理由的空白名单不得放行");
+
+  // 带明确 reason 的精确白名单仅放行对应条目，不豁免同文件其余违规
+  const partialAllowed = findDirectUtf8OnWinBytes(prod, "src-tauri/src/sample.rs", [
+    { file: "src-tauri/src/sample.rs", argPattern: /^&out\.stdout$/, reason: "HTTP 原始响应报文" },
+  ]);
+  assert.equal(partialAllowed.length, 3, "精确白名单仅应放行 1 处匹配项，保留其余 3 处拦截");
 });

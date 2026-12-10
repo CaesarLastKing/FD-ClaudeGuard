@@ -924,6 +924,8 @@ fn curl_readonly_get(
         };
     }
 
+    // WIN-DECODE-ALLOW: curl.exe stdout 为远程 HTTPS 原始 HTTP 响应报文（RFC ASCII 响应头 + UTF-8 JSON/HTML 体），
+    // 非 Windows OEM 控制台输出，绝不可按系统代码页转码。
     let stdout = String::from_utf8_lossy(&out.stdout);
     let (raw_resp, status_code) = match stdout.rfind(MARKER) {
         Some(idx) => {
