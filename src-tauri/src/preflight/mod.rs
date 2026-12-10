@@ -419,20 +419,12 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
     let t_discover = std::time::Instant::now();
     let endpoint = discover_endpoint().await;
     let discover_endpoint_ms = t_discover.elapsed().as_millis() as u64;
-    crate::logger::log_event(
-        "INFO",
-        "preflight",
-        "preflight_start",
-        None,
-        format!(
-            "开始执行 19 项真实探针（12必须+7建议） | mihomo_endpoint={} | bg_claude_procs={bg_claude_procs}",
-            endpoint
-                .as_ref()
-                .map(|e| e.display_label())
-                .unwrap_or_else(|| "NONE".into())
-        ),
-        Some(serde_json::json!({ "bgClaudeProcs": bg_claude_procs })),
-    );
+    // 精简端点类型标签（不记录完整命名管道路径，并入 preflight_done 消除独立 preflight_start 行）
+    let endpoint_kind = match &endpoint {
+        Some(crate::mihomo::MihomoEndpoint::NamedPipe(_)) => "named_pipe",
+        Some(crate::mihomo::MihomoEndpoint::Http(_)) => "http",
+        None => "none",
+    };
 
     // 命名管道请求串行执行（单次 <3ms），避免 Windows ERROR_PIPE_BUSY
     let t_ipc = std::time::Instant::now();
@@ -890,7 +882,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         "preflight_done",
         Some(elapsed_ms),
         format!(
-            "{} 项真实探针完成 ({elapsed_ms}ms) | must={}/{} | opt={}/{} | node={} ({}) | ip={} | status={} | failed_must={:?}",
+            "{} 项真实探针完成 ({elapsed_ms}ms) | ep={endpoint_kind} | claude={bg_claude_procs} | must={}/{} | opt={}/{} | node={} ({}) | ip={} | status={} | failed_must={:?}",
             report.items.len(),
             snapshot.must_passed,
             snapshot.must_total,
@@ -903,6 +895,8 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
             failed_ids
         ),
         Some(serde_json::json!({
+            "endpointKind": endpoint_kind,
+            "bgClaudeProcs": bg_claude_procs,
             "mustPassed": snapshot.must_passed,
             "mustTotal": snapshot.must_total,
             "optPassed": snapshot.opt_passed,

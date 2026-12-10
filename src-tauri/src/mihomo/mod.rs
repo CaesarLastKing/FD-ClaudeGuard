@@ -1,3 +1,10 @@
+mod pipe_client;
+#[cfg(all(windows, test))]
+pub use pipe_client::named_pipe_pool_stats;
+#[cfg(windows)]
+use pipe_client::http_over_named_pipe_async;
+use pipe_client::{parse_configs_body_cached, parse_proxies_raw_cached, parse_proxy_group_now_cached};
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2546,77 +2553,6 @@ pub async fn mihomo_request(
     }
 }
 
-/// 通过 Windows 原生 IOCP 异步命名管道执行 HTTP/1.1 请求（支持 ERROR_PIPE_BUSY 异步退避与真正超时取消，0 阻塞线程泄漏）
-#[cfg(windows)]
-async fn http_over_named_pipe_async(
-    pipe_path: &str,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> Result<(u16, String), String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::windows::named_pipe::ClientOptions;
-
-    let mut client_opt = None;
-    let mut last_err = String::new();
-    for attempt in 0..8u64 {
-        match ClientOptions::new().open(pipe_path) {
-            Ok(c) => {
-                client_opt = Some(c);
-                break;
-            }
-            Err(e) => {
-                last_err = format!("打开命名管道 {pipe_path} 失败: {e}");
-                // Windows ERROR_PIPE_BUSY (231) 时异步退避重试，绝不阻塞工作线程
-                if e.raw_os_error() == Some(231) || attempt < 3 {
-                    tokio::time::sleep(Duration::from_millis(25 * (attempt + 1))).await;
-                    continue;
-                }
-                break;
-            }
-        }
-    }
-    let mut client = match client_opt {
-        Some(c) => c,
-        None => {
-            crate::logger::log_warn(
-                "mihomo",
-                format!("命名管道连接失败 ({method} {path}): {last_err}"),
-            );
-            return Err(last_err);
-        }
-    };
-
-    let payload = body.unwrap_or("");
-    let request = if payload.is_empty() {
-        format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        )
-    } else {
-        format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-            payload.len()
-        )
-    };
-
-    client
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| format!("写入命名管道请求失败: {e}"))?;
-    client
-        .flush()
-        .await
-        .map_err(|e| format!("刷新命名管道失败: {e}"))?;
-
-    let mut raw = Vec::new();
-    client
-        .read_to_end(&mut raw)
-        .await
-        .map_err(|e| format!("读取命名管道响应失败: {e}"))?;
-
-    parse_http_response(&raw)
-}
-
 /// 解析原始 HTTP/1.1 响应字节（支持 chunked 与普通响应体）
 pub fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
     let split_pos = raw
@@ -2703,55 +2639,7 @@ pub async fn fetch_configs(endpoint: &MihomoEndpoint) -> Result<MihomoConfigs, S
     if status != 200 {
         return Err(format!("GET /configs 返回 HTTP {status}"));
     }
-    let val: Value = serde_json::from_str(&body).map_err(|e| format!("解析 /configs 失败: {e}"))?;
-
-    let mixed_port = val
-        .get("mixed-port")
-        .and_then(|v| v.as_u64())
-        .filter(|&p| p > 0 && p <= u16::MAX as u64)
-        .or_else(|| {
-            val.get("port")
-                .and_then(|v| v.as_u64())
-                .filter(|&p| p > 0 && p <= u16::MAX as u64)
-        })
-        .unwrap_or(7890) as u16;
-    let ipv6 = val.get("ipv6").and_then(|v| v.as_bool()).unwrap_or(false);
-    let tun_enable = val
-        .get("tun")
-        .and_then(|t| t.get("enable"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let dns_enhanced_mode = val
-        .get("dns")
-        .and_then(|d| d.get("enhanced-mode"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("normal")
-        .to_string();
-    let dns_ipv6 = val
-        .get("dns")
-        .and_then(|d| d.get("ipv6"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let find_process_mode = val
-        .get("find-process-mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("strict")
-        .to_string();
-    let mode = val
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .unwrap_or("rule")
-        .to_string();
-
-    Ok(MihomoConfigs {
-        mixed_port,
-        ipv6,
-        tun_enable,
-        dns_enhanced_mode,
-        mode,
-        dns_ipv6,
-        find_process_mode,
-    })
+    parse_configs_body_cached(&endpoint.display_label(), &body)
 }
 
 /// TUN-01 纯函数：判断 CIDR 是否属于私网 / 回环 / 链路本地 / Fake-IP / 组播等安全本地保留段（含严格 `/prefix` 掩码下界校验，封堵 `10.0.0.0/0`、`fc00::/0` 宽掩码旁路绕过）
@@ -2916,7 +2804,7 @@ pub async fn reload_config_via_payload(
     }
 }
 
-/// 极轻量查询单个策略组当前选中的节点名（GET /proxies/{name}，仅几百字节，替代后台 2s 哨兵拉取百 KB 全量 /proxies）
+/// 极轻量查询单个策略组当前选中的节点名（GET /proxies/{name}，内容哈希未变时跳过 JSON 反序列化）
 pub async fn fetch_proxy_group_now(
     endpoint: &MihomoEndpoint,
     group_name: &str,
@@ -2926,10 +2814,8 @@ pub async fn fetch_proxy_group_now(
     if status != 200 {
         return None;
     }
-    let val: Value = serde_json::from_str(&body).ok()?;
-    val.get("now")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    let cache_key = format!("{}|{group_name}", endpoint.display_label());
+    parse_proxy_group_now_cached(&cache_key, &body).0
 }
 
 pub async fn fetch_proxies_raw(endpoint: &MihomoEndpoint) -> Result<HashMap<String, Value>, String> {
@@ -2937,12 +2823,7 @@ pub async fn fetch_proxies_raw(endpoint: &MihomoEndpoint) -> Result<HashMap<Stri
     if status != 200 {
         return Err(format!("GET /proxies 返回 HTTP {status}"));
     }
-    let val: Value = serde_json::from_str(&body).map_err(|e| format!("解析 /proxies 失败: {e}"))?;
-    let map = val
-        .get("proxies")
-        .and_then(|p| p.as_object())
-        .ok_or_else(|| "Mihomo /proxies 响应缺少 proxies 字段".to_string())?;
-    Ok(map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    parse_proxies_raw_cached(&endpoint.display_label(), &body).map(|(m, _)| m)
 }
 
 pub fn extract_proxy_group(
