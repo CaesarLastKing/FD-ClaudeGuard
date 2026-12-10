@@ -24,17 +24,17 @@ UPDATE telemetry_events
 SET last_seen_at = created_at_unix
 WHERE last_seen_at = 0;
 
--- 4. 无损折叠历史重复行：将每组 (install_id_hash, client_event_id) 的总次数与最新时间戳回写到最早保留行 MIN(id)
+-- 4. 无损折叠历史重复行：将每组 (install_id_hash, client_event_id) 的总次数与最新时间戳回写到最早保留行 MIN(id)（兼容分段重跑无损累加）
 UPDATE telemetry_events
 SET
   repeat_count = (
-    SELECT COUNT(*)
+    SELECT SUM(COALESCE(t2.repeat_count, 1))
     FROM telemetry_events AS t2
     WHERE t2.install_id_hash = telemetry_events.install_id_hash
       AND t2.client_event_id = telemetry_events.client_event_id
   ),
   last_seen_at = (
-    SELECT MAX(t2.created_at_unix)
+    SELECT MAX(CASE WHEN t2.last_seen_at > t2.created_at_unix THEN t2.last_seen_at ELSE t2.created_at_unix END)
     FROM telemetry_events AS t2
     WHERE t2.install_id_hash = telemetry_events.install_id_hash
       AND t2.client_event_id = telemetry_events.client_event_id

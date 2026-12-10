@@ -5,25 +5,30 @@ use std::fs;
 /// Windows 管理员高权限登录自启计划任务名（突破 requireAdministrator 被 HKCU\Run UAC 静默拦截）
 pub const AUTOSTART_TASK_NAME: &str = "FDClaudeGuard_AutoStart";
 
-/// 启发式识别无 BOM 的 UTF-16LE 文本字节（防 `A\0B\0` 合法通过 `from_utf8` 后留 `\0` 致关键字漏匹配）
+/// 启发式识别无 BOM 的 UTF-16LE 文本字节（先剥离末尾 NUL 终止符，兼容含 `一`(U+4E00)/`最`(U+6700) 等低字节为 0 的汉字，防 `A\0B\0` 击穿 `from_utf8`）
 fn try_decode_utf16le_no_bom(bytes: &[u8]) -> Option<String> {
-    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) || !bytes.contains(&0) {
+    if !bytes.len().is_multiple_of(2) || !bytes.contains(&0) {
         return None;
     }
-    let pairs = bytes.len() / 2;
-    let mut zero_odd = 0usize;
-    let mut zero_even = 0usize;
-    let mut units = Vec::with_capacity(pairs);
-    for chunk in bytes.as_chunks::<2>().0 {
-        if chunk[0] == 0 {
-            zero_even += 1;
-        }
-        if chunk[1] == 0 {
-            zero_odd += 1;
-        }
-        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    let mut trimmed = bytes;
+    while trimmed.len() >= 2 && trimmed[trimmed.len() - 2] == 0 && trimmed[trimmed.len() - 1] == 0 {
+        trimmed = &trimmed[..trimmed.len() - 2];
     }
-    if zero_odd >= (pairs / 4).max(1) && zero_even == 0 {
+    if trimmed.len() < 4 || !trimmed.contains(&0) {
+        return None;
+    }
+    let pairs = trimmed.len() / 2;
+    let (mut zero_odd, mut zero_even) = (0usize, 0usize);
+    let mut units = Vec::with_capacity(pairs);
+    for &[lo, hi] in trimmed.as_chunks::<2>().0 {
+        if lo == 0 && hi == 0 {
+            return None;
+        }
+        if lo == 0 { zero_even += 1; }
+        if hi == 0 { zero_odd += 1; }
+        units.push(u16::from_le_bytes([lo, hi]));
+    }
+    if zero_odd >= (pairs / 4).max(1) && zero_even * 8 <= zero_odd {
         String::from_utf16(&units).ok()
     } else {
         None
@@ -973,14 +978,20 @@ mod tests {
 
     #[test]
     fn decode_windows_cmd_output_handles_utf16le_without_bom() {
-        let raw_no_bom: Vec<u8> = "Active=TRUE|Rule=FDClaudeGuard"
+        let raw_no_bom: Vec<u8> = "Active=TRUE|Rule=FDClaudeGuard\0"
             .encode_utf16()
             .flat_map(|w| w.to_le_bytes())
             .collect();
-        // 反向证伪：std::str::from_utf8 会通过但夹杂 \0
         assert!(std::str::from_utf8(&raw_no_bom).unwrap().contains('\0'));
-        let decoded = decode_windows_cmd_output(&raw_no_bom);
-        assert_eq!(decoded, "Active=TRUE|Rule=FDClaudeGuard");
-        assert!(!decoded.contains('\0'));
+        assert_eq!(decode_windows_cmd_output(&raw_no_bom), "Active=TRUE|Rule=FDClaudeGuard");
+        // 含低字节为 0x00 的高频汉字（一 U+4E00、最 U+6700）与末尾 NUL 同样无损还原
+        let cjk_no_bom: Vec<u8> = "一条最新规则: Active=TRUE|Rule=FDClaudeGuard\0"
+            .encode_utf16()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(
+            decode_windows_cmd_output(&cjk_no_bom),
+            "一条最新规则: Active=TRUE|Rule=FDClaudeGuard"
+        );
     }
 }

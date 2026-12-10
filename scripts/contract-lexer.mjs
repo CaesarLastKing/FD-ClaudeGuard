@@ -666,7 +666,7 @@ function collectRustFnSpans(srcNoComments, masked) {
     while (i < n) {
       const ch = masked[i];
       if (ch === "<") angle++;
-      else if (ch === ">" && angle > 0) angle--;
+      else if (ch === ">" && angle > 0 && masked[i - 1] !== "-") angle--;
       else if (ch === "(" && angle === 0) break;
       else if ((ch === ";" || ch === "{") && angle === 0) {
         ok = false;

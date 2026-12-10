@@ -132,7 +132,7 @@ export function scanRustFunctions(rawSrc) {
       }
       const ch = prod[i];
       if (ch === "<") angleDepth++;
-      else if (ch === ">" && angleDepth > 0) angleDepth--;
+      else if (ch === ">" && angleDepth > 0 && prod[i - 1] !== "-") angleDepth--;
       else if (ch === "(" && angleDepth === 0) break;
       else if ((ch === ";" || ch === "{") && angleDepth === 0) {
         aborted = true;

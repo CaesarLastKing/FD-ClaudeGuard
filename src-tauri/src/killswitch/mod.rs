@@ -1367,10 +1367,11 @@ static WAKE_PHASE1_TARGETS: std::sync::OnceLock<
 
 /// R2-P0-3 + R5-P1-1 + R6-P1-1：供 `PBT_APMSUSPEND` 2 秒窗口与 800ms 瞬断缓冲盾使用的极速挂锁（仅写阶段 1 快路径，绝不提前置 WAKE_SUSPEND_ALL_APPLIED=true 跳过阶段 2 MSIX 补齐）
 pub fn set_wake_preblock_rule_fast_for_suspend_with_gen() -> (bool, u64) {
-    WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
     let my_gen = bump_wake_rule_generation();
+    WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
     let targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
-    let (any_ok, _all_ok) = apply_wake_preblock_rules_for_targets(&targets, my_gen, false, true);
+    let (any_ok, _all_ok) =
+        apply_wake_preblock_rules_for_targets(&targets, my_gen, false, true, false);
     (any_ok, my_gen)
 }
 
@@ -1378,23 +1379,21 @@ pub fn set_wake_preblock_rule_fast_for_suspend() -> bool {
     set_wake_preblock_rule_fast_for_suspend_with_gen().0
 }
 
-/// 唤醒/切网后幂等补齐全部目标的唤醒预锁（阶段 1 零 PowerShell 毫秒级立墙，阶段 2 增量补齐 MSIX 路径后方置 WAKE_SUSPEND_ALL_APPLIED=true）
+/// 唤醒/切网后幂等补齐全部目标的唤醒预锁（阶段 1 零 PowerShell 毫秒级立墙，阶段 2 增量补齐 MSIX 路径后在锁内原子置 WAKE_SUSPEND_ALL_APPLIED=true）
 pub fn ensure_wake_preblock_rules_all_targets_for_gen(expected_gen: u64) -> bool {
     let mut fast_any_ok = false;
     if !is_wake_suspend_lock_complete() {
         let fast_targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
         let (p1_any, _p1_all) =
-            apply_wake_preblock_rules_for_targets(&fast_targets, expected_gen, false, true);
+            apply_wake_preblock_rules_for_targets(&fast_targets, expected_gen, false, true, false);
         fast_any_ok = p1_any;
     }
     if current_wake_rule_generation() != expected_gen {
         return fast_any_ok;
     }
     let targets = resolve_all_claude_firewall_targets();
-    let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, expected_gen, true, false);
-    if all_ok && current_wake_rule_generation() == expected_gen {
-        WAKE_SUSPEND_ALL_APPLIED.store(true, std::sync::atomic::Ordering::Release);
-    }
+    let (any_ok, _all_ok) =
+        apply_wake_preblock_rules_for_targets(&targets, expected_gen, true, false, true);
     fast_any_ok || any_ok
 }
 
@@ -1407,12 +1406,16 @@ fn apply_wake_preblock_rules_for_targets(
     expected_gen: u64,
     skip_existing: bool,
     fast_no_ps_window: bool,
+    mark_all_applied_on_success: bool,
 ) -> (bool, bool) {
     let lock = WAKE_RULE_OP_LOCK.get_or_init(|| std::sync::Mutex::new(()));
     let _guard = safety::lock_mutex_recover(lock, "killswitch", "WAKE_RULE_OP_LOCK");
     let gen_aborted = || !safety::should_allow_gen_gated_release(Some(expected_gen), current_wake_rule_generation());
     if gen_aborted() {
         return (false, false);
+    }
+    if !skip_existing {
+        WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
     }
     // R6-P1-1：WAKE_PHASE1_TARGETS 的读/写/清全部严格收口在 WAKE_RULE_OP_LOCK 临界区内，杜绝锁外读写与旧释放清空竞态
     let phase1_lock = WAKE_PHASE1_TARGETS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
@@ -1437,7 +1440,11 @@ fn apply_wake_preblock_rules_for_targets(
             return (cidr_ok, false);
         }
         let exe_ok = apply_defender_block_rule(FIREWALL_WAKE_RULE_NAME, target_exe.as_deref());
-        return (cidr_ok || exe_ok, cidr_ok && exe_ok);
+        let done_all = cidr_ok && exe_ok;
+        if mark_all_applied_on_success && done_all && !gen_aborted() {
+            WAKE_SUSPEND_ALL_APPLIED.store(true, std::sync::atomic::Ordering::Release);
+        }
+        return (cidr_ok || exe_ok, done_all);
     }
     let existing_snapshot = if skip_existing {
         list_existing_wake_rule_names()
@@ -1481,7 +1488,11 @@ fn apply_wake_preblock_rules_for_targets(
             all_ok = false;
         }
     }
-    (any_ok, any_ok && all_ok)
+    let final_all = any_ok && all_ok;
+    if mark_all_applied_on_success && final_all && !gen_aborted() {
+        WAKE_SUSPEND_ALL_APPLIED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    (any_ok, final_all)
 }
 
 #[cfg(windows)]
@@ -1616,14 +1627,10 @@ fn set_wake_preblock_rule_inner_release(policy: safety::WakeReleasePolicy) -> bo
 /// 增量 13 + ND-04 + R2-P0-1：休眠唤醒 / 切网临时预阻断规则挂起与释放（同步覆盖全量经典+MSIX+多 CLI+Cowork 路径及动态哈希规则）
 pub fn set_wake_preblock_rule(enable: bool) -> bool {
     if enable {
-        WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
         let my_gen = bump_wake_rule_generation();
+        WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
         let targets = resolve_all_claude_firewall_targets();
-        let (any_ok, all_ok) = apply_wake_preblock_rules_for_targets(&targets, my_gen, false, false);
-        if current_wake_rule_generation() == my_gen {
-            WAKE_SUSPEND_ALL_APPLIED.store(all_ok, std::sync::atomic::Ordering::Release);
-        }
-        any_ok
+        apply_wake_preblock_rules_for_targets(&targets, my_gen, false, false, true).0
     } else {
         set_wake_preblock_rule_inner_release(safety::WakeReleasePolicy::ForceReleaseAll)
     }

@@ -16,7 +16,7 @@
     ${If} $PassiveMode <> 1
       MessageBox MB_OK|MB_ICONSTOP "安全限制：FD Claude Guard 仅允许安装于受系统保护的 Program Files 目录（$PROGRAMFILES64\FD Claude Guard），不支持自定义目录。安装器已自动切换回默认受保护目录。" /SD IDOK
     ${EndIf}
-    ; 先静默结束可能仍在运行的旧实例后再安全清理旧非法目录下的主程序三件套（先校验非 NTFS Junction 且绝不 RMDir /r）
+    ; 先静默结束可能仍在运行的旧实例，随后重定向回受系统 ACL 保护的 Program Files 目录（绝不对用户可控旧路径执行删除）
     nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM fd-claude-guard.exe'
     Pop $0
     Pop $1

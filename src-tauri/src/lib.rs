@@ -2250,7 +2250,7 @@ async fn run_preflight_checks(
         .map_err(|_| "读取配置锁失败".to_string())?
         .clone();
     mark_preflight_started(&state);
-    let bg_procs = list_claude_processes().len() as u32;
+    let bg_procs = list_claude_processes_fresh().len() as u32;
 
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
     persist_baseline_if_needed(
@@ -2288,7 +2288,7 @@ async fn fix_preflight_item(
         .map_err(|_| "读取配置锁失败".to_string())?
         .clone();
     mark_preflight_started(&state);
-    let bg_procs = list_claude_processes().len() as u32;
+    let bg_procs = list_claude_processes_fresh().len() as u32;
 
     let mut result = execute_fix_item(&item_id, &cfg, bg_procs).await?;
     merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
@@ -2356,7 +2356,7 @@ async fn one_click_fix_all(
         .map_err(|_| "读取配置锁失败".to_string())?
         .clone();
     mark_preflight_started(&state);
-    let bg_procs = list_claude_processes().len() as u32;
+    let bg_procs = list_claude_processes_fresh().len() as u32;
 
     let mut result = execute_one_click_fix_all(&cfg, bg_procs).await?;
     merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
@@ -3229,7 +3229,7 @@ async fn reset_node_drift_baseline(
     }
     let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
     mark_preflight_started(&state);
-    let bg_procs = list_claude_processes().len() as u32;
+    let bg_procs = list_claude_processes_fresh().len() as u32;
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
     persist_baseline_if_needed(
         &state,
@@ -4851,6 +4851,32 @@ async fn sync_quota_and_logs_into_snapshot(
     });
 }
 
+/// 锁外异步扫盘后仅原地局部更新日志未读计数与守则高亮，绝不整包覆写并发更新的节点/进程/额度/流量字段
+async fn sync_logs_into_snapshot_in_place(app: &AppHandle, state: &AppState) {
+    let extra = state.injected_logs.read().map(|v| v.clone()).unwrap_or_default();
+    let acked_ids = state.config.read().map(|c| c.acked_log_ids.clone()).unwrap_or_default();
+    let Ok((events, stats)) = tokio::task::spawn_blocking(move || {
+        collect_log_analysis_with_acked(&extra, &acked_ids)
+    })
+    .await
+    else {
+        return;
+    };
+    let _ = state.snapshot.mutate_and_emit(app, |snap| {
+        overlay_live_killswitch_and_kill_hold(state, snap);
+        snap.unread_log_anomalies = stats.total_anomalies;
+        snap.unread_log_critical = stats.critical_count;
+        snap.unread_log_warnings = stats.warning_count;
+        for ev in events.iter().filter(|e| e.anomaly && !e.acked) {
+            if let Some(ref rid) = ev.rule_id {
+                if !snap.triggered_playbook_ids.iter().any(|x| x == rid) {
+                    snap.triggered_playbook_ids.push(rid.clone());
+                }
+            }
+        }
+    });
+}
+
 fn mark_preflight_started(state: &AppState) {
     if let Ok(mut ts) = state.last_preflight_started_at.write() {
         *ts = Some(Instant::now());
@@ -6097,12 +6123,8 @@ fn spawn_background_engines(app: AppHandle) {
                         None,
                     );
                     if has_critical {
-                        // P1-9：先立即原地刷新未读计数并推送快照（确保未读红标秒显），再用单飞排队锁触发异步全量体检，彻底杜绝 try_lock 冲突静默吞掉高危事件
-                        let mut next = state.snapshot.snapshot_clone();
-                        merge_killswitch_and_log_triggers(&state, &mut next);
-                        let _ = state.snapshot.commit_replaced_and_emit(&app_radar, next, |s| {
-                            overlay_live_killswitch_and_kill_hold(&state, s);
-                        });
+                        // P1-9：锁外扫盘后仅原地局部更新未读日志字段，绝不整包覆写并发快照，再用单飞排队锁触发异步全量体检
+                        sync_logs_into_snapshot_in_place(&app_radar, &state).await;
 
                         static LOG_CRIT_RECHECK_QUEUED: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
@@ -6124,7 +6146,7 @@ fn spawn_background_engines(app: AppHandle) {
                                 mark_preflight_started(&st);
                                 let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
                                 let cur_procs = tokio::task::spawn_blocking(|| {
-                                    list_claude_processes().len() as u32
+                                    list_claude_processes_fresh().len() as u32
                                 })
                                 .await
                                 .unwrap_or(0);
@@ -6154,12 +6176,8 @@ fn spawn_background_engines(app: AppHandle) {
                             });
                         }
                     } else {
-                        // 普通 warn（如 Free/KYC 403、OAuth v2、529 过载、普通断连）：仅原地刷新日志未读计数并推送快照，不重跑 17 项外网探针
-                        let mut next = state.snapshot.snapshot_clone();
-                        merge_killswitch_and_log_triggers(&state, &mut next);
-                        let _ = state.snapshot.commit_replaced_and_emit(&app_radar, next, |s| {
-                            overlay_live_killswitch_and_kill_hold(&state, s);
-                        });
+                        // 普通 warn（如 Free/KYC 403、OAuth v2、529 过载、普通断连）：仅原地局部刷新日志未读计数，绝不整包覆写并发快照
+                        sync_logs_into_snapshot_in_place(&app_radar, &state).await;
 
                         // ND-03：日志断连突发驱动即时节点探活（仅在非核验、未熔断且 Claude 运行中才记录突发并触发冷却，避免空闲态消耗 45s 冷却）
                         let disconnect_hits = new_anomalies
@@ -6891,7 +6909,7 @@ fn spawn_background_engines(app: AppHandle) {
                                     mark_preflight_started(&st);
                                     let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
                                     let cur_procs = tokio::task::spawn_blocking(|| {
-                                        list_claude_processes().len() as u32
+                                        list_claude_processes_fresh().len() as u32
                                     })
                                     .await
                                     .unwrap_or(0);
