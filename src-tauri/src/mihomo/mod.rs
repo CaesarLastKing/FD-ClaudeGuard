@@ -2239,7 +2239,7 @@ fn detect_live_clash_verge_config_dir() -> Option<PathBuf> {
         ])
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = crate::startup_audit::decode_windows_cmd_output(&out.stdout);
     let mut cmdlines = Vec::new();
     let mut exe_paths = Vec::new();
     for line in text.lines() {

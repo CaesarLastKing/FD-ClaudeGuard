@@ -2634,11 +2634,16 @@ fn check_free_disk_space(target_dir: &Path, required_bytes: u64) -> Result<(), S
         .args([
             "-NoProfile",
             "-Command",
-            &format!("(Get-PSDrive -Name {drive} -ErrorAction SilentlyContinue).Free"),
+            &format!(
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; (Get-PSDrive -Name {drive} -ErrorAction SilentlyContinue).Free"
+            ),
         ])
         .output();
     if let Ok(o) = out {
-        if let Ok(free) = String::from_utf8_lossy(&o.stdout).trim().parse::<u64>() {
+        if let Ok(free) = crate::startup_audit::decode_windows_cmd_output(&o.stdout)
+            .trim()
+            .parse::<u64>()
+        {
             if free < required_bytes {
                 return Err(format!(
                     "[{FD_ERR_BACKUP_TX}] 目标磁盘 {drive}: 剩余空间不足（需要至少 2 倍余量 {}，当前可用 {}）",

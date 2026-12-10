@@ -651,3 +651,67 @@ export function checkNsisHooksSafety(nsisHooks) {
   }
   return issues;
 }
+
+/**
+ * 扫描已剥离注释与测试的 Rust 生产源码：
+ * 禁止对 `.stdout` / `.stderr` / `.bytes` 直接调用 `from_utf8_lossy(...)` 或 `from_utf8(...)`
+ * （防止 Windows OEM/GBK 命令输出或注册表 REG_SZ UTF-16LE 原始字节被误按 UTF-8 解码导致静默漏报）。
+ *
+ * 白名单项格式：`{ file: string, argPattern: RegExp, reason: string }`，且 `reason` 必须非空。
+ */
+export function findDirectUtf8OnWinBytes(prodNoComments, relPath = "", allowlist = []) {
+  const masked = maskRustStrings(prodNoComments);
+  const normRel = String(relPath || "").replace(/\\/g, "/");
+  const violations = [];
+  const callRe = /\bfrom_utf8(?:_lossy)?\s*\(/g;
+  const fieldRe = /\.\s*(stdout|stderr|bytes)(?!\s*\()(?![A-Za-z0-9_])/;
+  const n = masked.length;
+
+  let m;
+  while ((m = callRe.exec(masked)) !== null) {
+    const openParen = m.index + m[0].length - 1;
+    let depth = 0;
+    let i = openParen;
+    let closeParen = -1;
+    while (i < n) {
+      const ch = masked[i];
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        depth--;
+        if (depth === 0) {
+          closeParen = i;
+          break;
+        }
+      }
+      i++;
+    }
+    const argSlice =
+      closeParen !== -1
+        ? masked.slice(openParen + 1, closeParen)
+        : masked.slice(openParen + 1, Math.min(n, openParen + 240));
+    const fm = argSlice.match(fieldRe);
+    if (!fm) continue;
+
+    const compactArg = argSlice.replace(/\s+/g, " ").trim();
+    const allowed = allowlist.some(
+      (item) =>
+        item &&
+        typeof item.reason === "string" &&
+        item.reason.trim().length > 0 &&
+        String(item.file || "").replace(/\\/g, "/") === normRel &&
+        item.argPattern instanceof RegExp &&
+        item.argPattern.test(compactArg)
+    );
+    if (allowed) continue;
+
+    const line = masked.slice(0, m.index).split("\n").length;
+    const fnName = m[0].replace(/\s*\($/, "");
+    violations.push({
+      line,
+      fnName,
+      field: `.${fm[1]}`,
+      snippet: `${fnName}(${compactArg})`,
+    });
+  }
+  return violations;
+}

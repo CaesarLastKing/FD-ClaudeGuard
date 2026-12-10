@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * FD Claude Guard 1 秒跨界静态契约防错检查脚本（替代低效高频全量单测，专杀跨端漂移与低级隐患）
- * 校验 14 大维度：
+ * 校验 15 大维度：
  * 1. Rust #[tauri::command] & 参数 <-> src/lib/ipc.ts invoke 1:1 对齐
  * 2. Rust app.emit(...) <-> 前端 listen(...) 双向对齐
  * 3. diag-worker/src/index.js SQL 列名 <-> diag-worker/schema.sql 表定义一致
@@ -16,6 +16,7 @@
  * 12. PowerShell 5.1 提权 Set-ItemProperty 禁单引号拼接（任意先后顺序）+ 全仓生产代码禁裸 fs::write
  * 13. 全仓前端兜底版本号强制同步（Sidebar / SettingsModal / ipc.ts）
  * 14. Tauri 生产 CSP 指令级校验（禁 unsafe-inline/unsafe-eval/frame-ancestors 'none'）与内联脚本守卫（防 data-src 绕过）
+ * 15. Windows 外部字节解码词法守卫（禁止对 .stdout/.stderr/.bytes 直接使用 from_utf8_lossy / from_utf8）
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -28,6 +29,7 @@ import {
   findUnsafeInlineScriptsInHtml,
   validateCspDirectives,
   checkNsisHooksSafety,
+  findDirectUtf8OnWinBytes,
 } from "./contract-lexer.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -608,9 +610,28 @@ for (const relHtml of ["index.html", "hud.html", "public/aitools-game/index.html
   }
 }
 
+// 15. Windows 外部字节解码词法守卫：禁止在 src-tauri 生产源码中对 `.stdout` / `.stderr` / `.bytes`
+//     直接使用 `from_utf8_lossy` / `from_utf8`（必须收口至 `startup_audit::decode_windows_cmd_output`
+//     或 `winreg::RegKey::get_value::<String>` / `killswitch::decode_reg_sz_utf16le`）。
+//     白名单每项必须携带明确技术理由。
+const RAW_WIN_BYTES_UTF8_ALLOWLIST = [
+  {
+    file: "src-tauri/src/account_audit/cloud_probe.rs",
+    argPattern: /^&out\.stdout$/,
+    // curl.exe 经由代理拉取远程 HTTPS 原始 HTTP 响应报文（RFC ASCII 响应头 + UTF-8 JSON/HTML 体），
+    // 非 Windows OEM 控制台输出，绝不可按系统代码页（CP936/ACP）误转码。
+    reason: "curl.exe stdout 为远程 HTTPS HTTP 响应报文（RFC ASCII 头 + UTF-8 正文），非 Windows OEM 控制台文本",
+  },
+];
+
 for (const f of rsFiles) {
   const rel = path.relative(ROOT, f).replace(/\\/g, "/");
   const prod = stripRustTests(fs.readFileSync(f, "utf8"));
+  for (const v of findDirectUtf8OnWinBytes(prod, rel, RAW_WIN_BYTES_UTF8_ALLOWLIST)) {
+    errors.push(
+      `[WinBytesUtf8Guard] ${rel}:${v.line} 禁止对 ${v.field} 直接使用 ${v.fnName} (${v.snippet})；命令输出请改用 startup_audit::decode_windows_cmd_output，注册表值请优先用 get_value::<String> 或 killswitch::decode_reg_sz_utf16le`
+    );
+  }
   for (const v of findDisallowedOutboundUrls(prod, ALLOWED_RUST_OUTBOUND_HOSTS)) {
     errors.push(
       `[OutboundDomainAllowlist] ${rel}:${v.line} ${v.reason}（如需新增，请同步更新 SECURITY-AUDIT.md 与 ALLOWED_RUST_OUTBOUND_HOSTS）`
@@ -661,5 +682,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `✅ 静态契约检查通过 (14 维门禁全绿 | ${registeredCmds.length} commands (${guardedCmdCount} 主窗强隔离), ${emitted.size} events, ${definedVars.size} CSS vars, v${pkg.version}, ${pkg.license})`
+  `✅ 静态契约检查通过 (15 维门禁全绿 | ${registeredCmds.length} commands (${guardedCmdCount} 主窗强隔离), ${emitted.size} events, ${definedVars.size} CSS vars, v${pkg.version}, ${pkg.license})`
 );

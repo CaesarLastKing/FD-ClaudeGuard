@@ -570,7 +570,7 @@ fn enumerate_enabled_boot_scheduled_tasks() -> Vec<String> {
         .output()
     {
         if out.status.success() {
-            return String::from_utf8_lossy(&out.stdout)
+            return decode_windows_cmd_output(&out.stdout)
                 .lines()
                 .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
@@ -648,6 +648,20 @@ fn is_self_guard_startup_entry(text_lower: &str) -> bool {
     false
 }
 
+/// 纯函数：判断注册表 Run 项的名称或解码后的命令行值是否命中目标关键字（自动排除本工具自身）
+pub(crate) fn matches_startup_run_entry(
+    raw_name: &str,
+    decoded_val: &str,
+    keywords: &[&str],
+) -> bool {
+    let name = raw_name.to_lowercase();
+    let val = decoded_val.to_lowercase();
+    if is_self_guard_startup_entry(&name) || is_self_guard_startup_entry(&val) {
+        return false;
+    }
+    keywords.iter().any(|k| name.contains(k) || val.contains(k))
+}
+
 /// 判断 StartupApproved 注册表二进制值是否被用户禁用（Windows 规范：首字节为奇数如 0x03/0x07 表示已禁用，偶数为启用）
 #[cfg(windows)]
 fn is_startup_approved_disabled(hive: winreg::HKEY, subkey: &str, value_name: &str) -> bool {
@@ -685,14 +699,21 @@ fn has_startup_match(keywords: &[&str]) -> bool {
     ];
     for (hive, run_subkey, approved_subkey) in run_pairs {
         if let Ok(key) = RegKey::predef(hive).open_subkey(run_subkey) {
-            for item in key.enum_values().flatten() {
-                let raw_name = item.0;
-                let name = raw_name.to_lowercase();
-                let val = format!("{:?}", item.1).to_lowercase();
-                if is_self_guard_startup_entry(&name) || is_self_guard_startup_entry(&val) {
-                    continue;
-                }
-                if keywords.iter().any(|k| name.contains(k) || val.contains(k)) {
+            for (raw_name, raw_val) in key.enum_values().flatten() {
+                let decoded_val = key
+                    .get_value::<String, _>(&raw_name)
+                    .ok()
+                    .unwrap_or_else(|| {
+                        if matches!(
+                            raw_val.vtype,
+                            winreg::enums::REG_SZ | winreg::enums::REG_EXPAND_SZ
+                        ) {
+                            crate::killswitch::decode_reg_sz_utf16le(&raw_val.bytes)
+                        } else {
+                            String::new()
+                        }
+                    });
+                if matches_startup_run_entry(&raw_name, &decoded_val, keywords) {
                     // 遵循 Windows StartupApproved：用户在系统设置中关闭自启时首字节为奇数，视为已禁用
                     if is_startup_approved_disabled(hive, approved_subkey, &raw_name) {
                         continue;
@@ -842,5 +863,87 @@ mod tests {
 
         let escaped = build_autostart_task_xml(r"C:\Program Files\A&B\app.exe");
         assert!(escaped.contains("A&amp;B"));
+    }
+
+    #[test]
+    fn schtasks_xml_utf16le_bom_bytes_decode_and_parse_without_false_negative() {
+        let xml = build_autostart_task_xml(r"C:\用户\测试\Clash Verge\clash-verge.exe");
+        let mut raw_utf16le = Vec::with_capacity(2 + xml.len() * 2);
+        raw_utf16le.extend_from_slice(&[0xFF, 0xFE]);
+        for u in xml.encode_utf16() {
+            raw_utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+
+        // 反向证伪：直接 from_utf8_lossy 解码 UTF-16LE BOM 字节会夹杂 \0，导致标签与路径解析彻底失败
+        let wrong = String::from_utf8_lossy(&raw_utf16le);
+        assert!(!parse_schtasks_xml_autostart_enabled(&wrong));
+        assert!(extract_task_xml_command_path(&wrong).is_none());
+
+        // 正确路径：统一经 decode_windows_cmd_output 解码后无损还原中文路径并检出登录触发器
+        let decoded = decode_windows_cmd_output(&raw_utf16le);
+        assert!(parse_schtasks_xml_autostart_enabled(&decoded));
+        assert_eq!(
+            extract_task_xml_command_path(&decoded).as_deref(),
+            Some(r"C:\用户\测试\Clash Verge\clash-verge.exe")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_output_cp936_gbk_bytes_decode_without_mojibake() {
+        // 真实 CP936/GBK 字节："错误: 拒绝访问。\r\n以太网"
+        let gbk: Vec<u8> = [
+            &[0xB4u8, 0xED, 0xCE, 0xF3][..], // 错误
+            b": ",
+            &[0xBE, 0xDC, 0xBE, 0xF8, 0xB7, 0xC3, 0xCE, 0xCA], // 拒绝访问
+            &[0xA1, 0xA3],                                     // 。
+            b"\r\n",
+            &[0xD2, 0xD4, 0xCC, 0xAB, 0xCD, 0xF8], // 以太网
+        ]
+        .concat();
+
+        // 反向证伪：裸 from_utf8_lossy 必然产生 U+FFFD 乱码
+        let wrong = String::from_utf8_lossy(&gbk);
+        assert!(wrong.contains('\u{FFFD}'));
+        assert!(!wrong.contains("拒绝访问"));
+
+        let decoded = decode_windows_bytes_with_code_page(&gbk, 936);
+        assert_eq!(decoded, "错误: 拒绝访问。\r\n以太网");
+
+        let oem_cp = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+        if oem_cp == 936 {
+            assert_eq!(decode_windows_cmd_output(&gbk), "错误: 拒绝访问。\r\n以太网");
+        }
+    }
+
+    #[test]
+    fn startup_run_reg_sz_utf16le_bytes_match_without_debug_or_utf8_bug() {
+        let cmdline = r#""C:\Users\张三\AppData\Local\Programs\Clash Verge\clash-verge.exe" --silent"#;
+        let raw_utf16le: Vec<u8> = cmdline
+            .encode_utf16()
+            .chain(std::iter::once(0u16))
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+
+        // 反向证伪 1：裸 from_utf8_lossy 会夹杂 \0，在值名不含关键字时彻底漏检
+        let wrong_utf8 = String::from_utf8_lossy(&raw_utf16le);
+        assert!(!matches_startup_run_entry("MyProxyLauncher", &wrong_utf8, &["clash"]));
+        // 反向证伪 2：旧实现 format!("{:?}", RegValue) 只输出字节数组表示，同样彻底漏检
+        let wrong_debug = format!("RegValue {{ bytes: {:?}, vtype: REG_SZ }}", raw_utf16le);
+        assert!(!matches_startup_run_entry("MyProxyLauncher", &wrong_debug, &["clash"]));
+
+        // 正确 UTF-16LE 解码：无损还原含中文路径并命中关键字，同时排除本工具自身
+        let decoded = crate::killswitch::decode_reg_sz_utf16le(&raw_utf16le);
+        assert_eq!(decoded, cmdline);
+        assert!(matches_startup_run_entry("MyProxyLauncher", &decoded, &["clash"]));
+
+        let self_cmd = r#""C:\Program Files\FD Claude Guard\fd-claude-guard.exe" --autostart"#;
+        let self_raw: Vec<u8> = self_cmd
+            .encode_utf16()
+            .chain(std::iter::once(0u16))
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let self_decoded = crate::killswitch::decode_reg_sz_utf16le(&self_raw);
+        assert!(!matches_startup_run_entry("MyAutoStart", &self_decoded, &["claude"]));
     }
 }

@@ -1109,7 +1109,9 @@ pub fn resolve_claude_exe_path() -> Option<PathBuf> {
             ])
             .output()
             .ok()?;
-        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let line = crate::startup_audit::decode_windows_cmd_output(&out.stdout)
+            .trim()
+            .to_string();
         if !line.is_empty() {
             let path = PathBuf::from(line);
             if path.exists() {
@@ -1224,7 +1226,8 @@ pub fn resolve_all_claude_firewall_targets() -> Vec<(String, PathBuf)> {
             ])
             .output()
         {
-            for loc in String::from_utf8_lossy(&out.stdout).lines() {
+            let stdout = crate::startup_audit::decode_windows_cmd_output(&out.stdout);
+            for loc in stdout.lines() {
                 let loc = loc.trim();
                 if loc.is_empty() {
                     continue;
@@ -2295,7 +2298,8 @@ foreach ($p in (Get-AppxPackage | Where-Object { $_.Name -match 'Anthropic|Claud
             .args(["-NoProfile", "-Command", script])
             .output()
             .ok()?;
-        let candidate = String::from_utf8_lossy(&out.stdout)
+        let stdout = crate::startup_audit::decode_windows_cmd_output(&out.stdout);
+        let candidate = stdout
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
