@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Pin, X } from "lucide-react";
 import { DEFAULT_CONFIG, FALLBACK_SNAPSHOT, ipc, isTauriRuntime } from "@/lib/ipc";
+import { resolveNextSnapshotByRev } from "@/stores/snapshotRev";
 import {
   extractRegionCode,
   formatRegionGeoLabel,
@@ -17,13 +18,7 @@ interface HudCardProps {
   onGoConsole?: (focusFirstFail?: boolean, tab?: NavTab, subTab?: string | null) => void;
 }
 
-/**
- * 桌面悬浮状态窗（双形态：卡片 276×132px / 纯圆玻璃球 106×106px，仅在系统设置中切换）：
- * - 同心套环实时额度：常规账号「外环 7D 灰 + 内环 5h 蓝」，仅展示 5h 百分比与重置倒计时；Max 无 5h 自动切单外环 7D 蓝
- * - 卡片右侧：上「出口归属 + 信号条测速」柔卡 / 下「日志 · 流量 · 进程」3 颗独立微胶囊（固定紧凑高度，不追加底部扩展条）
- * - 圆形悬浮球：左「测速延迟 / ● 归属地」｜右「5h 或 7D 额度」，底部 3 颗微状态点；轻点回主界面，按住拖动位置
- * - 两种形态均支持拖拽至屏幕左右外边缘自动吸附靠边或按钮靠边，本体平滑缩进仅露出一小部分，悬停丝滑滑出
- */
+/** 桌面悬浮状态窗（卡片 276×132px / 圆形玻璃球 106×106px），支持同心套环额度、边缘吸附与拖拽。 */
 export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCardProps) {
   const [config, setConfig] = useState<AppConfig>(initialConfig ?? DEFAULT_CONFIG);
   const [snapshot, setSnapshot] = useState<GuardSnapshot>(initialSnapshot ?? FALLBACK_SNAPSHOT);
@@ -328,7 +323,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
             // 忽略受限存储异常
           }
           setConfig(cfg);
-          setSnapshot(snap);
+          setSnapshot((prev) => resolveNextSnapshotByRev(prev, snap));
         }
       } catch {
         // 忽略启动瞬态 IPC 异常
@@ -352,7 +347,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     };
     register(
       ipc.listenSnapshot((snap) => {
-        if (mounted) setSnapshot(snap);
+        if (mounted) setSnapshot((prev) => resolveNextSnapshotByRev(prev, snap));
       })
     );
     register(

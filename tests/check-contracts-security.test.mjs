@@ -828,4 +828,33 @@ mod tests {
     { file: "src-tauri/src/sample.rs", argPattern: /^&out\.stdout$/, reason: "HTTP 原始响应报文" },
   ]);
   assert.equal(partialAllowed.length, 3, "精确白名单仅应放行 1 处匹配项，保留其余 3 处拦截");
+
+  // 加固负例：from_utf8_unchecked / from_utf8_mut 与函数级白名单 fnName 隔离
+  const extraBadRust = `
+fn allowed_fn() {
+    let _ = String::from_utf8_lossy(&out.stdout);
+}
+fn other_fn() {
+    let _ = String::from_utf8_lossy(&out.stdout);
+    let _ = unsafe { std::str::from_utf8_unchecked(&o.stderr) };
+    let _ = std::str::from_utf8_mut(&mut v.bytes);
+}
+`;
+  const fnScoped = findDirectUtf8OnWinBytes(
+    stripRustTestsAndComments(extraBadRust),
+    "src-tauri/src/sample.rs",
+    [{ file: "src-tauri/src/sample.rs", fnName: "allowed_fn", argPattern: /^&out\.stdout$/, reason: "仅放行 allowed_fn" }]
+  );
+  assert.equal(fnScoped.length, 3, `函数级白名单不得豁免 other_fn，且须捕获 unchecked/mut 变体，实际=${JSON.stringify(fnScoped)}`);
+
+  // 加固负例：NSIS /TIMEOUT + 内嵌引号与 $TEMP/$APPDATA LPE 拦截
+  const badNsis = [
+    `nsExec::ExecToStack /TIMEOUT=5000 '"powershell.exe" -Command "echo 1"'`,
+    `ExecWait '"$TEMP\\evil.exe"'`,
+    `RMDir /r "$TEMP\\something"`,
+  ].join("\n");
+  const nsisIssues = checkNsisHooksSafety(badNsis);
+  assert.ok(nsisIssues.some((i) => i.includes("[NsisSystemExeAbsolutePath]")), "须拦截 /TIMEOUT + 内嵌引号裸名系统命令");
+  assert.ok(nsisIssues.some((i) => i.includes("[NsisLpeGuard]")), "须拦截 $TEMP 下的管理员执行");
+  assert.ok(nsisIssues.some((i) => i.includes("[NsisJunctionGuard]")), "须拦截 $TEMP 的 RMDir /r");
 });

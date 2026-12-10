@@ -248,6 +248,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const seqNode = ++nodesReqSeq;
     const seqAudit = ++accountAuditReqSeq;
     const seqCfg = ++configReqSeq;
+    const startAckLogSeq = ackLogReqSeq;
     const beforeAuditEvSeq = deepAuditEventSeq;
     preflightInFlightCount += 1;
     accountAuditInFlightCount += 1;
@@ -283,7 +284,12 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
           deepAuditEventSeq === beforeAuditEvSeq ? deepAudit : state.deepAudit,
         accountAudit: seqAudit === accountAuditReqSeq ? accountAudit : state.accountAudit,
         accountAuditError: seqAudit === accountAuditReqSeq ? auditErr : state.accountAuditError,
-        ackedLogIds: Array.isArray(config.ackedLogIds) ? config.ackedLogIds : [],
+        ackedLogIds:
+          seqCfg === configReqSeq && ackLogReqSeq === startAckLogSeq
+            ? Array.isArray(config.ackedLogIds)
+              ? config.ackedLogIds
+              : []
+            : state.ackedLogIds,
         selectedCheckId: firstFail?.id ?? "node_proxy",
         initialized: true,
       }));
@@ -801,6 +807,10 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
                 }
               : state.snapshot,
         }));
+        // 异步向后端拉取权威快照校准（避免中途收到更高 rev 却含旧乐观归零字段）
+        void ipc.getSnapshot().then((fresh) => {
+          set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, fresh) }));
+        }).catch(() => {});
       }
       get().pushToast("同步全部已读失败", String(err), "danger");
       return false;

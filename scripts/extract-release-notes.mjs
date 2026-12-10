@@ -6,6 +6,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
@@ -40,11 +41,30 @@ if (isMain) {
 
   const refName = String(process.env.GITHUB_REF_NAME || "").trim();
   const refType = String(process.env.GITHUB_REF_TYPE || "").trim();
+  const eventName = String(process.env.GITHUB_EVENT_NAME || "").trim();
   if (refName && refName.startsWith("v") && (!refType || refType === "tag") && refName !== `v${ver}`) {
     console.error(
       `[ReleaseGate] Git Tag (${refName}) 与 package.json 版本号 (v${ver}) 不一致，已阻断发布防止覆写旧 Release！`
     );
     process.exit(1);
+  }
+  if (eventName === "workflow_dispatch") {
+    let tagExists = false;
+    try {
+      execFileSync("git", ["rev-parse", "-q", "--verify", `refs/tags/v${ver}`], {
+        cwd: root,
+        stdio: "ignore",
+      });
+      tagExists = true;
+    } catch {
+      tagExists = false;
+    }
+    if (tagExists) {
+      console.error(
+        `[ReleaseGate] workflow_dispatch 触发但 Tag v${ver} 已存在，已阻断发布以防覆写旧版本 Release！请先递增全仓版本号。`
+      );
+      process.exit(1);
+    }
   }
 
   const changelog = fs.readFileSync(path.join(root, "CHANGELOG.md"), "utf8");

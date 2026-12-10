@@ -629,18 +629,18 @@ export function checkNsisHooksSafety(nsisHooks) {
         `[NsisLexicalSplit] hooks.nsh:${idx + 1} 在 NSIS 单引号参数内使用 '' 会触发参数分裂与栈失衡，请改用反引号包裹命令`
       );
     }
-    if (/(?:nsExec::Exec\w*|ExecWait|ExecShellWait|ExecShell|Exec)\b[^;\r\n]*\$LOCALAPPDATA\b/i.test(trimmed)) {
+    if (/(?:nsExec::Exec\w*|ExecWait|ExecShellWait|ExecShell|Exec)\b[^;\r\n]*(?:\$LOCALAPPDATA|\$APPDATA|\$TEMP|\$DESKTOP|\$SMPROGRAMS|\$DOCUMENTS)\b/i.test(trimmed)) {
       issues.push(
-        `[NsisLpeGuard] hooks.nsh:${idx + 1} 严禁管理员安装器执行用户可写目录 $LOCALAPPDATA 下的程序（LPE 高危红线）`
+        `[NsisLpeGuard] hooks.nsh:${idx + 1} 严禁管理员安装器执行用户可写目录（$LOCALAPPDATA/$APPDATA/$TEMP/$DESKTOP/$SMPROGRAMS/$DOCUMENTS）下的程序（LPE 高危红线）`
       );
     }
-    if (/RMDir\b(?=[^;\r\n]*\/r\b)[^;\r\n]*(?:\$LOCALAPPDATA|\$SMPROGRAMS|\$APPDATA|\$DESKTOP)\b/i.test(trimmed)) {
+    if (/RMDir\b(?=[^;\r\n]*\/r\b)[^;\r\n]*(?:\$LOCALAPPDATA|\$SMPROGRAMS|\$APPDATA|\$DESKTOP|\$TEMP|\$DOCUMENTS)\b/i.test(trimmed)) {
       issues.push(
         `[NsisJunctionGuard] hooks.nsh:${idx + 1} 严禁管理员安装器对用户可写目录执行 RMDir /r（NTFS Junction 任意目录删除红线）`
       );
     }
     if (
-      /(?:nsExec::Exec\w*|ExecWait|ExecShellWait|ExecShell|Exec)\s+['"`]\s*(?:taskkill|powershell|schtasks|netsh|cmd|sc|reg|icacls|wmic)(?:\.exe)?\b/i.test(
+      /(?:nsExec::Exec\w*|ExecWait|ExecShellWait|ExecShell|Exec)(?:\s+\/TIMEOUT=\d+)?\s+['"`]+\s*(?:taskkill|powershell|schtasks|netsh|cmd|sc|reg|icacls|wmic)(?:\.exe)?\b/i.test(
         trimmed
       )
     ) {
@@ -652,18 +652,76 @@ export function checkNsisHooksSafety(nsisHooks) {
   return issues;
 }
 
+/** 提取已剥离注释的 Rust 源码中各顶层/嵌套函数的名称与函数体偏移区间，供函数级白名单精准收敛 */
+function collectRustFnSpans(srcNoComments, masked) {
+  const spans = [];
+  const re = /(?<![A-Za-z0-9_])fn\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
+  const n = srcNoComments.length;
+  let m;
+  while ((m = re.exec(masked)) !== null) {
+    const name = m[1];
+    let i = m.index + m[0].length;
+    let angle = 0;
+    let ok = true;
+    while (i < n) {
+      const ch = masked[i];
+      if (ch === "<") angle++;
+      else if (ch === ">" && angle > 0) angle--;
+      else if (ch === "(" && angle === 0) break;
+      else if ((ch === ";" || ch === "{") && angle === 0) {
+        ok = false;
+        break;
+      }
+      i++;
+    }
+    if (!ok || i >= n || masked[i] !== "(") continue;
+    let paren = 0;
+    while (i < n) {
+      if (masked[i] === "(") paren++;
+      else if (masked[i] === ")") {
+        paren--;
+        if (paren === 0) {
+          i++;
+          break;
+        }
+      }
+      i++;
+    }
+    if (paren !== 0) continue;
+    let bracket = 0;
+    while (i < n) {
+      const ch = masked[i];
+      if (ch === "[") bracket++;
+      else if (ch === "]" && bracket > 0) bracket--;
+      else if (ch === "{" && bracket === 0) {
+        const blk = extractRustBraceBlock(srcNoComments, i);
+        if (blk) {
+          spans.push({ name, start: i, end: blk.endIdx });
+        }
+        break;
+      } else if (ch === ";" && bracket === 0) {
+        break;
+      }
+      i++;
+    }
+  }
+  return spans;
+}
+
 /**
  * 扫描已剥离注释与测试的 Rust 生产源码：
- * 禁止对 `.stdout` / `.stderr` / `.bytes` 直接调用 `from_utf8_lossy(...)` 或 `from_utf8(...)`
+ * 禁止对 `.stdout` / `.stderr` / `.bytes` 直接调用 `from_utf8_lossy` / `from_utf8` / `from_utf8_mut` / `from_utf8_unchecked` / `from_utf8_unchecked_mut`
  * （防止 Windows OEM/GBK 命令输出或注册表 REG_SZ UTF-16LE 原始字节被误按 UTF-8 解码导致静默漏报）。
  *
- * 白名单项格式：`{ file: string, argPattern: RegExp, reason: string }`，且 `reason` 必须非空。
+ * 白名单项格式：`{ file: string, fnName?: string, argPattern: RegExp, reason: string }`，且 `reason` 必须非空。
  */
 export function findDirectUtf8OnWinBytes(prodNoComments, relPath = "", allowlist = []) {
   const masked = maskRustStrings(prodNoComments);
   const normRel = String(relPath || "").replace(/\\/g, "/");
+  const needFnSpans = allowlist.some((item) => item && typeof item.fnName === "string" && item.fnName.length > 0);
+  const fnSpans = needFnSpans ? collectRustFnSpans(prodNoComments, masked) : [];
   const violations = [];
-  const callRe = /\bfrom_utf8(?:_lossy)?\s*\(/g;
+  const callRe = /\bfrom_utf8(?:_lossy|_unchecked(?:_mut)?|_mut)?\s*\(/g;
   const fieldRe = /\.\s*(stdout|stderr|bytes)(?!\s*\()(?![A-Za-z0-9_])/;
   const n = masked.length;
 
@@ -693,12 +751,16 @@ export function findDirectUtf8OnWinBytes(prodNoComments, relPath = "", allowlist
     if (!fm) continue;
 
     const compactArg = argSlice.replace(/\s+/g, " ").trim();
+    const enclosingFns = needFnSpans
+      ? fnSpans.filter((s) => m.index >= s.start && m.index <= s.end).map((s) => s.name)
+      : [];
     const allowed = allowlist.some(
       (item) =>
         item &&
         typeof item.reason === "string" &&
         item.reason.trim().length > 0 &&
         String(item.file || "").replace(/\\/g, "/") === normRel &&
+        (!item.fnName || enclosingFns.includes(item.fnName)) &&
         item.argPattern instanceof RegExp &&
         item.argPattern.test(compactArg)
     );

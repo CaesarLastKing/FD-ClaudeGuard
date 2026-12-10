@@ -321,6 +321,16 @@ if (pkg.version !== tauriConf.version || pkg.version !== cargoVer || pkg.version
     `[Version] 版本不一致: package=${pkg.version}, tauri=${tauriConf.version}, Cargo=${cargoVer}, quota-bridge=${bridgeVer}`
   );
 }
+const siteDataPath = path.join(ROOT, "website/src/generated/site-data.json");
+if (fs.existsSync(siteDataPath)) {
+  const siteData = JSON.parse(fs.readFileSync(siteDataPath, "utf8"));
+  const expectedInstaller = `FD.Claude.Guard_${pkg.version}_x64-setup.exe`;
+  if (siteData.fallbackVersion !== pkg.version || siteData.fallbackFilename !== expectedInstaller) {
+    errors.push(
+      `[Version] website/src/generated/site-data.json 未同步: fallbackVersion=${siteData.fallbackVersion} (期望 ${pkg.version}), fallbackFilename=${siteData.fallbackFilename} (期望 ${expectedInstaller})`
+    );
+  }
+}
 if (pkg.license !== "GPL-3.0" || cargoLic !== "GPL-3.0") {
   errors.push(`[License] 协议非 GPL-3.0: package=${pkg.license}, Cargo=${cargoLic}`);
 }
@@ -569,9 +579,8 @@ for (const f of rsFiles) {
   for (let i = 0; i < lines.length; i++) {
     const ln = lines[i];
     if (!/\bfs::write\s*\(/.test(ln)) continue;
-    // 唯一合法豁免：两个独立 crate 的原子写原语内部写唯一临时文件
+    // 唯一合法豁免：主程序原子写原语内部写唯一临时文件
     if (rel === "src-tauri/src/config/mod.rs" && ln.includes("&tmp_path")) continue;
-    if (rel === "src-tauri/quota-bridge/src/main.rs" && ln.includes("&tmp")) continue;
     errors.push(`[AtomicWrite] ${rel}:${i + 1} 生产代码禁止裸用 fs::write，请统一收口至 crate::config::atomic_write_text_safe`);
   }
 }
@@ -619,6 +628,7 @@ for (const relHtml of ["index.html", "hud.html", "public/aitools-game/index.html
 const RAW_WIN_BYTES_UTF8_ALLOWLIST = [
   {
     file: "src-tauri/src/account_audit/cloud_probe.rs",
+    fnName: "curl_readonly_get",
     argPattern: /^&out\.stdout$/,
     // curl.exe 经由代理拉取远程 HTTPS 原始 HTTP 响应报文（RFC ASCII 响应头 + UTF-8 JSON/HTML 体），
     // 非 Windows OEM 控制台输出，绝不可按系统代码页（CP936/ACP）误转码。

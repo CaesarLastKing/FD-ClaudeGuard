@@ -293,8 +293,9 @@ fn read_current_cli_org_prefix8() -> Option<String> {
     }
     let file = fs::File::open(&path).ok()?;
     let mut buf = Vec::new();
-    file.take(2 * 1024 * 1024 + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() > 2 * 1024 * 1024 {
+    // 与主程序 statusline_bridge 保持一致（8 MiB 上限），防止重度用户大 `.claude.json` 静默丢失项目历史
+    file.take(8 * 1024 * 1024 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > 8 * 1024 * 1024 {
         return None;
     }
     let raw = String::from_utf8_lossy(&buf);

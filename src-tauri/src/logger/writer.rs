@@ -51,6 +51,7 @@ struct ActiveLogFile {
 struct LogWriterState {
     active: Option<ActiveLogFile>,
     dedup_map: RepeatDedupMap,
+    rotate_backoff_until: Option<std::time::Instant>,
 }
 
 impl LogWriterState {
@@ -58,24 +59,56 @@ impl LogWriterState {
         Self {
             active: None,
             dedup_map: HashMap::new(),
+            rotate_backoff_until: None,
         }
     }
 
-    fn flush_active(&mut self) {
+    fn flush_active(&mut self) -> Result<(), String> {
         if let Some(ref mut active) = self.active {
-            let _ = active.writer.flush();
+            if let Err(e) = active.writer.flush() {
+                self.active = None;
+                return Err(format!("刷新日志缓冲失败: {e}"));
+            }
         }
+        Ok(())
     }
 
-    fn archive_file(dir: &Path, path: &Path) {
+    fn archive_file(dir: &Path, path: &Path) -> std::io::Result<()> {
         let ts = chrono::Local::now().format("%H%M%S-%3f");
-        let archived = dir.join(format!(
-            "{}-{ts}.jsonl",
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("guard-runtime")
-        ));
-        let _ = fs::rename(path, archived);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("guard-runtime");
+        for seq in 0u32..16 {
+            let candidate = if seq == 0 {
+                dir.join(format!("{stem}-{ts}.jsonl"))
+            } else {
+                dir.join(format!("{stem}-{ts}-{seq}.jsonl"))
+            };
+            if candidate.exists() {
+                continue;
+            }
+            return fs::rename(path, candidate);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "归档日志文件名冲突超过上限",
+        ))
+    }
+
+    fn try_rotate_file(&mut self, dir: &Path, path: &Path) {
+        if self
+            .rotate_backoff_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return;
+        }
+        if Self::archive_file(dir, path).is_err() {
+            // Windows 读句柄/杀软瞬时占用导致 rename 失败时退避 5 秒，防每条日志死循环重开句柄
+            self.rotate_backoff_until = Some(std::time::Instant::now() + Duration::from_secs(5));
+        } else {
+            self.rotate_backoff_until = None;
+        }
     }
 
     fn open_or_rotate_active(
@@ -89,17 +122,22 @@ impl LogWriterState {
         };
 
         if !need_reopen {
-            let need_rotate = self
-                .active
-                .as_ref()
-                .map(|a| a.current_bytes >= MAX_LOG_FILE_BYTES)
-                .unwrap_or(false);
+            let can_try_rotate = self
+                .rotate_backoff_until
+                .map(|until| std::time::Instant::now() >= until)
+                .unwrap_or(true);
+            let need_rotate = can_try_rotate
+                && self
+                    .active
+                    .as_ref()
+                    .map(|a| a.current_bytes >= MAX_LOG_FILE_BYTES)
+                    .unwrap_or(false);
             if need_rotate {
                 if let Some(mut old) = self.active.take() {
                     let _ = old.writer.flush();
                     let path = old.path;
                     drop(old.writer);
-                    Self::archive_file(dir, &path);
+                    self.try_rotate_file(dir, &path);
                 }
             } else if let Some(ref mut act) = self.active {
                 return Ok(act);
@@ -112,7 +150,7 @@ impl LogWriterState {
         let path = dir.join(format!("guard-runtime-{date_key}.jsonl"));
         if let Ok(meta_fs) = fs::metadata(&path) {
             if meta_fs.len() >= MAX_LOG_FILE_BYTES {
-                Self::archive_file(dir, &path);
+                self.try_rotate_file(dir, &path);
             }
         }
         let file = OpenOptions::new()
@@ -162,8 +200,9 @@ impl LogWriterState {
         let mut to_remove = Vec::new();
         for (k, b) in self.dedup_map.iter_mut() {
             let expired = now_secs.saturating_sub(b.first_ts_secs) >= DEDUP_WINDOW_SECS;
-            let same_dir_other = k.0 == dir_str && k != &key && b.suppressed > 0;
-            if (expired || same_dir_other) && b.suppressed > 0 {
+            let same_dir = k.0 == dir_str;
+            // 严禁跨目录串写：仅将同目录（same_dir）的待汇总条目写入当前目录日志文件
+            if same_dir && (expired || k != &key) && b.suppressed > 0 {
                 let summary_entry = StructuredLogEntry {
                     ts: now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
                     level: k.1.clone(),
@@ -187,7 +226,14 @@ impl LogWriterState {
             self.dedup_map.remove(&k);
         }
         if self.dedup_map.len() >= 64 {
-            self.dedup_map.clear();
+            if let Some(oldest_key) = self
+                .dedup_map
+                .iter()
+                .min_by_key(|(_, b)| b.first_ts_secs)
+                .map(|(k, _)| k.clone())
+            {
+                self.dedup_map.remove(&oldest_key);
+            }
         }
         self.dedup_map.insert(
             key,
@@ -297,12 +343,13 @@ fn logger_sender() -> &'static SyncSender<LoggerCommand> {
                                 let _ = state.write_record(rec);
                             }
                             LoggerCommand::WriteSync(rec, reply) => {
-                                let res = state.write_record(rec);
-                                state.flush_active();
+                                let res = state
+                                    .write_record(rec)
+                                    .and_then(|()| state.flush_active());
                                 let _ = reply.send(res);
                             }
                             LoggerCommand::Flush(ack) => {
-                                state.flush_active();
+                                let _ = state.flush_active();
                                 let _ = ack.send(());
                             }
                         }
@@ -314,9 +361,9 @@ fn logger_sender() -> &'static SyncSender<LoggerCommand> {
                         }
                     }
                     // 排空一批待写记录后统一 flush，合并多次小写入并保证及时落盘
-                    state.flush_active();
+                    let _ = state.flush_active();
                 }
-                state.flush_active();
+                let _ = state.flush_active();
             });
         tx
     })
@@ -339,12 +386,27 @@ pub(super) fn send_sync(rec: LogRecordPayload) -> Result<(), String> {
         .map_err(|_| "等待日志落盘超时".to_string())?
 }
 
-/// 刷新后台日志专用写线程，确保此前已提交的异步日志均已落盘（供读日志、导出诊断包或退出前调用）
+/// 刷新后台日志专用写线程，确保此前已提交的异步日志均已落盘（通道瞬满时短退避重试，绝不 0ms 跳过）
 pub fn flush_logger() {
     if let Some(tx) = LOGGER_TX.get() {
         let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-        if tx.try_send(LoggerCommand::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(Duration::from_millis(300));
+        let mut pending = Some(LoggerCommand::Flush(ack_tx));
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while let Some(cmd) = pending.take() {
+            match tx.try_send(cmd) {
+                Ok(()) => {
+                    let _ = ack_rx.recv_timeout(Duration::from_millis(300));
+                    return;
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    pending = Some(returned);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return,
+            }
         }
     }
 }

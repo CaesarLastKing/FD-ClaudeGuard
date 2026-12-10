@@ -577,9 +577,9 @@ type ProcSnapshotCache = (Instant, Vec<(u32, u32, String)>);
 static PROC_SNAPSHOT_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<ProcSnapshotCache>>> =
     std::sync::OnceLock::new();
 
-/// 600ms 共享进程快照缓存（覆盖 500ms 进程雷达与偶发/慢周期调用，消除重复内核链表遍历；熔断路径继续调用 `_fresh` 强制实时抓拍）
+/// 200ms 极短共享进程快照缓存（严格小于 250ms Kill-Hold 与 500ms 雷达周期，避免防复活/防裸奔盲区；安全路径继续走 `_fresh` 直读）
 #[cfg(windows)]
-const PROC_SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(600);
+const PROC_SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(200);
 
 #[cfg(windows)]
 pub fn invalidate_process_snapshot_cache() {
@@ -793,12 +793,14 @@ fn query_interpreter_is_claude_cli_cached(pid: u32, exe_name: &str) -> bool {
 
 #[cfg(windows)]
 fn list_claude_processes_win32() -> Vec<ClaudeProcessInfo> {
-    let raw_entries = snapshot_all_processes_win32();
+    list_claude_processes_from_snapshot(snapshot_all_processes_win32())
+}
+
+#[cfg(windows)]
+fn list_claude_processes_from_snapshot(raw_entries: Vec<(u32, u32, String)>) -> Vec<ClaudeProcessInfo> {
     let mut base = filter_claude_process_tree(&raw_entries);
     let mut seen: HashSet<u32> = base.iter().map(|p| p.pid).collect();
-    // 双维度补充：
-    // 1) 浏览器拉起的官方目录 chrome-native-host.exe / cli-spawn-host.exe 等组件（排除 cowork-svc.exe 防闲置误报）；
-    // 2) Windows 下通过 npm/bun 安装的 `@anthropic-ai/claude-code`（进程名为 node.exe / bun.exe，经 Win32 PEB 命令行精确识别）。
+    // 补充：官方目录辅助进程（排除 cowork-svc.exe）+ npm/bun 版 `@anthropic-ai/claude-code`
     for (pid, _ppid, name) in &raw_entries {
         if seen.contains(pid) {
             continue;
@@ -807,22 +809,12 @@ fn list_claude_processes_win32() -> Vec<ClaudeProcessInfo> {
             if let Some(img) = query_process_image_path_win32(*pid) {
                 if is_claude_install_image_path(&img, false) {
                     seen.insert(*pid);
-                    base.push(ClaudeProcessInfo {
-                        pid: *pid,
-                        name: name.clone(),
-                        mem_kb: 0,
-                    });
+                    base.push(ClaudeProcessInfo { pid: *pid, name: name.clone(), mem_kb: 0 });
                 }
             }
-        } else if is_cli_script_interpreter_exe(name)
-            && query_interpreter_is_claude_cli_cached(*pid, name)
-        {
+        } else if is_cli_script_interpreter_exe(name) && query_interpreter_is_claude_cli_cached(*pid, name) {
             seen.insert(*pid);
-            base.push(ClaudeProcessInfo {
-                pid: *pid,
-                name: name.clone(),
-                mem_kb: 0,
-            });
+            base.push(ClaudeProcessInfo { pid: *pid, name: name.clone(), mem_kb: 0 });
         }
     }
     base
@@ -954,10 +946,12 @@ pub fn parse_tasklist_csv(csv: &str) -> Vec<ClaudeProcessInfo> {
     list
 }
 
-/// 强制跳过进程快照缓存，立即采集内核实时存活 Claude 进程（供 500ms 雷达刷新、热熔断入口与强杀计数使用，杜绝旧 0 缓存漏熔断）
+/// 强制跳过进程快照缓存，直接采集内核实时存活 Claude 进程（供 Kill-Hold、500ms 雷达、热熔断、深度核验防撞与强杀计数使用）
 pub fn list_claude_processes_fresh() -> Vec<ClaudeProcessInfo> {
-    invalidate_process_snapshot_cache();
-    list_claude_processes()
+    #[cfg(windows)]
+    { list_claude_processes_from_snapshot(snapshot_all_processes_win32_cached(true)) }
+    #[cfg(not(windows))]
+    { invalidate_process_snapshot_cache(); list_claude_processes() }
 }
 
 /// 纯函数：依据进程名与可选映像路径区分本地 Claude 进程属于 `"cli"` 还是 `"desktop"`
@@ -1042,8 +1036,7 @@ pub fn kill_claude_process_tree(clean_telemetry: bool) -> KillReport {
         0
     };
 
-    invalidate_process_snapshot_cache();
-    let after = list_claude_processes().len() as u32;
+    let after = list_claude_processes_fresh().len() as u32;
     let message = if before == 0 && telemetry_cleared_bytes == 0 {
         "当前无运行中的 Claude 后台进程，离线遥测缓存已为 0 B。".into()
     } else {

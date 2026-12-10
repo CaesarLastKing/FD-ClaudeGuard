@@ -148,7 +148,7 @@ test("checkFileAndFunctionSizes：拦截新增超标文件、基线膨胀、新�
     );
     assert.equal(res.errors.length, 3, `应恰好命中 3 条违规，实际: ${res.errors.join(" | ")}`);
 
-    // 额外负例：篡改基线 limits 上调红线必须被拦截
+    // 额外负例：篡改基线 limits 上调红线或置为缺失/null 必须被拦截
     fs.writeFileSync(
       baselinePath,
       JSON.stringify({ limits: { rs: 9999, tsJs: 600, fnLines: 150 }, files: {}, functions: {} }),
@@ -156,9 +156,30 @@ test("checkFileAndFunctionSizes：拦截新增超标文件、基线膨胀、新�
     );
     const tampered = checkFileAndFunctionSizes({ rootDir: dir, baselinePath });
     assert.ok(
-      tampered.errors.some((e) => e.includes("limits 禁止高于红线标准")),
+      tampered.errors.some((e) => e.includes("limits 必须为合法正整数且禁止高于红线标准")),
       "必须拦截篡改基线 limits 绕过守卫"
     );
+    fs.writeFileSync(
+      baselinePath,
+      JSON.stringify({ limits: { rs: null, tsJs: 600, fnLines: 150 }, files: {}, functions: {} }),
+      "utf8"
+    );
+    const nullLimit = checkFileAndFunctionSizes({ rootDir: dir, baselinePath });
+    assert.ok(
+      nullLimit.errors.some((e) => e.includes("limits 必须为合法正整数且禁止高于红线标准")),
+      "必须拦截 null/非法 limits 绕过守卫"
+    );
+
+    // 额外负例：TS/JS 匿名默认导出、属性函数、HOC 包装函数均须纳入扫描
+    const bigBody = Array.from({ length: 160 }, (_, idx) => `  const v${idx} = ${idx};`).join("\n");
+    const hocSrc = [
+      `export default function () {\n${bigBody}\n}`,
+      `const obj = { handler: () => {\n${bigBody}\n} };`,
+      `const Wrapped = memo(() => {\n${bigBody}\n});`,
+    ].join("\n");
+    const scanned = scanTsJsFunctions(hocSrc, "src/sample.tsx");
+    assert.equal(scanned.length, 3, `应扫出 default/handler/Wrapped 3 个函数，实际=${JSON.stringify(scanned)}`);
+    assert.ok(scanned.every((f) => f.lines >= 160));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

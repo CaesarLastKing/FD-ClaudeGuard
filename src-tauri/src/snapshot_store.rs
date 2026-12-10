@@ -2,26 +2,14 @@
 //!
 //! 职责：
 //! 1. 通过安全路径 RwLock 恢复原语写入 `GuardSnapshot`（锁中毒时记录 WARN 并恢复，绝不静默丢弃熔断/唤醒更新）；
-//! 2. 每次 `mutate` 在持写锁期间严格单调自增 `rev` 并写入 `snap.rev`，供前端 `guardStore` 按 `rev` 丢弃乱序旧事件；
-//! 3. 提供 `mutate_and_emit` / `mutate_and_emit_with_killswitch` 统一封装写入与 `guard://snapshot` 推送。
-//!
-//! 本次已迁移至 `SnapshotStore::mutate*` 的写入点（全部安全关键路径）：
-//! - 残留防火墙冷启动拉齐熔断态（`reconcile_residual_firewall_killswitch_state`）
-//! - 手动触发熔断（`trigger_killswitch`）与统一解除熔断（`finalize_killswitch_cleared`）
-//! - 唤醒/切网安全窗超时转 4 层熔断（`spawn_background_engines` 1A 唤醒协程）
-//! - 运行中代理失守热熔断 / ND-02 节点跳变热熔断 / 500ms 防裸奔热熔断 / 90s 禁区漂移热熔断
-//! - 防复活持续盯防锁全路径（`start_kill_hold_internal`、`acquire_kill_hold_tx`、`release_kill_hold_tx`、`release_kill_hold_internal`、`kill_hold` 后台轮询）
-//!
-//! TODO(snapshot-store): 后续迭代可逐步迁移的其余非熔断写入点（当前通过兼容 `.write()` 保持原行为）：
-//! - 预检刷新与一键修复写快照（`run_preflight_checks`、`fix_preflight_item`、`fix_all_preflight_items`、`run_background_preflight_refresh_with_policy`）
-//! - 节点切换与急救/回滚刷新快照（`switch_claude_node`、`rollback_*`、`run_network_emergency_rescue`）
-//! - 额度同步、日志消警、流量消警与普通进程数变更写快照（`ack_log_events`、`ack_live_flow_anomalies`、500ms 进程计数更新）
+//! 2. 每次写入（`mutate` / `commit_replaced`）均在写锁临界区内严格单调自增 `rev`，彻底封死直接 `.write()` 绕过；
+//! 3. 提供 `mutate_and_emit` / `mutate_and_emit_with_killswitch` / `commit_replaced_and_emit` 统一封装写入与 `guard://snapshot` 推送。
 
 use crate::killswitch::safety::{read_rwlock_recover, write_rwlock_recover};
 use crate::killswitch::KillSwitchState;
 use crate::state::GuardSnapshot;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LockResult, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockResult};
+use std::sync::{LockResult, RwLock, RwLockReadGuard, TryLockResult};
 use tauri::{AppHandle, Emitter};
 
 pub struct SnapshotStore {
@@ -43,14 +31,9 @@ impl SnapshotStore {
         self.inner.read()
     }
 
-    /// 兼容未迁移路径的非阻塞只读尝试
+    /// 非阻塞只读尝试
     pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, GuardSnapshot>> {
         self.inner.try_read()
-    }
-
-    /// 兼容未迁移路径的写锁访问
-    pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, GuardSnapshot>> {
-        self.inner.write()
     }
 
     /// 安全读取当前快照（锁中毒时自动恢复并记录 WARN）
@@ -81,6 +64,44 @@ impl SnapshotStore {
         F: FnOnce(&mut GuardSnapshot),
     {
         let snap = self.mutate(f);
+        let _ = app.emit("guard://snapshot", snap.clone());
+        snap
+    }
+
+    /// 整包替换提交（预检/修复/换节点统一收口）：写锁内保留已有本地额度、执行最新安全态覆盖回调并严格单调自增 `rev`
+    pub fn commit_replaced<F>(&self, mut incoming: GuardSnapshot, overlay: F) -> GuardSnapshot
+    where
+        F: FnOnce(&mut GuardSnapshot),
+    {
+        let mut guard = write_rwlock_recover(&self.inner, "snapshot_store", "AppState.snapshot");
+        if incoming.quota_stamp_short.is_empty() && !guard.quota_stamp_short.is_empty() {
+            incoming.quota_five_hour_pct = guard.quota_five_hour_pct;
+            incoming.quota_five_hour_expired = guard.quota_five_hour_expired;
+            incoming.quota_five_hour_resets_at = guard.quota_five_hour_resets_at.clone();
+            incoming.quota_seven_day_pct = guard.quota_seven_day_pct;
+            incoming.quota_seven_day_resets_at = guard.quota_seven_day_resets_at.clone();
+            incoming.quota_source_label = guard.quota_source_label.clone();
+            incoming.quota_stamp_short = guard.quota_stamp_short.clone();
+            incoming.quota_stamp_tooltip = guard.quota_stamp_tooltip.clone();
+        }
+        overlay(&mut incoming);
+        let next_rev = self.rev.fetch_add(1, Ordering::SeqCst) + 1;
+        incoming.rev = next_rev;
+        *guard = incoming;
+        guard.clone()
+    }
+
+    /// 整包替换提交并在放锁后推送 `guard://snapshot`
+    pub fn commit_replaced_and_emit<F>(
+        &self,
+        app: &AppHandle,
+        incoming: GuardSnapshot,
+        overlay: F,
+    ) -> GuardSnapshot
+    where
+        F: FnOnce(&mut GuardSnapshot),
+    {
+        let snap = self.commit_replaced(incoming, overlay);
         let _ = app.emit("guard://snapshot", snap.clone());
         snap
     }
@@ -141,7 +162,7 @@ mod tests {
 
         let poisoned_ref = store.clone();
         let _ = std::thread::spawn(move || {
-            let mut g = poisoned_ref.write().unwrap();
+            let mut g = poisoned_ref.inner.write().unwrap();
             g.status_label = "mid_panic".into();
             panic!("模拟写入快照期间 panic 导致锁中毒");
         })
@@ -156,5 +177,27 @@ mod tests {
         assert_eq!(recovered.rev, 2);
         assert!(recovered.kill_switch_active);
         assert_eq!(recovered.status_label, "已自动熔断");
+    }
+
+    #[test]
+    fn commit_replaced_preserves_quota_applies_overlay_and_advances_rev() {
+        let store = SnapshotStore::new(build_initial_snapshot(&AppConfig::default()));
+        let _ = store.mutate(|s| {
+            s.quota_five_hour_pct = Some(42);
+            s.quota_stamp_short = "5h 42%".into();
+        });
+        assert_eq!(store.current_rev(), 1);
+
+        let mut incoming = build_initial_snapshot(&AppConfig::default());
+        incoming.rev = 0;
+        let committed = store.commit_replaced(incoming, |s| {
+            s.kill_switch_active = true;
+            s.status_label = "已自动熔断".into();
+        });
+        assert_eq!(committed.rev, 2);
+        assert_eq!(committed.quota_five_hour_pct, Some(42));
+        assert_eq!(committed.quota_stamp_short, "5h 42%");
+        assert!(committed.kill_switch_active);
+        assert_eq!(store.snapshot_clone().rev, 2);
     }
 }

@@ -41,6 +41,9 @@ pub(crate) fn spawn_claude_log_fs_watcher(
             loop {
                 tokio::time::sleep(Duration::from_secs(CLAUDE_LOG_WATCH_NON_WINDOWS_POLL_SECS))
                     .await;
+                if tx.is_closed() {
+                    break;
+                }
                 let fp = tokio::task::spawn_blocking(crate::watchdog::claude_logs_fingerprint)
                     .await
                     .unwrap_or(last_seen_fp);
@@ -95,6 +98,9 @@ fn spawn_windows_claude_log_fs_notifier(
             let wait_timeout_ms = (CLAUDE_LOG_WATCH_FALLBACK_RECONCILE_SECS * 1000) as u32;
 
             loop {
+                if tx.is_closed() {
+                    return;
+                }
                 let watch_dirs = crate::watchdog::discover_existing_claude_log_dirs(true);
                 let mut handles = LogWatchHandles(Vec::new());
                 for dir in watch_dirs.iter().take(64) {
@@ -113,6 +119,9 @@ fn spawn_windows_claude_log_fs_notifier(
                     std::thread::sleep(Duration::from_secs(
                         CLAUDE_LOG_WATCH_FALLBACK_RECONCILE_SECS,
                     ));
+                    if tx.is_closed() {
+                        return;
+                    }
                     let fp = crate::watchdog::claude_logs_fingerprint();
                     if fp != last_seen_fp {
                         last_seen_fp = fp;
@@ -134,6 +143,9 @@ fn spawn_windows_claude_log_fs_notifier(
                     };
 
                     if wait_res == WAIT_TIMEOUT {
+                        if tx.is_closed() {
+                            return;
+                        }
                         let fp = crate::watchdog::claude_logs_fingerprint();
                         if fp != last_seen_fp {
                             last_seen_fp = fp;

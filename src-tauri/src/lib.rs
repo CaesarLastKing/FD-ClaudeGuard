@@ -48,8 +48,8 @@ use crate::preflight::{
     FixResult,
 };
 use crate::process::{
-    kill_claude_process_tree, list_claude_processes, KillHoldSnapshot, KillReport,
-    KILL_HOLD_POLL_INTERVAL_MS,
+    kill_claude_process_tree, list_claude_processes, list_claude_processes_fresh,
+    KillHoldSnapshot, KillReport, KILL_HOLD_POLL_INTERVAL_MS,
 };
 use crate::protocol::{
     EVENT_DEDUP_WINDOW_MS, FD_ERR_KILL_SWITCH, FULL_AUDIT_INTERVAL_MS,
@@ -561,12 +561,6 @@ fn evaluate_runtime_killswitch_trigger(
     .map(RuntimeKillSwitchTrigger::reason)
 }
 
-/// 统一广播熔断状态与全局快照至主窗口与 HUD，确保触发与解除两端 100% 同步
-fn emit_killswitch_and_snapshot(app: &AppHandle, ks: &KillSwitchState, snap: &GuardSnapshot) {
-    let _ = app.emit("guard://killswitch", ks.clone());
-    let _ = app.emit("guard://snapshot", snap.clone());
-}
-
 /// 同一轮未解除熔断的 (reasonCode, active) 60s 内最多推送 1 次原生通知
 fn dispatch_killswitch_alert(
     app: &AppHandle,
@@ -700,11 +694,12 @@ fn evaluate_preflight_runtime_risk(
 }
 
 /// 预检完成后统一执行运行中风险分级处置（复用在冷启动首检、手动复测、事件复检与 15 分钟全量巡检）
+/// P0-1/P0-2 收口：调用方须先 `commit_preflight_bundle` 提交预检快照，再调用本函数；命中热熔断直接经 `SnapshotStore::mutate_and_emit_with_killswitch` 原子推进 `rev`，彻底消除局部快照回写倒灌 `rev` 丢弃熔断态。
 async fn apply_post_preflight_runtime_risk(
     app: &AppHandle,
     state: &AppState,
     report: &PreflightReport,
-    snapshot: &mut GuardSnapshot,
+    clash_online: bool,
     bg_claude_procs: u32,
 ) {
     let (auto_ks_on, anti_flush_on) = state
@@ -715,7 +710,7 @@ async fn apply_post_preflight_runtime_risk(
     let already_ks = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active;
     let action = evaluate_preflight_runtime_risk(
         report,
-        snapshot.clash_online,
+        clash_online,
         bg_claude_procs,
         auto_ks_on,
         is_deep_audit_running(),
@@ -748,23 +743,24 @@ async fn apply_post_preflight_runtime_risk(
             .await
             .unwrap_or(0);
             *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
-            snapshot.kill_switch_active = true;
-            snapshot.health_level = "danger".into();
-            snapshot.status_label = "已自动熔断".into();
-            snapshot.bg_claude_procs = live_procs_after_ks;
-            snapshot.kill_hold_active = true;
-            snapshot.kill_hold_tx_locked = true;
-            snapshot.hud_events.insert(
-                0,
-                HudEventLine {
-                    message: reason.clone(),
-                    time: chrono::Local::now().format("%H:%M").to_string(),
-                    level: "danger".into(),
-                    target_tab: "console".into(),
-                },
-            );
-            snapshot.hud_events.truncate(4);
-            emit_killswitch_and_snapshot(app, &ks, snapshot);
+            let _ = state.snapshot.mutate_and_emit_with_killswitch(app, &ks, |snap| {
+                snap.kill_switch_active = true;
+                snap.health_level = "danger".into();
+                snap.status_label = "已自动熔断".into();
+                snap.bg_claude_procs = live_procs_after_ks;
+                snap.kill_hold_active = true;
+                snap.kill_hold_tx_locked = true;
+                snap.hud_events.insert(
+                    0,
+                    HudEventLine {
+                        message: reason.clone(),
+                        time: chrono::Local::now().format("%H:%M").to_string(),
+                        level: "danger".into(),
+                        target_tab: "console".into(),
+                    },
+                );
+                snap.hud_events.truncate(4);
+            });
             dispatch_killswitch_alert(
                 app,
                 state,
@@ -1158,15 +1154,14 @@ fn apply_config_patch_in_memory_and_windows(
         apply_hud_edge_dock(app, &updated, docked, false, true, false);
     }
 
-    if let Ok(mut snap) = state.snapshot.write() {
+    let _ = state.snapshot.mutate_and_emit(app, |snap| {
         let has_24h = snap.triggered_playbook_ids.iter().any(|id| id == "pb_24h");
         if updated.calm_24h && !has_24h {
             snap.triggered_playbook_ids.push("pb_24h".to_string());
         } else if !updated.calm_24h && has_24h {
             snap.triggered_playbook_ids.retain(|id| id != "pb_24h");
         }
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+    });
 
     let _ = app.emit("guard://config-changed", updated.clone());
     logger::log_info("config", format!("配置已更新并持久化: {patch_summary}"));
@@ -2215,12 +2210,7 @@ fn quit_app(
 
 #[tauri::command]
 fn get_snapshot(state: State<'_, AppState>) -> Result<GuardSnapshot, String> {
-    let snap = state
-        .snapshot
-        .read()
-        .map_err(|_| "读取快照锁失败".to_string())?
-        .clone();
-    Ok(snap)
+    Ok(state.snapshot.snapshot_clone())
 }
 
 #[tauri::command]
@@ -2259,6 +2249,7 @@ async fn run_preflight_checks(
         .read()
         .map_err(|_| "读取配置锁失败".to_string())?
         .clone();
+    mark_preflight_started(&state);
     let bg_procs = list_claude_processes().len() as u32;
 
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
@@ -2269,21 +2260,9 @@ async fn run_preflight_checks(
         bundle.detected_org_id.as_deref(),
     );
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-    apply_post_preflight_runtime_risk(&app, &state, &bundle.report, &mut bundle.snapshot, bg_procs)
+    let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
+    apply_post_preflight_runtime_risk(&app, &state, &bundle.report, committed.clash_online, bg_procs)
         .await;
-
-    if let Ok(mut rep) = state.last_report.write() {
-        *rep = bundle.report.clone();
-    }
-    if let Ok(mut ts) = state.last_preflight_at.write() {
-        *ts = Some(Instant::now());
-    }
-    state.initial_preflight_done.store(true, Ordering::Release);
-    if let Ok(mut snap) = state.snapshot.write() {
-        *snap = bundle.snapshot.clone();
-    }
-    let _ = app.emit("guard://preflight-updated", bundle.report.clone());
-    let _ = app.emit("guard://snapshot", bundle.snapshot);
     Ok(bundle.report)
 }
 
@@ -2308,23 +2287,12 @@ async fn fix_preflight_item(
         .read()
         .map_err(|_| "读取配置锁失败".to_string())?
         .clone();
+    mark_preflight_started(&state);
     let bg_procs = list_claude_processes().len() as u32;
 
     let mut result = execute_fix_item(&item_id, &cfg, bg_procs).await?;
     merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
-
-    if let Ok(mut rep) = state.last_report.write() {
-        *rep = result.report.clone();
-    }
-    if let Ok(mut ts) = state.last_preflight_at.write() {
-        *ts = Some(Instant::now());
-    }
-    state.initial_preflight_done.store(true, Ordering::Release);
-    if let Ok(mut snap) = state.snapshot.write() {
-        *snap = result.snapshot.clone();
-    }
-    let _ = app.emit("guard://preflight-updated", result.report.clone());
-    let _ = app.emit("guard://snapshot", result.snapshot.clone());
+    result.snapshot = commit_preflight_bundle(&app, &state, &result.report, result.snapshot, true);
     // L2 低频高价值遥测：仅在自动修复真实失败（!success）且非普通手动步骤引导时才上报故障卡点
     if !result.success && !result.requires_manual_step {
         let api_ep = telemetry_api_endpoint();
@@ -2387,23 +2355,12 @@ async fn one_click_fix_all(
         .read()
         .map_err(|_| "读取配置锁失败".to_string())?
         .clone();
+    mark_preflight_started(&state);
     let bg_procs = list_claude_processes().len() as u32;
 
     let mut result = execute_one_click_fix_all(&cfg, bg_procs).await?;
     merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
-
-    if let Ok(mut rep) = state.last_report.write() {
-        *rep = result.report.clone();
-    }
-    if let Ok(mut ts) = state.last_preflight_at.write() {
-        *ts = Some(Instant::now());
-    }
-    state.initial_preflight_done.store(true, Ordering::Release);
-    if let Ok(mut snap) = state.snapshot.write() {
-        *snap = result.snapshot.clone();
-    }
-    let _ = app.emit("guard://preflight-updated", result.report.clone());
-    let _ = app.emit("guard://snapshot", result.snapshot.clone());
+    result.snapshot = commit_preflight_bundle(&app, &state, &result.report, result.snapshot, true);
     // L2 低频高价值遥测：仅在一键修复后仍有可自动修复项失败（非纯人工操作项）时上报
     let auto_failed_item = result
         .report
@@ -2505,7 +2462,8 @@ async fn safe_launch_claude(
         .read()
         .map_err(|_| "读取配置锁失败".to_string())?
         .clone();
-    let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+    mark_preflight_started(&state);
+    let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes_fresh().len() as u32)
         .await
         .unwrap_or(0);
 
@@ -2517,25 +2475,13 @@ async fn safe_launch_claude(
         bundle.detected_org_id.as_deref(),
     );
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-    apply_post_preflight_runtime_risk(&app, &state, &bundle.report, &mut bundle.snapshot, bg_procs)
+    let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
+    apply_post_preflight_runtime_risk(&app, &state, &bundle.report, committed.clash_online, bg_procs)
         .await;
 
-    if let Ok(mut rep) = state.last_report.write() {
-        *rep = bundle.report.clone();
-    }
-    if let Ok(mut ts) = state.last_preflight_at.write() {
-        *ts = Some(Instant::now());
-    }
-    state.initial_preflight_done.store(true, Ordering::Release);
-    if let Ok(mut snap) = state.snapshot.write() {
-        *snap = bundle.snapshot.clone();
-    }
-    let _ = app.emit("guard://preflight-updated", bundle.report.clone());
-    let _ = app.emit("guard://snapshot", bundle.snapshot.clone());
-
     // 二次复核后再次确认未在复核期间转入熔断
-    if bundle.snapshot.kill_switch_active
-        || state.killswitch.read().map(|k| k.active).unwrap_or(false)
+    if state.snapshot.snapshot_clone().kill_switch_active
+        || read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active
     {
         let msg = "启动门禁拦截：二次复核期间已触发热熔断，请先排查代理并解除熔断后再启动。".to_string();
         logger::log_warn("launch", &msg);
@@ -2722,6 +2668,7 @@ async fn switch_locked_node(
     let mixed_port = fetch_configs(&ep).await.map(|c| c.mixed_port).unwrap_or(7890);
     tokio::time::sleep(Duration::from_millis(220)).await;
     let _ = probe_single_node_deep_via_proxy_with_integrity(&name, mixed_port, true).await;
+    mark_preflight_started(&state);
     let mut bundle = run_all_preflight_checks(&cfg_updated, list_claude_processes().len() as u32).await;
     if use_kill_hold {
         release_kill_hold_tx(&app, &state, Some(cfg.kill_hold_seconds));
@@ -2733,26 +2680,14 @@ async fn switch_locked_node(
         bundle.detected_org_id.as_deref(),
     );
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-
-    if let Ok(mut rep) = state.last_report.write() {
-        *rep = bundle.report.clone();
-    }
-    if let Ok(mut ts) = state.last_preflight_at.write() {
-        *ts = Some(Instant::now());
-    }
-    state.initial_preflight_done.store(true, Ordering::Release);
-    if let Ok(mut snap) = state.snapshot.write() {
-        *snap = bundle.snapshot.clone();
-    }
-    let _ = app.emit("guard://preflight-updated", bundle.report.clone());
-    let _ = app.emit("guard://snapshot", bundle.snapshot.clone());
+    let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
 
     Ok(SwitchNodeResult {
         switched: true,
         node_name: name.clone(),
         message: format!("已将 {target_group} 切换至 {name} 并完成真实出口与风控核验。"),
         report: bundle.report,
-        snapshot: bundle.snapshot,
+        snapshot: committed,
     })
 }
 
@@ -3057,7 +2992,7 @@ fn spawn_deep_node_audit_task(
                 cancelled = true;
                 break;
             }
-            if !list_claude_processes().is_empty() {
+            if !list_claude_processes_fresh().is_empty() {
                 claude_interrupted = true;
                 break;
             }
@@ -3163,7 +3098,7 @@ fn spawn_deep_node_audit_task(
             // 慢速间隔（1.25s），彻底规避 ip-api.com 免费接口 45次/分钟 限频
             if idx + 1 < total {
                 for _ in 0..12 {
-                    if is_deep_audit_cancelled() || !list_claude_processes().is_empty() {
+                    if is_deep_audit_cancelled() || !list_claude_processes_fresh().is_empty() {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(105)).await;
@@ -3218,6 +3153,7 @@ fn spawn_deep_node_audit_task(
                     tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
                         .await
                         .unwrap_or(0);
+                mark_preflight_started(&st);
                 let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
                 persist_baseline_if_needed(
                     &st,
@@ -3226,17 +3162,7 @@ fn spawn_deep_node_audit_task(
                     bundle.detected_org_id.as_deref(),
                 );
                 merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
-                if let Ok(mut rep) = st.last_report.write() {
-                    *rep = bundle.report.clone();
-                }
-                if let Ok(mut ts) = st.last_preflight_at.write() {
-                    *ts = Some(Instant::now());
-                }
-                if let Ok(mut snap) = st.snapshot.write() {
-                    *snap = bundle.snapshot.clone();
-                }
-                let _ = app_bg.emit("guard://preflight-updated", bundle.report);
-                let _ = app_bg.emit("guard://snapshot", bundle.snapshot);
+                let _ = commit_preflight_bundle(&app_bg, &st, &bundle.report, bundle.snapshot, false);
             }
         }
     });
@@ -3302,6 +3228,7 @@ async fn reset_node_drift_baseline(
         let _ = save_config(&state.config_path, &cfg);
     }
     let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
+    mark_preflight_started(&state);
     let bg_procs = list_claude_processes().len() as u32;
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
     persist_baseline_if_needed(
@@ -3311,18 +3238,7 @@ async fn reset_node_drift_baseline(
         bundle.detected_org_id.as_deref(),
     );
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-    if let Ok(mut rep) = state.last_report.write() {
-        *rep = bundle.report.clone();
-    }
-    if let Ok(mut ts) = state.last_preflight_at.write() {
-        *ts = Some(Instant::now());
-    }
-    state.initial_preflight_done.store(true, Ordering::Release);
-    if let Ok(mut snap) = state.snapshot.write() {
-        *snap = bundle.snapshot.clone();
-    }
-    let _ = app.emit("guard://preflight-updated", bundle.report);
-    let _ = app.emit("guard://snapshot", bundle.snapshot);
+    let _ = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
     Ok(format!("已重置节点「{cur_node}」的漂移基准并完成复测验收。"))
 }
 
@@ -3346,14 +3262,20 @@ async fn get_live_connections(
         .iter()
         .filter(|c| c.anomaly && !c.acked)
         .count();
-    if let Ok(mut snap) = state.snapshot.write() {
-        let node_issue = usize::from(snap.node_down || snap.node_drift_warn);
-        let new_total = live_anom + node_issue;
-        if snap.live_flow_anomalies != live_anom || snap.active_flow_anomalies != new_total {
+    let need_emit = state
+        .snapshot
+        .read()
+        .map(|snap| {
+            let node_issue = usize::from(snap.node_down || snap.node_drift_warn);
+            snap.live_flow_anomalies != live_anom || snap.active_flow_anomalies != live_anom + node_issue
+        })
+        .unwrap_or(true);
+    if need_emit {
+        let _ = state.snapshot.mutate_and_emit(&app, |snap| {
+            let node_issue = usize::from(snap.node_down || snap.node_drift_warn);
             snap.live_flow_anomalies = live_anom;
-            snap.active_flow_anomalies = new_total;
-            let _ = app.emit("guard://snapshot", snap.clone());
-        }
+            snap.active_flow_anomalies = live_anom + node_issue;
+        });
     }
     Ok(conns)
 }
@@ -3395,15 +3317,11 @@ async fn ack_flow_anomalies(
         .iter()
         .filter(|c| c.anomaly && !c.acked)
         .count();
-    let snap_out = if let Ok(mut snap) = state.snapshot.write() {
+    let snap_out = state.snapshot.mutate_and_emit(&app, |snap| {
         let node_issue = usize::from(snap.node_down || snap.node_drift_warn);
         snap.live_flow_anomalies = live_anom;
         snap.active_flow_anomalies = live_anom + node_issue;
-        snap.clone()
-    } else {
-        return Err("更新流量快照锁失败".into());
-    };
-    let _ = app.emit("guard://snapshot", snap_out.clone());
+    });
     Ok(snap_out)
 }
 
@@ -3427,12 +3345,11 @@ async fn close_connection(
         .into_iter()
         .filter(|c| c.anomaly && !acked.contains(&c.id))
         .count();
-    if let Ok(mut snap) = state.snapshot.write() {
+    let _ = state.snapshot.mutate_and_emit(&app, |snap| {
         let node_issue = usize::from(snap.node_down || snap.node_drift_warn);
         snap.live_flow_anomalies = live_anom;
         snap.active_flow_anomalies = live_anom + node_issue;
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+    });
     Ok(())
 }
 
@@ -3466,11 +3383,10 @@ async fn kill_claude_processes(
             report.message, hold.remaining_secs
         );
     }
-    if let Ok(mut snap) = state.snapshot.write() {
+    let _ = state.snapshot.mutate_and_emit(&app, |snap| {
         snap.bg_claude_procs = report.after_count;
-        apply_kill_hold_to_snapshot(&mut snap, &hold);
-        let _ = app.emit("guard://snapshot", snap.clone());
-    }
+        apply_kill_hold_to_snapshot(snap, &hold);
+    });
     Ok(report)
 }
 
@@ -3555,7 +3471,7 @@ async fn trigger_killswitch(
     acquire_killswitch_tx_once(&app, &state, &format!("熔断事务锁定: {reason_str}"));
 
     *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
-    let bg_after = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+    let bg_after = tokio::task::spawn_blocking(|| list_claude_processes_fresh().len() as u32)
         .await
         .unwrap_or(0);
     let hs_now = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
@@ -3600,7 +3516,7 @@ async fn force_release_killswitch(
 ) -> Result<KillSwitchState, String> {
     ensure_main_window_caller(&window, "force_release_killswitch")?;
     let (bg_procs, ks) = tokio::task::spawn_blocking(move || {
-        let bg = list_claude_processes().len() as u32;
+        let bg = list_claude_processes_fresh().len() as u32;
         release_killswitch(confirmed, bg).map(|k| (bg, k))
     })
     .await
@@ -3632,22 +3548,13 @@ async fn force_release_killswitch(
         let st = app_recheck.state::<AppState>();
         if let Ok(_gate) = st.preflight_gate.try_lock() {
             let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
+            mark_preflight_started(&st);
             let cur_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
                 .await
                 .unwrap_or(0);
             let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
             merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
-            if let Ok(mut r) = st.last_report.write() {
-                *r = bundle.report.clone();
-            }
-            if let Ok(mut ts) = st.last_preflight_at.write() {
-                *ts = Some(Instant::now());
-            }
-            if let Ok(mut s) = st.snapshot.write() {
-                *s = bundle.snapshot.clone();
-            }
-            let _ = app_recheck.emit("guard://preflight-updated", bundle.report);
-            let _ = app_recheck.emit("guard://snapshot", bundle.snapshot);
+            let _ = commit_preflight_bundle(&app_recheck, &st, &bundle.report, bundle.snapshot, false);
         };
     });
     Ok(ks)
@@ -3782,17 +3689,13 @@ async fn recompute_and_emit_log_ack_snapshot(
             .await
             .map_err(|e| format!("刷新已读游标失败: {e}"))?;
 
-    let updated = {
-        let mut snap = state
-            .snapshot
-            .write()
-            .map_err(|_| "写入快照锁失败".to_string())?;
+    let calm_on = state.config.read().map(|c| c.calm_24h).unwrap_or(false);
+    let updated = state.snapshot.mutate_and_emit(app, |snap| {
         snap.unread_log_anomalies = stats.total_anomalies;
         snap.unread_log_critical = stats.critical_count;
         snap.unread_log_warnings = stats.warning_count;
         // 全部已读后清理仅由已读日志点亮的过期日志守则高亮，并保留 24h 冷静期等配置型守则
         if stats.total_anomalies == 0 {
-            let calm_on = state.config.read().map(|c| c.calm_24h).unwrap_or(false);
             snap.triggered_playbook_ids
                 .retain(|id| calm_on && id == "pb_24h");
             snap.hud_events.retain(|e| e.target_tab != "logs");
@@ -3805,9 +3708,7 @@ async fn recompute_and_emit_log_ack_snapshot(
                 }
             }
         }
-        snap.clone()
-    };
-    let _ = app.emit("guard://snapshot", updated.clone());
+    });
     Ok(updated)
 }
 
@@ -3841,7 +3742,7 @@ fn simulate_log_anomaly(
         list.insert(0, ev.clone());
         list.truncate(20);
     }
-    let snap_to_emit = if let Ok(mut snap) = state.snapshot.write() {
+    let _ = state.snapshot.mutate_and_emit(&app, |snap| {
         if !snap.triggered_playbook_ids.iter().any(|x| x == "pb_rate") {
             snap.triggered_playbook_ids.push("pb_rate".to_string());
         }
@@ -3857,13 +3758,7 @@ fn simulate_log_anomaly(
             },
         );
         snap.hud_events.truncate(2);
-        Some(snap.clone())
-    } else {
-        None
-    };
-    if let Some(s) = snap_to_emit {
-        let _ = app.emit("guard://snapshot", s);
-    }
+    });
     dispatch_native_alert(
         &app,
         &state,
@@ -3900,7 +3795,7 @@ async fn clear_simulated_logs(
             .map_err(|e| format!("清空模拟日志重扫任务失败: {e}"))?;
 
     let calm_on = state.config.read().map(|c| c.calm_24h).unwrap_or(false);
-    let snap_to_emit = if let Ok(mut snap) = state.snapshot.write() {
+    let _ = state.snapshot.mutate_and_emit(&app, |snap| {
         snap.unread_log_anomalies = stats.total_anomalies;
         snap.unread_log_critical = stats.critical_count;
         snap.unread_log_warnings = stats.warning_count;
@@ -3917,13 +3812,7 @@ async fn clear_simulated_logs(
                 }
             }
         }
-        Some(snap.clone())
-    } else {
-        None
-    };
-    if let Some(s) = snap_to_emit {
-        let _ = app.emit("guard://snapshot", s);
-    }
+    });
     Ok(removed)
 }
 
@@ -4249,24 +4138,14 @@ async fn confirm_primary_org_binding(
         format!("用户二次确认更新单号卫生锁绑定主号: {}", org_id.trim()),
         None,
     );
+    mark_preflight_started(&state);
     let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
         .await
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&updated_cfg, bg_procs).await;
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-    if let Ok(mut rep) = state.last_report.write() {
-        *rep = bundle.report.clone();
-    }
-    if let Ok(mut ts) = state.last_preflight_at.write() {
-        *ts = Some(Instant::now());
-    }
-    state.initial_preflight_done.store(true, Ordering::Release);
-    if let Ok(mut snap) = state.snapshot.write() {
-        *snap = bundle.snapshot.clone();
-    }
     let _ = app.emit("guard://config-changed", updated_cfg);
-    let _ = app.emit("guard://preflight-updated", bundle.report.clone());
-    let _ = app.emit("guard://snapshot", bundle.snapshot);
+    let _ = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
     Ok(bundle.report)
 }
 
@@ -4297,23 +4176,13 @@ async fn confirm_current_account(
         .read()
         .map_err(|_| "读取配置锁失败".to_string())?
         .clone();
+    mark_preflight_started(&state);
     let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
         .await
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-    if let Ok(mut rep) = state.last_report.write() {
-        *rep = bundle.report.clone();
-    }
-    if let Ok(mut ts) = state.last_preflight_at.write() {
-        *ts = Some(Instant::now());
-    }
-    state.initial_preflight_done.store(true, Ordering::Release);
-    if let Ok(mut snap) = state.snapshot.write() {
-        *snap = bundle.snapshot.clone();
-    }
-    let _ = app.emit("guard://preflight-updated", bundle.report.clone());
-    let _ = app.emit("guard://snapshot", bundle.snapshot);
+    let _ = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
     Ok(bundle.report)
 }
 
@@ -4339,23 +4208,13 @@ async fn acknowledge_ban_warn_session(
         .read()
         .map_err(|_| "读取配置锁失败".to_string())?
         .clone();
+    mark_preflight_started(&state);
     let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
         .await
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-    if let Ok(mut rep) = state.last_report.write() {
-        *rep = bundle.report.clone();
-    }
-    if let Ok(mut ts) = state.last_preflight_at.write() {
-        *ts = Some(Instant::now());
-    }
-    state.initial_preflight_done.store(true, Ordering::Release);
-    if let Ok(mut snap) = state.snapshot.write() {
-        *snap = bundle.snapshot.clone();
-    }
-    let _ = app.emit("guard://preflight-updated", bundle.report.clone());
-    let _ = app.emit("guard://snapshot", bundle.snapshot);
+    let _ = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
     Ok(bundle.report)
 }
 
@@ -4992,6 +4851,49 @@ async fn sync_quota_and_logs_into_snapshot(
     });
 }
 
+fn mark_preflight_started(state: &AppState) {
+    if let Ok(mut ts) = state.last_preflight_started_at.write() {
+        *ts = Some(Instant::now());
+    }
+}
+
+fn overlay_live_killswitch_and_kill_hold(state: &AppState, snap: &mut GuardSnapshot) {
+    let ks = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch");
+    snap.kill_switch_active = ks.active;
+    if ks.active {
+        snap.health_level = "danger".into();
+        snap.status_label = "已自动熔断".into();
+    }
+    drop(ks);
+    let hs = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
+        .snapshot_and_sweep(Instant::now());
+    apply_kill_hold_to_snapshot(snap, &hs);
+}
+
+fn commit_preflight_bundle(
+    app: &AppHandle,
+    state: &AppState,
+    report: &PreflightReport,
+    snapshot: GuardSnapshot,
+    mark_initial_done: bool,
+) -> GuardSnapshot {
+    if let Ok(mut rep) = state.last_report.write() {
+        *rep = report.clone();
+    }
+    if let Ok(mut ts) = state.last_preflight_at.write() {
+        *ts = Some(Instant::now());
+    }
+    if mark_initial_done {
+        state.initial_preflight_done.store(true, Ordering::Release);
+    }
+    let committed = state.snapshot.commit_replaced(snapshot, |s| {
+        overlay_live_killswitch_and_kill_hold(state, s);
+    });
+    let _ = app.emit("guard://preflight-updated", report.clone());
+    let _ = app.emit("guard://snapshot", committed.clone());
+    committed
+}
+
 fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot) {
     // 继承当前内存中已同步好的本地额度快照，避免预检重建 GuardSnapshot 时把悬浮窗额度冲空；
     // 使用 try_read 防止极端路径下持写锁重入读锁引发 Windows SRWLock 永久自死锁
@@ -5221,6 +5123,9 @@ fn handle_tray_quit(app: &AppHandle) {
 }
 
 fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    if app.tray_by_id("fd-claude-guard-tray").is_some() {
+        return Ok(());
+    }
     let open_main = MenuItem::with_id(app, "open_main", "打开控制台", true, None::<&str>)?;
     let toggle_hud = MenuItem::with_id(app, "toggle_hud", "显示 / 隐藏悬浮窗", true, None::<&str>)?;
     let (init_cpu, init_mem) = engines::tray_perf::sample_self_cpu_and_memory_raw();
@@ -5352,7 +5257,7 @@ fn spawn_background_engines(app: AppHandle) {
                 extend_times = 0;
                 unkillable_logged = false;
             } else {
-                let procs = tokio::task::spawn_blocking(list_claude_processes)
+                let procs = tokio::task::spawn_blocking(list_claude_processes_fresh)
                     .await
                     .unwrap_or_default();
                 if !procs.is_empty() {
@@ -5416,7 +5321,7 @@ fn spawn_background_engines(app: AppHandle) {
             if cur_snap != last_emitted {
                 let real_procs_opt = if cur_snap.active {
                     Some(
-                        tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+                        tokio::task::spawn_blocking(|| list_claude_processes_fresh().len() as u32)
                             .await
                             .unwrap_or(0),
                     )
@@ -5978,7 +5883,7 @@ fn spawn_background_engines(app: AppHandle) {
                                             killed_processes = ks.killed_processes;
                                             let rel = release_or_alert(my_gen, app_wake.clone()).await;
                                             let live_procs_after_ks = tokio::task::spawn_blocking(|| {
-                                                list_claude_processes().len() as u32
+                                                list_claude_processes_fresh().len() as u32
                                             })
                                             .await
                                             .unwrap_or(0);
@@ -6193,20 +6098,11 @@ fn spawn_background_engines(app: AppHandle) {
                     );
                     if has_critical {
                         // P1-9：先立即原地刷新未读计数并推送快照（确保未读红标秒显），再用单飞排队锁触发异步全量体检，彻底杜绝 try_lock 冲突静默吞掉高危事件
-                        let snap_immediate = if let Ok(snap_cur) = state.snapshot.read() {
-                            let mut next = snap_cur.clone();
-                            drop(snap_cur);
-                            merge_killswitch_and_log_triggers(&state, &mut next);
-                            if let Ok(mut snap_w) = state.snapshot.write() {
-                                *snap_w = next.clone();
-                            }
-                            Some(next)
-                        } else {
-                            None
-                        };
-                        if let Some(s) = snap_immediate {
-                            let _ = app_radar.emit("guard://snapshot", s);
-                        }
+                        let mut next = state.snapshot.snapshot_clone();
+                        merge_killswitch_and_log_triggers(&state, &mut next);
+                        let _ = state.snapshot.commit_replaced_and_emit(&app_radar, next, |s| {
+                            overlay_live_killswitch_and_kill_hold(&state, s);
+                        });
 
                         static LOG_CRIT_RECHECK_QUEUED: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
@@ -6225,6 +6121,7 @@ fn spawn_background_engines(app: AppHandle) {
                                 };
                                 // 排队等待当前进行中的体检结束，确保高危日志事件必定完成一次完整体检与风控评估，且单飞标志防协程堆积
                                 let _gate = st.preflight_gate.lock().await;
+                                mark_preflight_started(&st);
                                 let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
                                 let cur_procs = tokio::task::spawn_blocking(|| {
                                     list_claude_processes().len() as u32
@@ -6239,43 +6136,30 @@ fn spawn_background_engines(app: AppHandle) {
                                     bundle.detected_org_id.as_deref(),
                                 );
                                 merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+                                let committed = commit_preflight_bundle(
+                                    &app_crit,
+                                    &st,
+                                    &bundle.report,
+                                    bundle.snapshot,
+                                    false,
+                                );
                                 apply_post_preflight_runtime_risk(
                                     &app_crit,
                                     &st,
                                     &bundle.report,
-                                    &mut bundle.snapshot,
+                                    committed.clash_online,
                                     cur_procs,
                                 )
                                 .await;
-                                if let Ok(mut rep) = st.last_report.write() {
-                                    *rep = bundle.report.clone();
-                                }
-                                if let Ok(mut ts) = st.last_preflight_at.write() {
-                                    *ts = Some(Instant::now());
-                                }
-                                if let Ok(mut snap) = st.snapshot.write() {
-                                    *snap = bundle.snapshot.clone();
-                                }
-                                let _ = app_crit.emit("guard://preflight-updated", bundle.report);
-                                let _ = app_crit.emit("guard://snapshot", bundle.snapshot.clone());
                             });
                         }
                     } else {
                         // 普通 warn（如 Free/KYC 403、OAuth v2、529 过载、普通断连）：仅原地刷新日志未读计数并推送快照，不重跑 17 项外网探针
-                        let snap_updated = if let Ok(snap_cur) = state.snapshot.read() {
-                            let mut next = snap_cur.clone();
-                            drop(snap_cur);
-                            merge_killswitch_and_log_triggers(&state, &mut next);
-                            if let Ok(mut snap_w) = state.snapshot.write() {
-                                *snap_w = next.clone();
-                            }
-                            Some(next)
-                        } else {
-                            None
-                        };
-                        if let Some(s) = snap_updated {
-                            let _ = app_radar.emit("guard://snapshot", s);
-                        }
+                        let mut next = state.snapshot.snapshot_clone();
+                        merge_killswitch_and_log_triggers(&state, &mut next);
+                        let _ = state.snapshot.commit_replaced_and_emit(&app_radar, next, |s| {
+                            overlay_live_killswitch_and_kill_hold(&state, s);
+                        });
 
                         // ND-03：日志断连突发驱动即时节点探活（仅在非核验、未熔断且 Claude 运行中才记录突发并触发冷却，避免空闲态消耗 45s 冷却）
                         let disconnect_hits = new_anomalies
@@ -6343,7 +6227,7 @@ fn spawn_background_engines(app: AppHandle) {
                                                 "ND-03 日志断连快检确认节点「{node_now}」连续 2 次 204 探活失败（纯节点断流，流量仍锁死无 IP 泄露）"
                                             ),
                                         );
-                                        let snap_emit = if let Ok(mut snap) = st.snapshot.write() {
+                                        let _ = st.snapshot.mutate_and_emit(&app_probe, |snap| {
                                             snap.node_down = true;
                                             snap.latency_ms = None;
                                             snap.latency_label = "断流超时".into();
@@ -6365,13 +6249,7 @@ fn spawn_background_engines(app: AppHandle) {
                                                 },
                                             );
                                             snap.hud_events.truncate(4);
-                                            Some(snap.clone())
-                                        } else {
-                                            None
-                                        };
-                                        if let Some(s) = snap_emit {
-                                            let _ = app_probe.emit("guard://snapshot", s);
-                                        }
+                                        });
                                         dispatch_native_alert(
                                             &app_probe,
                                             &st,
@@ -7010,6 +6888,7 @@ fn spawn_background_engines(app: AppHandle) {
                                             let _ = save_config(&st.config_path, &guard);
                                         }
                                     }
+                                    mark_preflight_started(&st);
                                     let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
                                     let cur_procs = tokio::task::spawn_blocking(|| {
                                         list_claude_processes().len() as u32
@@ -7042,25 +6921,21 @@ fn spawn_background_engines(app: AppHandle) {
                                         bundle.snapshot.hud_events.truncate(4);
                                     }
                                     merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+                                    let committed = commit_preflight_bundle(
+                                        &app_pf,
+                                        &st,
+                                        &bundle.report,
+                                        bundle.snapshot,
+                                        false,
+                                    );
                                     apply_post_preflight_runtime_risk(
                                         &app_pf,
                                         &st,
                                         &bundle.report,
-                                        &mut bundle.snapshot,
+                                        committed.clash_online,
                                         cur_procs,
                                     )
                                     .await;
-                                    if let Ok(mut rep) = st.last_report.write() {
-                                        *rep = bundle.report.clone();
-                                    }
-                                    if let Ok(mut ts) = st.last_preflight_at.write() {
-                                        *ts = Some(Instant::now());
-                                    }
-                                    if let Ok(mut snap) = st.snapshot.write() {
-                                        *snap = bundle.snapshot.clone();
-                                    }
-                                    let _ = app_pf.emit("guard://preflight-updated", bundle.report);
-                                    let _ = app_pf.emit("guard://snapshot", bundle.snapshot.clone());
                                 };
                             });
                         }
@@ -7161,7 +7036,7 @@ fn spawn_background_engines(app: AppHandle) {
                             .filter(|c| c.anomaly && !acked.contains(&c.id) && !cut_ids.contains(&c.id))
                             .count();
                         if live_anom != prev_live_anom || !cut_summaries.is_empty() {
-                            let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+                            let _ = state.snapshot.mutate_and_emit(&app_radar, |snap| {
                                 let node_issue =
                                     usize::from(snap.node_down || snap.node_drift_warn);
                                 snap.live_flow_anomalies = live_anom;
@@ -7181,13 +7056,7 @@ fn spawn_background_engines(app: AppHandle) {
                                     );
                                     snap.hud_events.truncate(4);
                                 }
-                                Some(snap.clone())
-                            } else {
-                                None
-                            };
-                            if let Some(s) = snap_emit {
-                                let _ = app_radar.emit("guard://snapshot", s);
-                            }
+                            });
                         }
                     }
                 }
@@ -7199,7 +7068,7 @@ fn spawn_background_engines(app: AppHandle) {
     // 1C. T-033 独立 500ms 无阻塞 Win32 进程雷达 + 防裸奔接管（复用 600ms 共享进程快照缓存，消除每秒 3 次内核链表全扫；熔断路径继续走 `_fresh` 实时数据）
     let app_proc_radar = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut last_count: u32 = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+        let mut last_count: u32 = tokio::task::spawn_blocking(|| list_claude_processes_fresh().len() as u32)
             .await
             .unwrap_or(0);
         let mut churn_agg = engines::process_churn::ProcessCountChurnAggregator::default();
@@ -7210,7 +7079,7 @@ fn spawn_background_engines(app: AppHandle) {
             let Some(state) = app_proc_radar.try_state::<AppState>() else {
                 continue;
             };
-            let count = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+            let count = tokio::task::spawn_blocking(|| list_claude_processes_fresh().len() as u32)
                 .await
                 .unwrap_or(last_count);
             let now_ts = Instant::now();
@@ -7276,7 +7145,7 @@ fn spawn_background_engines(app: AppHandle) {
                                 acquire_killswitch_tx_once(&app_proc_radar, &state, "防裸奔熔断事务锁定");
                                 let ks = trigger_four_layer_killswitch(&ks_reason, anti_flush).await;
                                 let live_procs_after_ks = tokio::task::spawn_blocking(|| {
-                                    list_claude_processes().len() as u32
+                                    list_claude_processes_fresh().len() as u32
                                 })
                                 .await
                                 .unwrap_or(0);
@@ -7327,7 +7196,7 @@ fn spawn_background_engines(app: AppHandle) {
                         None,
                     );
                     let _ = app_proc_radar.emit("guard://naked-launch-intercepted", count);
-                    last_count = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+                    last_count = tokio::task::spawn_blocking(|| list_claude_processes_fresh().len() as u32)
                         .await
                         .unwrap_or(0);
                     continue;
@@ -7369,15 +7238,9 @@ fn spawn_background_engines(app: AppHandle) {
                 }
             }
 
-            let snap_emit = if let Ok(mut snap) = state.snapshot.write() {
+            let _ = state.snapshot.mutate_and_emit(&app_proc_radar, |snap| {
                 snap.bg_claude_procs = count;
-                Some(snap.clone())
-            } else {
-                None
-            };
-            if let Some(s) = snap_emit {
-                let _ = app_proc_radar.emit("guard://snapshot", s);
-            }
+            });
             last_count = count;
         }
     });
@@ -8523,9 +8386,11 @@ async fn run_background_preflight_refresh_with_policy(
     if is_deep_audit_running() {
         return;
     }
+    let last_started_at = st.last_preflight_started_at.read().ok().and_then(|g| *g);
     let last_completed_at = st.last_preflight_at.read().ok().and_then(|g| *g);
     if let Some(skip_reason) = engines::preflight_policy::should_skip_background_preflight(
         wait_started_at,
+        last_started_at,
         last_completed_at,
         Instant::now(),
         is_routine_poll,
@@ -8536,9 +8401,10 @@ async fn run_background_preflight_refresh_with_policy(
         );
         return;
     }
+    mark_preflight_started(&st);
     logger::log_info("preflight", format!("触发后台安全预检刷新: {reason}"));
     let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
-    let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
+    let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes_fresh().len() as u32)
         .await
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
@@ -8549,20 +8415,9 @@ async fn run_background_preflight_refresh_with_policy(
         bundle.detected_org_id.as_deref(),
     );
     merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
-    apply_post_preflight_runtime_risk(app, &st, &bundle.report, &mut bundle.snapshot, bg_procs)
+    let committed = commit_preflight_bundle(app, &st, &bundle.report, bundle.snapshot, true);
+    apply_post_preflight_runtime_risk(app, &st, &bundle.report, committed.clash_online, bg_procs)
         .await;
-    if let Ok(mut rep) = st.last_report.write() {
-        *rep = bundle.report.clone();
-    }
-    if let Ok(mut ts) = st.last_preflight_at.write() {
-        *ts = Some(Instant::now());
-    }
-    st.initial_preflight_done.store(true, Ordering::Release);
-    if let Ok(mut snap) = st.snapshot.write() {
-        *snap = bundle.snapshot.clone();
-    }
-    let _ = app.emit("guard://preflight-updated", bundle.report);
-    let _ = app.emit("guard://snapshot", bundle.snapshot);
 }
 
 fn spawn_background_preflight_refresh(app: AppHandle, reason: &'static str) {
@@ -8756,10 +8611,9 @@ async fn refresh_and_emit_quick_hud_quota(app: &AppHandle) {
     .await
     {
         if let Some(st) = app.try_state::<AppState>() {
-            if let Ok(mut snap) = st.snapshot.write() {
-                apply_quota_to_snapshot(&mut snap, &quota);
-                let _ = app.emit("guard://snapshot", snap.clone());
-            }
+            let _ = st.snapshot.mutate_and_emit(app, |snap| {
+                apply_quota_to_snapshot(snap, &quota);
+            });
         }
         let _ = app.emit("guard://quota-updated", quota);
     }
@@ -8860,12 +8714,15 @@ fn spawn_local_quota_watcher(app: AppHandle) {
                             }
                         }
                         _ = hourly_tick.tick() => {
-                            let cur_sl_skip_total = tokio::task::spawn_blocking(
-                                crate::account_audit::statusline_bridge::read_default_statusline_same_value_skip_count,
+                            let (cur_sl_skip_total, compacted) = tokio::task::spawn_blocking(
+                                crate::account_audit::statusline_bridge::read_and_compact_default_statusline_skip_count,
                             )
                             .await
-                            .unwrap_or(hourly_counters.last_statusline_skip_total);
+                            .unwrap_or((hourly_counters.last_statusline_skip_total, false));
                             let summary = hourly_counters.roll_hourly_snapshot(cur_sl_skip_total);
+                            if compacted {
+                                hourly_counters.last_statusline_skip_total = 0;
+                            }
                             log_quota_sync_hourly_summary(&summary);
                         }
                     }
@@ -8881,12 +8738,15 @@ fn spawn_local_quota_watcher(app: AppHandle) {
                             );
                         }
                         _ = hourly_tick.tick() => {
-                            let cur_sl_skip_total = tokio::task::spawn_blocking(
-                                crate::account_audit::statusline_bridge::read_default_statusline_same_value_skip_count,
+                            let (cur_sl_skip_total, compacted) = tokio::task::spawn_blocking(
+                                crate::account_audit::statusline_bridge::read_and_compact_default_statusline_skip_count,
                             )
                             .await
-                            .unwrap_or(hourly_counters.last_statusline_skip_total);
+                            .unwrap_or((hourly_counters.last_statusline_skip_total, false));
                             let summary = hourly_counters.roll_hourly_snapshot(cur_sl_skip_total);
+                            if compacted {
+                                hourly_counters.last_statusline_skip_total = 0;
+                            }
                             log_quota_sync_hourly_summary(&summary);
                         }
                     }
@@ -9475,7 +9335,8 @@ pub fn run() {
                         );
                         return;
                     }
-                    let bg_procs = list_claude_processes().len() as u32;
+                    mark_preflight_started(&st);
+                    let bg_procs = list_claude_processes_fresh().len() as u32;
                     let mut bundle = run_all_preflight_checks(&bg_cfg, bg_procs).await;
                     persist_baseline_if_needed(
                         &st,
@@ -9508,27 +9369,22 @@ pub fn run() {
                             bundle.snapshot.hud_events.truncate(4);
                         }
                     }
+                    // R1 修复：冷启动首轮体检完成后立即激活 500ms 防裸奔自动接管雷达，消灭前 15 分钟失明期
+                    let committed = commit_preflight_bundle(
+                        &bg_handle,
+                        &st,
+                        &bundle.report,
+                        bundle.snapshot,
+                        true,
+                    );
                     apply_post_preflight_runtime_risk(
                         &bg_handle,
                         &st,
                         &bundle.report,
-                        &mut bundle.snapshot,
+                        committed.clash_online,
                         bg_procs,
                     )
                     .await;
-                    if let Ok(mut rep) = st.last_report.write() {
-                        *rep = bundle.report.clone();
-                    }
-                    if let Ok(mut ts) = st.last_preflight_at.write() {
-                        *ts = Some(Instant::now());
-                    }
-                    // R1 修复：冷启动首轮体检完成后立即激活 500ms 防裸奔自动接管雷达，消灭前 15 分钟失明期
-                    st.initial_preflight_done.store(true, Ordering::Release);
-                    if let Ok(mut snap) = st.snapshot.write() {
-                        *snap = bundle.snapshot.clone();
-                    }
-                    let _ = bg_handle.emit("guard://preflight-updated", bundle.report);
-                    let _ = bg_handle.emit("guard://snapshot", bundle.snapshot);
                 }
             });
 

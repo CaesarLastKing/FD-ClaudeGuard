@@ -65,11 +65,13 @@ describe("GuardSnapshot 单调 rev 防倒灌守卫", () => {
   });
 
   it("滞后 getSnapshot() 响应携带旧 rev 时，不得倒灌覆盖已收到的更高 rev 熔断事件", async () => {
-    let resolvePull: ((snap: typeof FALLBACK_SNAPSHOT) => void) | null = null;
+    const deferred: { resolve: ((snap: typeof FALLBACK_SNAPSHOT) => void) | null } = {
+      resolve: null,
+    };
     vi.spyOn(ipc, "getSnapshot").mockImplementation(
       () =>
         new Promise((resolve) => {
-          resolvePull = resolve;
+          deferred.resolve = resolve;
         })
     );
     vi.spyOn(ipc, "runPreflightChecks").mockResolvedValue({
@@ -100,7 +102,7 @@ describe("GuardSnapshot 单调 rev 防倒灌守卫", () => {
     });
 
     // 稍后慢吞吞返回的旧 getSnapshot()（rev=8，killSwitchActive=false）必须被丢弃
-    resolvePull?.({
+    deferred.resolve?.({
       ...FALLBACK_SNAPSHOT,
       rev: 8,
       killSwitchActive: false,

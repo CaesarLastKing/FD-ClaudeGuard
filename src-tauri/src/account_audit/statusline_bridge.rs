@@ -92,8 +92,9 @@ pub fn default_statusline_skip_counter_path() -> PathBuf {
         .join("statusline-skip.cnt")
 }
 
-/// 同值跳过计数文件最大字节上限（1 MiB），防止长期极端刷屏导致文件无限增长
+/// 同值跳过计数文件最大字节上限（1 MiB），以及按小时对账后的轮转清理阈值（512 KiB）
 const STATUSLINE_SKIP_COUNTER_MAX_BYTES: u64 = 1024 * 1024;
+const STATUSLINE_SKIP_COUNTER_COMPACT_BYTES: u64 = 512 * 1024;
 
 /// 记录一次 statusLine 同值跳过（追加 1 字节，零读改写竞态、零临时文件、拒绝重解析点）
 pub fn record_statusline_same_value_skip_at(path: &Path) {
@@ -135,6 +136,20 @@ pub fn read_statusline_same_value_skip_count_at(path: &Path) -> u64 {
 /// 读取默认路径的累计 statusLine 同值跳过次数（供主进程额度同步按小时做差值统计）
 pub fn read_default_statusline_same_value_skip_count() -> u64 {
     read_statusline_same_value_skip_count_at(&default_statusline_skip_counter_path())
+}
+
+/// 读取并在体积达到 512 KiB 时安全轮转清理同值跳过计数文件，返回 `(count, compacted)`
+pub fn read_and_compact_default_statusline_skip_count() -> (u64, bool) {
+    let path = default_statusline_skip_counter_path();
+    let count = read_statusline_same_value_skip_count_at(&path);
+    if count >= STATUSLINE_SKIP_COUNTER_COMPACT_BYTES
+        && crate::config::ensure_no_reparse_point_in_path(&path, "轮转清理 statusLine 计数路径异常")
+            .is_ok()
+        && fs::remove_file(&path).is_ok()
+    {
+        return (count, true);
+    }
+    (count, false)
 }
 
 fn now_epoch_ms_i64() -> i64 {
@@ -736,6 +751,12 @@ pub fn run_uninstall_cleanup_cli() {
     }
     let _ = fs::remove_file(default_statusline_chain_path());
     let _ = fs::remove_file(default_statusline_quota_path());
+    let skip_path = default_statusline_skip_counter_path();
+    if crate::config::ensure_no_reparse_point_in_path(&skip_path, "卸载清理 statusLine 计数路径异常")
+        .is_ok()
+    {
+        let _ = fs::remove_file(&skip_path);
+    }
 }
 
 #[cfg(test)]

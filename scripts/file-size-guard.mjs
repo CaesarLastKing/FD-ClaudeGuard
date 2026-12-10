@@ -261,8 +261,12 @@ export function scanTsJsFunctions(rawSrc, filePath = "file.tsx") {
   };
 
   const visit = (node) => {
-    if (ts.isFunctionDeclaration(node) && node.name && node.body) {
-      recordFn(node.name.text, node, node.body);
+    if (ts.isFunctionDeclaration(node) && node.body) {
+      recordFn(node.name ? node.name.text : "default", node, node.body);
+      return;
+    }
+    if (ts.isExportAssignment(node) && (ts.isArrowFunction(node.expression) || ts.isFunctionExpression(node.expression))) {
+      recordFn("default", node, node.expression.body);
       return;
     }
     if (ts.isMethodDeclaration(node) && node.body) {
@@ -271,13 +275,32 @@ export function scanTsJsFunctions(rawSrc, filePath = "file.tsx") {
       return;
     }
     if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.initializer &&
+      ts.isPropertyAssignment(node) &&
       (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
     ) {
-      recordFn(node.name.text, node, node.initializer.body);
+      recordFn(node.name.getText(sf), node, node.initializer.body);
       return;
+    }
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      if (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) {
+        recordFn(node.name.text, node, node.initializer.body);
+        return;
+      }
+      if (ts.isCallExpression(node.initializer)) {
+        const fnArg = node.initializer.arguments.find(
+          (a) => ts.isArrowFunction(a) || ts.isFunctionExpression(a)
+        );
+        if (fnArg) {
+          const isStoreObjectFactory =
+            ts.isObjectLiteralExpression(fnArg.body) ||
+            (ts.isParenthesizedExpression(fnArg.body) &&
+              ts.isObjectLiteralExpression(fnArg.body.expression));
+          if (!isStoreObjectFactory) {
+            recordFn(node.name.text, node, fnArg.body);
+            return;
+          }
+        }
+      }
     }
     ts.forEachChild(node, visit);
   };
@@ -356,14 +379,16 @@ export function checkFileAndFunctionSizes({
   }
 
   const baseLimits = baseline?.limits;
+  const isValidLimit = (val, max) => Number.isInteger(val) && val > 0 && val <= max;
   if (
-    baseLimits &&
-    (baseLimits.rs > limits.rs ||
-      baseLimits.tsJs > limits.tsJs ||
-      baseLimits.fnLines > limits.fnLines)
+    !baseLimits ||
+    typeof baseLimits !== "object" ||
+    !isValidLimit(baseLimits.rs, limits.rs) ||
+    !isValidLimit(baseLimits.tsJs, limits.tsJs) ||
+    !isValidLimit(baseLimits.fnLines, limits.fnLines)
   ) {
     errors.push(
-      `[FileSize] 基线文件中的 limits 禁止高于红线标准 (rs<=${limits.rs}, tsJs<=${limits.tsJs}, fnLines<=${limits.fnLines})`
+      `[FileSize] 基线文件中的 limits 必须为合法正整数且禁止高于红线标准 (rs<=${limits.rs}, tsJs<=${limits.tsJs}, fnLines<=${limits.fnLines})`
     );
   }
 

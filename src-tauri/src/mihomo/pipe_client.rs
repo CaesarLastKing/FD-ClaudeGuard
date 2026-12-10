@@ -18,6 +18,25 @@ struct HttpResponseHead {
     server_wants_close: bool,
 }
 
+/// 区分 Keep-Alive 复用连接上的失败阶段：仅写前/写阶段失败或幂等方法读状态行前 EOF 允许静默建连重试，
+/// 防止非幂等请求（PUT/PATCH/DELETE）在已送达服务端后被重复重放。
+enum KeepAliveStreamErr {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl KeepAliveStreamErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::Retryable(m) | Self::Fatal(m) => m,
+        }
+    }
+}
+
+fn is_idempotent_http_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+}
+
 /// 向异步流写入 HTTP/1.1 Keep-Alive 请求并 flush
 async fn write_http_keepalive_request<S>(
     reader: &mut tokio::io::BufReader<S>,
@@ -70,16 +89,20 @@ where
     if n == 0 {
         return Err("命名管道连接已关闭 (EOF)".to_string());
     }
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
+    let mut parts = status_line.split_whitespace();
+    let http_version = parts.next().unwrap_or("");
+    let status = parts
+        .next()
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| format!("无法解析 HTTP 状态行: {}", status_line.trim()))?;
 
     let mut header_bytes = n;
     let mut is_chunked = false;
     let mut content_length: Option<usize> = None;
+    let is_http_10 = http_version.eq_ignore_ascii_case("HTTP/1.0");
+    let mut saw_keep_alive = false;
     let mut server_wants_close = false;
+    let mut found_end_of_headers = false;
 
     for _ in 0..MAX_HTTP_HEADER_LINES {
         let mut line = String::new();
@@ -96,6 +119,7 @@ where
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
+            found_end_of_headers = true;
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
@@ -108,12 +132,23 @@ where
                 if let Ok(len) = v_trim.parse::<usize>() {
                     content_length = Some(len);
                 }
-            } else if k.eq_ignore_ascii_case("connection")
-                && v_trim.to_ascii_lowercase().contains("close")
-            {
-                server_wants_close = true;
+            } else if k.eq_ignore_ascii_case("connection") {
+                let lower = v_trim.to_ascii_lowercase();
+                if lower.contains("close") {
+                    server_wants_close = true;
+                }
+                if lower.contains("keep-alive") {
+                    saw_keep_alive = true;
+                }
             }
         }
+    }
+
+    if !found_end_of_headers {
+        return Err("命名管道 HTTP 响应头行数超过上限（未见头结束空行）".to_string());
+    }
+    if is_http_10 && !saw_keep_alive {
+        server_wants_close = true;
     }
 
     Ok(HttpResponseHead {
@@ -145,15 +180,23 @@ where
         let chunk_size = usize::from_str_radix(hex_part, 16)
             .map_err(|_| format!("无效的 chunk 长度: {hex_part}"))?;
         if chunk_size == 0 {
+            let mut found_trailer_end = false;
             for _ in 0..32 {
                 let mut trailer = String::new();
                 let tn = reader
                     .read_line(&mut trailer)
                     .await
                     .map_err(|e| format!("读取 chunk 结束尾行失败: {e}"))?;
-                if tn == 0 || trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                if tn == 0 {
+                    return Err("读取 chunk trailer 时遇到意外 EOF".to_string());
+                }
+                if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                    found_trailer_end = true;
                     break;
                 }
+            }
+            if !found_trailer_end {
+                return Err("命名管道 chunked trailer 行数超过上限（未见结束空行）".to_string());
             }
             break;
         }
@@ -166,11 +209,27 @@ where
             .read_exact(&mut out[start..])
             .await
             .map_err(|e| format!("读取 chunk 数据失败: {e}"))?;
-        let mut crlf = [0u8; 2];
+        let mut first = [0u8; 1];
         reader
-            .read_exact(&mut crlf)
+            .read_exact(&mut first)
             .await
             .map_err(|e| format!("读取 chunk 尾换行失败: {e}"))?;
+        match first[0] {
+            b'\r' => {
+                let mut lf = [0u8; 1];
+                reader
+                    .read_exact(&mut lf)
+                    .await
+                    .map_err(|e| format!("读取 chunk 尾 LF 失败: {e}"))?;
+                if lf[0] != b'\n' {
+                    return Err("无效的 chunk 尾换行（CR 后缺失 LF）".to_string());
+                }
+            }
+            b'\n' => {}
+            other => {
+                return Err(format!("无效的 chunk 尾分隔字节: 0x{other:02x}"));
+            }
+        }
     }
     Ok(out)
 }
@@ -219,17 +278,66 @@ where
         ));
     }
 
-    // 既无 chunked 也无 Content-Length：回退 read_to_end 且标记连接不可复用
+    // 既无 chunked 也无 Content-Length：受控上限读取并标记连接不可复用
     let mut out = Vec::new();
     reader
+        .take((MAX_HTTP_BODY_BYTES as u64) + 1)
         .read_to_end(&mut out)
         .await
         .map_err(|e| format!("读取命名管道响应失败: {e}"))?;
+    if out.len() > MAX_HTTP_BODY_BYTES {
+        return Err("命名管道无长度头响应体超过 32MB 上限".to_string());
+    }
     Ok((String::from_utf8_lossy(&out).to_string(), false))
 }
 
 /// 在任意异步双工流上执行单次 HTTP/1.1 `Connection: keep-alive` 请求并返回 `(status, body, can_keep_alive)`。
-/// 严格按 `Transfer-Encoding: chunked` / `Content-Length` / 无体状态码精确边界读取，确保后续请求可在同一条连接上无缝复用。
+/// 严格按 `Transfer-Encoding: chunked` / `Content-Length` / 无体状态码精确边界读取，自动跳过 1xx 临时响应并校验缓冲洁净。
+#[cfg(any(windows, test))]
+async fn http_over_stream_keepalive_classified<S>(
+    reader: &mut tokio::io::BufReader<S>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String, bool), KeepAliveStreamErr>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    write_http_keepalive_request(reader, method, path, body)
+        .await
+        .map_err(KeepAliveStreamErr::Retryable)?;
+
+    let mut head = read_http_response_head(reader).await.map_err(|e| {
+        if is_idempotent_http_method(method) {
+            KeepAliveStreamErr::Retryable(e)
+        } else {
+            KeepAliveStreamErr::Fatal(e)
+        }
+    })?;
+
+    // 跳过 1xx 中间信息响应（如 100 Continue，排除 101 Switching Protocols），严禁将其当作最终响应把后续 200 留进连接池
+    let mut skipped_1xx = 0u8;
+    while (100..200).contains(&head.status) && head.status != 101 {
+        skipped_1xx += 1;
+        if skipped_1xx > 4 {
+            return Err(KeepAliveStreamErr::Fatal(
+                "命名管道连续返回过多 1xx 信息响应".to_string(),
+            ));
+        }
+        head = read_http_response_head(reader)
+            .await
+            .map_err(KeepAliveStreamErr::Fatal)?;
+    }
+
+    let (resp_body, can_keep_alive) = read_http_response_body(reader, method, &head)
+        .await
+        .map_err(KeepAliveStreamErr::Fatal)?;
+    // 101 协议升级或 BufReader 残留未消费字节时一律禁止归还连接池，杜绝 HTTP Response Desync
+    let clean_keep_alive =
+        can_keep_alive && head.status != 101 && reader.buffer().is_empty();
+    Ok((head.status, resp_body, clean_keep_alive))
+}
+
 #[cfg(any(windows, test))]
 pub(super) async fn http_over_stream_keepalive<S>(
     reader: &mut tokio::io::BufReader<S>,
@@ -240,10 +348,9 @@ pub(super) async fn http_over_stream_keepalive<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    write_http_keepalive_request(reader, method, path, body).await?;
-    let head = read_http_response_head(reader).await?;
-    let (resp_body, can_keep_alive) = read_http_response_body(reader, method, &head).await?;
-    Ok((head.status, resp_body, can_keep_alive))
+    http_over_stream_keepalive_classified(reader, method, path, body)
+        .await
+        .map_err(KeepAliveStreamErr::into_message)
 }
 
 #[cfg(windows)]
@@ -291,6 +398,9 @@ fn return_pooled_named_pipe(
     pipe_path: &str,
     reader: tokio::io::BufReader<tokio::net::windows::named_pipe::NamedPipeClient>,
 ) {
+    if !reader.buffer().is_empty() {
+        return;
+    }
     let lock = NAMED_PIPE_POOL.get_or_init(|| Mutex::new(Vec::new()));
     if let Ok(mut pool) = lock.lock() {
         pool.retain(|entry| {
@@ -347,14 +457,20 @@ pub(super) async fn http_over_named_pipe_async(
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
     if let Some(mut pooled_reader) = take_pooled_named_pipe(pipe_path) {
-        if let Ok((status, text, can_keep_alive)) =
-            http_over_stream_keepalive(&mut pooled_reader, method, path, body).await
-        {
-            NAMED_PIPE_REUSES.fetch_add(1, Ordering::Relaxed);
-            if can_keep_alive {
-                return_pooled_named_pipe(pipe_path, pooled_reader);
+        match http_over_stream_keepalive_classified(&mut pooled_reader, method, path, body).await {
+            Ok((status, text, can_keep_alive)) => {
+                NAMED_PIPE_REUSES.fetch_add(1, Ordering::Relaxed);
+                if can_keep_alive {
+                    return_pooled_named_pipe(pipe_path, pooled_reader);
+                }
+                return Ok((status, text));
             }
-            return Ok((status, text));
+            Err(KeepAliveStreamErr::Retryable(_)) => {
+                // 仅在写阶段断连或幂等方法读头失败时丢弃旧管道并静默重建重试
+            }
+            Err(KeepAliveStreamErr::Fatal(err)) => {
+                return Err(err);
+            }
         }
     }
 
@@ -609,5 +725,83 @@ mod tests {
         let (m2, rhit2) = parse_proxies_raw_cached(raw_key, raw1).unwrap();
         assert!(rhit2);
         assert_eq!(m2["Claude-Fixed"]["now"], "JP-01");
+    }
+
+    #[tokio::test]
+    async fn keep_alive_stream_rejects_oversized_headers_bad_chunk_crlf_and_skips_100_continue() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. 100 Continue 后紧跟 200 OK，必须跳过 100 读出真正 200 且不污染流
+        let (client, mut server) = tokio::io::duplex(4096);
+        let t1 = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = server.read(&mut buf).await.unwrap();
+            server
+                .write_all(
+                    b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                )
+                .await
+                .unwrap();
+        });
+        let mut reader = tokio::io::BufReader::new(client);
+        let (s, body, ka) = http_over_stream_keepalive(&mut reader, "GET", "/configs", None)
+            .await
+            .unwrap();
+        assert_eq!(s, 200);
+        assert_eq!(body, "ok");
+        assert!(ka);
+        t1.await.unwrap();
+
+        // 2. 响应头超过 MAX_HTTP_HEADER_LINES 且无结束空行必须报错，严禁静默放行
+        let (client2, mut server2) = tokio::io::duplex(8192);
+        let t2 = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = server2.read(&mut buf).await.unwrap();
+            let mut resp = String::from("HTTP/1.1 200 OK\r\n");
+            for i in 0..140 {
+                resp.push_str(&format!("X-H-{i}: v\r\n"));
+            }
+            resp.push_str("\r\n");
+            server2.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let mut reader2 = tokio::io::BufReader::new(client2);
+        assert!(http_over_stream_keepalive(&mut reader2, "GET", "/configs", None)
+            .await
+            .is_err());
+        t2.await.unwrap();
+
+        // 3. chunk 尾换行损坏（非 \r\n / \n）必须报错
+        let (client3, mut server3) = tokio::io::duplex(4096);
+        let t3 = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = server3.read(&mut buf).await.unwrap();
+            server3
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXX0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let mut reader3 = tokio::io::BufReader::new(client3);
+        assert!(http_over_stream_keepalive(&mut reader3, "GET", "/configs", None)
+            .await
+            .is_err());
+        t3.await.unwrap();
+
+        // 4. 非幂等 PUT 写完后读响应遇 EOF 返回 Fatal，不静默重放
+        let (client4, mut server4) = tokio::io::duplex(4096);
+        let t4 = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = server4.read(&mut buf).await.unwrap();
+            drop(server4);
+        });
+        let mut reader4 = tokio::io::BufReader::new(client4);
+        let res = http_over_stream_keepalive_classified(
+            &mut reader4,
+            "PUT",
+            "/configs?force=true",
+            Some("{}"),
+        )
+        .await;
+        assert!(matches!(res, Err(KeepAliveStreamErr::Fatal(_))));
+        t4.await.unwrap();
     }
 }
