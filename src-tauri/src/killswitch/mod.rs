@@ -1,4 +1,10 @@
-use crate::mihomo::{discover_endpoint, is_blocked_node_name, mihomo_request, MihomoEndpoint};
+mod conn_parse;
+pub use conn_parse::{
+    mihomo_connections_need_local_port_lookup, mihomo_connections_value_need_local_port_lookup,
+    parse_claude_connections_value_with_options, parse_claude_connections_with_options,
+};
+
+use crate::mihomo::{discover_endpoint, mihomo_request, MihomoEndpoint};
 use crate::process::{
     kill_claude_process_tree, resolve_all_claude_firewall_targets, resolve_claude_exe_path,
 };
@@ -845,222 +851,6 @@ fn is_loopback_host(host_only: &str) -> bool {
     false
 }
 
-/// 全参数 Mihomo 连接解析器：覆盖桌面端（含 `cowork-svc.exe`）、CLI 与网页端，并在开启 `lock_cf_and_stripe` 时捕获逃逸的 CF/hCaptcha/Stripe 连接
-pub fn parse_claude_connections_with_options(
-    raw_json: &str,
-    tcp_port_procs: &std::collections::HashMap<u16, String>,
-    udp_port_procs: &std::collections::HashMap<u16, String>,
-    custom_claude_domains: &[String],
-    custom_reject_domains: &[String],
-    lock_cf_and_stripe: bool,
-) -> Vec<ClaudeConn> {
-    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
-        return Vec::new();
-    };
-    let Some(arr) = val.get("connections").and_then(|c| c.as_array()) else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::new();
-    for item in arr {
-        let id = item
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let meta = item.get("metadata").unwrap_or(&Value::Null);
-        let raw_process = meta
-            .get("process")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let raw_process_path = meta
-            .get("processPath")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let network = meta
-            .get("network")
-            .and_then(|v| v.as_str())
-            .unwrap_or("tcp");
-        let src_port = meta
-            .get("sourcePort")
-            .and_then(|v| {
-                v.as_str()
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .or_else(|| v.as_u64().and_then(|n| u16::try_from(n).ok()))
-            });
-        let resolved_proc = if raw_process.trim().is_empty() {
-            src_port.and_then(|p| {
-                if network.eq_ignore_ascii_case("udp") {
-                    udp_port_procs.get(&p).or_else(|| tcp_port_procs.get(&p))
-                } else {
-                    tcp_port_procs.get(&p).or_else(|| udp_port_procs.get(&p))
-                }
-            })
-            .map(String::as_str)
-        } else {
-            None
-        };
-        let Some(process_display) = format_resolved_connection_process(raw_process, resolved_proc)
-        else {
-            // 排除本安全启动器自身进程发起的 NTP/自检/更新探测
-            continue;
-        };
-
-        let host_raw = meta
-            .get("host")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| meta.get("destinationIP").and_then(|v| v.as_str()))
-            .unwrap_or("unknown");
-        let port = meta
-            .get("destinationPort")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let host = if port.is_empty() {
-            host_raw.to_string()
-        } else {
-            format!("{host_raw}:{port}")
-        };
-
-        let effective_proc_for_match = resolved_proc.unwrap_or(raw_process);
-        let lower_proc = effective_proc_for_match.to_lowercase();
-        let host_only_owned = extract_host_without_port(host_raw);
-        let host_only = host_only_owned.as_str();
-        // P0-4：与 Clash 前置回环规则 `127.0.0.0/8,DIRECT` / `::1/128,DIRECT` 100% 对齐，豁免本地 MCP / OAuth 回调连接，绝不误判致命泄露秒杀
-        if is_loopback_host(host_only) {
-            continue;
-        }
-        // R2-P1-1：彻底消除手写域名副本，直接复用 mihomo 唯一真源 CLAUDE_CORE_DOMAINS / CF_STRIPE_OPTIONAL_DOMAINS
-        let is_kyc_domain = host_matches_suffix(host_only, "withpersona.com")
-            || host_matches_suffix(host_only, "persona.co");
-        let is_claude_exclusive_domain = !is_kyc_domain
-            && crate::mihomo::CLAUDE_CORE_DOMAINS
-                .iter()
-                .any(|&d| host_matches_suffix(host_only, d));
-        let is_claude_proc = lower_proc.contains("claude")
-            || lower_proc == "cowork-svc.exe"
-            || lower_proc == "cli-spawn-host.exe"
-            || (lower_proc == "chrome-native-host.exe" && (is_claude_exclusive_domain || is_kyc_domain));
-
-        let chains: Vec<String> = item
-            .get("chains")
-            .and_then(|c| c.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .rev()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let via_claude_fixed = chains.iter().any(|c| c == "Claude-Fixed");
-        let is_cf_hcaptcha_or_stripe = crate::mihomo::CF_STRIPE_OPTIONAL_DOMAINS
-            .iter()
-            .any(|&d| host_matches_suffix(host_only, d));
-        let is_custom_claude_domain = custom_claude_domains
-            .iter()
-            .any(|d| host_matches_suffix(host_only, d));
-        // 开启 CF/hCaptcha/Stripe 同源锁定时，无论是否走 Claude-Fixed 一律纳管，彻底杜绝逃逸连接被 via_claude_fixed 过滤漏报
-        let is_cf_or_stripe_audited =
-            is_cf_hcaptcha_or_stripe && (lock_cf_and_stripe || via_claude_fixed);
-        let is_claude = is_claude_proc
-            || is_claude_exclusive_domain
-            || is_kyc_domain
-            || is_custom_claude_domain
-            || is_cf_or_stripe_audited;
-
-        if !is_claude {
-            continue;
-        }
-
-        let rule = item
-            .get("rule")
-            .and_then(|v| v.as_str())
-            .unwrap_or("MATCH")
-            .to_string();
-        let chain_str = chains.join(" → ");
-
-        let is_rejected = chains
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case("REJECT") || c.eq_ignore_ascii_case("REJECT-DROP"));
-        let blocked_chain = chains
-            .iter()
-            .any(|c| is_blocked_node_name(c) || c.eq_ignore_ascii_case("DIRECT"));
-        // 修复 E2：不仅检测 MATCH 脱组；对于 Claude 专属域/KYC/同源人机盾与支付/Claude 进程，即便命中机场自带规则走向其他代理组也判定为脱组异常
-        let escaped_claude_group = !is_rejected && !via_claude_fixed;
-        let severe_leak = !is_rejected && blocked_chain;
-        let anomaly = severe_leak || escaped_claude_group;
-        let (mut domain_category, mut purpose_label, mut purpose_detail, mut is_unlisted_domain) =
-            classify_claude_domain_purpose(host_raw, is_rejected, via_claude_fixed);
-        if is_unlisted_domain {
-            if custom_reject_domains
-                .iter()
-                .any(|d| host_matches_suffix(host_only, d))
-            {
-                domain_category = "telemetry";
-                purpose_label = "自定义拦截";
-                purpose_detail = "已由你从新域雷达加入 REJECT 拦截清单";
-                is_unlisted_domain = false;
-            } else if custom_claude_domains
-                .iter()
-                .any(|d| host_matches_suffix(host_only, d))
-            {
-                domain_category = "web_chat";
-                purpose_label = "已收编业务";
-                purpose_detail = "已由你从新域雷达锁入 Claude-Fixed 专用组";
-                is_unlisted_domain = false;
-            }
-        }
-        let (client_surface, client_surface_label) =
-            classify_connection_client_surface(raw_process, resolved_proc, raw_process_path);
-
-        let upload = item.get("upload").and_then(|v| v.as_u64()).unwrap_or(0);
-        let download = item.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
-        let bytes_label = format_bytes(upload + download);
-        let start_raw = item.get("start").and_then(|v| v.as_str()).unwrap_or("");
-        let time = start_raw
-            .get(11..19)
-            .unwrap_or("--:--:--")
-            .to_string();
-        let started_at_ms = parse_rfc3339_start_ms(start_raw);
-
-        out.push(ClaudeConn {
-            id,
-            anomaly,
-            process: process_display,
-            host,
-            rule,
-            chain: if chain_str.is_empty() {
-                "DIRECT".into()
-            } else {
-                chain_str
-            },
-            action: if anomaly {
-                "风险连接（建议立即掐断）".into()
-            } else if is_rejected {
-                "已拦截（防回传）".into()
-            } else if is_unlisted_domain {
-                "进程兜底放行".into()
-            } else {
-                "正常放行".into()
-            },
-            time,
-            started_at_ms,
-            bytes_label,
-            domain_category: domain_category.into(),
-            purpose_label: purpose_label.into(),
-            purpose_detail: purpose_detail.into(),
-            is_unlisted_domain,
-            client_surface: client_surface.into(),
-            client_surface_label: client_surface_label.into(),
-            acked: false,
-            severe_leak,
-        });
-    }
-
-    out.sort_by_key(|a| std::cmp::Reverse(a.anomaly));
-    out
-}
-
 /// 解析 Mihomo /connections 的 RFC3339 `start` 字段为 Unix 毫秒时间戳（解析失败返回 None，不 panic）
 pub fn parse_rfc3339_start_ms(start_raw: &str) -> Option<i64> {
     let trimmed = start_raw.trim();
@@ -1107,42 +897,16 @@ fn load_live_conn_domain_rules_cached() -> (Vec<String>, Vec<String>, bool) {
     val
 }
 
-/// PERF-01b 纯函数：判断当前 `/connections` JSON 是否存在缺失 `metadata.process` 但具有 `sourcePort` 的连接。
-/// 当 Mihomo 已开启 `find-process-mode: strict`（99%+ 常态），全部连接均已携带进程名，直接跳过重型 Win32 全机进程快照与 4 张内核 TCP/UDP Socket 表拷贝。
-pub fn mihomo_connections_need_local_port_lookup(raw_json: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
-        return false;
-    };
-    let Some(arr) = val.get("connections").and_then(|c| c.as_array()) else {
-        return false;
-    };
-    arr.iter().any(|item| {
-        let meta = item.get("metadata").unwrap_or(&Value::Null);
-        let proc_empty = meta
-            .get("process")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true);
-        let has_src_port = meta
-            .get("sourcePort")
-            .and_then(|v| {
-                v.as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|_| ())
-                    .or_else(|| v.as_u64().map(|_| ()))
-            })
-            .is_some();
-        proc_empty && has_src_port
-    })
-}
-
-/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接（按需懒加载 Win32 端口表，消除每秒 5 次冗余内核态大表复制）
+/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接（单次 JSON 解析 + 按需懒加载 Win32 端口表，消除重复反序列化与冗余内核态大表复制）
 pub async fn get_live_claude_connections_on(ep: &MihomoEndpoint) -> Vec<ClaudeConn> {
     let Ok((200, body)) = mihomo_request(ep, "GET", "/connections", None).await else {
         return Vec::new();
     };
     tokio::task::spawn_blocking(move || {
-        let (tcp_map, udp_map) = if mihomo_connections_need_local_port_lookup(&body) {
+        let Ok(val) = serde_json::from_str::<Value>(&body) else {
+            return Vec::new();
+        };
+        let (tcp_map, udp_map) = if mihomo_connections_value_need_local_port_lookup(&val) {
             build_local_port_process_map()
         } else {
             (
@@ -1151,8 +915,8 @@ pub async fn get_live_claude_connections_on(ep: &MihomoEndpoint) -> Vec<ClaudeCo
             )
         };
         let (custom_claude, custom_reject, lock_cf) = load_live_conn_domain_rules_cached();
-        parse_claude_connections_with_options(
-            &body,
+        parse_claude_connections_value_with_options(
+            &val,
             &tcp_map,
             &udp_map,
             &custom_claude,
