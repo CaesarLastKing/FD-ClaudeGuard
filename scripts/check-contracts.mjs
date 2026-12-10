@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * FD Claude Guard 1 秒跨界静态契约防错检查脚本（替代低效高频全量单测，专杀跨端漂移与低级隐患）
- * 校验 15 大维度：
+ * 校验 16 大维度：
  * 1. Rust #[tauri::command] & 参数 <-> src/lib/ipc.ts invoke 1:1 对齐
  * 2. Rust app.emit(...) <-> 前端 listen(...) 双向对齐
  * 3. diag-worker/src/index.js SQL 列名 <-> diag-worker/schema.sql 表定义一致
@@ -17,10 +17,12 @@
  * 13. 全仓前端兜底版本号强制同步（Sidebar / SettingsModal / ipc.ts）
  * 14. Tauri 生产 CSP 指令级校验（禁 unsafe-inline/unsafe-eval/frame-ancestors 'none'）与内联脚本守卫（防 data-src 绕过）
  * 15. Windows 外部字节解码词法守卫（禁止对 .stdout/.stderr/.bytes 直接使用 from_utf8_lossy / from_utf8）
+ * 16. 生产源码文件与函数体积红线（.rs <= 1000 / .ts/.tsx/.js <= 600 / 函数 <= 150，存量基线只降不升）
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkFileAndFunctionSizes } from "./file-size-guard.mjs";
 import {
   maskRustStrings,
   stripRustTestsAndComments,
@@ -676,11 +678,17 @@ if (fs.existsSync(nsisHooksPath)) {
   }
 }
 
+// 16. 生产源码文件与函数体积红线（scripts/file-size-baseline.json 存量只降不升）
+const fileSizeResult = checkFileAndFunctionSizes({ rootDir: ROOT });
+for (const issue of fileSizeResult.errors) {
+  errors.push(issue);
+}
+
 if (errors.length > 0) {
   console.error("❌ 跨界静态契约检查未通过:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
 
 console.log(
-  `✅ 静态契约检查通过 (15 维门禁全绿 | ${registeredCmds.length} commands (${guardedCmdCount} 主窗强隔离), ${emitted.size} events, ${definedVars.size} CSS vars, v${pkg.version}, ${pkg.license})`
+  `✅ 静态契约检查通过 (16 维门禁全绿 | ${registeredCmds.length} commands (${guardedCmdCount} 主窗强隔离), ${emitted.size} events, ${definedVars.size} CSS vars, ${fileSizeResult.stats.scannedFileCount} 生产文件/${fileSizeResult.stats.scannedFnCount} 函数, v${pkg.version}, ${pkg.license})`
 );

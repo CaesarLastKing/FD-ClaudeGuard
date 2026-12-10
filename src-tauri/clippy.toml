@@ -1,0 +1,2 @@
+# 与 AGENTS.md 第 4 节「文件与函数体积红线」同步：单函数上限 150 行
+too-many-lines-threshold = 150
