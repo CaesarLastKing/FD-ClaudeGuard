@@ -7,15 +7,29 @@
 
 ---
 
-## [Unreleased] - Draft
+## [0.4.40] - 2026-12-10
+
+### [重要][安全] Windows 外部字节无损解码、熔断状态机全量收口与安装器防 LPE 加固
+- **根治 Windows 注册表 UTF-16LE 与中文 GBK 控制台输出解码缺陷**：
+  - 修复防火墙残留规则注册表审计按 UTF-8 误解 `REG_SZ` UTF-16LE 原始字节导致的静默漏报，全仓收口至 `decode_reg_sz_utf16le`；
+  - 统一升级 `decode_windows_cmd_output`（UTF-16LE BOM → 无 BOM UTF-16LE 启发式 → UTF-8 → 严格 `CP_OEMCP` → 严格 `CP_ACP` → 宽松回退），根治中文 Windows 下 `netsh` / Teredo / 计划任务输出乱码与关键字漏匹配；
+  - 新增静态词法守卫（维度 15），在编译/提交前拦截生产代码对 `.stdout` / `.stderr` / `.bytes` 裸用 `from_utf8*`。
+- **熔断与唤醒安全状态机深度加固（`SnapshotStore` 全量收口 + 世代号防 TOCTOU）**：
+  - 全仓快照写入彻底收口至 `SnapshotStore`（删除公开 `.write()` 入口），所有预检、修复、换节点与 A 级热熔断均在写锁临界区内原子自增单调 `rev` 并保留本地额度，前端 `guardStore` 与悬浮窗 `HudCard` 统一接入 `resolveNextSnapshotByRev`，根除乱序旧快照倒灌吞噬熔断态；
+  - 加固休眠/切网唤醒规则释放路径：全过程持 `WAKE_RULE_OP_LOCK` 并在每条规则删除与 PowerShell 清理前复核世代号，杜绝旧释放协程误删新休眠世代防漏墙；分离阶段 1 快路径与阶段 2 全量 MSIX 补齐状态位；
+  - 开机自启托盘初始化改为多轮退避重试 + 幂等检查，彻底避免 Windows 登录 Shell 尚未就绪时静默崩溃退出；
+  - 安全关键路径（Kill-Hold 盯防、500ms 防裸奔雷达、深度核验防撞、热熔断残留统计）全部强制直读内核实时进程快照（`list_claude_processes_fresh`），常规缓存收紧至 `200ms`；背靠背后台预检改按采样起点时间戳判定，消除事件驱动安全复检 TOCTOU 漏检。
+- **安装器与 Sidecar 安全/体验加固**：
+  - NSIS 管理员安装钩子彻底移除对任意用户可控旧目录执行 `Delete`/`RMDir` 的代码路径（根除祖先 Junction LPE 隐患），补齐 `HKCU\Software\fdtools\FD Claude Guard` 残留清理，并精准识别双击新版安装包触发的「升级前先卸旧」场景，避免覆盖升级时误拆用户 `statusLine` 与误弹卸载提示；
+  - `fd-quota-bridge.exe` 对 `.claude.json` 的读取上限同步提升至 `8 MiB`（与主程序对齐），并新增 `metrics/statusline-skip.cnt` 超 `512 KiB` 按小时自动轮转与卸载清理。
 
 ### [性能] 后台常驻 CPU 与磁盘 IO 全面降耗（防封 300ms 检出延迟零劣化）
 - **Mihomo 命名管道 Keep-Alive 长连接复用与响应体哈希跳过反序列化**：
-  - 后台 300ms 代理哨兵与 1s 流量连接监控改用 HTTP/1.1 Keep-Alive 管道连接池复用，并基于双 64-bit 响应体指纹跳过未变报文的 JSON 重复反序列化（`/connections` 同步合并为单次 JSON 解析），节点或配置一旦变化立即失效重解，保持 300ms 检出延迟不变；
+  - 后台 300ms 代理哨兵与 1s 流量连接监控改用 HTTP/1.1 Keep-Alive 管道连接池复用（严格校验头部结束、`HTTP/1.0` 连接关闭、`1xx` 跳过、分块尾换行、32 MiB 响应体上限与非幂等写后禁止静默重试），并基于双 64-bit 响应体指纹跳过未变报文的 JSON 重复反序列化（`/connections` 同步合并为单次 JSON 解析），节点或配置一旦变化立即失效重解，保持 300ms 检出延迟不变；
 - **事件驱动日志监听、专用异步日志写线程与进程快照复用**：
   - Claude 日志异常监听改用 Windows 原生 `FindFirstChangeNotificationW` 零轮询事件驱动（+ 60s 低频兜底），废除每秒目录扫盘；
-  - 诊断日志改由单线程 `BufWriter` 批量异步落盘并复用文件句柄，大幅降低磁盘写 IOPS；
-  - 后台 1s 流量巡检复用 500ms 进程雷达维护的进程计数（同时扩大常规快照缓存并保持熔断路径走实时 `_fresh` 采集），多开运行期子进程生灭按分钟聚合记日志，并合并背靠背后台预检刷新；
+  - 诊断日志改由单线程 `BufWriter` 批量异步落盘并复用文件句柄（支持同目录去重隔离、64 桶 FIFO 淘汰、同毫秒归档防覆盖与 5s 轮转退避），大幅降低磁盘写 IOPS；
+  - 后台 1s 流量巡检复用 500ms 进程雷达维护的进程计数，多开运行期子进程生灭按分钟聚合记日志，并合并背靠背后台预检刷新；
 - **前端不可见暂停轮询与托盘按需资源显示**：
   - 主控制台隐藏到托盘时自动暂停「实时连接」页 3s 轮询与 1s 计时，恢复可见后立即拉取并恢复轮询；托盘菜单新增按需采样（悬停/右键时刷新，0 后台轮询）的本进程 CPU 与内存显示。
 
@@ -30,7 +44,9 @@
   - 主循环每小时输出一条 `quota_sync_hourly_summary` 日志，汇总事件触发数（`eventTriggers`）、20s 防抖合并数（`debounceMerged`）、实际同步数（`syncExecuted`）与双端 `statusLine` 桥接同值跳过数（`statuslineSameValueSkips`，存放于 `metrics/statusline-skip.cnt` 子目录避免触发 OS 假唤醒）。
 - **`preflight` 耗时分位数（p50 / p95）入心跳与 `diag-worker` 增量迁移**：
   - 客户端按 UTC 日滑动窗口统计 `preflight` 总耗时 `p50` / `p95`（ms）随匿名心跳上报；
-  - `diag-worker` 新增增量迁移 `migrations/003_add_preflight_latency.sql`，为 `device_daily_activity` 追加 `preflight_p50_ms` / `preflight_p95_ms` 列（零破坏现有字段）。
+  - `diag-worker` 新增增量迁移 `migrations/003_add_preflight_latency.sql`，为 `device_daily_activity` 追加 `preflight_p50_ms` / `preflight_p95_ms` 列（零破坏现有字段）；同步强化 `migrations/002_telemetry_dedup_unique.sql` 空白值兜底与线上可重入说明。
+- **跨语言代码体积守卫与发版防覆写强门禁**：
+  - `check:contracts` 升级至 16 维门禁，新增 Rust/TS/JS 文件与函数体积只降不升守卫，并同步校验官网兜底版本与发布工作流防覆写已有 Tag。
 
 ---
 
