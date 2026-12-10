@@ -577,9 +577,9 @@ type ProcSnapshotCache = (Instant, Vec<(u32, u32, String)>);
 static PROC_SNAPSHOT_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<ProcSnapshotCache>>> =
     std::sync::OnceLock::new();
 
-/// 220ms 极短 TTL 共享进程快照缓存（消除 500ms 进程雷达与 1s 慢周期并发重扫内核链表）
+/// 600ms 共享进程快照缓存（覆盖 500ms 进程雷达与偶发/慢周期调用，消除重复内核链表遍历；熔断路径继续调用 `_fresh` 强制实时抓拍）
 #[cfg(windows)]
-const PROC_SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(220);
+const PROC_SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(600);
 
 #[cfg(windows)]
 pub fn invalidate_process_snapshot_cache() {
@@ -954,7 +954,7 @@ pub fn parse_tasklist_csv(csv: &str) -> Vec<ClaudeProcessInfo> {
     list
 }
 
-/// 强制跳过 220ms 进程快照缓存，立即采集内核实时存活 Claude 进程（供热熔断入口与强杀计数使用，杜绝 220ms 旧 0 缓存漏熔断）
+/// 强制跳过进程快照缓存，立即采集内核实时存活 Claude 进程（供 500ms 雷达刷新、热熔断入口与强杀计数使用，杜绝旧 0 缓存漏熔断）
 pub fn list_claude_processes_fresh() -> Vec<ClaudeProcessInfo> {
     invalidate_process_snapshot_cache();
     list_claude_processes()

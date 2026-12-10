@@ -1,11 +1,14 @@
+mod log_dirs;
+pub use log_dirs::discover_existing_claude_log_dirs;
+use log_dirs::discover_claude_log_dirs_cached;
+
 use crate::maintenance::sanitize_sensitive_text;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
 
 /// 单条实时解析出的日志行为 / 异常归因事件
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -807,78 +810,6 @@ fn extract_timestamp(line: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// 缓存本机 Claude 日志目录列表（60s TTL），避免 2s 后台哨兵反复遍历 Windows `LocalAppData\Packages` 上百个 UWP 目录
-fn discover_claude_log_dirs_cached() -> Vec<PathBuf> {
-    static CACHED_DIRS: OnceLock<Mutex<(Option<Instant>, Vec<PathBuf>)>> = OnceLock::new();
-    let lock = CACHED_DIRS.get_or_init(|| Mutex::new((None, Vec::new())));
-    if let Ok(guard) = lock.lock() {
-        if let Some(ts) = guard.0 {
-            if ts.elapsed() < Duration::from_secs(60) {
-                return guard.1.clone();
-            }
-        }
-    }
-
-    let mut dirs_to_check = Vec::new();
-    if let Some(local) = dirs::data_local_dir() {
-        dirs_to_check.push(local.join("Claude").join("logs"));
-        // 兼容 MSIX 新版 Claude 桌面端（%LOCALAPPDATA%\Claude-Data\claude_*\logs）
-        let claude_data = local.join("Claude-Data");
-        if crate::config::ensure_no_reparse_point_in_path(&claude_data, "扫描日志目录").is_ok() {
-            if let Ok(entries) = fs::read_dir(&claude_data) {
-                for e in entries.flatten().take(256) {
-                    let p = e.path();
-                    if fs::symlink_metadata(&p)
-                        .map(|m| m.is_dir() && !crate::config::is_reparse_or_symlink_meta(&m))
-                        .unwrap_or(false)
-                    {
-                        dirs_to_check.push(p.join("logs"));
-                    }
-                }
-            }
-        }
-        let packages = local.join("Packages");
-        if crate::config::ensure_no_reparse_point_in_path(&packages, "扫描 MSIX 目录").is_ok() {
-            if let Ok(entries) = fs::read_dir(&packages) {
-                for e in entries.flatten().take(1024) {
-                    let p = e.path();
-                    if fs::symlink_metadata(&p)
-                        .map(|m| crate::config::is_reparse_or_symlink_meta(&m))
-                        .unwrap_or(true)
-                    {
-                        continue;
-                    }
-                    let n = e.file_name().to_string_lossy().to_lowercase();
-                    if n.contains("claude") || n.contains("anthropic") {
-                        dirs_to_check.push(
-                            p.join("LocalCache")
-                                .join("Roaming")
-                                .join("Claude")
-                                .join("logs"),
-                        );
-                        dirs_to_check.push(
-                            p.join("LocalCache")
-                                .join("Local")
-                                .join("Claude")
-                                .join("logs"),
-                        );
-                    }
-                }
-            }
-        }
-    }
-    if let Some(roaming) = dirs::config_dir() {
-        dirs_to_check.push(roaming.join("Claude").join("logs"));
-    }
-    dirs_to_check.sort();
-    dirs_to_check.dedup();
-
-    if let Ok(mut guard) = lock.lock() {
-        *guard = (Some(Instant::now()), dirs_to_check.clone());
-    }
-    dirs_to_check
 }
 
 /// 发现本机所有存在的 Claude 日志文件（兼容 Electron 与 MSIX LocalCache）

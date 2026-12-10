@@ -1,26 +1,16 @@
+mod writer;
+pub use writer::flush_logger;
+
 use crate::maintenance::sanitize_sensitive_text;
 use serde::Serialize;
 use serde_json::Value;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
-static LOG_LOCK: Mutex<()> = Mutex::new(());
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024; // 5 MB 单文件滚动上限（防止高频异常撑爆单日日志）
 const RETENTION_DAYS: i64 = 30;
 const DEDUP_WINDOW_SECS: i64 = 10;
-
-/// 高频同类 WARN/ERROR 折叠槽位（按 (dir, level, module, msg) 分桶，防止多模块交错写日志互相顶掉折叠态）
-struct DedupBucket {
-    first_ts_secs: i64,
-    suppressed: u64,
-}
-
-type RepeatDedupKey = (String, String, String, String);
-type RepeatDedupMap = std::collections::HashMap<RepeatDedupKey, DedupBucket>;
-
-static REPEAT_DEDUP: std::sync::OnceLock<Mutex<RepeatDedupMap>> = std::sync::OnceLock::new();
 
 /// 结构化运行日志记录（JSON Lines，严禁包含任何明文 Token / 邮箱 / 口令）
 #[derive(Debug, Clone, Serialize)]
@@ -66,7 +56,7 @@ fn sanitize_json_value(v: Value) -> Value {
     }
 }
 
-/// 写入一条结构化运行事件日志（带事件名、耗时与扩展字段，自动全量脱敏）
+/// 写入一条结构化运行事件日志（非阻塞投递至专用写线程，带事件名、耗时与扩展字段，自动全量脱敏）
 pub fn log_event(
     level: &str,
     module: &str,
@@ -82,12 +72,19 @@ pub fn log_event(
     }
     #[cfg(not(test))]
     {
-        let dir = guard_logs_dir();
-        let _ = write_structured_to_dir(&dir, level, module, event, duration_ms, message.as_ref(), meta);
+        writer::send_async(writer::LogRecordPayload {
+            dir: guard_logs_dir(),
+            level: level.to_string(),
+            module: module.to_string(),
+            event: event.to_string(),
+            duration_ms,
+            message: message.as_ref().to_string(),
+            meta,
+        });
     }
 }
 
-/// 便捷日志写入（自动生成 event="log"）
+/// 便捷日志写入（自动生成 event="log"，非阻塞投递至专用写线程）
 pub fn write_log(level: &str, module: &str, message: &str) {
     #[cfg(test)]
     {
@@ -95,8 +92,15 @@ pub fn write_log(level: &str, module: &str, message: &str) {
     }
     #[cfg(not(test))]
     {
-        let dir = guard_logs_dir();
-        let _ = write_structured_to_dir(&dir, level, module, "log", None, message, None);
+        writer::send_async(writer::LogRecordPayload {
+            dir: guard_logs_dir(),
+            level: level.to_string(),
+            module: module.to_string(),
+            event: "log".to_string(),
+            duration_ms: None,
+            message: message.to_string(),
+            meta: None,
+        });
     }
 }
 
@@ -112,7 +116,7 @@ pub fn log_error(module: &str, message: impl AsRef<str>) {
     write_log("ERROR", module, message.as_ref());
 }
 
-/// 写入指定目录（JSONL 格式，自动脱敏 + 单文件超 10MB 自动归档滚动）
+/// 写入指定目录（JSONL 格式，自动脱敏 + 单文件超 5MB 自动归档滚动；通过专用写线程复用文件句柄落盘）
 pub fn write_structured_to_dir(
     dir: &Path,
     level: &str,
@@ -122,123 +126,15 @@ pub fn write_structured_to_dir(
     message: &str,
     meta: Option<Value>,
 ) -> Result<(), String> {
-    let _guard = LOG_LOCK.lock().map_err(|_| "日志锁异常".to_string())?;
-    fs::create_dir_all(dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
-
-    let path = today_log_file_in(dir);
-    if let Ok(meta_fs) = fs::metadata(&path) {
-        if meta_fs.len() >= MAX_LOG_FILE_BYTES {
-            let ts = chrono::Local::now().format("%H%M%S-%3f");
-            let archived = dir.join(format!(
-                "{}-{ts}.jsonl",
-                path.file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("guard-runtime")
-            ));
-            let _ = fs::rename(&path, archived);
-        }
-    }
-
-    let level_up = level.to_uppercase();
-    let clean_module = sanitize_sensitive_text(module)
-        .replace(['\r', '\n'], " ")
-        .chars()
-        .take(64)
-        .collect::<String>();
-    let clean_event = sanitize_sensitive_text(event)
-        .replace(['\r', '\n'], " ")
-        .chars()
-        .take(64)
-        .collect::<String>();
-    let clean_msg = sanitize_sensitive_text(message)
-        .replace('\r', "")
-        .replace('\n', " | ");
-    let now_dt = chrono::Local::now();
-    let now_secs = now_dt.timestamp();
-
-    // 对 10 秒内完全相同的 WARN/ERROR 日志按 (dir, level, module, msg) 分桶节流，杜绝异常重入刷爆数 MB 日志
-    let mut flushed_summaries: Vec<String> = Vec::new();
-    if level_up == "WARN" || level_up == "ERROR" {
-        let dedup_lock = REPEAT_DEDUP.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-        if let Ok(mut map) = dedup_lock.lock() {
-            let dir_str = dir.to_string_lossy().to_string();
-            let key = (
-                dir_str.clone(),
-                level_up.clone(),
-                clean_module.clone(),
-                clean_msg.clone(),
-            );
-            if let Some(bucket) = map.get_mut(&key) {
-                if now_secs.saturating_sub(bucket.first_ts_secs) < DEDUP_WINDOW_SECS {
-                    bucket.suppressed = bucket.suppressed.saturating_add(1);
-                    return Ok(());
-                }
-            }
-            // 同目录下其余已有抑制计数的条目（或本条目已超窗）一并刷出折叠汇总
-            let mut to_remove = Vec::new();
-            for (k, b) in map.iter_mut() {
-                let expired = now_secs.saturating_sub(b.first_ts_secs) >= DEDUP_WINDOW_SECS;
-                let same_dir_other = k.0 == dir_str && k != &key && b.suppressed > 0;
-                if (expired || same_dir_other) && b.suppressed > 0 {
-                    let summary_entry = StructuredLogEntry {
-                        ts: now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
-                        level: k.1.clone(),
-                        module: k.2.clone(),
-                        event: "log_dedup_summary".into(),
-                        duration_ms: None,
-                        message: format!("[高频重复日志已合并 ×{}] {}", b.suppressed, k.3),
-                        meta: None,
-                    };
-                    if let Ok(mut s) = serde_json::to_string(&summary_entry) {
-                        s.push('\n');
-                        flushed_summaries.push(s);
-                    }
-                    b.suppressed = 0;
-                }
-                if expired {
-                    to_remove.push(k.clone());
-                }
-            }
-            for k in to_remove {
-                map.remove(&k);
-            }
-            if map.len() >= 64 {
-                map.clear();
-            }
-            map.insert(
-                key,
-                DedupBucket {
-                    first_ts_secs: now_secs,
-                    suppressed: 0,
-                },
-            );
-        }
-    }
-
-    let entry = StructuredLogEntry {
-        ts: now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
-        level: level_up,
-        module: clean_module,
-        event: clean_event,
+    writer::send_sync(writer::LogRecordPayload {
+        dir: dir.to_path_buf(),
+        level: level.to_string(),
+        module: module.to_string(),
+        event: event.to_string(),
         duration_ms,
-        message: clean_msg,
-        meta: meta.map(sanitize_json_value),
-    };
-
-    let mut line = serde_json::to_string(&entry).map_err(|e| format!("序列化日志失败: {e}"))?;
-    line.push('\n');
-
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("打开日志文件失败: {e}"))?;
-    for summary_line in flushed_summaries {
-        let _ = file.write_all(summary_line.as_bytes());
-    }
-    file.write_all(line.as_bytes())
-        .map_err(|e| format!("写入日志失败: {e}"))?;
-    Ok(())
+        message: message.to_string(),
+        meta,
+    })
 }
 
 /// 清理超过 30 天的历史运行日志
@@ -273,6 +169,7 @@ pub fn cleanup_old_logs_in(dir: &Path, retention_days: i64) -> usize {
 
 /// 读取当日最近 N 行脱敏 JSONL 运行日志
 pub fn read_recent_logs(max_lines: usize) -> Vec<String> {
+    flush_logger();
     read_recent_logs_in(&guard_logs_dir(), max_lines)
 }
 
@@ -287,7 +184,7 @@ pub fn read_recent_logs_in(dir: &Path, max_lines: usize) -> Vec<String> {
     let Ok(meta) = file.metadata() else {
         return Vec::new();
     };
-    // 仅从文件尾最多 seek 256KB 读取，避免 10MB 运行日志整文件读入内存
+    // 仅从文件尾最多 seek 256KB 读取，避免 5MB 运行日志整文件读入内存
     let max_tail_bytes = ((max_lines as u64).saturating_mul(2048)).clamp(32 * 1024, 256 * 1024);
     let start_offset = meta.len().saturating_sub(max_tail_bytes);
     if start_offset > 0 {
@@ -316,6 +213,7 @@ pub fn read_recent_logs_in(dir: &Path, max_lines: usize) -> Vec<String> {
 
 /// 采集最近 N 天（默认 7 天）的脱敏 `guard-runtime-*.jsonl` 文件，供诊断包自动打包
 pub fn collect_recent_jsonl_files(days: i64) -> Vec<(String, String)> {
+    flush_logger();
     collect_recent_jsonl_files_in(&guard_logs_dir(), days)
 }
 

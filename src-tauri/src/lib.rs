@@ -1,5 +1,6 @@
 pub mod account_audit;
 pub mod config;
+pub mod engines;
 pub mod killswitch;
 pub mod logger;
 pub mod maintenance;
@@ -2058,7 +2059,7 @@ fn show_main_window(
         focus_item_id,
         open_playbook,
     };
-    logger::log_info("window", format!("唤起主控制台: tab={}", payload.tab));
+    engines::preflight_policy::log_show_main_window_debounced(&payload.tab);
     let _ = app.emit("guard://navigate", payload);
     Ok(())
 }
@@ -5291,16 +5292,28 @@ fn handle_tray_quit(app: &AppHandle) {
 fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let open_main = MenuItem::with_id(app, "open_main", "打开控制台", true, None::<&str>)?;
     let toggle_hud = MenuItem::with_id(app, "toggle_hud", "显示 / 隐藏悬浮窗", true, None::<&str>)?;
-    let open_playbook = MenuItem::with_id(app, "open_playbook", "查看安全守则", true, None::<&str>)?;
-    let open_logs = MenuItem::with_id(app, "open_logs", "打开运行诊断日志目录", true, None::<&str>)?;
+    let (init_cpu, init_mem) = engines::tray_perf::sample_self_cpu_and_memory_raw();
+    let perf_sampler = std::sync::Arc::new(std::sync::Mutex::new(
+        engines::tray_perf::TrayResourceSampler::new(Instant::now(), init_cpu),
+    ));
+    let perf_status = MenuItem::with_id(
+        app,
+        "perf_status",
+        engines::tray_perf::format_tray_resource_label(0.0, init_mem),
+        false,
+        None::<&str>,
+    )?;
+    let open_logs = MenuItem::with_id(app, "open_logs", "打开日志目录", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "退出 FD Claude Guard", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
-        &[&open_main, &toggle_hud, &open_playbook, &open_logs, &sep, &quit],
+        &[&open_main, &toggle_hud, &perf_status, &open_logs, &sep, &quit],
     )?;
 
+    let perf_status_for_event = perf_status.clone();
+    let perf_sampler_for_event = perf_sampler.clone();
     let mut builder = TrayIconBuilder::with_id("fd-claude-guard-tray")
         .tooltip("FD Claude 安全启动器 (FD Claude Guard)")
         .menu(&menu)
@@ -5333,25 +5346,34 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
-            "open_playbook" => {
-                let _ = show_main_window(app.clone(), Some("console".into()), None, None, Some(true));
-            }
             "open_logs" => {
                 let _ = logger::open_logs_directory();
             }
             "quit" => handle_tray_quit(app),
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(move |tray, event| match event {
+            TrayIconEvent::Enter { .. }
+            | TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Down,
+                ..
+            } => {
+                let (cpu_100ns, mem_bytes) = engines::tray_perf::sample_self_cpu_and_memory_raw();
+                if let Ok(mut sampler) = perf_sampler_for_event.lock() {
+                    let label = sampler.update(Instant::now(), cpu_100ns, mem_bytes);
+                    let _ = perf_status_for_event.set_text(label);
+                }
+            }
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
+            } => {
                 let app = tray.app_handle().clone();
                 let _ = show_main_window(app, Some("console".into()), None, None, None);
             }
+            _ => {}
         });
 
     if let Ok(tray_img) = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")) {
@@ -5525,6 +5547,7 @@ fn spawn_background_engines(app: AppHandle) {
             })
             .await
             .unwrap_or(((0, 0), std::collections::HashSet::new()));
+        let mut log_watch_rx = engines::log_watch::ClaudeLogWatchRx::spawn(last_log_fp);
         let power_resume = crate::process::power_resume_notifier();
         crate::process::start_clash_process_exit_watcher();
         let clash_exit_notify = crate::process::clash_process_exit_notifier();
@@ -5543,6 +5566,7 @@ fn spawn_background_engines(app: AppHandle) {
             let mut power_resumed_event = false;
             let mut clash_exit_event = false;
             let mut manual_wake_event = false;
+            let mut pending_log_fp: Option<(u64, u64)> = None;
             let clash_currently_online = last_mihomo_sig.as_ref().map(|s| s.0).unwrap_or(true);
             // 方案 A+：仅在 Claude 运行、未熔断且代理在线时提频到 300ms；空闲、已熔断或离线态维持 1000ms
             let poll_ms = app_radar
@@ -5567,6 +5591,9 @@ fn spawn_background_engines(app: AppHandle) {
                 }
                 _ = power_resume.notified() => {
                     power_resumed_event = true;
+                }
+                Some(fp) = log_watch_rx.recv_latest() => {
+                    pending_log_fp = Some(fp);
                 }
             }
 
@@ -6198,15 +6225,9 @@ fn spawn_background_engines(app: AppHandle) {
                     }
                 });
             }
-            // 1B. 事件级日志增量监听：严格按 >=950ms 节流（绝不随 300ms 代理配置哨兵高频扫盘）；
-            //     仅新增 level=="fail" 高危实锤事件时才重跑 17 项体检与触发 L2 遥测，普通 warn 仅刷新未读快照与本地提醒
-            let cur_log_fp = if run_slow_maintenance {
-                tokio::task::spawn_blocking(claude_logs_fingerprint)
-                    .await
-                    .unwrap_or(last_log_fp)
-            } else {
-                last_log_fp
-            };
+            // 1B. 事件级日志增量监听：由 Windows `FindFirstChangeNotificationW` 零轮询内核事件驱动（+ 60s 低频兜底对账），
+            //     彻底废除每秒 `read_dir` + `metadata` 扫盘；仅在真实指纹变化时才解析日志并按分级告警。
+            let cur_log_fp = pending_log_fp.unwrap_or(last_log_fp);
             if cur_log_fp != last_log_fp {
                 last_log_fp = cur_log_fp;
                 let extra = state
@@ -7162,17 +7183,14 @@ fn spawn_background_engines(app: AppHandle) {
                 }
 
                 // 1B-3. 实时连接异常轻量同步与高危泄漏自动毫秒级掐断（覆盖桌面端 + 纯网页端）
-                // P2-1 修复：仅在 >=950ms 慢周期拍内查询进程快照与 /connections，杜绝 300ms 拍白跑全系统进程遍历
+                // P2-1 + PERF-02 修复：仅在 >=950ms 慢周期拍内巡检 /connections，直接复用 500ms 进程雷达维护的 `snapshot.bg_claude_procs`，消除冗余 Win32 全机进程快照
                 if run_slow_maintenance {
                 if let Some(ref ep) = ep_opt {
-                    let prev_live_anom = state
+                    let (prev_live_anom, procs_now) = state
                         .snapshot
                         .read()
-                        .map(|s| s.live_flow_anomalies)
-                        .unwrap_or(0);
-                    let procs_now = tokio::task::spawn_blocking(|| list_claude_processes().len())
-                        .await
-                        .unwrap_or(0);
+                        .map(|s| (s.live_flow_anomalies, s.bg_claude_procs as usize))
+                        .unwrap_or((0, 0));
                     web_flow_poll_tick = web_flow_poll_tick.wrapping_add(1);
                     // 客户端运行或存在未清异常时每 ~1s 节流拍巡检；纯网页端空闲态每 2 拍（~2s）保活巡检
                     let should_scan_flows =
@@ -7291,12 +7309,13 @@ fn spawn_background_engines(app: AppHandle) {
         }
     });
 
-    // 1C. T-033 独立 500ms 无阻塞 Win32 进程雷达 + 防裸奔接管（list_claude_processes 移入 spawn_blocking，彻底不阻塞 async 线程）
+    // 1C. T-033 独立 500ms 无阻塞 Win32 进程雷达 + 防裸奔接管（复用 600ms 共享进程快照缓存，消除每秒 3 次内核链表全扫；熔断路径继续走 `_fresh` 实时数据）
     let app_proc_radar = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut last_count: u32 = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
             .await
             .unwrap_or(0);
+        let mut churn_agg = engines::process_churn::ProcessCountChurnAggregator::default();
         let mut ticker = tokio::time::interval(Duration::from_millis(500));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -7307,16 +7326,19 @@ fn spawn_background_engines(app: AppHandle) {
             let count = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
                 .await
                 .unwrap_or(last_count);
+            let now_ts = Instant::now();
             if count == last_count {
+                if let Some(summary) = churn_agg.flush_if_due(now_ts) {
+                    engines::process_churn::log_process_count_churn_summary(summary);
+                }
                 continue;
             }
-            logger::log_event(
-                "INFO",
-                "radar",
-                "process_count_changed",
-                None,
-                format!("Claude 进程数量变化: {last_count} -> {count}"),
-                Some(serde_json::json!({ "prev": last_count, "now": count })),
+            // 仅 0<->N 启停边界立即落盘；多开期间 N<->M 子进程生灭按分钟汇总降噪
+            engines::process_churn::record_and_log_process_count_change(
+                &mut churn_agg,
+                last_count,
+                count,
+                now_ts,
             );
             let (anti_naked, auto_ks, anti_flush) = state
                 .config
@@ -7494,7 +7516,7 @@ fn spawn_background_engines(app: AppHandle) {
             if is_deep_audit_running() {
                 continue;
             }
-            run_background_preflight_refresh_once(&app_audit, "15 分钟例行全量外网巡检").await;
+            run_background_preflight_refresh_with_policy(&app_audit, "15 分钟例行全量外网巡检", true).await;
         }
     });
 
@@ -8610,16 +8632,39 @@ fn spawn_delayed_silent_update_check(app: AppHandle, delay_secs: u64) {
     });
 }
 
-/// 单一后台无缓存预检刷新原语（供 15 分钟例行巡检、90s 漂移快检、唤醒/切网拆墙复核及 500ms 外部启动防裸奔复检统一复用）
+/// 单一后台无缓存预检刷新原语（供 90s 漂移快检、唤醒/切网拆墙复核及 500ms 外部启动防裸奔复检统一复用）
 async fn run_background_preflight_refresh_once(app: &AppHandle, reason: &str) {
+    run_background_preflight_refresh_with_policy(app, reason, false).await;
+}
+
+/// 带背靠背去重与例行巡检冷却策略的后台预检刷新（用户手动 `run_preflight_checks` 不走此函数，保持立即可刷）
+async fn run_background_preflight_refresh_with_policy(
+    app: &AppHandle,
+    reason: &str,
+    is_routine_poll: bool,
+) {
     if is_deep_audit_running() {
         return;
     }
     let Some(st) = app.try_state::<AppState>() else {
         return;
     };
+    let wait_started_at = Instant::now();
     let _gate = st.preflight_gate.lock().await;
     if is_deep_audit_running() {
+        return;
+    }
+    let last_completed_at = st.last_preflight_at.read().ok().and_then(|g| *g);
+    if let Some(skip_reason) = engines::preflight_policy::should_skip_background_preflight(
+        wait_started_at,
+        last_completed_at,
+        Instant::now(),
+        is_routine_poll,
+    ) {
+        logger::log_info(
+            "preflight",
+            format!("跳过冗余后台预检（触发源={reason}）：{skip_reason}"),
+        );
         return;
     }
     logger::log_info("preflight", format!("触发后台安全预检刷新: {reason}"));
@@ -8657,67 +8702,10 @@ fn spawn_background_preflight_refresh(app: AppHandle, reason: &'static str) {
     });
 }
 
-/// 唤醒/切网预阻断恢复探测的精确阶段（消除黑箱日志并支持分级防误杀）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WakeProbeStage {
-    Recovered,
-    MihomoOffline,
-    ConfigIncomplete,
-    UnsafeNode,
-    Probe204Timeout,
-}
-
-impl WakeProbeStage {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Recovered => "recovered",
-            Self::MihomoOffline => "mihomo_offline",
-            Self::ConfigIncomplete => "config_incomplete",
-            Self::UnsafeNode => "unsafe_node",
-            Self::Probe204Timeout => "probe_204_timeout",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WakeTimeoutAction {
-    TriggerKillSwitch,
-    WarnSlowAndRelease,
-}
-
-/// 纯函数：外层安全窗总超时（`tokio::time::timeout` 返回 `Err`）时的 Fail-Closed 阶段归因：
-/// 仅当本轮已实时通过全部控制面校验并进入 204 测速才归因 `Probe204Timeout`，否则强制覆写 `MihomoOffline` 防旧状态逃逸
-fn resolve_wake_timeout_outer_stage(round_control_plane_ok: bool) -> WakeProbeStage {
-    if round_control_plane_ok {
-        WakeProbeStage::Probe204Timeout
-    } else {
-        WakeProbeStage::MihomoOffline
-    }
-}
-
-/// 纯函数：判定网卡/路由抖动事件是否允许启动纯网卡预阻断窗（P1-2 加固：若已有休眠或切网恢复安全窗运行中，严禁顶替、降级或无限续命）
-#[allow(clippy::too_many_arguments)]
-fn is_net_shift_preblock_eligible(
-    manual_wake_event: bool,
-    power_resumed_event: bool,
-    wall_jump_secs: u64,
-    wake_guard_enabled: bool,
-    snap_procs_now: u32,
-    snap_ks_active: bool,
-    deep_audit_running: bool,
-    wake_recovery_active: bool,
-    cooldown_elapsed: bool,
-) -> bool {
-    manual_wake_event
-        && !power_resumed_event
-        && wall_jump_secs < 15
-        && wake_guard_enabled
-        && snap_procs_now > 0
-        && !snap_ks_active
-        && !deep_audit_running
-        && !wake_recovery_active
-        && cooldown_elapsed
-}
+use engines::wake_policy::{
+    is_net_shift_preblock_eligible, resolve_wake_timeout_outer_stage, WakeProbeStage,
+    WakeTimeoutAction,
+};
 
 /// 纯函数：判定 15 秒安全窗到期仍未 204 通过时的分级动作：
 /// - 真休眠（power_resumed）、墙钟跳变 >=15s，或任何控制面/节点不合规（Mihomo 离线、TUN/Rule/Fake-IP 缺失、节点禁区）→ 严守防裸连红线，触发正式 4 层熔断；
