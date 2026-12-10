@@ -394,9 +394,31 @@ pub fn is_windows_autostart_task_enabled() -> bool {
 /// 100% 只读扫描 Windows 开机启动项（Run 注册表含 StartupApproved 禁用位、用户与公共 Startup 目录、计划任务、MSIX StartupTask、Clash verge.yaml）
 /// 铁律：绝不修改、禁用或删除用户的任何启动项，仅如实汇报顺序竞争风险
 pub fn audit_windows_startup_items(guard_boot_enabled: bool) -> StartupAuditReport {
-    let clash_source = detect_clash_autostart_source();
+    // 并发检测 Clash 与 Claude 自启，且全量计划任务枚举最多执行一次并共享结果，消除双次串行 PowerShell 扫描
+    let (clash_source, claude_enabled) = std::thread::scope(|s| {
+        let clash_fast = s.spawn(detect_clash_autostart_fast);
+        let claude_fast = s.spawn(detect_claude_autostart_fast);
+        let clash_fast_res = clash_fast.join().unwrap_or(None);
+        let claude_fast_res = claude_fast.join().unwrap_or(false);
+
+        if clash_fast_res.is_some() && claude_fast_res {
+            return (clash_fast_res, true);
+        }
+
+        // 仅当至少一方尚未在快速路径（verge.yaml / Run 注册表 / MSIX / 精确任务名）命中时，才执行唯一一次计划任务全量枚举
+        let boot_tasks = enumerate_enabled_boot_scheduled_tasks();
+        let clash_src = clash_fast_res.or_else(|| {
+            if matches_scheduled_task_lines(&boot_tasks, &["clash-verge", "clash verge"]) {
+                Some("scheduled_task")
+            } else {
+                None
+            }
+        });
+        let claude_on = claude_fast_res
+            || matches_scheduled_task_lines(&boot_tasks, &["claude"]);
+        (clash_src, claude_on)
+    });
     let clash_enabled = clash_source.is_some();
-    let claude_enabled = detect_claude_autostart();
 
     let entries = vec![
         StartupEntry {
@@ -451,7 +473,8 @@ pub fn audit_windows_startup_items(guard_boot_enabled: bool) -> StartupAuditRepo
     }
 }
 
-fn detect_clash_autostart_source() -> Option<&'static str> {
+/// 快速路径检测 Clash Verge 开机自启（零 PowerShell：<30ms）
+fn detect_clash_autostart_fast() -> Option<&'static str> {
     // 1. 读取 Clash Verge verge.yaml 的 enable_auto_launch
     if let Some(dir) = clash_verge_config_dir() {
         let verge_yaml = dir.join("verge.yaml");
@@ -472,25 +495,94 @@ fn detect_clash_autostart_source() -> Option<&'static str> {
         return Some("registry_or_folder");
     }
 
-    // 3. 只读扫描 Windows 任务计划程序（覆盖 Clash Verge "管理员模式/服务自启" 创建的 "Clash Verge (Admin)" 等计划任务）
-    if detect_scheduled_task_match(
-        &["Clash Verge (Admin)", "Clash Verge"],
-        &["clash-verge", "clash verge"],
-    ) {
+    // 3. 精确查询 Clash Verge 常见管理员自启计划任务名（<20ms，无需启动 PowerShell）
+    if detect_exact_scheduled_task_names(&["Clash Verge (Admin)", "Clash Verge"]) {
         return Some("scheduled_task");
     }
 
     None
 }
 
-fn detect_claude_autostart() -> bool {
+/// 快速路径检测 Claude Desktop 开机自启（Run 注册表 + Startup 目录 + MSIX StartupTask，零 PowerShell：<10ms）
+fn detect_claude_autostart_fast() -> bool {
     if has_startup_match(&["claude"]) {
         return true;
     }
-    if detect_msix_claude_startup_task() {
-        return true;
+    detect_msix_claude_startup_task()
+}
+
+fn matches_scheduled_task_lines(lines: &[String], keywords: &[&str]) -> bool {
+    for line in lines {
+        let lower = line.trim().to_lowercase();
+        if lower.is_empty() || is_self_guard_startup_entry(&lower) {
+            continue;
+        }
+        if keywords.iter().any(|k| lower.contains(k)) {
+            return true;
+        }
     }
-    detect_scheduled_task_match(&[], &["claude"])
+    false
+}
+
+#[cfg(windows)]
+fn detect_exact_scheduled_task_names(exact_names: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    for task_name in exact_names {
+        if let Ok(out) = crate::config::system_command("schtasks")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/Query", "/TN", task_name, "/XML"])
+            .output()
+        {
+            if out.status.success() {
+                let xml = decode_windows_cmd_output(&out.stdout);
+                if parse_schtasks_xml_autostart_enabled(&xml) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn detect_exact_scheduled_task_names(_exact_names: &[&str]) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn enumerate_enabled_boot_scheduled_tasks() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // 通用只读枚举所有非系统（排除 \Microsoft\*）且非禁用的计划任务（显式设置 UTF-8 编码防止中文任务名或路径乱码）
+    let ps_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+        Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -notlike '\\Microsoft\\*' -and $_.State -ne 'Disabled' } | ForEach-Object { \
+            $hasBoot = ($_.Triggers | Where-Object { $_.CimClass.CimClassName -match 'LogonTrigger|BootTrigger' -and $_.Enabled -ne $false }).Count -gt 0; \
+            if ($hasBoot) { \
+                $acts = ($_.Actions | ForEach-Object { \"$($_.Execute) $($_.Arguments)\" }) -join ' '; \
+                Write-Output (\"$($_.TaskName) | $acts\").ToLowerInvariant() \
+            } \
+        }";
+    if let Ok(out) = crate::config::system_command("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+fn enumerate_enabled_boot_scheduled_tasks() -> Vec<String> {
+    Vec::new()
 }
 
 /// 解析 Windows 计划任务导出的 XML：确认任务存在登录/开机触发器且未处于禁用状态
@@ -533,63 +625,6 @@ pub fn parse_schtasks_xml_autostart_enabled(xml: &str) -> bool {
             search_from = end;
         }
     }
-    false
-}
-
-#[cfg(windows)]
-fn detect_scheduled_task_match(exact_names: &[&str], keywords: &[&str]) -> bool {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    // 1. 优先快速精确查询已知任务名（<20ms，无需启动 PowerShell）
-    for task_name in exact_names {
-        if let Ok(out) = crate::config::system_command("schtasks")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/Query", "/TN", task_name, "/XML"])
-            .output()
-        {
-            if out.status.success() {
-                let xml = decode_windows_cmd_output(&out.stdout);
-                if parse_schtasks_xml_autostart_enabled(&xml) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    // 2. 通用只读枚举所有非禁用计划任务（显式设置 UTF-8 编码防止中文任务名或路径乱码）
-    let ps_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-        Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Disabled' } | ForEach-Object { \
-            $hasBoot = ($_.Triggers | Where-Object { $_.CimClass.CimClassName -match 'LogonTrigger|BootTrigger' -and $_.Enabled -ne $false }).Count -gt 0; \
-            if ($hasBoot) { \
-                $acts = ($_.Actions | ForEach-Object { \"$($_.Execute) $($_.Arguments)\" }) -join ' '; \
-                Write-Output (\"$($_.TaskName) | $acts\").ToLowerInvariant() \
-            } \
-        }";
-    if let Ok(out) = crate::config::system_command("powershell")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-        .output()
-    {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            for line in stdout.lines() {
-                let lower = line.trim().to_lowercase();
-                if lower.is_empty() || is_self_guard_startup_entry(&lower) {
-                    continue;
-                }
-                if keywords.iter().any(|k| lower.contains(k)) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
-}
-
-#[cfg(not(windows))]
-fn detect_scheduled_task_match(_exact_names: &[&str], _keywords: &[&str]) -> bool {
     false
 }
 

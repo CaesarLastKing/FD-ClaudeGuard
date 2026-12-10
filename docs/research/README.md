@@ -13,6 +13,7 @@
 | **03** | [03-claude-web-session-probe-findings.md](./03-claude-web-session-probe-findings.md) | **Claude 网页端 `sessionKey` 探测原理与真机实证沉淀**<br>竞品逆向拆解、多组织选主、`kyc_status`、`geo` vs `cf-ray` 错配、`account_banned` 实锤样本 | **协议真源参考** |
 | **04** | [04-github-ecosystem-and-agent-benchmark.md](./04-github-ecosystem-and-agent-benchmark.md) | **GitHub 开源监控/安全审计项目与 2026 Agent 多模型方案对标**<br>`ccusage` / `Usage-Monitor` / `claude-security-audit` / `T3 Code` / `Zed ACP` 与 `Magpie` 雷区 | **外部生态参考** |
 | **05** | [05-2026-12-09-wake-preblock-incident-and-observability.md](./05-2026-12-09-wake-preblock-incident-and-observability.md) | **2026-12-09 切网预阻断事故复盘与 v0.4.39 可观测性补全结论**<br>UTC 时间线毫秒级复盘、v0.4.39 覆盖边界判断、表驱动回归单测与 6 项观测/遥测迁移口径 | **已落地（观测补全）** |
+| **06** | [06-2026-12-09-startup-crash-and-preflight-concurrency.md](./06-2026-12-09-startup-crash-and-preflight-concurrency.md) | **2026-12-09 开机自启 406s 静默崩溃复盘与 Preflight 并发提速结论**<br>`0xc0000409` 崩溃实证、托盘重试与 30s `startup_stall` 看门狗、Preflight 分项耗时与并发压降至 `4.18s` 对比 | **已落地（P1 根治）** |
 
 ---
 

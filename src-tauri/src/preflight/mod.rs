@@ -28,7 +28,7 @@ use serde_json::json;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -61,6 +61,47 @@ pub struct AnthropicServiceStatus {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExitGeoSubTimings {
+    pub geo_api_ms: u64,
+    pub geo_source: String,
+    pub anthropic_api_ms: u64,
+    pub web_cf_ms: u64,
+    pub pure_rtt_ms: u64,
+    pub claude_trace_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightTimings {
+    pub total_ms: u64,
+    pub discover_endpoint_ms: u64,
+    pub mihomo_ipc_ms: u64,
+    pub probe_proxy_ms: u64,
+    pub probe_group_ms: u64,
+    pub parallel_phase_ms: u64,
+    pub tun_ms: u64,
+    pub dns_ms: u64,
+    pub exit_geo_ms: u64,
+    pub exit_geo_sub: ExitGeoSubTimings,
+    pub ipv6_ms: u64,
+    pub sys_env_ms: u64,
+    pub location_ms: u64,
+    pub ban_log_ms: u64,
+    pub single_acct_ms: u64,
+    pub endpoint_ms: u64,
+    pub privacy_ms: u64,
+    pub startup_ms: u64,
+    pub ntp_ms: u64,
+    pub firewall_ms: u64,
+    pub webrtc_ms: u64,
+    pub browser_ext_ms: u64,
+    pub anthropic_status_ms: u64,
+    pub timezone_ms: u64,
+    pub live_flow_ms: u64,
+}
+
 pub struct PreflightBundle {
     pub report: PreflightReport,
     pub snapshot: GuardSnapshot,
@@ -70,6 +111,8 @@ pub struct PreflightBundle {
     pub detected_org_id: Option<String>,
     /// 本次运行态规则深度审计报告（供账户审计槽位 12 等模块实时消费）
     pub rule_audit: ClaudeRuleAuditReport,
+    /// 本次体检全链路分项耗时（毫秒）
+    pub timings: PreflightTimings,
 }
 
 pub fn is_fake_ip_v4(ip: Ipv4Addr) -> bool {
@@ -328,7 +371,7 @@ pub async fn fetch_anthropic_official_status(mixed_port: Option<u16>) -> Anthrop
     };
     let Ok(c) = reqwest::Client::builder()
         .proxy(proxy)
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_millis(2500))
         .user_agent(NEUTRAL_HTTP_PROBE_UA)
         .build()
     else {
@@ -373,7 +416,9 @@ pub async fn fetch_anthropic_official_status(mixed_port: Option<u16>) -> Anthrop
 /// 并行执行全部两级三大纯粹操作边界真实探针（12 项必须 + 7 项建议，共 19 项）
 pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> PreflightBundle {
     let total_start = std::time::Instant::now();
+    let t_discover = std::time::Instant::now();
     let endpoint = discover_endpoint().await;
+    let discover_endpoint_ms = t_discover.elapsed().as_millis() as u64;
     crate::logger::log_event(
         "INFO",
         "preflight",
@@ -390,6 +435,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
     );
 
     // 命名管道请求串行执行（单次 <3ms），避免 Windows ERROR_PIPE_BUSY
+    let t_ipc = std::time::Instant::now();
     let (version_res, configs_res, proxies_res, rules_res) = match &endpoint {
         Some(ep) => {
             let v = fetch_version(ep).await;
@@ -405,6 +451,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
             Err("未连接 Mihomo".into()),
         ),
     };
+    let mihomo_ipc_ms = t_ipc.elapsed().as_millis() as u64;
 
     let mihomo_cfg = configs_res.as_ref().ok().cloned();
     // BUG-P1-13：Mihomo 离线时仍从 verge.yaml / clash-verge.yaml 读出真实端口（如 7897），避免退回 7890 导致 sys_env 假冲突死循环
@@ -417,9 +464,12 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         .map(|v| format!("Mihomo {}", v.version))
         .unwrap_or_else(|_| "未在线".into());
 
+    let t_proxy = std::time::Instant::now();
     let (item_proxy, clash_online) =
         probe_proxy_and_ports(endpoint.as_ref(), &clash_version, mixed_port).await;
+    let probe_proxy_ms = t_proxy.elapsed().as_millis() as u64;
 
+    let t_group = std::time::Instant::now();
     let (item_group, current_node, group_ok, node_is_blocked, rule_audit) = probe_group_and_rules(
         proxies_res.as_ref().ok(),
         rules_res.as_ref().ok(),
@@ -427,79 +477,162 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         cfg.locked_node_for_ip.as_deref(),
         cfg.lock_cf_and_stripe_to_claude,
     );
+    let probe_group_ms = t_group.elapsed().as_millis() as u64;
     let advisory_conflicts: Vec<CrossGroupConflict> = rule_audit
         .advisory_cross_group_conflicts()
         .into_iter()
         .cloned()
         .collect();
 
-    let (
-        item_tun,
-        item_dns,
-        (
-            item_geo,
-            item_opt_exit_geo,
-            exit_ip_masked,
-            exit_latency_ms,
-            exit_latency_label,
-            geo_country,
-            geo_blocked,
-            landing_sig,
-            landing_drifted,
-            cf_blocked,
-        ),
-        item_ipv6,
-        (item_sys_env, oauth_triggered),
-        item_location,
-        (item_ban, ban_triggered),
-        (item_acct, acct_conflict, detected_org_id),
-        (item_endpoint, endpoint_risk),
-        item_tel,
-        (item_boot, boot_risk),
-        item_ntp,
-        item_fw,
-        item_webrtc,
-        item_browser_ext,
-        anthropic_status,
-    ) = tokio::join!(
-        probe_tun_adapter(endpoint.as_ref(), mihomo_cfg.as_ref(), cfg.allow_tun_route_exclude),
-        probe_dns_fake_ip(mihomo_cfg.as_ref()),
-        probe_exit_geo(
-            mixed_port,
-            clash_online,
-            group_ok,
-            &current_node,
-            cfg,
-            &advisory_conflicts,
-        ),
-        probe_ipv6_windows_only(),
-        probe_system_proxy_and_env(mixed_port),
-        probe_windows_location_privacy(),
-        probe_local_ban_contamination(&current_node),
-        probe_single_account_lock(),
-        probe_claude_official_endpoint(),
-        probe_claude_privacy_settings(),
-        async {
-            let boot_start = cfg.boot_start;
-            let audit = tokio::task::spawn_blocking(move || audit_windows_startup_items(boot_start))
-                .await
-                .unwrap_or_else(|_| audit_windows_startup_items(boot_start));
-            let item = build_startup_item(&audit);
-            (item, audit.claude_autostart_risk)
-        },
-        probe_ntp_drift(),
-        probe_firewall_ready(),
-        probe_browser_webrtc_policy(),
-        probe_browser_proxy_extensions(),
-        fetch_anthropic_official_status(if clash_online { Some(mixed_port) } else { None }),
-    );
+    // 通过 oneshot 将 `probe_single_account_lock` 的 `scan_local_profile` 衍生的 `bound_geo` 零重复扫盘传递给 `probe_exit_geo`
+    let (bound_geo_tx, bound_geo_rx) = tokio::sync::oneshot::channel::<Option<String>>();
 
+    let t_parallel = std::time::Instant::now();
+    let (
+        (item_tun, tun_ms),
+        (item_dns, dns_ms),
+        (
+            (
+                item_geo,
+                item_opt_exit_geo,
+                exit_ip_masked,
+                exit_latency_ms,
+                exit_latency_label,
+                geo_country,
+                geo_blocked,
+                landing_sig,
+                landing_drifted,
+                cf_blocked,
+                exit_geo_sub,
+            ),
+            exit_geo_ms,
+        ),
+        (item_ipv6, ipv6_ms),
+        ((item_sys_env, oauth_triggered), sys_env_ms),
+        (item_location, location_ms),
+        ((item_ban, ban_triggered), ban_log_ms),
+        ((item_acct, acct_conflict, detected_org_id), single_acct_ms),
+        ((item_endpoint, endpoint_risk), endpoint_ms),
+        (item_tel, privacy_ms),
+        ((item_boot, boot_risk), startup_ms),
+        (item_ntp, ntp_ms),
+        (item_fw, firewall_ms),
+        (item_webrtc, webrtc_ms),
+        (item_browser_ext, browser_ext_ms),
+        (anthropic_status, anthropic_status_ms),
+    ) = tokio::join!(
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_tun_adapter(endpoint.as_ref(), mihomo_cfg.as_ref(), cfg.allow_tun_route_exclude).await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_dns_fake_ip(mihomo_cfg.as_ref()).await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_exit_geo(
+                endpoint.as_ref(),
+                mixed_port,
+                clash_online,
+                group_ok,
+                &current_node,
+                cfg,
+                &advisory_conflicts,
+                bound_geo_rx,
+            ).await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_ipv6_windows_only().await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_system_proxy_and_env(mixed_port).await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_windows_location_privacy().await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_local_ban_contamination(&current_node).await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_single_account_lock(Some(bound_geo_tx)).await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_claude_official_endpoint().await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_claude_privacy_settings().await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let boot_start = cfg.boot_start;
+            let audit = tokio::time::timeout(
+                Duration::from_secs(6),
+                tokio::task::spawn_blocking(move || audit_windows_startup_items(boot_start)),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| crate::state::StartupAuditReport {
+                entries: Vec::new(),
+                claude_autostart_risk: false,
+            });
+            let item = build_startup_item(&audit);
+            ((item, audit.claude_autostart_risk), t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_ntp_drift().await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_firewall_ready().await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_browser_webrtc_policy().await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = probe_browser_proxy_extensions().await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let r = fetch_anthropic_official_status(if clash_online { Some(mixed_port) } else { None }).await;
+            (r, t.elapsed().as_millis() as u64)
+        },
+    );
+    let parallel_phase_ms = t_parallel.elapsed().as_millis() as u64;
+
+    let t_tz = std::time::Instant::now();
     let effective_region_for_tz = if !geo_country.is_empty() {
         geo_country.clone()
     } else {
         extract_region_code(&current_node)
     };
     let item_tz = probe_system_timezone_consistency(&effective_region_for_tz);
+    let timezone_ms = t_tz.elapsed().as_millis() as u64;
 
     // 严格按「修改对象」三大纯粹边界排序：改 Clash(5) + 改系统(3) + 改 Claude(4) + 建议优化(7，其中出口合规性紧跟时区下方)
     let items = vec![
@@ -652,6 +785,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         .any(|i| i.id == "node_geo" && i.status == CheckStatus::Fail);
     let node_unusable_now = geo_failed || node_is_blocked || geo_blocked || cf_blocked;
     let node_has_issue = node_unusable_now || landing_drifted;
+    let t_live_flow = std::time::Instant::now();
     let live_flow_anomalies = if clash_online {
         crate::killswitch::get_live_claude_connections()
             .await
@@ -661,6 +795,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
     } else {
         0
     };
+    let live_flow_ms = t_live_flow.elapsed().as_millis() as u64;
 
     let snapshot = GuardSnapshot {
         health_level,
@@ -722,6 +857,33 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
     let elapsed_ms = total_start.elapsed().as_millis() as u64;
     crate::telemetry::record_preflight_latency_ms(elapsed_ms);
     crate::telemetry::record_preflight_for_wake_window();
+    let timings = PreflightTimings {
+        total_ms: elapsed_ms,
+        discover_endpoint_ms,
+        mihomo_ipc_ms,
+        probe_proxy_ms,
+        probe_group_ms,
+        parallel_phase_ms,
+        tun_ms,
+        dns_ms,
+        exit_geo_ms,
+        exit_geo_sub,
+        ipv6_ms,
+        sys_env_ms,
+        location_ms,
+        ban_log_ms,
+        single_acct_ms,
+        endpoint_ms,
+        privacy_ms,
+        startup_ms,
+        ntp_ms,
+        firewall_ms,
+        webrtc_ms,
+        browser_ext_ms,
+        anthropic_status_ms,
+        timezone_ms,
+        live_flow_ms,
+    };
     crate::logger::log_event(
         "INFO",
         "preflight",
@@ -748,7 +910,8 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
             "region": snapshot.region_code,
             "landingDrifted": landing_drifted,
             "cfBlocked": cf_blocked,
-            "failedMust": failed_ids
+            "failedMust": failed_ids,
+            "timingsMs": timings
         })),
     );
 
@@ -762,6 +925,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         detected_landing_sig: landing_sig,
         detected_org_id,
         rule_audit,
+        timings,
     }
 }
 
@@ -784,32 +948,44 @@ async fn probe_proxy_and_ports(
     clash_version: &str,
     mixed_port: u16,
 ) -> (PreflightItem, bool) {
-    let port_open = tokio::task::spawn_blocking(move || {
-        TcpStream::connect_timeout(
-            &SocketAddr::from(([127, 0, 0, 1], mixed_port)),
+    // 并发探测本机 mixed_port 与 4 个常见冲突端口，消除 4×200ms 串行前置等待
+    let port_open_fut = async move {
+        tokio::time::timeout(
             Duration::from_millis(450),
+            tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], mixed_port))),
         )
-        .is_ok()
-    })
-    .await
-    .unwrap_or(false);
-
-    let conflict_ports = tokio::task::spawn_blocking(move || {
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+    };
+    let conflict_ports_fut = async move {
         let candidates = [12334u16, 10808, 10809, 7897];
-        candidates
-            .into_iter()
-            .filter(|&p| p != mixed_port)
-            .filter(|&p| {
-                TcpStream::connect_timeout(
-                    &SocketAddr::from(([127, 0, 0, 1], p)),
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, p) in candidates.into_iter().enumerate() {
+            if p == mixed_port {
+                continue;
+            }
+            set.spawn(async move {
+                let open = tokio::time::timeout(
                     Duration::from_millis(200),
+                    tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], p))),
                 )
-                .is_ok()
-            })
-            .collect::<Vec<u16>>()
-    })
-    .await
-    .unwrap_or_default();
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+                (idx, p, open)
+            });
+        }
+        let mut hits: Vec<(usize, u16)> = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok((idx, p, true)) = res {
+                hits.push((idx, p));
+            }
+        }
+        hits.sort_by_key(|(idx, _)| *idx);
+        hits.into_iter().map(|(_, p)| p).collect::<Vec<u16>>()
+    };
+    let (port_open, conflict_ports) = tokio::join!(port_open_fut, conflict_ports_fut);
 
     let ep_str = endpoint
         .map(|e| e.display_label())
@@ -1217,12 +1393,14 @@ fn probe_group_and_rules_with_script(
 /// 1) 必须项 `node_geo`（「出口节点真实可达性」）：仅校硬底线（非禁区、非 CF 403 拉黑、非高危滥用/公共代理、`api.anthropic.com` 真实可达）；
 /// 2) 建议项 `opt_exit_geo`（「出口节点合规性与属地一致性」，排在 `opt_tz` 时区正下方）：承接账号属地跨洲一致性、24h 落地 IP 漂移、网页 CF 弹盾与 IP 纯净度参考，不阻断启动。
 async fn probe_exit_geo(
+    endpoint: Option<&MihomoEndpoint>,
     mixed_port: u16,
     clash_online: bool,
     group_ok: bool,
     current_node: &str,
     cfg: &AppConfig,
     advisory_conflicts: &[CrossGroupConflict],
+    bound_geo_rx: tokio::sync::oneshot::Receiver<Option<String>>,
 ) -> (
     PreflightItem,
     PreflightItem,
@@ -1234,6 +1412,7 @@ async fn probe_exit_geo(
     Option<String>,
     bool,
     bool,
+    ExitGeoSubTimings,
 ) {
     let make_opt_placeholder = |status: CheckStatus, summary: String, evidence: String, guide: String| PreflightItem {
         id: "opt_exit_geo".into(),
@@ -1282,6 +1461,7 @@ async fn probe_exit_geo(
             None,
             false,
             false,
+            ExitGeoSubTimings::default(),
         );
     }
 
@@ -1359,6 +1539,7 @@ async fn probe_exit_geo(
                 None,
                 false,
                 rec.cf_blocked,
+                ExitGeoSubTimings::default(),
             );
         }
 
@@ -1398,34 +1579,103 @@ async fn probe_exit_geo(
             None,
             false,
             false,
+            ExitGeoSubTimings::default(),
         );
     }
 
     let proxy_url = format!("http://127.0.0.1:{mixed_port}");
     let start = std::time::Instant::now();
+    // 复用外层已发现的 Mihomo 端点，不再重复 discover_endpoint()，并加上单项硬超时
     let pure_rtt_fut = async {
-        if let Some(ep) = discover_endpoint().await {
-            crate::mihomo::probe_node_delay_via_mihomo(
-                &ep,
-                current_node,
-                "http://cp.cloudflare.com/generate_204",
-                3200,
-                "204",
+        let t = std::time::Instant::now();
+        let r = match endpoint {
+            Some(ep) => tokio::time::timeout(
+                Duration::from_millis(2600),
+                crate::mihomo::probe_node_delay_via_mihomo(
+                    ep,
+                    current_node,
+                    "http://cp.cloudflare.com/generate_204",
+                    2400,
+                    "204",
+                ),
             )
             .await
-        } else {
-            None
-        }
+            .ok()
+            .flatten(),
+            None => None,
+        };
+        (r, t.elapsed().as_millis() as u64)
     };
-    let (probe_res, anthropic_probe, web_cf_challenge, pure_rtt, claude_trace_samples) =
-        tokio::join!(
-            probe_geo_via_proxy(&proxy_url),
-            probe_anthropic_reachability(&proxy_url),
-            probe_claude_web_cf_challenge(&proxy_url),
-            pure_rtt_fut,
-            crate::mihomo::collect_claude_trace_samples(&proxy_url, 2, 140),
-        );
+    let (
+        (probe_res, geo_api_ms),
+        (anthropic_probe, anthropic_api_ms),
+        (web_cf_challenge, web_cf_ms),
+        (pure_rtt, pure_rtt_ms),
+        (claude_trace_samples, claude_trace_ms),
+        bound_geo_shared,
+    ) = tokio::join!(
+        async {
+            let t = std::time::Instant::now();
+            let res = tokio::time::timeout(
+                Duration::from_millis(4500),
+                probe_geo_via_proxy(&proxy_url),
+            )
+            .await
+            .unwrap_or_else(|_| Err("多源出口 IP 探测总超时（4.5s）".into()));
+            (res, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let res = tokio::time::timeout(
+                Duration::from_millis(4500),
+                probe_anthropic_reachability(&proxy_url),
+            )
+            .await
+            .unwrap_or_else(|_| (false, false, "探测 Anthropic API 超时 (4.5s)".into()));
+            (res, t.elapsed().as_millis() as u64)
+        },
+        async {
+            let t = std::time::Instant::now();
+            let res = tokio::time::timeout(
+                Duration::from_millis(3200),
+                probe_claude_web_cf_challenge(&proxy_url),
+            )
+            .await
+            .unwrap_or(false);
+            (res, t.elapsed().as_millis() as u64)
+        },
+        pure_rtt_fut,
+        async {
+            let t = std::time::Instant::now();
+            let res = tokio::time::timeout(
+                Duration::from_millis(2800),
+                crate::mihomo::collect_claude_trace_samples(&proxy_url, 2, 80),
+            )
+            .await
+            .unwrap_or_default();
+            (res, t.elapsed().as_millis() as u64)
+        },
+        async {
+            // 与 probe_single_account_lock 共享本地 profile 扫描结果，彻底消灭后置串行 2.1s 重复扫盘
+            tokio::time::timeout(Duration::from_secs(4), bound_geo_rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+        },
+    );
     let elapsed_ms = pure_rtt.unwrap_or_else(|| start.elapsed().as_millis() as u32);
+    let sub_timings = ExitGeoSubTimings {
+        geo_api_ms,
+        geo_source: probe_res
+            .as_ref()
+            .map(|g| g.source.to_string())
+            .unwrap_or_else(|_| "failed".into()),
+        anthropic_api_ms,
+        web_cf_ms,
+        pure_rtt_ms,
+        claude_trace_ms,
+    };
 
     match probe_res {
         Ok(geo) => {
@@ -1645,7 +1895,8 @@ async fn probe_exit_geo(
             };
 
             // 建议项 `opt_exit_geo`（出口节点合规性与属地一致性，排在时区下方，不阻断启动）
-            let bound_geo = crate::account_audit::load_bound_workspace_geo("default");
+            // 复用本轮并发 `probe_single_account_lock` 已扫描的归属地缓存，零重复扫盘
+            let bound_geo = bound_geo_shared;
             let geo_cons = crate::account_audit::evaluate_geo_consistency(
                 bound_geo.as_deref(),
                 Some(&country),
@@ -1853,6 +2104,7 @@ async fn probe_exit_geo(
                 Some(landing_sig),
                 landing_drifted,
                 cf_blocked,
+                sub_timings,
             )
         }
         Err(err) => (
@@ -1885,6 +2137,7 @@ async fn probe_exit_geo(
             None,
             false,
             false,
+            sub_timings,
         ),
     }
 }
@@ -2055,10 +2308,10 @@ async fn probe_anthropic_reachability(proxy_url: &str) -> (bool, bool, String) {
     };
 
     let mut last_err = String::new();
-    for (attempt, timeout_secs) in [(0usize, 4u64), (1usize, 5u64)] {
+    for (attempt, timeout_ms) in [(0usize, 2400u64), (1usize, 2400u64)] {
         let Ok(client) = reqwest::Client::builder()
             .proxy(proxy.clone())
-            .timeout(Duration::from_secs(timeout_secs))
+            .timeout(Duration::from_millis(timeout_ms))
             .user_agent(NEUTRAL_HTTP_PROBE_UA)
             .build()
         else {
@@ -2093,7 +2346,7 @@ async fn probe_anthropic_reachability(proxy_url: &str) -> (bool, bool, String) {
                 }
                 if code >= 500 && attempt == 0 {
                     last_err = format!("临时服务端错误 HTTP {code}");
-                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 }
                 return (true, false, format!("响应 HTTP {code}"));
@@ -2101,7 +2354,7 @@ async fn probe_anthropic_reachability(proxy_url: &str) -> (bool, bool, String) {
             Err(e) => {
                 last_err = format!("连接异常: {e}");
                 if attempt == 0 {
-                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
         }
@@ -2117,7 +2370,7 @@ async fn probe_claude_web_cf_challenge(proxy_url: &str) -> bool {
     };
     let Ok(client) = reqwest::Client::builder()
         .proxy(proxy)
-        .timeout(Duration::from_secs(4))
+        .timeout(Duration::from_millis(3000))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
         .build()
     else {
@@ -2141,234 +2394,307 @@ async fn probe_claude_web_cf_challenge(proxy_url: &str) -> bool {
     }
 }
 
+async fn probe_geo_ipapi_is(client: reqwest::Client) -> Option<GeoProbeInfo> {
+    let resp = client.get("https://api.ipapi.is/").send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let ip = val.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+    let country = val
+        .get("location")
+        .and_then(|l| l.get("country_code"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if ip.is_empty() || country.is_empty() {
+        return None;
+    }
+    let asn_num = val
+        .get("asn")
+        .and_then(|a| a.get("asn"))
+        .and_then(|v| v.as_u64())
+        .map(|n| format!("AS{n}"))
+        .unwrap_or_default();
+    let asn_org_name = val
+        .get("asn")
+        .and_then(|a| a.get("org"))
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("company").and_then(|c| c.get("name")).and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let org = format!("{asn_num} {asn_org_name}").trim().to_string();
+    let region_name = val
+        .get("location")
+        .and_then(|l| l.get("state"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let city = val
+        .get("location")
+        .and_then(|l| l.get("city"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let timezone = val
+        .get("location")
+        .and_then(|l| l.get("timezone"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let asn_type_hosting = val
+        .get("asn")
+        .and_then(|a| a.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|t| t.eq_ignore_ascii_case("hosting"))
+        .unwrap_or(false);
+    let company_type_hosting = val
+        .get("company")
+        .and_then(|c| c.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|t| t.eq_ignore_ascii_case("hosting"))
+        .unwrap_or(false);
+    let is_dc = match val.get("is_datacenter").and_then(|v| v.as_bool()) {
+        Some(true) => Some(true),
+        Some(false) if asn_type_hosting || company_type_hosting => Some(true),
+        other => other,
+    };
+    Some(GeoProbeInfo {
+        ip: ip.to_string(),
+        country: country.to_uppercase(),
+        region_name,
+        city,
+        timezone,
+        asn_org: org,
+        source: "api.ipapi.is",
+        is_datacenter: is_dc,
+        is_vpn: val.get("is_vpn").and_then(|v| v.as_bool()),
+        is_proxy: val.get("is_proxy").and_then(|v| v.as_bool()),
+        is_abuser: val.get("is_abuser").and_then(|v| v.as_bool()),
+    })
+}
+
+async fn probe_geo_ipinfo_io(client: reqwest::Client) -> Option<GeoProbeInfo> {
+    let resp = client.get("https://ipinfo.io/json").send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let ip = val.get("ip").and_then(|v| v.as_str())?;
+    let country = val.get("country").and_then(|v| v.as_str())?;
+    if ip.is_empty() || country.is_empty() {
+        return None;
+    }
+    Some(GeoProbeInfo {
+        ip: ip.to_string(),
+        country: country.to_uppercase(),
+        region_name: val.get("region").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        city: val.get("city").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        timezone: val.get("timezone").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        asn_org: val.get("org").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        source: "ipinfo.io",
+        is_datacenter: None,
+        is_vpn: None,
+        is_proxy: None,
+        is_abuser: None,
+    })
+}
+
+async fn probe_geo_ip_api_com(client: reqwest::Client) -> Option<GeoProbeInfo> {
+    let resp = client
+        .get("http://ip-api.com/json/?fields=status,countryCode,regionName,city,timezone,query,org,isp,as,proxy,hosting,mobile")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    if val.get("status").and_then(|v| v.as_str()) != Some("success") {
+        return None;
+    }
+    let ip = val.get("query").and_then(|v| v.as_str()).unwrap_or("");
+    let country = val.get("countryCode").and_then(|v| v.as_str()).unwrap_or("");
+    if ip.is_empty() || country.is_empty() {
+        return None;
+    }
+    let as_str = val.get("as").and_then(|v| v.as_str()).unwrap_or("");
+    let org_str = val.get("org").and_then(|v| v.as_str()).unwrap_or("");
+    let asn_org = if !as_str.is_empty() {
+        as_str.to_string()
+    } else {
+        org_str.to_string()
+    };
+    Some(GeoProbeInfo {
+        ip: ip.to_string(),
+        country: country.to_uppercase(),
+        region_name: val.get("regionName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        city: val.get("city").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        timezone: val.get("timezone").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        asn_org,
+        source: "ip-api.com",
+        is_datacenter: val.get("hosting").and_then(|v| v.as_bool()),
+        is_vpn: None,
+        is_proxy: val.get("proxy").and_then(|v| v.as_bool()),
+        is_abuser: None,
+    })
+}
+
+async fn probe_geo_country_is(client: reqwest::Client) -> Option<GeoProbeInfo> {
+    let resp = client.get("https://api.country.is/").send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let ip = val.get("ip").and_then(|v| v.as_str())?;
+    let country = val.get("country").and_then(|v| v.as_str())?;
+    if ip.is_empty() || country.is_empty() {
+        return None;
+    }
+    Some(GeoProbeInfo {
+        ip: ip.to_string(),
+        country: country.to_uppercase(),
+        region_name: String::new(),
+        city: String::new(),
+        timezone: String::new(),
+        asn_org: String::new(),
+        source: "api.country.is",
+        is_datacenter: None,
+        is_vpn: None,
+        is_proxy: None,
+        is_abuser: None,
+    })
+}
+
+/// 多源出口 IP 并发竞速探测（彻底消除主源超时 5000ms 串行空等）：
+/// - 同时并发请求高完整度主源 `api.ipapi.is`（含 datacenter/vpn/proxy/abuser）、`ip-api.com`（含 hosting/proxy）与 `ipinfo.io`（各 2.6s 超时）；
+/// - `api.ipapi.is` 返回即刻优先采用；若备选源先返回，则为主源保留 400ms 短优先窗口，窗口结束仍未返回则立即采用备选（优先保留风控字段更全的 `ip-api.com`）；
+/// - 三源均失败才兜底 `api.country.is`（1.8s 超时）。
 pub async fn probe_geo_via_proxy(proxy_url: &str) -> Result<GeoProbeInfo, String> {
     let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| format!("构造代理配置失败: {e}"))?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_millis(2600))
         .user_agent(NEUTRAL_HTTP_PROBE_UA)
         .build()
         .map_err(|e| format!("构造探测客户端失败: {e}"))?;
 
-    // 1. 优先 HTTPS：api.ipapi.is（返回完整 is_datacenter / is_vpn / is_proxy / is_abuser）
-    if let Ok(resp) = client.get("https://api.ipapi.is/").send().await {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                let ip = val.get("ip").and_then(|v| v.as_str()).unwrap_or("");
-                let country = val
-                    .get("location")
-                    .and_then(|l| l.get("country_code"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if !ip.is_empty() && !country.is_empty() {
-                    let asn_num = val
-                        .get("asn")
-                        .and_then(|a| a.get("asn"))
-                        .and_then(|v| v.as_u64())
-                        .map(|n| format!("AS{n}"))
-                        .unwrap_or_default();
-                    let asn_org_name = val
-                        .get("asn")
-                        .and_then(|a| a.get("org"))
-                        .and_then(|v| v.as_str())
-                        .or_else(|| val.get("company").and_then(|c| c.get("name")).and_then(|v| v.as_str()))
-                        .unwrap_or("");
-                    let org = format!("{asn_num} {asn_org_name}").trim().to_string();
-                    let region_name = val
-                        .get("location")
-                        .and_then(|l| l.get("state"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let city = val
-                        .get("location")
-                        .and_then(|l| l.get("city"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let timezone = val
-                        .get("location")
-                        .and_then(|l| l.get("timezone"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let asn_type_hosting = val
-                        .get("asn")
-                        .and_then(|a| a.get("type"))
-                        .and_then(|v| v.as_str())
-                        .map(|t| t.eq_ignore_ascii_case("hosting"))
-                        .unwrap_or(false);
-                    let company_type_hosting = val
-                        .get("company")
-                        .and_then(|c| c.get("type"))
-                        .and_then(|v| v.as_str())
-                        .map(|t| t.eq_ignore_ascii_case("hosting"))
-                        .unwrap_or(false);
-                    let is_dc = match val.get("is_datacenter").and_then(|v| v.as_bool()) {
-                        Some(true) => Some(true),
-                        Some(false) if asn_type_hosting || company_type_hosting => Some(true),
-                        other => other,
-                    };
-                    return Ok(GeoProbeInfo {
-                        ip: ip.to_string(),
-                        country: country.to_uppercase(),
-                        region_name,
-                        city,
-                        timezone,
-                        asn_org: org,
-                        source: "api.ipapi.is",
-                        is_datacenter: is_dc,
-                        is_vpn: val.get("is_vpn").and_then(|v| v.as_bool()),
-                        is_proxy: val.get("is_proxy").and_then(|v| v.as_bool()),
-                        is_abuser: val.get("is_abuser").and_then(|v| v.as_bool()),
-                    });
+    // 0 = api.ipapi.is (最高完整度), 1 = ip-api.com (含 hosting/proxy), 2 = ipinfo.io
+    let mut set = tokio::task::JoinSet::new();
+    let c0 = client.clone();
+    set.spawn(async move { (0u8, probe_geo_ipapi_is(c0).await) });
+    let c1 = client.clone();
+    set.spawn(async move { (1u8, probe_geo_ip_api_com(c1).await) });
+    let c2 = client.clone();
+    set.spawn(async move { (2u8, probe_geo_ipinfo_io(c2).await) });
+
+    let mut primary_done = false;
+    let mut best_fallback: Option<(u8, GeoProbeInfo)> = None;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next_res = match grace_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(item) => item,
+                Err(_) => break,
+            },
+            None => set.join_next().await,
+        };
+        let Some(joined) = next_res else {
+            break;
+        };
+        let Ok((rank, maybe_info)) = joined else {
+            continue;
+        };
+        if rank == 0 {
+            primary_done = true;
+            if let Some(info) = maybe_info {
+                set.abort_all();
+                return Ok(info);
+            }
+            // 主源已失败：若已有备选，立即返回；否则继续等其余备选
+            if let Some((_, fb)) = best_fallback.take() {
+                set.abort_all();
+                return Ok(fb);
+            }
+        } else if let Some(info) = maybe_info {
+            let replace = best_fallback
+                .as_ref()
+                .map(|(cur_rank, _)| rank < *cur_rank)
+                .unwrap_or(true);
+            if replace {
+                best_fallback = Some((rank, info));
+            }
+            if primary_done {
+                if let Some((_, fb)) = best_fallback.take() {
+                    set.abort_all();
+                    return Ok(fb);
                 }
+            } else if grace_deadline.is_none() {
+                // 备选已就绪：给主源 api.ipapi.is 最多 400ms 优先窗口，不拖慢整体延迟
+                grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(400));
             }
         }
     }
 
-    // 2. 备选 HTTPS：ipinfo.io（返回 country / region / city / timezone 与 org/ASN）
-    if let Ok(resp) = client.get("https://ipinfo.io/json").send().await {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let (Some(ip), Some(country)) = (
-                    val.get("ip").and_then(|v| v.as_str()),
-                    val.get("country").and_then(|v| v.as_str()),
-                ) {
-                    let org = val
-                        .get("org")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let region_name = val
-                        .get("region")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let city = val
-                        .get("city")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let timezone = val
-                        .get("timezone")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    return Ok(GeoProbeInfo {
-                        ip: ip.to_string(),
-                        country: country.to_uppercase(),
-                        region_name,
-                        city,
-                        timezone,
-                        asn_org: org,
-                        source: "ipinfo.io",
-                        is_datacenter: None,
-                        is_vpn: None,
-                        is_proxy: None,
-                        is_abuser: None,
-                    });
-                }
-            }
-        }
+    set.abort_all();
+    if let Some((_, fb)) = best_fallback {
+        return Ok(fb);
     }
 
-    // 3. 兜底回退：ip-api.com（当 HTTPS 源限流或不可达时启用）
-    if let Ok(resp) = client
-        .get("http://ip-api.com/json/?fields=status,countryCode,regionName,city,timezone,query,org,isp,as,proxy,hosting,mobile")
-        .send()
-        .await
+    // 全部主/备源均失败，最后兜底 api.country.is
+    if let Ok(Some(info)) = tokio::time::timeout(
+        Duration::from_millis(1800),
+        probe_geo_country_is(client),
+    )
+    .await
     {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                if val.get("status").and_then(|v| v.as_str()) == Some("success") {
-                    let ip = val.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    let country = val.get("countryCode").and_then(|v| v.as_str()).unwrap_or("");
-                    if !ip.is_empty() && !country.is_empty() {
-                        let as_str = val.get("as").and_then(|v| v.as_str()).unwrap_or("");
-                        let org_str = val.get("org").and_then(|v| v.as_str()).unwrap_or("");
-                        let asn_org = if !as_str.is_empty() {
-                            as_str.to_string()
-                        } else {
-                            org_str.to_string()
-                        };
-                        return Ok(GeoProbeInfo {
-                            ip: ip.to_string(),
-                            country: country.to_uppercase(),
-                            region_name: val
-                                .get("regionName")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            city: val
-                                .get("city")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            timezone: val
-                                .get("timezone")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            asn_org,
-                            source: "ip-api.com",
-                            is_datacenter: val.get("hosting").and_then(|v| v.as_bool()),
-                            is_vpn: None,
-                            is_proxy: val.get("proxy").and_then(|v| v.as_bool()),
-                            is_abuser: None,
-                        });
-                    }
-                }
-            }
-        }
+        return Ok(info);
     }
 
-    if let Ok(resp) = client.get("https://api.country.is/").send().await {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let (Some(ip), Some(country)) = (
-                    val.get("ip").and_then(|v| v.as_str()),
-                    val.get("country").and_then(|v| v.as_str()),
-                ) {
-                    return Ok(GeoProbeInfo {
-                        ip: ip.to_string(),
-                        country: country.to_uppercase(),
-                        region_name: String::new(),
-                        city: String::new(),
-                        timezone: String::new(),
-                        asn_org: String::new(),
-                        source: "api.country.is",
-                        is_datacenter: None,
-                        is_vpn: None,
-                        is_proxy: None,
-                        is_abuser: None,
-                    });
-                }
-            }
-        }
-    }
-
-    Err("多源出口 IP 探测均未成功响应（api.ipapi.is / ipinfo.io / api.country.is）".into())
+    Err("多源出口 IP 探测均未成功响应（api.ipapi.is / ip-api.com / ipinfo.io / api.country.is）".into())
 }
 
 /// 增量 16 + R2-P1-13：检查并修复 Windows 物理网卡 IPv6 绑定、非 Clash 虚拟网卡全球单播 IPv6、Teredo 隧道与外网 IPv6 探针
+/// 并发执行「原生 Win32+注册表网卡 IPv6 检查 (<5ms)」「OEM 安全解码 netsh Teredo 检测」「外网 IPv6 TCP 1200ms 探针」，
+/// 彻底消除加载 3 个 PowerShell CIM 模块导致的 >6s 超时与 1.2s 串行累加。
 async fn probe_ipv6_windows_only() -> PreflightItem {
+    let adapters_fut = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::task::spawn_blocking(inspect_windows_ipv6_adapters_fast),
+    );
+    let teredo_fut = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::task::spawn_blocking(inspect_windows_teredo_oem_safe),
+    );
+    let tcp_probe_fut = async {
+        let target: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(1200),
+            tokio::net::TcpStream::connect(target),
+        )
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false)
+    };
+
+    let (adapters_res, teredo_res, ipv6_reachable) =
+        tokio::join!(adapters_fut, teredo_fut, tcp_probe_fut);
+
     let (
         enabled_adapters,
         ignored_tun_adapters,
         non_clash_global_v6_adapters,
-        teredo_enabled,
+        fallback_teredo,
         reg_disabled_components,
-    ) = tokio::task::spawn_blocking(inspect_windows_ipv6)
-        .await
-        .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new(), false, None));
-
-    let ipv6_reachable = tokio::task::spawn_blocking(|| {
-        let target: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
-        TcpStream::connect_timeout(&target, Duration::from_millis(1200)).is_ok()
-    })
-    .await
-    .unwrap_or(false);
+    ) = adapters_res
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_else(|| (Vec::new(), Vec::new(), Vec::new(), None, None));
+    let teredo_enabled = teredo_res
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten()
+        .or(fallback_teredo)
+        .unwrap_or(false);
 
     let layer_adapter_ok = enabled_adapters.is_empty();
     let layer_probe_ok = !ipv6_reachable;
@@ -2637,10 +2963,182 @@ async fn probe_system_proxy_and_env(mixed_port: u16) -> (PreflightItem, bool) {
     )
 }
 
+/// 原生 Win32 `GetAdaptersAddresses` 毫秒级快照（<3ms，零 PowerShell）：
+/// 供 `inspect_wintun_adapter`、`detect_physical_adapters_with_loopback_dns` 与 `inspect_windows_ipv6_adapters_fast` 共享使用
+#[cfg(windows)]
+struct NativeWinAdapterSnapshot {
+    if_index: u32,
+    adapter_guid: String,
+    friendly_name: String,
+    description: String,
+    is_up: bool,
+    ipv4_dns_has_loopback: bool,
+    has_global_unicast_v6: bool,
+}
+
+#[cfg(windows)]
+unsafe fn pwstr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 1024 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
+#[cfg(windows)]
+unsafe fn pstr_to_string(ptr: *const u8) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 256 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned()
+}
+
+#[cfg(windows)]
+fn query_windows_adapters_via_iphlpapi() -> Result<Vec<NativeWinAdapterSnapshot>, u32> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+        IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+    };
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    let mut buf_len: u32 = 48 * 1024;
+    let mut buf = vec![0u8; buf_len as usize];
+
+    let mut rc = unsafe {
+        GetAdaptersAddresses(
+            AF_UNSPEC as u32,
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut buf_len,
+        )
+    };
+    if rc == ERROR_BUFFER_OVERFLOW && buf_len > 0 && buf_len <= 8 * 1024 * 1024 {
+        buf.resize(buf_len as usize, 0);
+        rc = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            )
+        };
+    }
+    if rc != ERROR_SUCCESS {
+        return Err(rc);
+    }
+
+    let mut result = Vec::new();
+    let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    let mut guard_steps = 0usize;
+    while !cur.is_null() && guard_steps < 512 {
+        guard_steps += 1;
+        let adapter = unsafe { &*cur };
+        let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+        let adapter_guid = unsafe { pstr_to_string(adapter.AdapterName) };
+        let friendly_name = unsafe { pwstr_to_string(adapter.FriendlyName) };
+        let description = unsafe { pwstr_to_string(adapter.Description) };
+        let is_up = adapter.OperStatus == IfOperStatusUp;
+
+        let mut ipv4_dns_has_loopback = false;
+        let mut dns = adapter.FirstDnsServerAddress;
+        let mut dns_steps = 0usize;
+        while !dns.is_null() && dns_steps < 32 {
+            dns_steps += 1;
+            let dns_entry = unsafe { &*dns };
+            if !dns_entry.Address.lpSockaddr.is_null()
+                && dns_entry.Address.iSockaddrLength as usize >= std::mem::size_of::<SOCKADDR_IN>()
+            {
+                let sa = unsafe { &*dns_entry.Address.lpSockaddr };
+                if sa.sa_family == AF_INET {
+                    let sin = unsafe { &*(dns_entry.Address.lpSockaddr as *const SOCKADDR_IN) };
+                    let bytes = unsafe { sin.sin_addr.S_un.S_addr.to_ne_bytes() };
+                    if bytes == [127, 0, 0, 1] {
+                        ipv4_dns_has_loopback = true;
+                        break;
+                    }
+                }
+            }
+            dns = dns_entry.Next;
+        }
+
+        let mut has_global_unicast_v6 = false;
+        let mut uni = adapter.FirstUnicastAddress;
+        let mut uni_steps = 0usize;
+        while !uni.is_null() && uni_steps < 64 {
+            uni_steps += 1;
+            let uni_entry = unsafe { &*uni };
+            if !uni_entry.Address.lpSockaddr.is_null()
+                && uni_entry.Address.iSockaddrLength as usize >= std::mem::size_of::<SOCKADDR_IN6>()
+            {
+                let sa = unsafe { &*uni_entry.Address.lpSockaddr };
+                if sa.sa_family == AF_INET6 {
+                    let sin6 = unsafe { &*(uni_entry.Address.lpSockaddr as *const SOCKADDR_IN6) };
+                    let b = unsafe { sin6.sin6_addr.u.Byte };
+                    // 2000::/3 全球单播 IPv6（即 2xxx: / 3xxx:）
+                    if (b[0] & 0xe0) == 0x20 {
+                        has_global_unicast_v6 = true;
+                        break;
+                    }
+                }
+            }
+            uni = uni_entry.Next;
+        }
+
+        result.push(NativeWinAdapterSnapshot {
+            if_index,
+            adapter_guid,
+            friendly_name,
+            description,
+            is_up,
+            ipv4_dns_has_loopback,
+            has_global_unicast_v6,
+        });
+        cur = adapter.Next;
+    }
+
+    Ok(result)
+}
+
 /// 检测是否存在非虚拟物理网卡（如 以太网/WLAN）的 IPv4 DNS 被异常残留写死为 127.0.0.1
-/// 返回 `(InterfaceIndex, InterfaceAlias)`，强制 UTF-8 输出并用纯数字索引修复，100% 免疫中文网卡名 GBK 乱码
+/// 返回 `(InterfaceIndex, InterfaceAlias)`；优先通过 Win32 `GetAdaptersAddresses` 毫秒级原生检测（<3ms，零 PowerShell），
+/// 仅在原生 API 异常时回退 PowerShell，100% 免疫中文网卡名 GBK 乱码且不降检测严格度。
 #[cfg(windows)]
 fn detect_physical_adapters_with_loopback_dns() -> Vec<(u32, String)> {
+    if let Ok(adapters) = query_windows_adapters_via_iphlpapi() {
+        return adapters
+            .into_iter()
+            .filter(|a| a.ipv4_dns_has_loopback && a.if_index > 0)
+            .filter(|a| {
+                let alias_low = a.friendly_name.to_ascii_lowercase();
+                let desc_low = a.description.to_ascii_lowercase();
+                let is_virtual = alias_low.contains("meta")
+                    || alias_low.contains("mihomo")
+                    || alias_low.contains("wintun")
+                    || alias_low.contains("clash")
+                    || alias_low.contains("loopback")
+                    || alias_low.contains("vethernet")
+                    || desc_low.contains("wintun")
+                    || desc_low.contains("loopback");
+                !is_virtual
+            })
+            .map(|a| (a.if_index, a.friendly_name))
+            .collect();
+    }
+
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = crate::config::system_command("powershell")
@@ -3470,6 +3968,110 @@ fn format_post_fix_recheck_failure_message(
     format!("{action_message} 但复测仍未通过：{summary}{extra_hint}")
 }
 
+/// 快速原生检测 Windows 物理网卡 `ms_tcpip6` 绑定、非 Clash 虚拟网卡全球单播 IPv6 与 `DisabledComponents`（<5ms，零 PowerShell）；
+/// 仅在原生 Win32/注册表读取失败时自动回退至完整 PowerShell 路径 `inspect_windows_ipv6`，确保零降级。
+#[cfg(windows)]
+fn inspect_windows_ipv6_adapters_fast(
+) -> (Vec<String>, Vec<String>, Vec<String>, Option<bool>, Option<u32>) {
+    use std::collections::HashSet;
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let reg_val = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("DisabledComponents").ok());
+
+    let native_res = (|| -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+        let adapters = query_windows_adapters_via_iphlpapi().ok()?;
+        let bind_key = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip6\Linkage")
+            .ok()?;
+        let bound_raw: Vec<String> = bind_key.get_value("Bind").ok()?;
+        let bound_guids: HashSet<String> = bound_raw
+            .into_iter()
+            .map(|s| {
+                s.trim()
+                    .strip_prefix(r"\Device\")
+                    .or_else(|| s.trim().strip_prefix(r"\DEVICE\"))
+                    .unwrap_or(s.trim())
+                    .to_ascii_lowercase()
+            })
+            .collect();
+
+        // 从 Windows 网络适配器类注册表识别 NCF_PHYSICAL (0x04) 真物理网卡（与 Get-NetAdapter -Physical 同源）
+        let class_key = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}")
+            .ok()?;
+        let mut physical_guids: HashSet<String> = HashSet::new();
+        for sub_name in class_key.enum_keys().flatten() {
+            if let Ok(sub) = class_key.open_subkey(&sub_name) {
+                let chars: u32 = sub.get_value("Characteristics").unwrap_or(0);
+                if (chars & 0x04) != 0 {
+                    if let Ok(guid) = sub.get_value::<String, _>("NetCfgInstanceId") {
+                        physical_guids.insert(guid.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+
+        let mut physical_enabled = Vec::new();
+        let mut tun_ignored = Vec::new();
+        let mut non_clash_global_v6 = Vec::new();
+        for a in adapters {
+            let guid_low = a.adapter_guid.trim().to_ascii_lowercase();
+            let is_physical = physical_guids.contains(&guid_low);
+            if is_physical && bound_guids.contains(&guid_low) {
+                if is_clash_tun_virtual_adapter(&a.friendly_name, &a.description) {
+                    tun_ignored.push(a.friendly_name.clone());
+                } else {
+                    physical_enabled.push(a.friendly_name.clone());
+                }
+            }
+            if !is_physical
+                && a.has_global_unicast_v6
+                && !is_clash_tun_virtual_adapter(&a.friendly_name, &a.description)
+                && !non_clash_global_v6.iter().any(|x| x == &a.friendly_name)
+            {
+                non_clash_global_v6.push(a.friendly_name);
+            }
+        }
+        Some((physical_enabled, tun_ignored, non_clash_global_v6))
+    })();
+
+    if let Some((phys, tun, virt)) = native_res {
+        return (phys, tun, virt, None, reg_val);
+    }
+
+    // 兜底回退完整 PowerShell 路径
+    let (phys, tun, virt, teredo, reg) = inspect_windows_ipv6();
+    (phys, tun, virt, Some(teredo), reg)
+}
+
+#[cfg(not(windows))]
+fn inspect_windows_ipv6_adapters_fast(
+) -> (Vec<String>, Vec<String>, Vec<String>, Option<bool>, Option<u32>) {
+    (Vec::new(), Vec::new(), Vec::new(), Some(false), None)
+}
+
+/// 经 OEM 代码页安全解码的独立 `netsh interface teredo show state` 检测（零 PowerShell，与网卡/TCP 探针并发）
+#[cfg(windows)]
+fn inspect_windows_teredo_oem_safe() -> Option<bool> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = crate::config::system_command("netsh")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["interface", "teredo", "show", "state"])
+        .output()
+        .ok()?;
+    Some(parse_netsh_teredo_active_bytes(&out.stdout))
+}
+
+#[cfg(not(windows))]
+fn inspect_windows_teredo_oem_safe() -> Option<bool> {
+    Some(false)
+}
+
 #[cfg(windows)]
 fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Option<u32>) {
     use std::os::windows::process::CommandExt;
@@ -3689,21 +4291,33 @@ async fn probe_tun_adapter(
     let bypass_fut = async {
         if tun_enable {
             if let Some(ep) = mihomo_ep {
-                return crate::mihomo::fetch_tun_bypass_risks(ep, allow_tun_route_exclude).await;
+                return tokio::time::timeout(
+                    Duration::from_secs(2),
+                    crate::mihomo::fetch_tun_bypass_risks(ep, allow_tun_route_exclude),
+                )
+                .await
+                .unwrap_or_default();
             }
         }
         Vec::new()
     };
-    let adapter_fut = tokio::task::spawn_blocking(|| {
-        (
-            inspect_wintun_adapter(),
-            inspect_clash_verge_service_state(),
-            find_clash_verge_service_installer().is_some(),
-        )
-    });
-    let (tun_bypass_risks, adapter_res) = tokio::join!(bypass_fut, adapter_fut);
-    let (wintun_adapter, svc_state, has_svc_installer) =
-        adapter_res.unwrap_or((None, ClashServiceState::NotInstalled, false));
+    let wintun_fut = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(inspect_wintun_adapter),
+    );
+    let svc_fut = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(inspect_clash_verge_service_state),
+    );
+    let installer_fut = tokio::task::spawn_blocking(|| find_clash_verge_service_installer().is_some());
+    let (tun_bypass_risks, wintun_res, svc_res, installer_res) =
+        tokio::join!(bypass_fut, wintun_fut, svc_fut, installer_fut);
+    let wintun_adapter = wintun_res.ok().and_then(|r| r.ok()).flatten();
+    let svc_state = svc_res
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(ClashServiceState::NotInstalled);
+    let has_svc_installer = installer_res.unwrap_or(false);
 
     let base_online = tun_enable && wintun_adapter.is_some();
     let passed = base_online && tun_bypass_risks.is_empty();
@@ -3791,6 +4405,28 @@ async fn probe_tun_adapter(
 
 #[cfg(windows)]
 fn inspect_wintun_adapter() -> Option<String> {
+    // 优先通过 Win32 `GetAdaptersAddresses` 毫秒级原生检测在线 Wintun/Mihomo 虚拟网卡（<3ms，零 PowerShell）
+    if let Ok(adapters) = query_windows_adapters_via_iphlpapi() {
+        for a in adapters {
+            if !a.is_up {
+                continue;
+            }
+            let name_low = a.friendly_name.to_ascii_lowercase();
+            let desc_low = a.description.to_ascii_lowercase();
+            let name_hit = name_low.contains("mihomo")
+                || name_low.contains("clash")
+                || name_low.contains("meta")
+                || name_low.contains("wintun");
+            let desc_hit = desc_low.contains("wintun")
+                || desc_low.contains("mihomo")
+                || desc_low.contains("clash");
+            if (name_hit || desc_hit) && !a.friendly_name.trim().is_empty() {
+                return Some(a.friendly_name);
+            }
+        }
+        return None;
+    }
+
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = crate::config::system_command("powershell")
@@ -4549,18 +5185,31 @@ pub fn confirm_single_current_account_from_disk() -> Result<(String, String), St
 }
 
 /// 增量 16：单号卫生锁（防多号混登；0 号绿 / 1 号未确认黄需确认 / ≥2 号红需清理）
-async fn probe_single_account_lock() -> (PreflightItem, bool, Option<String>) {
-    let (audit, local_audit, known_accounts) = tokio::task::spawn_blocking(|| {
-        let log_audit = crate::watchdog::audit_claude_logs_for_accounts();
+/// 单账号纯净锁（并发执行日志账号审计与本地 profile 扫描，并将 `bound_workspace_geo` 零重复扫盘同步发给 `probe_exit_geo`）
+async fn probe_single_account_lock(
+    bound_geo_tx: Option<tokio::sync::oneshot::Sender<Option<String>>>,
+) -> (PreflightItem, bool, Option<String>) {
+    let log_audit_fut = tokio::task::spawn_blocking(crate::watchdog::audit_claude_logs_for_accounts);
+    let profile_fut = tokio::task::spawn_blocking(|| {
         let ctx = crate::account_audit::local_scan::ProfileContext::default_local(None, None, None);
         let acc_audit = crate::account_audit::local_scan::scan_local_profile(&ctx);
-        let known = crate::account_audit::load_known_accounts_map(
-            &crate::account_audit::default_audit_cache_path(),
-        );
-        (log_audit, acc_audit, known)
-    })
-    .await
-    .unwrap_or_default();
+        let cache_path = crate::account_audit::default_audit_cache_path();
+        let known = crate::account_audit::load_known_accounts_map(&cache_path);
+        let bound_geo = crate::account_audit::load_profile_cloud_cache_for_local(
+            &cache_path,
+            "default",
+            &acc_audit,
+        )
+        .and_then(|c| c.bound_workspace_geo);
+        (acc_audit, known, bound_geo)
+    });
+
+    let (log_res, profile_res) = tokio::join!(log_audit_fut, profile_fut);
+    let audit = log_res.unwrap_or_default();
+    let (local_audit, known_accounts, bound_geo) = profile_res.unwrap_or_default();
+    if let Some(tx) = bound_geo_tx {
+        let _ = tx.send(bound_geo);
+    }
 
     let (confirmed_key, launched_clean_empty) = console_guard_session()
         .read()
@@ -4799,9 +5448,7 @@ fn build_startup_item(audit: &crate::state::StartupAuditReport) -> PreflightItem
 }
 
 async fn probe_ntp_drift() -> PreflightItem {
-    let res = tokio::task::spawn_blocking(query_sntp_drift)
-        .await
-        .unwrap_or_else(|_| Err("NTP 探测线程异常".into()));
+    let res = query_sntp_drift_async().await;
 
     match res {
         Ok((drift, server)) => {
@@ -4861,45 +5508,60 @@ async fn probe_ntp_drift() -> PreflightItem {
 #[cfg(any(windows, test))]
 const NTP_RESYNC_PS_SCRIPT: &str = "$svc = Get-Service -Name w32time -ErrorAction Stop; if ($svc.StartType -eq 'Disabled') { Set-Service -Name w32time -StartupType Manual -ErrorAction Stop }; if ($svc.Status -ne 'Running') { Start-Service -Name w32time -ErrorAction Stop }; $oldEap = $ErrorActionPreference; $oldEnc = [Console]::OutputEncoding; $ErrorActionPreference = 'Continue'; [Console]::OutputEncoding = [System.Text.Encoding]::Default; $lines = @(& w32tm /resync /force 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { \"$_\" } }); $code = $LASTEXITCODE; [Console]::OutputEncoding = $oldEnc; $ErrorActionPreference = $oldEap; if ($code -ne 0) { $msg = ($lines -join ' ').Trim(); [Console]::Error.WriteLine($(if ($msg) { $msg } else { \"w32tm exit code $code\" })); exit $code }";
 
-fn query_sntp_drift() -> Result<(f64, &'static str), String> {
+/// 并发向 3 组国际 NTP 服务器发起 SNTP UDP 123 竞速探测（单项硬超时 1500ms），任意一路先返回有效响应即刻返回
+async fn query_sntp_drift_async() -> Result<(f64, &'static str), String> {
     let servers = ["time.cloudflare.com:123", "pool.ntp.org:123", "time.windows.com:123"];
-    let mut packet = [0u8; 48];
-    packet[0] = 0x1b;
-
-    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("绑定 UDP 失败: {e}"))?;
-    sock.set_read_timeout(Some(Duration::from_millis(1800)))
-        .map_err(|e| format!("设置超时失败: {e}"))?;
-    sock.set_write_timeout(Some(Duration::from_millis(1000)))
-        .map_err(|e| format!("设置写超时失败: {e}"))?;
+    let mut set = tokio::task::JoinSet::new();
 
     for server in servers {
-        if sock.send_to(&packet, server).is_ok() {
+        set.spawn(async move {
+            let mut packet = [0u8; 48];
+            packet[0] = 0x1b;
+            let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+            tokio::time::timeout(Duration::from_millis(800), sock.send_to(&packet, server))
+                .await
+                .ok()?
+                .ok()?;
             let mut buf = [0u8; 48];
-            if let Ok((len, _)) = sock.recv_from(&mut buf) {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(0.0);
-                if let Ok(drift) = parse_ntp_drift_seconds(&buf[..len], now) {
-                    return Ok((drift, server));
-                }
-            }
+            let (len, _) = tokio::time::timeout(Duration::from_millis(1500), sock.recv_from(&mut buf))
+                .await
+                .ok()?
+                .ok()?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            let drift = parse_ntp_drift_seconds(&buf[..len], now).ok()?;
+            Some((drift, server))
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(hit)) = res {
+            set.abort_all();
+            return Ok(hit);
         }
     }
 
     Err("所有 NTP 服务器均超时未响应".into())
 }
 
-/// 增量 16 & 问题 10：防火墙 Kill Switch 权限就绪（检测免 UAC 守护计划任务 + FDClaudeGuard_KillSwitch_* 规则读写闭环 + 残留阻断态检测）
+/// 增量 16 & 问题 10：防火墙 Kill Switch 权限就绪（并发检测免 UAC 守护计划任务能力与残留阻断规则，单路设超时兜底）
 async fn probe_firewall_ready() -> PreflightItem {
-    let (task_installed, probe_writable, detail, active_block_rules) =
-        tokio::task::spawn_blocking(|| {
-            let (t, w, d) = crate::killswitch::check_firewall_helper_ready();
-            let active = crate::killswitch::has_active_guard_firewall_rules();
-            (t, w, d, active)
-        })
-        .await
-        .unwrap_or_else(|_| (false, false, "Probe error".into(), false));
+    let helper_fut = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::task::spawn_blocking(crate::killswitch::check_firewall_helper_ready),
+    );
+    let active_fut = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::task::spawn_blocking(crate::killswitch::has_active_guard_firewall_rules),
+    );
+    let (helper_res, active_res) = tokio::join!(helper_fut, active_fut);
+    let (task_installed, probe_writable, detail) = helper_res
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_else(|| (false, false, "Probe timeout or error".into()));
+    let active_block_rules = active_res.ok().and_then(|r| r.ok()).unwrap_or(false);
 
     // 必须实测当前进程真能写入 Defender 防火墙规则且不存在未解除的阻断规则才报绿，杜绝升级重启后残留 BlockOut 规则假绿死锁
     let ready = probe_writable && !active_block_rules;
@@ -12007,5 +12669,28 @@ State                   : qualified
         let out_dns = format_post_fix_recheck_failure_message("node_dns", "已尝试写入 Fake-IP。", Some(&generic_fail));
         assert!(out_dns.contains("但复测仍未通过：DNS 仍未落入 Fake-IP 网段"));
         assert!(!out_dns.contains("Tailscale"));
+    }
+
+    #[tokio::test]
+    #[ignore = "真机只读 preflight 分项耗时基准测试（连续 5 轮打印每一项毫秒耗时与中位数）"]
+    async fn live_preflight_timing_breakdown() {
+        let cfg = crate::config::load_config(&crate::config::default_config_path());
+        let mut totals = Vec::new();
+        for round in 1..=5 {
+            let bundle = run_all_preflight_checks(&cfg, 0).await;
+            totals.push(bundle.timings.total_ms);
+            println!(
+                "[ROUND {round}] total={}ms | must={}/{} opt={}/{} | {}",
+                bundle.timings.total_ms,
+                bundle.snapshot.must_passed,
+                bundle.snapshot.must_total,
+                bundle.snapshot.opt_passed,
+                bundle.snapshot.opt_total,
+                serde_json::to_string(&bundle.timings).unwrap()
+            );
+        }
+        totals.sort_unstable();
+        let med = totals[totals.len() / 2];
+        println!("[SUMMARY] totals={totals:?} median={med}ms");
     }
 }

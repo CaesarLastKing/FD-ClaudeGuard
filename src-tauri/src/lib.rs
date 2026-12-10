@@ -9213,13 +9213,255 @@ async fn install_app_update(
     crate::updater::download_and_install_app_update(&app, clash_port).await
 }
 
+/// 启动阶段枚举（用于 30s `startup_stall` 看门狗精准定位卡住环节）
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupStage {
+    ProcessInit = 0,
+    TauriBuilderInit = 1,
+    SetupStart = 2,
+    WindowsInit = 3,
+    EnginesInit = 4,
+    Completed = 5,
+}
+
+impl StartupStage {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::ProcessInit,
+            1 => Self::TauriBuilderInit,
+            2 => Self::SetupStart,
+            3 => Self::WindowsInit,
+            4 => Self::EnginesInit,
+            _ => Self::Completed,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ProcessInit => "process_init",
+            Self::TauriBuilderInit => "tauri_builder_webview_init",
+            Self::SetupStart => "setup_start",
+            Self::WindowsInit => "windows_and_tray_init",
+            Self::EnginesInit => "background_engines_init",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+/// 启动阶段追踪器（无锁跨线程共享，不依赖 Tokio runtime，确保 WebView2/主线程死锁时仍可触发告警）
+struct StartupWatchdogState {
+    started_at: Instant,
+    stage: std::sync::atomic::AtomicU8,
+    completed: std::sync::atomic::AtomicBool,
+    stall_logged: std::sync::atomic::AtomicBool,
+}
+
+impl StartupWatchdogState {
+    fn new(started_at: Instant) -> Self {
+        Self {
+            started_at,
+            stage: std::sync::atomic::AtomicU8::new(StartupStage::ProcessInit as u8),
+            completed: std::sync::atomic::AtomicBool::new(false),
+            stall_logged: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn set_stage(&self, stage: StartupStage) {
+        self.stage.store(stage as u8, Ordering::Release);
+    }
+
+    fn current_stage(&self) -> StartupStage {
+        StartupStage::from_u8(self.stage.load(Ordering::Acquire))
+    }
+
+    fn mark_completed(&self) {
+        self.stage
+            .store(StartupStage::Completed as u8, Ordering::Release);
+        self.completed.store(true, Ordering::Release);
+    }
+
+    fn is_completed(&self) -> bool {
+        self.completed.load(Ordering::Acquire)
+    }
+}
+
+const STARTUP_STALL_THRESHOLD_MS: u64 = 30_000;
+
+/// 纯函数：判断启动是否已超过停滞阈值且尚未完成
+fn should_emit_startup_stall(completed: bool, elapsed_ms: u64, threshold_ms: u64) -> bool {
+    !completed && elapsed_ms >= threshold_ms
+}
+
+/// 安装全局 Panic 落盘钩子：在 `panic = "abort"` Release 构建下也先把崩溃原因写入结构化日志，杜绝零日志猝死
+fn install_panic_log_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_string();
+            let location = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            };
+            logger::log_event(
+                "ERROR",
+                "lifecycle",
+                "panic",
+                None,
+                format!("捕获未处理 Panic（即将中止进程）| thread={thread_name} | loc={location} | msg={payload}"),
+                Some(serde_json::json!({
+                    "thread": thread_name,
+                    "location": location,
+                    "payload": payload,
+                })),
+            );
+            prev(info);
+        }));
+    });
+}
+
+/// 启动独立 OS 线程看门狗：若启动超过 30s 仍未完成引擎初始化，立即写一条 `startup_stall` 警告日志
+fn spawn_startup_stall_watchdog(
+    watchdog: std::sync::Arc<StartupWatchdogState>,
+    hud_only: bool,
+) {
+    let _ = std::thread::Builder::new()
+        .name("startup-stall-watchdog".into())
+        .spawn(move || {
+            let poll_interval = Duration::from_millis(250);
+            loop {
+                if watchdog.is_completed() {
+                    return;
+                }
+                let elapsed_ms = watchdog.started_at.elapsed().as_millis() as u64;
+                if should_emit_startup_stall(false, elapsed_ms, STARTUP_STALL_THRESHOLD_MS) {
+                    if watchdog
+                        .stall_logged
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let stage = watchdog.current_stage().as_str();
+                        logger::log_event(
+                            "WARN",
+                            "lifecycle",
+                            "startup_stall",
+                            Some(elapsed_ms),
+                            format!(
+                                "启动超过 30s 未完成（已耗时 {elapsed_ms}ms）| stage={stage} | hud_only={hud_only}"
+                            ),
+                            Some(serde_json::json!({
+                                "stage": stage,
+                                "hudOnly": hud_only,
+                                "thresholdMs": STARTUP_STALL_THRESHOLD_MS,
+                            })),
+                        );
+                    }
+                    return;
+                }
+                std::thread::sleep(poll_interval);
+            }
+        });
+}
+
+/// 系统托盘抗开机登录竞态挂载：
+/// Windows 刚登录瞬间（Winlogon 后 0~5s）`explorer.exe` 托盘区尚未就绪时 `Shell_NotifyIconW` 会返回 Err，
+/// 绝不允许直接 `?` 带崩整进程（0xc0000409）；首次失败后记录 WARN 并由后台线程按退避自动在主线程补建。
+fn setup_tray_with_retry(handle: &AppHandle) -> bool {
+    match setup_tray(handle) {
+        Ok(()) => true,
+        Err(err) => {
+            logger::log_event(
+                "WARN",
+                "lifecycle",
+                "tray_setup_retry",
+                None,
+                format!("首次创建系统托盘图标失败（可能 Windows 任务栏尚未就绪），将后台退避重试而不中断启动: {err}"),
+                Some(serde_json::json!({ "attempt": 1, "error": err.to_string() })),
+            );
+            let retry_handle = handle.clone();
+            let _ = std::thread::Builder::new()
+                .name("tray-setup-retry".into())
+                .spawn(move || {
+                    const BACKOFF_SECS: [u64; 6] = [1, 2, 4, 8, 15, 20];
+                    for (idx, delay_s) in BACKOFF_SECS.iter().enumerate() {
+                        std::thread::sleep(Duration::from_secs(*delay_s));
+                        let attempt = idx + 2;
+                        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+                        let h = retry_handle.clone();
+                        if retry_handle
+                            .run_on_main_thread(move || {
+                                let res = setup_tray(&h).map_err(|e| e.to_string());
+                                let _ = tx.send(res);
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        match rx.recv_timeout(Duration::from_secs(10)) {
+                            Ok(Ok(())) => {
+                                logger::log_event(
+                                    "INFO",
+                                    "lifecycle",
+                                    "tray_setup_recovered",
+                                    None,
+                                    format!("系统托盘图标重试补建成功 (attempt={attempt})"),
+                                    Some(serde_json::json!({ "attempt": attempt })),
+                                );
+                                return;
+                            }
+                            Ok(Err(e)) => {
+                                logger::log_event(
+                                    "WARN",
+                                    "lifecycle",
+                                    "tray_setup_retry",
+                                    None,
+                                    format!("系统托盘图标第 {attempt} 次补建仍失败: {e}"),
+                                    Some(serde_json::json!({ "attempt": attempt, "error": e })),
+                                );
+                            }
+                            Err(_) => {
+                                logger::log_warn(
+                                    "lifecycle",
+                                    format!("系统托盘图标第 {attempt} 次主线程回调超时"),
+                                );
+                            }
+                        }
+                    }
+                    logger::log_warn(
+                        "lifecycle",
+                        "系统托盘图标多次重试后仍未创建成功，已继续保留悬浮窗与后台守护引擎运行",
+                    );
+                });
+            false
+        }
+    }
+}
+
 pub fn run() {
+    let startup_t0 = Instant::now();
+    install_panic_log_hook();
+
     let Some(_instance_guard) = acquire_single_instance_guard() else {
         logger::log_info("lifecycle", "检测到已有 FD Claude Guard 实例运行，已尝试唤起原窗口并退出重复进程");
         return;
     };
 
-    logger::cleanup_old_logs();
+    // 历史日志清理移入后台线程，避免开机磁盘 I/O 阻塞第一条启动日志与主启动路径
+    let _ = std::thread::Builder::new()
+        .name("cleanup-old-logs".into())
+        .spawn(logger::cleanup_old_logs);
+
     let config_path = default_config_path();
     let existed = config_path.exists();
     let mut initial_cfg = load_config(&config_path);
@@ -9250,18 +9492,36 @@ pub fn run() {
 
     let args: Vec<String> = std::env::args().collect();
     let start_hud_only = should_start_hud_only(&args, &initial_cfg);
-    logger::log_info(
+    let process_init_ms = startup_t0.elapsed().as_millis() as u64;
+    // 里程碑 1：进程启动完成（保留原日志正文格式，升级为带耗时的结构化里程碑事件）
+    logger::log_event(
+        "INFO",
         "lifecycle",
+        "startup_process_init",
+        Some(process_init_ms),
         format!(
-            "FD Claude Guard v{} 启动 | hud_only={start_hud_only} | show_hud={} | boot_start={} | theme={}",
+            "FD Claude Guard v{} 启动 | hud_only={start_hud_only} | show_hud={} | boot_start={} | theme={} | init_ms={process_init_ms}",
             env!("CARGO_PKG_VERSION"),
             initial_cfg.show_hud,
             initial_cfg.boot_start,
             initial_cfg.theme
         ),
+        Some(serde_json::json!({
+            "milestone": "process_init",
+            "version": env!("CARGO_PKG_VERSION"),
+            "hudOnly": start_hud_only,
+            "showHud": initial_cfg.show_hud,
+            "bootStart": initial_cfg.boot_start,
+            "stageMs": process_init_ms,
+        })),
     );
 
-    tauri::Builder::default()
+    let startup_watchdog = std::sync::Arc::new(StartupWatchdogState::new(startup_t0));
+    startup_watchdog.set_stage(StartupStage::TauriBuilderInit);
+    spawn_startup_stall_watchdog(startup_watchdog.clone(), start_hud_only);
+
+    let setup_watchdog = startup_watchdog.clone();
+    let run_result = tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--autostart"]),
@@ -9271,17 +9531,71 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::new(config_path, initial_cfg.clone()))
         .setup(move |app| {
+            let setup_start_at = Instant::now();
+            let setup_start_elapsed_ms = startup_t0.elapsed().as_millis() as u64;
+            setup_watchdog.set_stage(StartupStage::SetupStart);
+            // 里程碑 2：setup 开始（可精确量化 Tauri Builder + WebView2 静态窗口冷初始化耗时）
+            logger::log_event(
+                "INFO",
+                "lifecycle",
+                "startup_setup_start",
+                Some(setup_start_elapsed_ms),
+                format!(
+                    "启动里程碑 [2/4] setup 开始 | total={setup_start_elapsed_ms}ms | builder_webview={}ms | hud_only={start_hud_only}",
+                    setup_start_elapsed_ms.saturating_sub(process_init_ms)
+                ),
+                Some(serde_json::json!({
+                    "milestone": "setup_start",
+                    "hudOnly": start_hud_only,
+                    "stageMs": setup_start_elapsed_ms.saturating_sub(process_init_ms),
+                })),
+            );
+
             let handle = app.handle();
-            setup_tray(handle)?;
+            setup_watchdog.set_stage(StartupStage::WindowsInit);
+            let tray_ready = setup_tray_with_retry(handle);
             spawn_single_instance_wake_listener(handle.clone());
             position_hud_on_startup(handle, &initial_cfg);
 
+            let mut main_window_created = false;
             if !start_hud_only {
-                if let Ok(main_win) = ensure_main_window(handle) {
-                    let _ = main_win.show();
-                    let _ = main_win.set_focus();
+                match ensure_main_window(handle) {
+                    Ok(main_win) => {
+                        let _ = main_win.show();
+                        let _ = main_win.set_focus();
+                        main_window_created = true;
+                    }
+                    Err(err) => {
+                        logger::log_warn(
+                            "window",
+                            format!("启动期创建主控制台窗口失败（已降级保留悬浮窗与托盘运行）: {err}"),
+                        );
+                    }
                 }
             }
+
+            let windows_ready_at = Instant::now();
+            let windows_stage_ms = windows_ready_at.duration_since(setup_start_at).as_millis() as u64;
+            let windows_total_ms = startup_t0.elapsed().as_millis() as u64;
+            // 里程碑 3：窗口与托盘就绪
+            logger::log_event(
+                "INFO",
+                "lifecycle",
+                "startup_windows_ready",
+                Some(windows_total_ms),
+                format!(
+                    "启动里程碑 [3/4] 窗口就绪 | total={windows_total_ms}ms | stage={windows_stage_ms}ms | tray_ready={tray_ready} | main_win={main_window_created} | hud_only={start_hud_only}"
+                ),
+                Some(serde_json::json!({
+                    "milestone": "windows_ready",
+                    "hudOnly": start_hud_only,
+                    "trayReady": tray_ready,
+                    "mainWindowCreated": main_window_created,
+                    "stageMs": windows_stage_ms,
+                })),
+            );
+
+            setup_watchdog.set_stage(StartupStage::EnginesInit);
 
             // 持有单飞锁执行冷启动首轮真实探针，彻底消除 bootstrap 并发双跑；并将残留防火墙同步放进锁内避免被前端抢锁后重复双跑
             let bg_handle = handle.clone();
@@ -9639,6 +9953,25 @@ pub fn run() {
                 });
             }
 
+            let engines_stage_ms = windows_ready_at.elapsed().as_millis() as u64;
+            let engines_total_ms = startup_t0.elapsed().as_millis() as u64;
+            setup_watchdog.mark_completed();
+            // 里程碑 4：后台守护引擎全部启动完成
+            logger::log_event(
+                "INFO",
+                "lifecycle",
+                "startup_engines_ready",
+                Some(engines_total_ms),
+                format!(
+                    "启动里程碑 [4/4] 引擎启动完成 | total={engines_total_ms}ms | stage={engines_stage_ms}ms | hud_only={start_hud_only}"
+                ),
+                Some(serde_json::json!({
+                    "milestone": "engines_ready",
+                    "hudOnly": start_hud_only,
+                    "stageMs": engines_stage_ms,
+                })),
+            );
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -9720,8 +10053,27 @@ pub fn run() {
             check_app_update,
             install_app_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 FD Claude Guard 时发生错误");
+        .run(tauri::generate_context!());
+
+    if let Err(err) = run_result {
+        let elapsed_ms = startup_t0.elapsed().as_millis() as u64;
+        let stage = startup_watchdog.current_stage().as_str();
+        startup_watchdog.mark_completed();
+        logger::log_event(
+            "ERROR",
+            "lifecycle",
+            "startup_failed",
+            Some(elapsed_ms),
+            format!(
+                "启动 FD Claude Guard 失败（已优雅退出并落盘诊断）| stage={stage} | hud_only={start_hud_only} | elapsed={elapsed_ms}ms | err={err}"
+            ),
+            Some(serde_json::json!({
+                "stage": stage,
+                "hudOnly": start_hud_only,
+                "error": err.to_string(),
+            })),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -10788,5 +11140,28 @@ mod window_size_tests {
         assert_eq!(h2.event_triggers, 0);
         assert_eq!(h2.debounce_merged, 0);
         assert_eq!(h2.statusline_same_value_skips, 3);
+    }
+
+    #[test]
+    fn startup_stall_watchdog_threshold_and_stage_transitions() {
+        use super::{should_emit_startup_stall, StartupStage, StartupWatchdogState, STARTUP_STALL_THRESHOLD_MS};
+
+        assert!(!should_emit_startup_stall(false, 0, STARTUP_STALL_THRESHOLD_MS));
+        assert!(!should_emit_startup_stall(false, 29_999, STARTUP_STALL_THRESHOLD_MS));
+        assert!(should_emit_startup_stall(false, 30_000, STARTUP_STALL_THRESHOLD_MS));
+        assert!(should_emit_startup_stall(false, 406_000, STARTUP_STALL_THRESHOLD_MS));
+        // 已完成启动则绝不误报 startup_stall
+        assert!(!should_emit_startup_stall(true, 60_000, STARTUP_STALL_THRESHOLD_MS));
+
+        let st = StartupWatchdogState::new(std::time::Instant::now());
+        assert_eq!(st.current_stage(), StartupStage::ProcessInit);
+        assert!(!st.is_completed());
+        st.set_stage(StartupStage::TauriBuilderInit);
+        assert_eq!(st.current_stage().as_str(), "tauri_builder_webview_init");
+        st.set_stage(StartupStage::WindowsInit);
+        assert_eq!(st.current_stage().as_str(), "windows_and_tray_init");
+        st.mark_completed();
+        assert!(st.is_completed());
+        assert_eq!(st.current_stage(), StartupStage::Completed);
     }
 }

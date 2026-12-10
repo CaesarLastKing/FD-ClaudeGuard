@@ -1436,43 +1436,55 @@ pub fn summarize_claude_trace_samples(
     })
 }
 
-/// 连续发起 `rounds` 次禁用连接复用的独立短连接采样 `https://claude.ai/cdn-cgi/trace`
+/// 并发发起 `rounds` 路禁用连接复用的独立短连接采样 `https://claude.ai/cdn-cgi/trace`
+/// 每路独立 `reqwest::Client` + `pool_max_idle_per_host(0)` + `Connection: close` 并做轻微错峰，
+/// 在保持「多 IP 动态轮询池 + 双栈/分流禁区」同等检测严格度的前提下，将 2~3 路串行耗时（3~4s）压降一半。
 pub async fn collect_claude_trace_samples(
     proxy_url: &str,
     rounds: usize,
     gap_ms: u64,
 ) -> Vec<(String, String)> {
-    let mut samples: Vec<(String, String)> = Vec::new();
     let total_rounds = rounds.clamp(1, 5);
+    let stagger_ms = gap_ms.min(80);
+    let mut set = tokio::task::JoinSet::new();
+
     for idx in 0..total_rounds {
-        let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
-            break;
-        };
-        let Ok(client) = reqwest::Client::builder()
-            .proxy(proxy)
-            .timeout(Duration::from_millis(1800))
-            .pool_max_idle_per_host(0)
-            .user_agent(NEUTRAL_PROBE_USER_AGENT)
-            .build()
-        else {
-            break;
-        };
-        if let Ok(resp) = client
-            .get("https://claude.ai/cdn-cgi/trace")
-            .header("Connection", "close")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
-                    if let Some((ip, loc)) = parse_cloudflare_trace_ip_and_loc(&text) {
-                        samples.push((ip, loc));
-                    }
-                }
+        let proxy_owned = proxy_url.to_string();
+        let delay_ms = stagger_ms.saturating_mul(idx as u64);
+        set.spawn(async move {
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-        }
-        if idx + 1 < total_rounds && gap_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+            let Ok(proxy) = reqwest::Proxy::all(&proxy_owned) else {
+                return None;
+            };
+            let Ok(client) = reqwest::Client::builder()
+                .proxy(proxy)
+                .timeout(Duration::from_millis(2000))
+                .pool_max_idle_per_host(0)
+                .user_agent(NEUTRAL_PROBE_USER_AGENT)
+                .build()
+            else {
+                return None;
+            };
+            let resp = client
+                .get("https://claude.ai/cdn-cgi/trace")
+                .header("Connection", "close")
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let text = resp.text().await.ok()?;
+            parse_cloudflare_trace_ip_and_loc(&text)
+        });
+    }
+
+    let mut samples: Vec<(String, String)> = Vec::with_capacity(total_rounds);
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(pair)) = res {
+            samples.push(pair);
         }
     }
     samples

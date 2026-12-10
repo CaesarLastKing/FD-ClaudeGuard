@@ -1870,10 +1870,51 @@ pub fn set_wake_preblock_rule(enable: bool) -> bool {
     }
 }
 
-/// R2-P0-1：通过单次轻量 `netsh advfirewall firewall show rule name=all` 按前缀真实扫描系统防火墙，
-/// 彻底覆盖所有动态多路径 `_<hash8>` 规则与跨重启残留，杜绝只查静态名导致的漏检与网络急救短路！
+/// 纯函数：判断单条 Windows 防火墙注册表规则值（`v2.31|Action=...|Name=...|`）是否命中本工具活跃阻断规则
+pub(crate) fn matches_guard_firewall_rule_record(rule_record: &str, wake_only: bool) -> bool {
+    let mut active_is_false = false;
+    let mut rule_name: Option<&str> = None;
+    for part in rule_record.split('|') {
+        if let Some(val) = part.strip_prefix("Active=") {
+            if val.eq_ignore_ascii_case("FALSE") {
+                active_is_false = true;
+            }
+        } else if let Some(val) = part.strip_prefix("Name=") {
+            rule_name = Some(val);
+        }
+    }
+    if active_is_false {
+        return false;
+    }
+    let target = rule_name.unwrap_or(rule_record);
+    if wake_only {
+        target.contains("FDClaudeGuard_KillSwitch_WakeWindow")
+            || target.contains("FDClaudeGuard_KillSwitch_WakePreBlock")
+    } else {
+        (target.contains(FIREWALL_RULE_PREFIX) && !target.contains(FIREWALL_PROBE_RULE_NAME))
+            || target.contains(LEGACY_FIREWALL_RULE_NAME)
+    }
+}
+
+/// R2-P0-1 & PERF-02：优先毫秒级直读 Windows 防火墙注册表规则库（<5ms，与 netsh 100% 同源真源，覆盖全部动态 `_<hash8>` 与跨重启残留）；
+/// 仅在注册表键不可读时自动回退至 `netsh advfirewall firewall show rule name=all`，绝不降低检测严格度。
 #[cfg(windows)]
 fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    if let Ok(fw_key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules")
+    {
+        for (_val_name, val) in fw_key.enum_values().flatten() {
+            let record = String::from_utf8_lossy(&val.bytes);
+            if matches_guard_firewall_rule_record(&record, wake_only) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     if let Ok(o) = crate::config::system_command("netsh")
@@ -3129,5 +3170,28 @@ mod tests {
         assert!(FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME.starts_with("FDClaudeGuard_KillSwitch_WakeWindow"));
         assert!(ALL_ACTIVE_BLOCK_RULE_NAMES.contains(&FIREWALL_RULE_ANTHROPIC_CIDR_NAME));
         assert!(ALL_ACTIVE_BLOCK_RULE_NAMES.contains(&FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME));
+    }
+
+    #[test]
+    fn firewall_registry_rule_matcher_handles_active_probe_wake_and_disabled_rules() {
+        let block_rec = "v2.31|Action=Block|Active=TRUE|Dir=Out|Name=FDClaudeGuard_KillSwitch_BlockOut_deadbeef|";
+        assert!(matches_guard_firewall_rule_record(block_rec, false));
+        assert!(!matches_guard_firewall_rule_record(block_rec, true));
+
+        let wake_rec = "v2.31|Action=Block|Active=TRUE|Dir=Out|Name=FDClaudeGuard_KillSwitch_WakeWindow_12345678|";
+        assert!(matches_guard_firewall_rule_record(wake_rec, false));
+        assert!(matches_guard_firewall_rule_record(wake_rec, true));
+
+        // 探针临时规则绝不误判为活跃阻断
+        let probe_rec = format!("v2.31|Action=Allow|Active=TRUE|Dir=Out|Name={FIREWALL_PROBE_RULE_NAME}|");
+        assert!(!matches_guard_firewall_rule_record(&probe_rec, false));
+
+        // 已禁用规则不计为活跃阻断
+        let disabled_rec = "v2.31|Action=Block|Active=FALSE|Dir=Out|Name=FDClaudeGuard_KillSwitch_BlockOut|";
+        assert!(!matches_guard_firewall_rule_record(disabled_rec, false));
+
+        // 普通第三方规则不误命中
+        let other_rec = "v2.31|Action=Allow|Active=TRUE|Dir=In|Name=Microsoft Edge|";
+        assert!(!matches_guard_firewall_rule_record(other_rec, false));
     }
 }
