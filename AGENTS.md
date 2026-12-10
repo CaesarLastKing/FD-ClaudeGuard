@@ -47,5 +47,11 @@
 - **严禁**在仓库根目录与 `docs/` 根目录堆放临时脚本、截图或阶段 todo；临时产物统一放 `.tmp/`（用完即清）。
 - **严禁** AI 日常开工主动读取 `docs/archive/`（已被 `.rgignore` 默认屏蔽；排查历史回归时用 `rg --no-ignore` 或定向查阅 `docs/LESSONS.md`、`docs/archive/audits/dev-issues-log.md`）。
 - **改契约/发版/改文档必跑**：
-  - `npm run check:contracts`（14 维跨端契约 + 安全词法守卫 + 禁止活跃区引用 `docs/archive/`）
+  - `npm run check:contracts`（16 维跨端契约 + 安全/解码词法守卫 + 文件与函数体积红线 + 禁止活跃区引用 `docs/archive/`）
   - `npm run check:docs`（`node --test tests/docs-guard.test.mjs`：目录同步、体积预算、根目录白名单与零断链守卫）
+- **文件与函数体积红线**（由 `npm run check:contracts` 第 16 维统一覆盖 Rust/TS/JS 强制执行，`clippy.toml` 留作 pedantic 参考）：
+  - `.rs` 单文件 ≤ 1000 行；`.ts/.tsx/.js` 单文件 ≤ 600 行；单个函数 ≤ 150 行。
+  - 基线超标文件（`scripts/file-size-baseline.json`）**只降不升**：要往里加逻辑，先把等量代码迁出到新子模块。
+  - 新功能默认新建按职责命名的子模块（如 `engines/wake.rs`、`commands/backup.rs`），禁止“顺手追加到 `lib.rs` / `preflight/mod.rs`”。
+  - Rust 单测超过 300 行时迁到同目录 `tests.rs`（`#[cfg(test)] mod tests;`）。
+  - 禁止为绕过守卫而上调基线或滥加 `#[allow]`；确需例外须在 PR 说明理由。

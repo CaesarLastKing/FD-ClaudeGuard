@@ -26,7 +26,7 @@
 ## 4. 代码守卫与自动化门禁入口
 | 守卫脚本 | 覆盖范围 |
 | :--- | :--- |
-| [`scripts/check-contracts.mjs`](../scripts/check-contracts.mjs) | `npm run check:contracts`：14 维跨端契约（IPC/事件/SQL/CSS 变量/版本与协议/安全红线/原子写盘/外连白名单/CSP/NSIS） |
+| [`scripts/check-contracts.mjs`](../scripts/check-contracts.mjs) | `npm run check:contracts`：16 维跨端契约（IPC/事件/SQL/CSS 变量/版本与协议/安全红线/原子写盘/外连白名单/CSP/NSIS/Windows 解码守卫/文件与函数体积红线） |
 | [`tests/docs-guard.test.mjs`](../tests/docs-guard.test.mjs) | `node --test tests/docs-guard.test.mjs`：目录指南与源码同步、规则入口预算、活跃文档零断链、`.rgignore` 覆盖 |
 | [`tests/dashboard-auto-sync/`](../tests/dashboard-auto-sync/sync-and-delta.test.mjs) | 看板分源同步、4h 增量与启动器单测 |
 

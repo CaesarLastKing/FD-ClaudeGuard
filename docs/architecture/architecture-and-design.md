@@ -2,7 +2,7 @@
 
 > **产品名称**：FD Claude 安全启动器（英文代号：**FD Claude Guard**；主窗口左上角副标题显示为 **`Fuck Dario！！！`**）  
 > **版本**：v1.6（新增：落地 IP 静默漂移 + ASN 纯净度、Anthropic 真实可达探针、休眠唤醒 5 秒预阻断安全窗、全量 CLI/WinINET 代理与三端同 IP 审计、防火墙卸载/崩溃自愈安全阀）  
-> **技术栈**：Tauri v2（Rust + React 19 + TypeScript + Tailwind CSS v4 + **HeroUI (`@heroui/react`)** + Lucide 线性图标）  
+> **技术栈**：Tauri v2（Rust + React 19 + TypeScript + Tailwind CSS v4 + Zustand + Lucide 线性图标）  
 > **目标平台**：Windows 11（原生右上角窗口控制，适配 MSIX 版 Claude Desktop & Claude Code CLI + Clash Verge Rev）  
 > **UI 与视觉验收规范**：完整 Design Tokens、组件标准与 16 项 1:1 视觉 QA 门禁详见 [`docs/standards/ui-design-system.md`](../standards/ui-design-system.md)
 
