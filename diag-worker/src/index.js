@@ -367,13 +367,21 @@ async function handleFetch(request, env) {
       ).slice(0, 32) || "unknown";
       const nowUnix = Math.floor(Date.now() / 1000);
 
-      const stmts = events.map((ev) =>
-        env.DB.prepare(
+      // 服务端原子幂等去重：依靠 (install_id_hash, client_event_id) 唯一索引 + 单条 UPSERT
+      // 消除 SELECT+INSERT 并发竞态，并在冲突时累加 repeat_count、刷新 last_seen_at，完整保留用户重试次数信号
+      const stmts = events.map((ev) => {
+        const rawCid = safeScalarStr(ev?.client_event_id, "").trim().slice(0, 96);
+        const cid = rawCid || `srv:${crypto.randomUUID()}`;
+        return env.DB.prepare(
           `INSERT INTO telemetry_events
-           (client_event_id, install_id_hash, app_version, category, event_type, level, tag, signature, event_json, created_at_unix)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (client_event_id, install_id_hash, app_version, category, event_type, level, tag, signature, event_json, created_at_unix, repeat_count, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+           ON CONFLICT(install_id_hash, client_event_id) DO UPDATE SET
+             repeat_count = telemetry_events.repeat_count + 1,
+             last_seen_at = ?
+           RETURNING repeat_count`
         ).bind(
-          safeScalarStr(ev?.client_event_id, "").slice(0, 96),
+          cid,
           installHash,
           appVersion,
           safeScalarStr(ev?.category, "unknown").slice(0, 32) || "unknown",
@@ -382,12 +390,28 @@ async function handleFetch(request, env) {
           safeScalarStr(ev?.tag, "").slice(0, 64),
           safeScalarStr(ev?.signature, "").slice(0, 240),
           JSON.stringify(ev),
+          nowUnix,
+          nowUnix,
           nowUnix
-        )
-      );
+        );
+      });
 
-      await env.DB.batch(stmts);
-      return jsonResp({ ok: true, accepted: events.length });
+      const batchResults = await env.DB.batch(stmts);
+      let accepted = 0;
+      let deduped = 0;
+      for (let i = 0; i < events.length; i++) {
+        const rep = Number(batchResults?.[i]?.results?.[0]?.repeat_count ?? 1);
+        if (rep > 1) {
+          deduped += 1;
+        } else {
+          accepted += 1;
+        }
+      }
+      return jsonResp({
+        ok: true,
+        accepted,
+        deduped,
+      });
     }
 
     // 2.5 AI 工具箱「功能祈愿池」投票与自定义心愿提交（记录设备识别、IP 与提交内容）
@@ -507,7 +531,15 @@ async function handleFetch(request, env) {
         return Math.max(0, Math.min(1440, n));
       };
       const guardMinutes = clampMins(parsed.guard_minutes ?? parsed.guardMinutes);
-      const claudeMinutes = clampMins(parsed.claude_minutes ?? parsed.claudeMinutes);
+      const webMinutes = clampMins(parsed.web_minutes ?? parsed.webMinutes);
+      const desktopMinutes = clampMins(parsed.desktop_minutes ?? parsed.desktopMinutes);
+      const cliMinutes = clampMins(parsed.cli_minutes ?? parsed.cliMinutes);
+      const claudeMinutes = Math.max(
+        clampMins(parsed.claude_minutes ?? parsed.claudeMinutes),
+        webMinutes,
+        desktopMinutes,
+        cliMinutes
+      );
 
       const now = new Date();
       const nowUnix = Math.floor(now.getTime() / 1000);
@@ -517,12 +549,12 @@ async function handleFetch(request, env) {
       const countryCode = country.slice(0, 8);
 
       // 写入极简优化：
-      // - device_daily_activity 每次仅 1 行 UPSERT（记录日活、双维度时长）
+      // - device_daily_activity 每次仅 1 行 UPSERT（记录日活、总守护及网页/客户端/CLI 三端独立分钟数）
       // - device_installs 每次同步 UPSERT（保持 last_seen_unix / last_version / last_event / total_heartbeats 实时准确，支持精确在线判定）
       const dailyStmt = env.DB.prepare(
         `INSERT INTO device_daily_activity
-         (install_id_hash, day_utc, app_version, os_arch, ip_masked, client_country, guard_minutes, claude_minutes, heartbeat_count, first_seen_unix, last_seen_unix, last_event)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+         (install_id_hash, day_utc, app_version, os_arch, ip_masked, client_country, guard_minutes, claude_minutes, web_minutes, desktop_minutes, cli_minutes, heartbeat_count, first_seen_unix, last_seen_unix, last_event)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
          ON CONFLICT(install_id_hash, day_utc) DO UPDATE SET
            app_version = excluded.app_version,
            os_arch = excluded.os_arch,
@@ -530,6 +562,9 @@ async function handleFetch(request, env) {
            client_country = CASE WHEN excluded.client_country != '' THEN excluded.client_country ELSE device_daily_activity.client_country END,
            guard_minutes = MAX(device_daily_activity.guard_minutes, excluded.guard_minutes),
            claude_minutes = MAX(device_daily_activity.claude_minutes, excluded.claude_minutes),
+           web_minutes = MAX(device_daily_activity.web_minutes, excluded.web_minutes),
+           desktop_minutes = MAX(device_daily_activity.desktop_minutes, excluded.desktop_minutes),
+           cli_minutes = MAX(device_daily_activity.cli_minutes, excluded.cli_minutes),
            heartbeat_count = device_daily_activity.heartbeat_count + 1,
            last_seen_unix = excluded.last_seen_unix,
            last_event = excluded.last_event`
@@ -542,6 +577,9 @@ async function handleFetch(request, env) {
         countryCode,
         guardMinutes,
         claudeMinutes,
+        webMinutes,
+        desktopMinutes,
+        cliMinutes,
         nowUnix,
         nowUnix,
         event
@@ -724,7 +762,10 @@ async function handleFetch(request, env) {
                       ROUND(AVG(guard_minutes), 1) AS avg_guard_min,
                       ROUND(AVG(claude_minutes), 1) AS avg_claude_min,
                       SUM(guard_minutes) AS total_guard_min,
-                      SUM(claude_minutes) AS total_claude_min
+                      SUM(claude_minutes) AS total_claude_min,
+                      SUM(web_minutes) AS total_web_min,
+                      SUM(desktop_minutes) AS total_desktop_min,
+                      SUM(cli_minutes) AS total_cli_min
                FROM device_daily_activity
                GROUP BY day_utc
                ORDER BY day_utc DESC
@@ -747,7 +788,7 @@ async function handleFetch(request, env) {
       }
       if (kind === "events") {
         const evList = await env.DB.prepare(
-          "SELECT id, client_event_id, install_id_hash, app_version, category, event_type, level, tag, signature, created_at_unix FROM telemetry_events ORDER BY created_at_unix DESC LIMIT 30"
+          "SELECT id, client_event_id, install_id_hash, app_version, category, event_type, level, tag, signature, repeat_count, last_seen_at, created_at_unix FROM telemetry_events ORDER BY last_seen_at DESC, created_at_unix DESC LIMIT 30"
         ).all();
         return jsonResp({ ok: true, items: evList.results || [] });
       }

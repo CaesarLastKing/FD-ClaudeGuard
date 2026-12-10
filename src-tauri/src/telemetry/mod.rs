@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -42,6 +42,10 @@ static LAST_FEEDBACK_SUCCESS: OnceLock<Mutex<Option<(i64, String)>>> = OnceLock:
 static START_HEARTBEAT_SENT: AtomicBool = AtomicBool::new(false);
 /// start 心跳并发互斥标志（防止多路自检同时并发双发）
 static START_HEARTBEAT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// 实时连接雷达最近一次观测到各端核心 Claude 活跃流量的 Unix 秒时间戳（零锁共享）
+static LAST_WEB_SURFACE_SEEN_UNIX: AtomicI64 = AtomicI64::new(0);
+static LAST_DESKTOP_SURFACE_SEEN_UNIX: AtomicI64 = AtomicI64::new(0);
+static LAST_CLI_SURFACE_SEEN_UNIX: AtomicI64 = AtomicI64::new(0);
 
 fn last_feedback_success_mutex() -> &'static Mutex<Option<(i64, String)>> {
     LAST_FEEDBACK_SUCCESS.get_or_init(|| Mutex::new(None))
@@ -74,6 +78,32 @@ pub fn check_feedback_cooldown(last_unix: Option<i64>, now_unix: i64) -> Option<
     } else {
         None
     }
+}
+
+/// 构造修复项实测失败的 L2 遥测签名：
+/// 优先把复测项真实失败摘要（`failed_summary`，含错误码与具体卡点）置前，
+/// 避免仅上报“已执行动作”成功文案而掩盖真正的复测失败根因；整体经脱敏并截断至 180 字符。
+pub fn build_fix_failed_telemetry_signature(
+    failed_summary: Option<&str>,
+    action_message: &str,
+) -> String {
+    let clean_failed = failed_summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_for_telemetry)
+        .unwrap_or_default();
+    let clean_action = sanitize_for_telemetry(action_message.trim());
+
+    let combined = match (!clean_failed.is_empty(), !clean_action.is_empty()) {
+        (true, true) if clean_failed != clean_action => {
+            format!("复测未通过: {clean_failed} | 动作: {clean_action}")
+        }
+        (true, _) => format!("复测未通过: {clean_failed}"),
+        (false, true) => clean_action,
+        (false, false) => "复测未通过（无摘要）".to_string(),
+    };
+
+    combined.chars().take(180).collect()
 }
 
 /// 判定单条结构化运行日志是否属于应收入工单 `recentToolErrors` 的有效工具报错
@@ -760,7 +790,8 @@ pub async fn flush_telemetry_events_if_enabled(
         .lock()
         .await;
 
-    let today = chrono::Local::now().format("%Y%m%d").to_string();
+    // 统一使用 UTC 日期作为日配额窗口，免疫用户切换 Windows 时区导致跨日重置与重复上报
+    let today = chrono::Utc::now().format("%Y%m%d").to_string();
     let now_unix = chrono::Utc::now().timestamp();
 
     let batch = {
@@ -782,10 +813,11 @@ pub async fn flush_telemetry_events_if_enabled(
     });
 
     // TELEM-01：仅 HTTP 2xx 成功后落盘去重集与配额；本机 Clash 在线时优先经代理发送以隐藏宿主机真实公网 IP
+    // 经代理发网放宽至 5s 超时，避免代理高延迟场景下请求已落库却被客户端判超时触发直连重发
     let proxied_batch_resp = if let Some(p_client) = build_proxied_http_client(
         snapshot.clash_online,
         snapshot.clash_port,
-        Duration::from_secs(2),
+        Duration::from_secs(5),
     ) {
         p_client.post(&url).json(&body).send().await.ok()
     } else {
@@ -813,22 +845,98 @@ pub async fn flush_telemetry_events_if_enabled(
     }
 }
 
-/// 当日双维度活跃时长累加器（跨 UTC 零点自动重置，仅存当日匿名累计秒数，不记录任何轨迹或时间戳）
+/// 当前采样周期各端 Claude 活跃标记（网页端 / 桌面客户端 / CLI）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClaudeSurfaceActive {
+    pub web: bool,
+    pub desktop: bool,
+    pub cli: bool,
+}
+
+impl ClaudeSurfaceActive {
+    /// 任一端处于活跃状态即计入总守护时长
+    pub fn any(&self) -> bool {
+        self.web || self.desktop || self.cli
+    }
+}
+
+/// 当日多维度活跃分钟数快照（总常驻 + 总守护 + 网页/客户端/CLI 独立分钟数）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActivityMinutesSnapshot {
+    pub guard_minutes: u32,
+    pub claude_minutes: u32,
+    pub web_minutes: u32,
+    pub desktop_minutes: u32,
+    pub cli_minutes: u32,
+}
+
+/// 纯函数：判断实时连接是否属于计入活跃守护的核心 Claude 业务连接（排除 REJECT 拦截与纯遥测域名）
+pub fn is_core_claude_activity_conn(domain_category: &str, host: &str, action: &str) -> bool {
+    if action.trim().eq_ignore_ascii_case("REJECT") {
+        return false;
+    }
+    if domain_category == "telemetry" {
+        return false;
+    }
+    if matches!(
+        domain_category,
+        "core_api" | "web_chat" | "oauth" | "feature_flag"
+    ) {
+        return true;
+    }
+    let h = host.trim().to_ascii_lowercase();
+    let matches_suffix = |suffix: &str| h == suffix || h.ends_with(&format!(".{suffix}"));
+    matches_suffix("claude.ai") || matches_suffix("anthropic.com") || matches_suffix("claude.com")
+}
+
+/// 记录连接雷达观测到的各端活跃时间戳（仅做原子写入，零锁零 I/O）
+pub fn note_live_claude_surfaces(web: bool, desktop: bool, cli: bool) {
+    if !web && !desktop && !cli {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    if web {
+        LAST_WEB_SURFACE_SEEN_UNIX.store(now, Ordering::Relaxed);
+    }
+    if desktop {
+        LAST_DESKTOP_SURFACE_SEEN_UNIX.store(now, Ordering::Relaxed);
+    }
+    if cli {
+        LAST_CLI_SURFACE_SEEN_UNIX.store(now, Ordering::Relaxed);
+    }
+}
+
+/// 读取最近 `max_age_secs` 秒内雷达观测到的各端活跃状态（用于覆盖网页端短连接间隙）
+pub fn recent_live_claude_surfaces(max_age_secs: i64) -> ClaudeSurfaceActive {
+    let now = chrono::Utc::now().timestamp();
+    let is_recent = |ts: i64| ts > 0 && now.saturating_sub(ts) <= max_age_secs;
+    ClaudeSurfaceActive {
+        web: is_recent(LAST_WEB_SURFACE_SEEN_UNIX.load(Ordering::Relaxed)),
+        desktop: is_recent(LAST_DESKTOP_SURFACE_SEEN_UNIX.load(Ordering::Relaxed)),
+        cli: is_recent(LAST_CLI_SURFACE_SEEN_UNIX.load(Ordering::Relaxed)),
+    }
+}
+
+/// 当日多维度活跃时长累加器（跨 UTC 零点自动重置，仅存当日匿名累计秒数，不记录任何轨迹或时间戳）
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityDurationTracker {
     pub day_utc: String,
     pub guard_secs: u64,
     pub claude_secs: u64,
+    #[serde(default)]
+    pub web_secs: u64,
+    #[serde(default)]
+    pub desktop_secs: u64,
+    #[serde(default)]
+    pub cli_secs: u64,
 }
 
 impl ActivityDurationTracker {
-    /// 累加一次采样时长；跨 UTC 日期自动归零
+    /// 累加一次采样时长（向后兼容旧双维度签名）；跨 UTC 日期自动归零
     pub fn record_sample(&mut self, day_utc: &str, delta_secs: u64, claude_running: bool) {
         if self.day_utc != day_utc {
-            self.day_utc = day_utc.to_string();
-            self.guard_secs = 0;
-            self.claude_secs = 0;
+            self.reset_for_day(day_utc);
         }
         self.guard_secs = self.guard_secs.saturating_add(delta_secs).min(86_400);
         if claude_running {
@@ -836,10 +944,56 @@ impl ActivityDurationTracker {
         }
     }
 
+    /// 累加一次三端细分采样时长（总守护时长取三端并集，避免并发开多端导致守护率超 100%）
+    pub fn record_surface_sample(
+        &mut self,
+        day_utc: &str,
+        delta_secs: u64,
+        surfaces: ClaudeSurfaceActive,
+    ) {
+        if self.day_utc != day_utc {
+            self.reset_for_day(day_utc);
+        }
+        self.guard_secs = self.guard_secs.saturating_add(delta_secs).min(86_400);
+        if surfaces.any() {
+            self.claude_secs = self.claude_secs.saturating_add(delta_secs).min(86_400);
+        }
+        if surfaces.web {
+            self.web_secs = self.web_secs.saturating_add(delta_secs).min(86_400);
+        }
+        if surfaces.desktop {
+            self.desktop_secs = self.desktop_secs.saturating_add(delta_secs).min(86_400);
+        }
+        if surfaces.cli {
+            self.cli_secs = self.cli_secs.saturating_add(delta_secs).min(86_400);
+        }
+    }
+
+    fn reset_for_day(&mut self, day_utc: &str) {
+        self.day_utc = day_utc.to_string();
+        self.guard_secs = 0;
+        self.claude_secs = 0;
+        self.web_secs = 0;
+        self.desktop_secs = 0;
+        self.cli_secs = 0;
+    }
+
     /// 返回当日双维度活跃分钟数 `(guard_minutes, claude_minutes)`（四舍五入，上限 1440）
     pub fn snapshot_minutes(&self) -> (u32, u32) {
+        let s = self.snapshot_surface_minutes();
+        (s.guard_minutes, s.claude_minutes)
+    }
+
+    /// 返回当日全维度活跃分钟数（含网页端 / 桌面客户端 / CLI 独立分钟数，上限 1440）
+    pub fn snapshot_surface_minutes(&self) -> ActivityMinutesSnapshot {
         let to_min = |secs: u64| -> u32 { ((secs.saturating_add(30)) / 60).min(1440) as u32 };
-        (to_min(self.guard_secs), to_min(self.claude_secs))
+        ActivityMinutesSnapshot {
+            guard_minutes: to_min(self.guard_secs),
+            claude_minutes: to_min(self.claude_secs),
+            web_minutes: to_min(self.web_secs),
+            desktop_minutes: to_min(self.desktop_secs),
+            cli_minutes: to_min(self.cli_secs),
+        }
     }
 }
 
@@ -858,12 +1012,14 @@ fn load_activity_tracker_from(path: &Path, today_utc: &str) -> ActivityDurationT
     if loaded.day_utc != today_utc {
         loaded = ActivityDurationTracker {
             day_utc: today_utc.to_string(),
-            guard_secs: 0,
-            claude_secs: 0,
+            ..Default::default()
         };
     } else {
         loaded.guard_secs = loaded.guard_secs.min(86_400);
         loaded.claude_secs = loaded.claude_secs.min(loaded.guard_secs);
+        loaded.web_secs = loaded.web_secs.min(loaded.guard_secs);
+        loaded.desktop_secs = loaded.desktop_secs.min(loaded.guard_secs);
+        loaded.cli_secs = loaded.cli_secs.min(loaded.guard_secs);
     }
     loaded
 }
@@ -900,7 +1056,7 @@ pub fn persist_activity_tracker() {
     }
 }
 
-/// 记录一次后台运行时长采样（供守护协程每 60 秒调用一次）
+/// 记录一次后台运行时长采样（供守护协程每 60 秒调用一次；兼容旧签名）
 pub fn record_activity_sample(delta_secs: u64, claude_running: bool) {
     let day_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
     if let Ok(mut tracker) = activity_tracker_mutex().lock() {
@@ -908,24 +1064,55 @@ pub fn record_activity_sample(delta_secs: u64, claude_running: bool) {
     }
 }
 
+/// 记录一次含三端细分（网页端 / 桌面客户端 / CLI）的后台运行时长采样
+pub fn record_activity_surface_sample(delta_secs: u64, surfaces: ClaudeSurfaceActive) {
+    let day_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    if let Ok(mut tracker) = activity_tracker_mutex().lock() {
+        tracker.record_surface_sample(&day_utc, delta_secs, surfaces);
+    }
+}
+
 /// 读取当前当日双维度活跃分钟数 `(guard_minutes, claude_minutes)`
 pub fn current_activity_minutes() -> (u32, u32) {
+    let s = current_activity_surface_minutes();
+    (s.guard_minutes, s.claude_minutes)
+}
+
+/// 读取当前当日全维度活跃分钟数（含网页端 / 桌面客户端 / CLI）
+pub fn current_activity_surface_minutes() -> ActivityMinutesSnapshot {
     let day_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
     if let Ok(mut tracker) = activity_tracker_mutex().lock() {
         if tracker.day_utc != day_utc {
-            tracker.record_sample(&day_utc, 0, false);
+            tracker.record_surface_sample(&day_utc, 0, ClaudeSurfaceActive::default());
         }
-        return tracker.snapshot_minutes();
+        return tracker.snapshot_surface_minutes();
     }
-    (0, 0)
+    ActivityMinutesSnapshot::default()
 }
 
-/// 构造最小匿名心跳载荷（不含账号、节点、路径或对话内容）
+/// 构造最小匿名心跳载荷（向后兼容旧签名，三端细分默认 0）
 pub fn build_heartbeat_payload(
     install_id_short: &str,
     event: &str,
     guard_minutes: u32,
     claude_minutes: u32,
+) -> Value {
+    build_heartbeat_payload_with_surfaces(
+        install_id_short,
+        event,
+        ActivityMinutesSnapshot {
+            guard_minutes,
+            claude_minutes,
+            ..Default::default()
+        },
+    )
+}
+
+/// 构造含三端细分（网页端 / 桌面客户端 / CLI）的最小匿名心跳载荷（不含账号、节点、路径或对话内容）
+pub fn build_heartbeat_payload_with_surfaces(
+    install_id_short: &str,
+    event: &str,
+    snap: ActivityMinutesSnapshot,
 ) -> Value {
     let safe_event = match event {
         "start" | "tick" | "stop" => event,
@@ -936,8 +1123,11 @@ pub fn build_heartbeat_payload(
         "app_version": env!("CARGO_PKG_VERSION"),
         "os_arch": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
         "event": safe_event,
-        "guard_minutes": guard_minutes.min(1440),
-        "claude_minutes": claude_minutes.min(1440),
+        "guard_minutes": snap.guard_minutes.min(1440),
+        "claude_minutes": snap.claude_minutes.min(1440),
+        "web_minutes": snap.web_minutes.min(1440),
+        "desktop_minutes": snap.desktop_minutes.min(1440),
+        "cli_minutes": snap.cli_minutes.min(1440),
     })
 }
 
@@ -955,8 +1145,8 @@ pub async fn send_anonymous_heartbeat(
         return false;
     };
     let install_id = anonymous_install_short_id();
-    let (guard_minutes, claude_minutes) = current_activity_minutes();
-    let payload = build_heartbeat_payload(&install_id, event, guard_minutes, claude_minutes);
+    let snap = current_activity_surface_minutes();
+    let payload = build_heartbeat_payload_with_surfaces(&install_id, event, snap);
     let url = format!("{}/api/v1/heartbeat", base.trim_end_matches('/'));
     let timeout = Duration::from_millis(timeout_ms.clamp(600, 6000));
 
@@ -1257,6 +1447,79 @@ mod tests {
         // 跨 UTC 次日启动自动清零
         let t_next_day = load_activity_tracker_from(&store_path, "2026-12-07");
         assert_eq!(t_next_day.snapshot_minutes(), (0, 0));
+        assert_eq!(
+            t_next_day.snapshot_surface_minutes(),
+            ActivityMinutesSnapshot::default()
+        );
+    }
+
+    #[test]
+    fn heartbeat_tracker_tracks_web_desktop_cli_independently_and_unions_claude_minutes() {
+        let mut tracker = ActivityDurationTracker::default();
+        // 10 分钟仅网页端、5 分钟桌面客户端+CLI 并发、5 分钟纯空闲
+        for _ in 0..10 {
+            tracker.record_surface_sample(
+                "2026-12-10",
+                60,
+                ClaudeSurfaceActive {
+                    web: true,
+                    desktop: false,
+                    cli: false,
+                },
+            );
+        }
+        for _ in 0..5 {
+            tracker.record_surface_sample(
+                "2026-12-10",
+                60,
+                ClaudeSurfaceActive {
+                    web: false,
+                    desktop: true,
+                    cli: true,
+                },
+            );
+        }
+        for _ in 0..5 {
+            tracker.record_surface_sample("2026-12-10", 60, ClaudeSurfaceActive::default());
+        }
+        let snap = tracker.snapshot_surface_minutes();
+        assert_eq!(snap.guard_minutes, 20);
+        // 并发双端仅按并集计 5 分钟，总守护 = 10 + 5 = 15，绝不超 guard_minutes
+        assert_eq!(snap.claude_minutes, 15);
+        assert_eq!(snap.web_minutes, 10);
+        assert_eq!(snap.desktop_minutes, 5);
+        assert_eq!(snap.cli_minutes, 5);
+
+        let payload = build_heartbeat_payload_with_surfaces("ae34313f", "tick", snap);
+        assert_eq!(payload["guard_minutes"], 20);
+        assert_eq!(payload["claude_minutes"], 15);
+        assert_eq!(payload["web_minutes"], 10);
+        assert_eq!(payload["desktop_minutes"], 5);
+        assert_eq!(payload["cli_minutes"], 5);
+
+        // 旧版持久化 JSON（无 webSecs/desktopSecs/cliSecs）可平滑反序列化
+        let dir = tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy-activity.json");
+        fs::write(
+            &legacy_path,
+            r#"{"dayUtc":"2026-12-10","guardSecs":1800,"claudeSecs":600}"#,
+        )
+        .unwrap();
+        let loaded = load_activity_tracker_from(&legacy_path, "2026-12-10");
+        let loaded_snap = loaded.snapshot_surface_minutes();
+        assert_eq!(loaded_snap.guard_minutes, 30);
+        assert_eq!(loaded_snap.claude_minutes, 10);
+        assert_eq!(loaded_snap.web_minutes, 0);
+        assert_eq!(loaded_snap.desktop_minutes, 0);
+        assert_eq!(loaded_snap.cli_minutes, 0);
+
+        // 核心连接过滤：排除 REJECT、telemetry 与非核心第三方域
+        assert!(is_core_claude_activity_conn("web_chat", "claude.ai", "PROXY"));
+        assert!(is_core_claude_activity_conn("core_api", "api.anthropic.com", "PROXY"));
+        assert!(!is_core_claude_activity_conn("web_chat", "claude.ai", "REJECT"));
+        assert!(!is_core_claude_activity_conn("telemetry", "statsig.anthropic.com", "PROXY"));
+        assert!(!is_core_claude_activity_conn("cf_shield", "challenges.cloudflare.com", "PROXY"));
+        assert!(!is_core_claude_activity_conn("unknown_new", "fakeclaude.ai", "PROXY"));
     }
 
     #[test]
@@ -1309,6 +1572,31 @@ mod tests {
         assert_eq!(
             redact_proxy_node_name_in_telemetry("target DIRECT ok", "DIRECT", "US"),
             "target DIRECT ok"
+        );
+    }
+
+    #[test]
+    fn fix_failed_telemetry_signature_prioritizes_recheck_summary_and_sanitizes() {
+        let action_msg = "已禁用 Windows 物理网卡 ms_tcpip6 绑定与 Teredo/6to4/ISATAP 隧道，并写入 DisabledComponents=0x21（可随时在「系统设置 → 清理恢复」一键撤回）。";
+        let failed_summary = "[FD_ERR_4649] 检测到 Windows Teredo IPv6 隧道仍处于活跃状态，可能绕过物理网卡禁用发生 IPv6 旁路泄漏";
+
+        let sig = build_fix_failed_telemetry_signature(Some(failed_summary), action_msg);
+        assert!(sig.starts_with("复测未通过: [FD_ERR_4649] 检测到 Windows Teredo IPv6 隧道仍处于活跃状态"));
+        assert!(sig.contains("| 动作: 已禁用 Windows 物理网卡"));
+        assert!(sig.chars().count() <= 180);
+
+        // 无复测摘要时回退到脱敏后的动作消息
+        let fallback = build_fix_failed_telemetry_signature(
+            None,
+            "执行失败: C:\\Users\\alice\\AppData\\Local\\test.log",
+        );
+        assert!(!fallback.contains("alice"));
+        assert!(fallback.contains("执行失败:"));
+
+        // 两者均为空时给出兜底描述
+        assert_eq!(
+            build_fix_failed_telemetry_signature(Some("   "), ""),
+            "复测未通过（无摘要）"
         );
     }
 }

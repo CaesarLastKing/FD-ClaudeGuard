@@ -5,8 +5,9 @@ use std::fs;
 /// Windows 管理员高权限登录自启计划任务名（突破 requireAdministrator 被 HKCU\Run UAC 静默拦截）
 pub const AUTOSTART_TASK_NAME: &str = "FDClaudeGuard_AutoStart";
 
-/// 安全解码 Windows 原生命令输出（兼容 UTF-16LE BOM、UTF-8 与系统 CP_ACP/CP936 无损解码，彻底消除中文乱码）
-pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
+/// 按指定 Windows 代码页将原始字节安全解码为 UTF-8 字符串（例如 `CP_OEMCP` / `CP_ACP` / `936` GBK）。
+/// 优先识别 UTF-16LE BOM 与合法 UTF-8，避免对已是 UTF-8 的输出重复转码。
+pub(crate) fn decode_windows_bytes_with_code_page(bytes: &[u8], code_page: u32) -> String {
     if bytes.is_empty() {
         return String::new();
     }
@@ -24,16 +25,23 @@ pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+        use windows_sys::Win32::Globalization::MultiByteToWideChar;
         if let Ok(in_len) = i32::try_from(bytes.len()) {
             let needed = unsafe {
-                MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), in_len, std::ptr::null_mut(), 0)
+                MultiByteToWideChar(
+                    code_page,
+                    0,
+                    bytes.as_ptr(),
+                    in_len,
+                    std::ptr::null_mut(),
+                    0,
+                )
             };
             if needed > 0 {
                 let mut wide = vec![0u16; needed as usize];
                 let written = unsafe {
                     MultiByteToWideChar(
-                        CP_ACP,
+                        code_page,
                         0,
                         bytes.as_ptr(),
                         in_len,
@@ -47,6 +55,32 @@ pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
             }
         }
     }
+    #[cfg(not(windows))]
+    let _ = code_page;
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// 安全解码 Windows 原生控制台命令输出（兼容 UTF-16LE BOM、UTF-8 与系统 `CP_OEMCP`/`CP_ACP` 无损解码，彻底消除中文 GBK 乱码）
+pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        return decode_windows_bytes_with_code_page(bytes, 0);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{CP_ACP, CP_OEMCP};
+        let oem = decode_windows_bytes_with_code_page(bytes, CP_OEMCP);
+        if !oem.is_empty() {
+            return oem;
+        }
+        return decode_windows_bytes_with_code_page(bytes, CP_ACP);
+    }
+    #[cfg(not(windows))]
     String::from_utf8_lossy(bytes).into_owned()
 }
 

@@ -528,7 +528,8 @@ test("负例证伪 12：R3 反斜杠 URL 变体、HTML5 无引号含引号状态
     ["/api/v1/feedback/report", { install_id_hash: {}, app_version: {} }, 200],
     ["/api/v1/telemetry/batch", { install_id_hash: {}, events: [{ category: {}, event_type: {} }] }, 200],
     ["/api/v1/wishlist", { install_id_hash: {}, selected_items: [{}, "ok"], device_info: {} }, 200],
-    ["/api/v1/heartbeat", { install_id_hash: "dev-ok", guard_minutes: {}, claude_minutes: {}, event: {} }, 200],
+    ["/api/v1/heartbeat", { install_id_hash: "dev-ok", guard_minutes: {}, claude_minutes: {}, web_minutes: {}, desktop_minutes: {}, cli_minutes: {}, event: {} }, 200],
+    ["/api/v1/heartbeat", { install_id_hash: "dev-surf", guard_minutes: 60, claude_minutes: 30, web_minutes: 25, desktop_minutes: 10, cli_minutes: 5, event: "tick" }, 200],
     ["/api/v1/heartbeat", { install_id_hash: {}, guard_minutes: {} }, 400],
   ];
   for (const [ep, payload, expectedStatus] of cases) {
@@ -688,4 +689,92 @@ test("负例证伪 15：diag-worker 100KB 无 @ 文本线性耗时 (<50ms 防 Re
   assert.ok(!dumped.includes("real_victim"), "跨参数 *** 后的明文 %40 邮箱不得逃逸");
   assert.ok(!dumped.includes("eyJzdWIi"), "%3D 紧邻无 \\b 边界的 2 段 JWT 不得逃逸");
   assert.ok(!dumped.includes("sk-1234567890abcdef12345"), "内嵌 JSON sessionKey 不得逃逸");
+});
+
+test("负例证伪 16：diag-worker telemetry/batch 基于唯一索引原子 UPSERT 去重并保留 repeat_count 与 last_seen_at", async () => {
+  const { default: worker } = await import("../diag-worker/src/index.js");
+  const executedStmts = [];
+  let sawPreSelect = false;
+  // 预置 1 条跨批已存在事件（repeat_count=1），验证冲突时原子递增 repeat_count 并刷新 last_seen_at
+  const store = new Map([
+    [
+      "e2bb3c9b|fix:node_dns:20261210",
+      { repeat_count: 1, last_seen_at: 1700000000 },
+    ],
+  ]);
+  const fakeDb = {
+    prepare(sql) {
+      return {
+        sql,
+        args: [],
+        bind(...args) {
+          this.args = args;
+          return this;
+        },
+        async first() {
+          if (sql.includes("INSERT INTO rate_limits")) return { hits: 1 };
+          return null;
+        },
+        async run() { return { success: true }; },
+        async all() {
+          if (sql.includes("SELECT") && sql.includes("telemetry_events")) {
+            sawPreSelect = true;
+          }
+          return { results: [] };
+        },
+      };
+    },
+    async batch(stmts) {
+      const results = [];
+      for (const s of stmts) {
+        executedStmts.push(s);
+        assert.match(
+          s.sql,
+          /ON CONFLICT\s*\(\s*install_id_hash\s*,\s*client_event_id\s*\)\s*DO UPDATE SET[\s\S]*repeat_count\s*=\s*telemetry_events\.repeat_count\s*\+\s*1[\s\S]*last_seen_at\s*=\s*\?/i,
+          "必须使用原子 ON CONFLICT DO UPDATE 递增 repeat_count 并更新 last_seen_at"
+        );
+        const [cid, installHash] = s.args;
+        const lastSeenAt = s.args[s.args.length - 1];
+        const key = `${installHash}|${cid}`;
+        const prev = store.get(key);
+        if (prev) {
+          prev.repeat_count += 1;
+          prev.last_seen_at = lastSeenAt;
+          results.push({ results: [{ repeat_count: prev.repeat_count }] });
+        } else {
+          store.set(key, { repeat_count: 1, last_seen_at: lastSeenAt });
+          results.push({ results: [{ repeat_count: 1 }] });
+        }
+      }
+      return results;
+    },
+  };
+  const resp = await worker.fetch(
+    new Request("https://diag.rookiebird.org/api/v1/telemetry/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.44" },
+      body: JSON.stringify({
+        install_id_hash: "e2bb3c9b",
+        app_version: "0.4.40",
+        events: [
+          { client_event_id: "fix:sys_ipv6:20261210", category: "tool_diag", event_type: "fix_item_failed", tag: "sys_ipv6" },
+          { client_event_id: "fix:sys_ipv6:20261210", category: "tool_diag", event_type: "fix_item_failed", tag: "sys_ipv6" },
+          { client_event_id: "fix:node_dns:20261210", category: "tool_diag", event_type: "fix_item_failed", tag: "node_dns" },
+        ],
+      }),
+    }),
+    { DB: fakeDb, RATE_LIMIT_SALT: "salt-dedup" }
+  );
+  assert.equal(resp.status, 200);
+  const body = await resp.json();
+  assert.equal(sawPreSelect, false, "原子 UPSERT 路径绝不应再发起先 SELECT 再 INSERT 的竞态查询");
+  assert.equal(body.accepted, 1, "仅首次出现的新事件计入 accepted");
+  assert.equal(body.deduped, 2, "批内重复 + 跨批已存在事件均计入 deduped");
+  assert.equal(executedStmts.length, 3, "3 条事件均走原子 UPSERT 以精确累计 repeat_count");
+  assert.equal(store.get("e2bb3c9b|fix:sys_ipv6:20261210").repeat_count, 2, "批内重复事件 repeat_count 应为 2");
+  assert.equal(store.get("e2bb3c9b|fix:node_dns:20261210").repeat_count, 2, "跨批重复事件 repeat_count 应递增为 2");
+  assert.ok(
+    store.get("e2bb3c9b|fix:node_dns:20261210").last_seen_at > 1700000000,
+    "冲突更新时 last_seen_at 应刷新为最新时间戳"
+  );
 });

@@ -3192,7 +3192,8 @@ fn inspect_windows_location_privacy_sync() -> LocationPrivacyState {
             .output()
             .ok()
             .map(|out| {
-                let stdout = String::from_utf8_lossy(&out.stdout).to_uppercase();
+                let stdout =
+                    crate::startup_audit::decode_windows_cmd_output(&out.stdout).to_uppercase();
                 stdout.contains("RUNNING")
             })
             .unwrap_or(false);
@@ -3349,6 +3350,124 @@ pub fn is_clash_tun_virtual_adapter(name: &str, description: &str) -> bool {
         || d.contains("clash")
 }
 
+/// 统一根据 Teredo 的 `Type` 与 `State` 字段值判断隧道是否处于真实活跃态（兼容英文属性与本地化中文值）。
+fn is_teredo_type_state_active(
+    teredo_type: Option<&str>,
+    teredo_state: Option<&str>,
+) -> bool {
+    if let Some(t) = teredo_type {
+        let t_low = t.trim().to_ascii_lowercase();
+        if t_low.contains("disabled") || t_low.contains("禁用") {
+            return false;
+        }
+    }
+    if let Some(s) = teredo_state {
+        let s_low = s.trim().to_ascii_lowercase();
+        if s_low.contains("offline")
+            || s_low.contains("dormant")
+            || s_low.contains("disabled")
+            || s_low.contains("脱机")
+            || s_low.contains("休眠")
+            || s_low.contains("禁用")
+        {
+            return false;
+        }
+        if s_low.contains("qualified") || s_low.contains("probe") || s_low.contains("已限定") {
+            return true;
+        }
+    }
+    if let (Some(t), Some(s)) = (teredo_type, teredo_state) {
+        let t_low = t.trim().to_ascii_lowercase();
+        let s_low = s.trim();
+        if !s_low.is_empty() {
+            return t_low.contains("client") || t_low.contains("客户端");
+        }
+    }
+    false
+}
+
+/// 解析 PowerShell `Get-NetTeredoConfiguration` + `Get-NetTeredoState` 输出的英文 `Type` / `State` 属性。
+/// 返回 `Some(bool)` 表示已可权威判定；返回 `None` 表示状态字段缺失（如 `Get-NetTeredoState` 无输出或系统缺 NetTransition 模块），
+/// 由调用方回退至经 OEM 代码页解码的 `netsh interface teredo show state` 二次确认。
+fn parse_ps_teredo_active(type_raw: &str, state_raw: &str) -> Option<bool> {
+    let t = type_raw.trim();
+    let s = state_raw.trim();
+    let t_opt = (!t.is_empty()).then_some(t);
+    let s_opt = (!s.is_empty()).then_some(s);
+    if let Some(tv) = t_opt {
+        let t_low = tv.to_ascii_lowercase();
+        if t_low.contains("disabled") || t_low.contains("禁用") {
+            return Some(false);
+        }
+    }
+    if s_opt.is_some() {
+        return Some(is_teredo_type_state_active(t_opt, s_opt));
+    }
+    None
+}
+
+/// 按行解析 `netsh interface teredo show state` 文本输出，精准判断 Teredo 隧道是否处于真实活跃态。
+/// 仅读取 `Type`/`类型` 与 `State`/`状态` 键值行，彻底免疫 `Client Refresh Interval` / `Client Port` 等标题行误判。
+fn parse_netsh_teredo_active(output: &str) -> bool {
+    let mut teredo_type: Option<String> = None;
+    let mut teredo_state: Option<String> = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let split = line.split_once(':').or_else(|| line.split_once('：'));
+        let Some((k, v)) = split else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_ascii_lowercase();
+        if val.is_empty() {
+            continue;
+        }
+        if key == "type" || key == "类型" {
+            teredo_type = Some(val);
+        } else if key == "state" || key == "状态" {
+            teredo_state = Some(val);
+        }
+    }
+
+    is_teredo_type_state_active(teredo_type.as_deref(), teredo_state.as_deref())
+}
+
+/// 按 Windows 系统 OEM 代码页无损解码 `netsh interface teredo show state` 原始字节并判定是否活跃，
+/// 彻底根治中文 Windows（CP936/GBK）下 `from_utf8_lossy` 把“类型/状态”解成乱码导致的 fail-open 漏报。
+#[cfg(any(windows, test))]
+fn parse_netsh_teredo_active_bytes(raw: &[u8]) -> bool {
+    let decoded = crate::startup_audit::decode_windows_cmd_output(raw);
+    parse_netsh_teredo_active(&decoded)
+}
+
+/// 当单项自动修复脚本执行完毕但二次复测仍未通过时，将真实复测失败原因拼接至返回消息，
+/// 避免界面仅提示“已执行成功”误导用户反复重试。
+fn format_post_fix_recheck_failure_message(
+    item_id: &str,
+    action_message: &str,
+    failed_item: Option<&PreflightItem>,
+) -> String {
+    let Some(item) = failed_item else {
+        return action_message.to_string();
+    };
+    let summary = item.summary.trim();
+    if summary.is_empty() || action_message.contains(summary) {
+        return action_message.to_string();
+    }
+    let extra_hint = if item_id == "sys_ipv6"
+        && (item.is_kill_item || summary.contains("外网 IPv6 探针可直连出网"))
+    {
+        "（物理网卡已处理，但外网 IPv6 仍可达：请检查 Clash 配置是否已设 ipv6: false，或关闭 Tailscale / WARP / WireGuard 等带 IPv6 的第三方 VPN 虚拟网卡后重试）"
+    } else {
+        ""
+    };
+    format!("{action_message} 但复测仍未通过：{summary}{extra_hint}")
+}
+
 #[cfg(windows)]
 fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Option<u32>) {
     use std::os::windows::process::CommandExt;
@@ -3367,13 +3486,14 @@ fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Optio
         .args([
             "-NoProfile",
             "-Command",
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { $a = $_; $b = ($a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true } | Select-Object -First 1); if ($b) { \"PHYS|$($a.Name)|$($a.InterfaceDescription)\" } }; Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -match '^[23][0-9a-fA-F]{3}:' } | ForEach-Object { $ad = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; if ($ad -and (-not $ad.HardwareInterface)) { \"VIRT|$($ad.Name)|$($ad.InterfaceDescription)\" } }",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Disabled' } | ForEach-Object { $a = $_; $b = ($a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true } | Select-Object -First 1); if ($b) { \"PHYS|$($a.Name)|$($a.InterfaceDescription)\" } }; Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -match '^[23][0-9a-fA-F]{3}:' } | ForEach-Object { $ad = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; if ($ad -and (-not $ad.HardwareInterface)) { \"VIRT|$($ad.Name)|$($ad.InterfaceDescription)\" } }; $tc = Get-NetTeredoConfiguration -ErrorAction SilentlyContinue; $ts = Get-NetTeredoState -ErrorAction SilentlyContinue; if ($tc -or $ts) { \"TEREDO|$($tc.Type)|$($ts.State)\" }",
         ])
         .output();
 
     let mut physical_enabled = Vec::new();
     let mut tun_ignored = Vec::new();
     let mut non_clash_global_v6 = Vec::new();
+    let mut ps_teredo_decision: Option<bool> = None;
     if let Ok(out) = output {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -3383,24 +3503,28 @@ fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Optio
                 }
                 let mut parts = trimmed.splitn(3, '|');
                 let kind = parts.next().unwrap_or("");
-                let name = parts.next().unwrap_or("").trim();
-                let desc = parts.next().unwrap_or("").trim();
-                if name.is_empty() {
+                let field1 = parts.next().unwrap_or("").trim();
+                let field2 = parts.next().unwrap_or("").trim();
+                if kind == "TEREDO" {
+                    ps_teredo_decision = parse_ps_teredo_active(field1, field2);
+                    continue;
+                }
+                if field1.is_empty() {
                     continue;
                 }
                 match kind {
                     "PHYS" => {
-                        if is_clash_tun_virtual_adapter(name, desc) {
-                            tun_ignored.push(name.to_string());
+                        if is_clash_tun_virtual_adapter(field1, field2) {
+                            tun_ignored.push(field1.to_string());
                         } else {
-                            physical_enabled.push(name.to_string());
+                            physical_enabled.push(field1.to_string());
                         }
                     }
                     "VIRT"
-                        if !is_clash_tun_virtual_adapter(name, desc)
-                            && !non_clash_global_v6.iter().any(|x| x == name) =>
+                        if !is_clash_tun_virtual_adapter(field1, field2)
+                            && !non_clash_global_v6.iter().any(|x| x == field1) =>
                     {
-                        non_clash_global_v6.push(name.to_string());
+                        non_clash_global_v6.push(field1.to_string());
                     }
                     _ => {}
                 }
@@ -3408,20 +3532,17 @@ fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Optio
         }
     }
 
-    let teredo_enabled = crate::config::system_command("netsh")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["interface", "teredo", "show", "state"])
-        .output()
-        .ok()
-        .map(|o| {
-            let txt = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-            // 仅当状态为 qualified / enterpriseclient / client 且不含 disabled/offline 时判定为启用
-            (txt.contains("qualified") || txt.contains("client"))
-                && !txt.contains("disabled")
-                && !txt.contains("offline")
-                && !txt.contains("dormant")
-        })
-        .unwrap_or(false);
+    // 主路径已通过 PowerShell Get-NetTeredoConfiguration / Get-NetTeredoState 英文属性判定；
+    // 若精简系统缺 NetTransition 模块或 Get-NetTeredoState 未返回状态对象，再回退到经 OEM 代码页解码的 netsh 复核
+    let teredo_enabled = ps_teredo_decision.unwrap_or_else(|| {
+        crate::config::system_command("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["interface", "teredo", "show", "state"])
+            .output()
+            .ok()
+            .map(|o| parse_netsh_teredo_active_bytes(&o.stdout))
+            .unwrap_or(false)
+    });
 
     (
         physical_enabled,
@@ -3454,7 +3575,7 @@ fn inspect_clash_verge_service_state() -> ClashServiceState {
         .output();
     match out {
         Ok(o) if o.status.success() => {
-            let txt = String::from_utf8_lossy(&o.stdout).to_uppercase();
+            let txt = crate::startup_audit::decode_windows_cmd_output(&o.stdout).to_uppercase();
             if txt.contains("RUNNING") {
                 ClashServiceState::Running
             } else {
@@ -5836,10 +5957,10 @@ pub async fn execute_fix_item(
             let ipv6_res = tokio::task::spawn_blocking(|| {
                 let had_ipv6_baseline = crate::rollback::has_ipv6_baseline();
                 crate::rollback::capture_ipv6_baseline_if_needed();
-                // 仅操作 Windows 物理网卡 IPv6 绑定 + DisabledComponents=0x21 (33：IPv4 优先 + 禁 Teredo/6to4/ISATAP 隧道)，不误伤虚拟网卡
+                // 仅操作未停用的 Windows 物理网卡 IPv6 绑定（按 InterfaceIndex 逐卡容错，免疫中文名/特殊字符与单卡中断）+ DisabledComponents=0x21 + 禁 Teredo/6to4/ISATAP 隧道，不误伤虚拟网卡
                 let res = crate::rollback::run_ps_elevated_checked(
-                    "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object {$_.Enabled} | Disable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:$false; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -Value 33 -Type DWord -ErrorAction SilentlyContinue; & { $ErrorActionPreference = 'Continue'; netsh interface teredo set state disabled 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }",
-                    "禁用物理网卡 IPv6 绑定与 Teredo 隧道",
+                    "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Disabled' } | ForEach-Object { $idx = $_.InterfaceIndex; $b = (Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Select-Object -First 1); if ($b -and $b.Enabled) { Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue | Disable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:$false -ErrorAction SilentlyContinue } }; New-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -Value 33 -Type DWord -Force -ErrorAction SilentlyContinue; & { $ErrorActionPreference = 'Continue'; netsh interface teredo set state disabled 2>&1 | Out-Null; netsh interface 6to4 set state disabled 2>&1 | Out-Null; netsh interface isatap set state disabled 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }; Start-Sleep -Milliseconds 300",
+                    "禁用物理网卡 IPv6 绑定与 Teredo/6to4/ISATAP 隧道",
                 );
                 if res.is_err() && !had_ipv6_baseline {
                     crate::rollback::clear_ipv6_baseline();
@@ -6065,16 +6186,17 @@ pub async fn execute_fix_item(
     }
 
     let bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
-    let item_ok = bundle
-        .report
-        .items
-        .iter()
-        .find(|i| i.id == item_id)
+    let rechecked_item = bundle.report.items.iter().find(|i| i.id == item_id);
+    let item_ok = rechecked_item
         .map(|i| i.status == CheckStatus::Ok)
         .unwrap_or(false);
 
     // 联动防断流守门：若刚执行完 Clash 配置类修复（node_group / node_dns），复测却出现 Clash 在线但出口 IP 探测失败，主动告警并指引一键网络急救
-    let mut final_message = message;
+    let mut final_message = if !item_ok && !requires_manual_step {
+        format_post_fix_recheck_failure_message(item_id, &message, rechecked_item)
+    } else {
+        message
+    };
     if matches!(item_id, "node_group" | "node_dns")
         && bundle.snapshot.clash_online
         && (bundle.snapshot.exit_ip_masked == "探测失败"
@@ -11726,5 +11848,162 @@ if (
         assert!(remerged.contains("USER_CUSTOM_CORP_RULE"));
         assert!(remerged.contains("isSafePrivateOrReservedCidr"));
         assert!(remerged.contains("config[\"proxy-groups\"].unshift(claudeGroup)"));
+    }
+
+    #[test]
+    fn parse_netsh_teredo_active_ignores_client_header_rows_and_detects_real_active() {
+        // 1) 已禁用但包含 Client Refresh Interval / Client Port 字段绝不误报
+        let disabled_out = "\
+Teredo Parameters
+---------------------------------------------
+Type                    : disabled
+Server Name             : win1910.ipv6.microsoft.com.
+Client Refresh Interval : 30 seconds
+Client Port             : unspecified
+State                   : offline
+Error                   : none
+";
+        assert!(!parse_netsh_teredo_active(disabled_out));
+
+        // 2) Type=disabled 但 State 为过渡态/非英文时仍应判为未启用
+        let disabled_weird_state = "\
+Type                    : disabled
+Client Refresh Interval : 30 seconds
+State                   : probe
+";
+        assert!(!parse_netsh_teredo_active(disabled_weird_state));
+
+        // 3) 默认 natawareclient 但 State=offline / dormant 判为未活跃
+        let offline_client = "\
+Type                    : natawareclient
+Client Refresh Interval : 30 seconds
+State                   : offline
+";
+        assert!(!parse_netsh_teredo_active(offline_client));
+
+        // 4) 真实活跃态（Type=enterpriseclient + State=qualified）必须检出
+        let active_qualified = "\
+Type                    : enterpriseclient
+Client Refresh Interval : 30 seconds
+State                   : qualified
+";
+        assert!(parse_netsh_teredo_active(active_qualified));
+
+        // 5) 中文键名与中文状态兼容
+        let zh_disabled = "类型 : 禁用\n状态 : 脱机\n";
+        assert!(!parse_netsh_teredo_active(zh_disabled));
+        let zh_active = "类型 : 客户端\n状态 : 已限定\n";
+        assert!(parse_netsh_teredo_active(zh_active));
+
+        // 6) PowerShell Get-NetTeredoConfiguration / Get-NetTeredoState 英文属性主路径
+        assert_eq!(parse_ps_teredo_active("Disabled", ""), Some(false));
+        assert_eq!(parse_ps_teredo_active("Disabled", "offline"), Some(false));
+        assert_eq!(parse_ps_teredo_active("Client", "qualified"), Some(true));
+        assert_eq!(
+            parse_ps_teredo_active("EnterpriseClient", "probe"),
+            Some(true)
+        );
+        assert_eq!(parse_ps_teredo_active("Client", "offline"), Some(false));
+        assert_eq!(parse_ps_teredo_active("Default", "dormant"), Some(false));
+        // Get-NetTeredoState 在禁用/无对象时 State 为空且 Type=Default，需返回 None 交由 netsh 回退确认
+        assert_eq!(parse_ps_teredo_active("Default", ""), None);
+        assert_eq!(parse_ps_teredo_active("", ""), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_netsh_teredo_active_decodes_real_cp936_gbk_bytes_without_fail_open() {
+        // 真实中文 Windows (CP936 / GBK) 下 `netsh interface teredo show state` 原始字节夹具：
+        // - "Teredo 参数" -> b"Teredo " + [0xB2, 0xCE, 0xCA, 0xFD]
+        // - "类型" -> [0xC0, 0xE0, 0xD0, 0xCD]
+        // - "客户端刷新间隔" -> [0xBF, 0xCD, 0xBB, 0xA7, 0xB6, 0xCB, 0xCB, 0xA2, 0xD0, 0xC2, 0xBC, 0xE4, 0xB8, 0xF4]
+        // - "状态" -> [0xD7, 0xB4, 0xCC, 0xAC]
+        // 注意：中文版 Windows 的键名为 GBK 中文，而枚举值仍常为英文 disabled / client / qualified / offline
+        fn build_gbk_teredo_sample(type_val: &str, state_val: &str) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"Teredo ");
+            buf.extend_from_slice(&[0xB2, 0xCE, 0xCA, 0xFD]); // 参数
+            buf.extend_from_slice(b"\r\n---------------------------------------------\r\n");
+            buf.extend_from_slice(&[0xC0, 0xE0, 0xD0, 0xCD]); // 类型
+            buf.extend_from_slice(format!("                    : {type_val}\r\n").as_bytes());
+            buf.extend_from_slice(&[
+                0xBF, 0xCD, 0xBB, 0xA7, 0xB6, 0xCB, 0xCB, 0xA2, 0xD0, 0xC2, 0xBC, 0xE4, 0xB8, 0xF4,
+            ]); // 客户端刷新间隔
+            buf.extend_from_slice(b"          : 30 seconds\r\n");
+            buf.extend_from_slice(&[0xD7, 0xB4, 0xCC, 0xAC]); // 状态
+            buf.extend_from_slice(format!("                    : {state_val}\r\n").as_bytes());
+            buf
+        }
+
+        // 1) 已禁用：类型=disabled, 状态=offline -> 必须返回 false
+        let gbk_disabled = build_gbk_teredo_sample("disabled", "offline");
+        let decoded_disabled =
+            crate::startup_audit::decode_windows_bytes_with_code_page(&gbk_disabled, 936);
+        assert!(decoded_disabled.contains("类型"));
+        assert!(decoded_disabled.contains("状态"));
+        assert!(!parse_netsh_teredo_active(&decoded_disabled));
+
+        // 2) 真实活跃态：类型=client, 状态=qualified -> 必须返回 true；
+        //    同步反向证伪：旧的 from_utf8_lossy 会把 GBK 键名解成 U+FFFD 乱码，错误返回 false（fail-open）！
+        let gbk_active = build_gbk_teredo_sample("client", "qualified");
+        assert!(
+            !parse_netsh_teredo_active(&String::from_utf8_lossy(&gbk_active)),
+            "证伪：直接 from_utf8_lossy 解码 GBK 字节必然丢失“类型/状态”键导致漏报"
+        );
+        let decoded_active =
+            crate::startup_audit::decode_windows_bytes_with_code_page(&gbk_active, 936);
+        assert!(decoded_active.contains("类型"));
+        assert!(decoded_active.contains("状态"));
+        assert!(
+            parse_netsh_teredo_active(&decoded_active),
+            "按 CP936 解码 GBK 字节后必须检出 client+qualified 活跃 Teredo"
+        );
+
+        // 3) 未连接态：类型=client, 状态=offline -> 必须返回 false
+        let gbk_offline = build_gbk_teredo_sample("client", "offline");
+        let decoded_offline =
+            crate::startup_audit::decode_windows_bytes_with_code_page(&gbk_offline, 936);
+        assert!(!parse_netsh_teredo_active(&decoded_offline));
+
+        // 4) 若当前宿主机 OEM 代码页本身为 CP936（中文 Windows），端到端验证默认 OEM 解码入口同样命中
+        let oem_cp = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+        if oem_cp == 936 {
+            assert!(!parse_netsh_teredo_active_bytes(&gbk_disabled));
+            assert!(parse_netsh_teredo_active_bytes(&gbk_active));
+            assert!(!parse_netsh_teredo_active_bytes(&gbk_offline));
+        }
+    }
+
+    #[test]
+    fn post_fix_recheck_failure_message_appends_real_reason_and_ipv6_probe_hint() {
+        let base_msg = "已禁用 Windows 物理网卡 ms_tcpip6 绑定与 Teredo/6to4/ISATAP 隧道，并写入 DisabledComponents=0x21。";
+        let ipv6_probe_fail = PreflightItem {
+            id: "sys_ipv6".into(),
+            part: CheckPart::Must,
+            cat: "2. Windows 系统环境（改系统）".into(),
+            icon: "ipv6".into(),
+            mode: "管理员一键 + 实测".into(),
+            title: "Windows 网卡 IPv6 禁用".into(),
+            status: CheckStatus::Fail,
+            summary: "[FD_ERR_4649] 严重：真实外网 IPv6 探针可直连出网，存在真实本地 IP 泄漏风险！".into(),
+            evidence: String::new(),
+            guide: String::new(),
+            fix_label: None,
+            is_kill_item: true,
+            is_failover: false,
+        };
+        let out = format_post_fix_recheck_failure_message("sys_ipv6", base_msg, Some(&ipv6_probe_fail));
+        assert!(out.contains("但复测仍未通过：[FD_ERR_4649]"));
+        assert!(out.contains("ipv6: false"));
+        assert!(out.contains("Tailscale"));
+
+        // 非 IPv6 项仅附带真实复测摘要，不误附 IPv6 提示
+        let mut generic_fail = ipv6_probe_fail.clone();
+        generic_fail.id = "node_dns".into();
+        generic_fail.is_kill_item = false;
+        generic_fail.summary = "DNS 仍未落入 Fake-IP 网段".into();
+        let out_dns = format_post_fix_recheck_failure_message("node_dns", "已尝试写入 Fake-IP。", Some(&generic_fail));
+        assert!(out_dns.contains("但复测仍未通过：DNS 仍未落入 Fake-IP 网段"));
+        assert!(!out_dns.contains("Tailscale"));
     }
 }

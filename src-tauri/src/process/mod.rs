@@ -960,6 +960,57 @@ pub fn list_claude_processes_fresh() -> Vec<ClaudeProcessInfo> {
     list_claude_processes()
 }
 
+/// 纯函数：依据进程名与可选映像路径区分本地 Claude 进程属于 `"cli"` 还是 `"desktop"`
+pub fn classify_claude_process_surface(exe_name: &str, image_path: Option<&str>) -> &'static str {
+    let lower_name = exe_name.trim().to_ascii_lowercase();
+    if is_cli_script_interpreter_exe(&lower_name)
+        || lower_name.contains("claude-code")
+        || lower_name.contains("claude-cli")
+    {
+        return "cli";
+    }
+    if let Some(raw_path) = image_path {
+        let norm = raw_path.trim().replace('/', "\\").to_ascii_lowercase();
+        if norm.contains("\\.claude\\local\\")
+            || norm.contains("\\anthropic.claude-code-")
+            || norm.contains("\\@anthropic-ai\\claude-code\\")
+            || norm.contains("\\claude-code\\")
+            || norm.contains("\\.local\\bin\\claude")
+        {
+            return "cli";
+        }
+    }
+    "desktop"
+}
+
+/// 轻量识别当前存活本地 Claude 进程的来源端，返回 `(desktop_running, cli_running)`
+pub fn detect_local_claude_process_surfaces() -> (bool, bool) {
+    let procs = list_claude_processes();
+    let mut has_desktop = false;
+    let mut has_cli = false;
+    for proc_info in procs {
+        if has_desktop && has_cli {
+            break;
+        }
+        let quick = classify_claude_process_surface(&proc_info.name, None);
+        if quick == "cli" {
+            has_cli = true;
+            continue;
+        }
+        #[cfg(windows)]
+        let img = query_process_image_path_win32(proc_info.pid);
+        #[cfg(not(windows))]
+        let img: Option<String> = None;
+
+        if classify_claude_process_surface(&proc_info.name, img.as_deref()) == "cli" {
+            has_cli = true;
+        } else {
+            has_desktop = true;
+        }
+    }
+    (has_desktop, has_cli)
+}
+
 /// 强杀 Claude 进程树（先用 Win32 原生毫秒级急杀完整后代树，再用 taskkill 兜底；跳过 onQuitCleanup 丢弃内存待传队列），可选清扫 ~/.claude/telemetry/
 pub fn kill_claude_process_tree(clean_telemetry: bool) -> KillReport {
     let procs = list_claude_processes_fresh();
@@ -2793,5 +2844,31 @@ mod tests {
             "bun.exe",
             r#"bun -c bunfig.toml --cwd "C:\proj\\" "C:\Users\demo\.bun\install\global\node_modules\@anthropic-ai\claude-code\cli.js""#
         ));
+
+        // 进程来源端分类：区分桌面客户端 vs CLI（含 npm/bun 托管与 native-binary/local 安装）
+        assert_eq!(classify_claude_process_surface("node.exe", None), "cli");
+        assert_eq!(classify_claude_process_surface("bun.exe", None), "cli");
+        assert_eq!(
+            classify_claude_process_surface(
+                "claude.exe",
+                Some(r"C:\Users\demo\.claude\local\claude.exe")
+            ),
+            "cli"
+        );
+        assert_eq!(
+            classify_claude_process_surface(
+                "claude.exe",
+                Some(r"C:\Users\demo\.vscode\extensions\anthropic.claude-code-1.0.24\resources\native-binary\claude.exe")
+            ),
+            "cli"
+        );
+        assert_eq!(
+            classify_claude_process_surface(
+                "claude.exe",
+                Some(r"C:\Users\demo\AppData\Local\AnthropicClaude\app-0.9.0\claude.exe")
+            ),
+            "desktop"
+        );
+        assert_eq!(classify_claude_process_surface("claude.exe", None), "desktop");
     }
 }

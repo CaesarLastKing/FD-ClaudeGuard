@@ -797,4 +797,137 @@ describe("diag-template.html 前端 DOM、交互与 UI 规范测试", { skip: !H
       dom.window.close();
     }
   });
+
+  it("FE-12: 后台 L2 遥测支持状态/备注编辑、顶部统计条区分待办与已结且设备追查透出处理态", () => {
+    const dom = mountTemplate(createSamplePayload());
+    try {
+      const { document } = dom.window;
+
+      // 初始状态：1 条待处理工单 + 1 条待处理遥测
+      const stripBefore = document.getElementById("ops-stat-strip").textContent;
+      assert.match(stripBefore, /待处理工单 1 \/ 待处理遥测 1/);
+      assert.match(stripBefore, /历史累计 · 待办 1 \/ 已结 0/);
+
+      // 切到「后台 L2 遥测」检查状态下拉框与备注框
+      document.querySelector('.sub-tab[data-tab="ops-telemetry"]').click();
+      const telStatusSel = document.querySelector('select[data-ops-status="tel:501"]');
+      const telNoteInput = document.querySelector('input[data-note-key="tel:501"]');
+      assert.ok(telStatusSel);
+      assert.ok(telNoteInput);
+      assert.equal(telStatusSel.value, "open");
+
+      // 编辑备注并将状态切为「已解决」
+      telNoteInput.value = "复测已确认根因并修复";
+      telNoteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      telStatusSel.value = "resolved";
+      telStatusSel.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+
+      const stripAfter = document.getElementById("ops-stat-strip").textContent;
+      assert.match(stripAfter, /待处理工单 1 \/ 待处理遥测 0/);
+      assert.match(stripAfter, /历史累计 · 待办 0 \/ 已结 1/);
+
+      // 点击「追查该设备」验证时间线显示处理状态与备注
+      const jumpBtn = document.querySelector('#tel-tbody [data-jump-device="dev-abc123"]');
+      assert.ok(jumpBtn);
+      jumpBtn.click();
+      const timelineText = document.getElementById("device-timeline-box").textContent;
+      assert.match(timelineText, /L2 遥测 · 已解决/);
+      assert.match(timelineText, /复测已确认根因并修复/);
+    } finally {
+      dom.window.close();
+    }
+  });
+
+  it("设备清单与总守护 KPI 正确展示网页端 / 客户端 / CLI 三端独立分钟数并支持按端检索", { skip: !HAS_LOCAL_PRIVATE }, async () => {
+    const payload = createSamplePayload();
+    payload.growth.summary = {
+      ...payload.growth.summary,
+      todayWebMinutesTotal: 25,
+      todayDesktopMinutesTotal: 15,
+      todayCliMinutesTotal: 10,
+      totalWebMinutes: 90,
+      totalDesktopMinutes: 45,
+      totalCliMinutes: 30,
+    };
+    payload.growth.devices = [
+      {
+        installIdHash: "web-user-01",
+        firstVersion: "0.4.32",
+        lastVersion: "0.4.40",
+        osArch: "windows/x86_64",
+        clientCountry: "US",
+        lastEvent: "tick",
+        totalHeartbeats: 12,
+        todayGuardMin: 60,
+        todayClaudeMin: 25,
+        todayWebMin: 25,
+        todayDesktopMin: 0,
+        todayCliMin: 0,
+        totalGuardMin: 180,
+        totalClaudeMin: 90,
+        totalWebMin: 90,
+        totalDesktopMin: 0,
+        totalCliMin: 0,
+        activeDays: 3,
+        onlineNow: true,
+        activeToday: true,
+        active7d: true,
+        active30d: true,
+        lastSeenUnix: Math.floor(Date.now() / 1000) - 60,
+        lastSeenBj: "2026-12-10 14:55:00",
+      },
+      {
+        installIdHash: "cli-user-02",
+        firstVersion: "0.4.39",
+        lastVersion: "0.4.40",
+        osArch: "windows/x86_64",
+        clientCountry: "JP",
+        lastEvent: "tick",
+        totalHeartbeats: 8,
+        todayGuardMin: 40,
+        todayClaudeMin: 20,
+        todayWebMin: 0,
+        todayDesktopMin: 15,
+        todayCliMin: 10,
+        totalGuardMin: 120,
+        totalClaudeMin: 60,
+        totalWebMin: 0,
+        totalDesktopMin: 45,
+        totalCliMin: 30,
+        activeDays: 2,
+        onlineNow: true,
+        activeToday: true,
+        active7d: true,
+        active30d: true,
+        lastSeenUnix: Math.floor(Date.now() / 1000) - 90,
+        lastSeenBj: "2026-12-10 14:54:00",
+      },
+    ];
+    const dom = mountTemplate(payload);
+    try {
+      await new Promise((r) => setTimeout(r, 20));
+      const { document } = dom.window;
+      document.querySelector('[data-ws="growth"]').click();
+      const kpiText = document.getElementById("growth-stat-strip").textContent;
+      assert.match(kpiText, /网 1h 30m/);
+      assert.match(kpiText, /端 45m/);
+      assert.match(kpiText, /CLI 30m/);
+
+      document.querySelector('.sub-tab[data-tab="growth-devices"]').click();
+      const tbodyText = document.getElementById("growth-dev-tbody").textContent;
+      assert.match(tbodyText, /网 25m/);
+      assert.match(tbodyText, /网 1h 30m/);
+      assert.match(tbodyText, /端 45m · CLI 30m/);
+
+      // 按关键词「网页」搜索可精准过滤出网页端用户
+      const searchInput = document.getElementById("growth-search");
+      searchInput.value = "网页";
+      searchInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+      const filteredText = document.getElementById("growth-dev-tbody").textContent;
+      assert.match(filteredText, /web-user-01/);
+      assert.doesNotMatch(filteredText, /cli-user-02/);
+    } finally {
+      dom.window.close();
+    }
+  });
 });

@@ -25,11 +25,14 @@ CREATE TABLE IF NOT EXISTS telemetry_events (
   tag TEXT,
   signature TEXT,
   event_json TEXT NOT NULL,
-  created_at_unix INTEGER NOT NULL
+  created_at_unix INTEGER NOT NULL,
+  repeat_count INTEGER NOT NULL DEFAULT 1,
+  last_seen_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_tel_created ON telemetry_events(created_at_unix DESC);
 CREATE INDEX IF NOT EXISTS idx_tel_type ON telemetry_events(event_type, created_at_unix DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tel_device_cid_uniq ON telemetry_events(install_id_hash, client_event_id);
 
 -- 单 IP 简易滑动窗口限流表（防恶意刷库）
 CREATE TABLE IF NOT EXISTS rate_limits (
@@ -84,6 +87,9 @@ CREATE TABLE IF NOT EXISTS device_daily_activity (
   client_country TEXT,
   guard_minutes INTEGER NOT NULL DEFAULT 0,
   claude_minutes INTEGER NOT NULL DEFAULT 0,
+  web_minutes INTEGER NOT NULL DEFAULT 0,
+  desktop_minutes INTEGER NOT NULL DEFAULT 0,
+  cli_minutes INTEGER NOT NULL DEFAULT 0,
   heartbeat_count INTEGER NOT NULL DEFAULT 1,
   first_seen_unix INTEGER NOT NULL,
   last_seen_unix INTEGER NOT NULL,

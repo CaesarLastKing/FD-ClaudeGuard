@@ -70,8 +70,8 @@ use crate::watchdog::{
 };
 use crate::telemetry::{
     anonymous_install_short_id, build_anonymized_feedback_payload,
-    flush_telemetry_events_if_enabled, submit_anonymous_feedback_report, telemetry_api_endpoint,
-    FeedbackReportResult,
+    build_fix_failed_telemetry_signature, flush_telemetry_events_if_enabled,
+    submit_anonymous_feedback_report, telemetry_api_endpoint, FeedbackReportResult,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
@@ -2340,20 +2340,39 @@ async fn fix_preflight_item(
         let inst = anonymous_install_short_id();
         let snap_tel = result.snapshot.clone();
         let cfg_tel = cfg.clone();
+        let failed_item = result.report.items.iter().find(|i| i.id == item_id);
+        let failed_summary = failed_item.map(|i| i.summary.as_str());
+        let failed_evidence = failed_item
+            .map(|i| {
+                crate::maintenance::sanitize_for_telemetry(&i.evidence)
+                    .chars()
+                    .take(320)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let failed_status = failed_item
+            .map(|i| format!("{:?}", i.status))
+            .unwrap_or_else(|| "Missing".to_string());
+        let signature = build_fix_failed_telemetry_signature(failed_summary, &result.message);
         let tev = serde_json::json!({
             "category": "tool_diag",
             "event_type": "fix_item_failed",
             "level": "error",
             "tag": item_id,
-            "signature": crate::maintenance::sanitize_for_telemetry(&result.message).chars().take(180).collect::<String>(),
+            "signature": signature,
             "repeat_count": 1,
             "pre_ban_factors": [],
             "env": {
                 "clashPort": snap_tel.clash_port,
                 "clashVersion": snap_tel.clash_version,
                 "region": snap_tel.region_code,
+                "failedStatus": failed_status,
+                "failedSummary": failed_summary
+                    .map(|s| crate::maintenance::sanitize_for_telemetry(s).chars().take(200).collect::<String>())
+                    .unwrap_or_default(),
+                "failedEvidence": failed_evidence,
             },
-            "client_event_id": format!("fix:{}:{}", item_id, chrono::Local::now().format("%Y%m%d")),
+            "client_event_id": format!("fix:{}:{}", item_id, chrono::Utc::now().format("%Y%m%d")),
         });
         tauri::async_runtime::spawn(async move {
             flush_telemetry_events_if_enabled(&cfg_tel, api_ep.as_deref(), &inst, &snap_tel, &[], vec![tev]).await;
@@ -2395,7 +2414,7 @@ async fn one_click_fix_all(
     let _ = app.emit("guard://preflight-updated", result.report.clone());
     let _ = app.emit("guard://snapshot", result.snapshot.clone());
     // L2 低频高价值遥测：仅在一键修复后仍有可自动修复项失败（非纯人工操作项）时上报
-    let auto_failed_id = result
+    let auto_failed_item = result
         .report
         .items
         .iter()
@@ -2404,26 +2423,33 @@ async fn one_click_fix_all(
                 && i.status != CheckStatus::Ok
                 && i.mode == "auto"
         })
-        .map(|i| i.id.clone());
-    if let Some(rem_id) = auto_failed_id {
+        .cloned();
+    if let Some(rem) = auto_failed_item {
         let api_ep = telemetry_api_endpoint();
         let inst = anonymous_install_short_id();
         let snap_tel = result.snapshot.clone();
         let cfg_tel = cfg.clone();
+        let signature = build_fix_failed_telemetry_signature(Some(&rem.summary), &result.summary);
+        let failed_evidence = crate::maintenance::sanitize_for_telemetry(&rem.evidence)
+            .chars()
+            .take(320)
+            .collect::<String>();
         let tev = serde_json::json!({
             "category": "tool_diag",
             "event_type": "one_click_fix_auto_failed",
             "level": "error",
-            "tag": rem_id,
-            "signature": crate::maintenance::sanitize_for_telemetry(&result.summary).chars().take(180).collect::<String>(),
+            "tag": rem.id,
+            "signature": signature,
             "repeat_count": 1,
             "pre_ban_factors": [],
             "env": {
                 "clashPort": snap_tel.clash_port,
                 "clashVersion": snap_tel.clash_version,
                 "region": snap_tel.region_code,
+                "failedSummary": crate::maintenance::sanitize_for_telemetry(&rem.summary).chars().take(200).collect::<String>(),
+                "failedEvidence": failed_evidence,
             },
-            "client_event_id": format!("oneclick:{}:{}", rem_id, chrono::Local::now().format("%Y%m%d")),
+            "client_event_id": format!("oneclick:{}:{}", rem.id, chrono::Utc::now().format("%Y%m%d")),
         });
         tauri::async_runtime::spawn(async move {
             flush_telemetry_events_if_enabled(&cfg_tel, api_ep.as_deref(), &inst, &snap_tel, &[], vec![tev]).await;
@@ -6756,7 +6782,7 @@ fn spawn_background_engines(app: AppHandle) {
                                                     "region": snap_tel.region_code,
                                                     "claudeProcs": cur_procs_hot,
                                                 },
-                                                "client_event_id": format!("ks:hot:{}", chrono::Local::now().format("%Y%m%d%H")),
+                                                "client_event_id": format!("ks:hot:{}", chrono::Utc::now().format("%Y%m%d%H")),
                                             });
                                             tauri::async_runtime::spawn(async move {
                                                 flush_telemetry_events_if_enabled(&cfg_tel, api_ep.as_deref(), &inst, &snap_tel, &[], vec![tev]).await;
@@ -7036,6 +7062,30 @@ fn spawn_background_engines(app: AppHandle) {
                                 }
                             }
                         }
+                        // 复用已拉取的 Mihomo 实时连接，零额外开销记录网页端/客户端/CLI 活跃时间戳
+                        let (mut seen_web, mut seen_desktop, mut seen_cli) = (false, false, false);
+                        for c in &live_conns {
+                            if cut_ids.contains(&c.id)
+                                || !crate::telemetry::is_core_claude_activity_conn(
+                                    &c.domain_category,
+                                    &c.host,
+                                    &c.action,
+                                )
+                            {
+                                continue;
+                            }
+                            match c.client_surface.as_str() {
+                                "web" => seen_web = true,
+                                "desktop" => seen_desktop = true,
+                                "cli" => seen_cli = true,
+                                _ => {}
+                            }
+                        }
+                        crate::telemetry::note_live_claude_surfaces(
+                            seen_web,
+                            seen_desktop,
+                            seen_cli,
+                        );
                         // P2-4：仅按实际 DELETE 成功的连接 ID 精确隐藏，掐流失败的高危连接继续保持告警不漏报
                         let live_anom = live_conns
                             .into_iter()
@@ -9117,7 +9167,23 @@ pub fn run() {
                         tokio::time::sleep(Duration::from_secs(60)).await;
                         let (enabled, clash_port, claude_running, preflight_all_passed) =
                             read_hb_ctx(&hb_app);
-                        crate::telemetry::record_activity_sample(60, claude_running);
+                        let (proc_desktop, proc_cli) = tokio::task::spawn_blocking(
+                            crate::process::detect_local_claude_process_surfaces,
+                        )
+                        .await
+                        .unwrap_or((false, false));
+                        // 合并本地进程识别（桌面端/CLI）与最近 120s 实时连接雷达观测（覆盖网页端短连接间隙）
+                        let live_surfaces = crate::telemetry::recent_live_claude_surfaces(120);
+                        let mut surfaces = crate::telemetry::ClaudeSurfaceActive {
+                            web: live_surfaces.web,
+                            desktop: proc_desktop || live_surfaces.desktop,
+                            cli: proc_cli || live_surfaces.cli,
+                        };
+                        // 兜底：若快照显示本地存在 Claude 进程但极罕见未命中分类，仍计入桌面端避免总守护漏计
+                        if claude_running && !surfaces.desktop && !surfaces.cli {
+                            surfaces.desktop = true;
+                        }
+                        crate::telemetry::record_activity_surface_sample(60, surfaces);
                         elapsed_mins = elapsed_mins.saturating_add(1);
                         if elapsed_mins.is_multiple_of(5) {
                             let _ = tokio::task::spawn_blocking(

@@ -636,8 +636,12 @@ pub fn run_ps_elevated_checked(script: &str, action_label: &str) -> Result<Strin
             .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
             .output()
             .map_err(|e| format!("执行 {action_label} 失败: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let stderr = sanitize_powershell_error_output(&String::from_utf8_lossy(&out.stderr));
+        let stdout = crate::startup_audit::decode_windows_cmd_output(&out.stdout)
+            .trim()
+            .to_string();
+        let stderr = sanitize_powershell_error_output(
+            &crate::startup_audit::decode_windows_cmd_output(&out.stderr),
+        );
         if out.status.success() {
             return Ok(stdout);
         }
@@ -657,9 +661,13 @@ pub fn run_ps_elevated_checked(script: &str, action_label: &str) -> Result<Strin
         .output()
         .map_err(|e| format!("请求管理员权限执行 {action_label} 失败: {e}"))?;
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(crate::startup_audit::decode_windows_cmd_output(&out.stdout)
+            .trim()
+            .to_string())
     } else {
-        let stderr = sanitize_powershell_error_output(&String::from_utf8_lossy(&out.stderr));
+        let stderr = sanitize_powershell_error_output(
+            &crate::startup_audit::decode_windows_cmd_output(&out.stderr),
+        );
         Err(format!(
             "当前未获得管理员权限或用户取消了授权，无法完成{action_label}（请以管理员身份运行本工具后重试{}）。",
             if stderr.is_empty() {
@@ -2405,9 +2413,9 @@ fn rollback_ipv6_inner(bl: &SystemBaseline) -> Result<String, String> {
                 );
             }
         }
-        cmds.push("& { $ErrorActionPreference = 'Continue'; netsh interface teredo set state default 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }".into());
+        cmds.push("& { $ErrorActionPreference = 'Continue'; netsh interface teredo set state default 2>&1 | Out-Null; netsh interface 6to4 set state default 2>&1 | Out-Null; netsh interface isatap set state default 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }".into());
         if !cmds.is_empty() {
-            run_ps_elevated_checked(&cmds.join("; "), "恢复物理网卡 IPv6 与 Teredo 原状")?;
+            run_ps_elevated_checked(&cmds.join("; "), "恢复物理网卡 IPv6 与 Teredo/6to4/ISATAP 原状")?;
         }
     }
 
