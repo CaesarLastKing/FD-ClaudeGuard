@@ -1392,6 +1392,7 @@ fn probe_group_and_rules_with_script(
 /// 拆分输出：
 /// 1) 必须项 `node_geo`（「出口节点真实可达性」）：仅校硬底线（非禁区、非 CF 403 拉黑、非高危滥用/公共代理、`api.anthropic.com` 真实可达）；
 /// 2) 建议项 `opt_exit_geo`（「出口节点合规性与属地一致性」，排在 `opt_tz` 时区正下方）：承接账号属地跨洲一致性、24h 落地 IP 漂移、网页 CF 弹盾与 IP 纯净度参考，不阻断启动。
+#[allow(clippy::too_many_arguments)]
 async fn probe_exit_geo(
     endpoint: Option<&MihomoEndpoint>,
     mixed_port: u16,
@@ -3968,11 +3969,13 @@ fn format_post_fix_recheck_failure_message(
     format!("{action_message} 但复测仍未通过：{summary}{extra_hint}")
 }
 
+/// 物理网卡 IPv6 绑定、TUN 忽略列表、非 Clash 虚拟网卡、Teredo 活跃态、`DisabledComponents` 注册表值
+type Ipv6FastInspection = (Vec<String>, Vec<String>, Vec<String>, Option<bool>, Option<u32>);
+
 /// 快速原生检测 Windows 物理网卡 `ms_tcpip6` 绑定、非 Clash 虚拟网卡全球单播 IPv6 与 `DisabledComponents`（<5ms，零 PowerShell）；
 /// 仅在原生 Win32/注册表读取失败时自动回退至完整 PowerShell 路径 `inspect_windows_ipv6`，确保零降级。
 #[cfg(windows)]
-fn inspect_windows_ipv6_adapters_fast(
-) -> (Vec<String>, Vec<String>, Vec<String>, Option<bool>, Option<u32>) {
+fn inspect_windows_ipv6_adapters_fast() -> Ipv6FastInspection {
     use std::collections::HashSet;
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
@@ -4049,8 +4052,7 @@ fn inspect_windows_ipv6_adapters_fast(
 }
 
 #[cfg(not(windows))]
-fn inspect_windows_ipv6_adapters_fast(
-) -> (Vec<String>, Vec<String>, Vec<String>, Option<bool>, Option<u32>) {
+fn inspect_windows_ipv6_adapters_fast() -> Ipv6FastInspection {
     (Vec::new(), Vec::new(), Vec::new(), Some(false), None)
 }
 

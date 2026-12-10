@@ -78,7 +78,7 @@ pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
         if !oem.is_empty() {
             return oem;
         }
-        return decode_windows_bytes_with_code_page(bytes, CP_ACP);
+        decode_windows_bytes_with_code_page(bytes, CP_ACP)
     }
     #[cfg(not(windows))]
     String::from_utf8_lossy(bytes).into_owned()
