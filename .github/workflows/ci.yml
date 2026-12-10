@@ -51,6 +51,12 @@ jobs:
       - name: Run frontend Vitest suite
         run: npm test
 
+      - name: Run dashboard auto-sync Node tests
+        run: node --test tests/dashboard-auto-sync/frontend-dom.test.mjs tests/dashboard-auto-sync/server.test.mjs tests/dashboard-auto-sync/state-merge.test.mjs tests/dashboard-auto-sync/sync-and-delta.test.mjs
+
+      - name: Run website worker Node tests
+        run: node --test tests/website-worker.test.mjs
+
       - name: Run quota-bridge Clippy zero-warning gate
         run: cargo clippy --manifest-path src-tauri/quota-bridge/Cargo.toml --all-targets -- -D warnings
 
