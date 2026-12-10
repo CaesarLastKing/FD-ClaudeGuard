@@ -5602,6 +5602,14 @@ fn spawn_background_engines(app: AppHandle) {
                 .map(|ts| ts.elapsed() < Duration::from_millis(2500))
                 .unwrap_or(false)
                 && !(is_hard_sleep_wake && last_wake_was_net_shift_only);
+            if !wake_debounced && is_hard_sleep_wake {
+                let hard_wake_trigger = if power_resumed_event {
+                    "power_resume"
+                } else {
+                    "wall_jump"
+                };
+                schedule_wake_preflight_10m_observation(hard_wake_trigger);
+            }
             let (snap_procs_now, snap_ks_active) = state
                 .snapshot
                 .read()
@@ -5639,6 +5647,13 @@ fn spawn_background_engines(app: AppHandle) {
             if should_handle_wake {
                 last_wake_handled_at = Some(Instant::now());
                 last_wake_was_net_shift_only = !is_hard_sleep_wake && net_shift_eligible;
+                let trigger_source: &'static str = if power_resumed_event {
+                    "power_resume"
+                } else if net_shift_eligible {
+                    "net_shift"
+                } else {
+                    "wall_jump"
+                };
                 let trigger_desc = if power_resumed_event {
                     "Win32 电源唤醒广播 (S3/S0)".to_string()
                 } else if net_shift_eligible {
@@ -5735,15 +5750,41 @@ fn spawn_background_engines(app: AppHandle) {
                     // 4) 精确记录最后一次未通过环节（stage/detail），彻底消除黑箱日志；对非休眠纯网卡抖动且控制面 100% 健康仅 204 超时场景，不误杀存活 Claude。
                     const WAKE_SAFE_WINDOW: Duration = Duration::from_secs(15);
                     const WAKE_204_PROBE_MAX_MS: u64 = 5000;
+                    let setup_firewall_ms = wake_flow_start.elapsed().as_millis() as u64;
                     let probe_window_start = Instant::now();
                     let mut recovered = false;
                     let mut last_stage = WakeProbeStage::MihomoOffline;
                     let mut last_stage_detail = String::from("尚未完成首轮控制面探测");
                     for _ in 0..4 {
                         if crate::killswitch::current_wake_rule_generation() != my_gen {
+                            let superseded_window_ms =
+                                probe_window_start.elapsed().as_millis() as u64;
                             logger::log_info(
                                 "wake_guard",
                                 format!("旧唤醒恢复协程 (gen={my_gen}) 在沉降期内已被新一轮休眠/唤醒取代，安静退出"),
+                            );
+                            logger::log_event(
+                                "INFO",
+                                "wake_guard",
+                                "wake_preblock_exit",
+                                Some(superseded_window_ms),
+                                format!(
+                                    "预阻断安全窗提前退出（已被新世代取代） | trigger={trigger_source} | stage=superseded | window_ms={superseded_window_ms} | ks=false | killed=0"
+                                ),
+                                Some(serde_json::json!({
+                                    "triggerSource": trigger_source,
+                                    "trigger": trigger_desc,
+                                    "stage": "superseded",
+                                    "windowMs": superseded_window_ms,
+                                    "flowTotalMs": wake_flow_start.elapsed().as_millis() as u64,
+                                    "setupFirewallMs": setup_firewall_ms,
+                                    "killswitchTriggered": false,
+                                    "killedProcesses": 0,
+                                    "recovered": false,
+                                    "released": false,
+                                    "netShiftOnly": effective_net_shift_only,
+                                    "gen": my_gen
+                                })),
                             );
                             return;
                         }
@@ -5751,9 +5792,34 @@ fn spawn_background_engines(app: AppHandle) {
                     }
                     while probe_window_start.elapsed() < WAKE_SAFE_WINDOW {
                         if crate::killswitch::current_wake_rule_generation() != my_gen {
+                            let superseded_window_ms =
+                                probe_window_start.elapsed().as_millis() as u64;
                             logger::log_info(
                                 "wake_guard",
                                 format!("旧唤醒恢复协程 (gen={my_gen}) 已被新一轮休眠/唤醒取代，安静退出"),
+                            );
+                            logger::log_event(
+                                "INFO",
+                                "wake_guard",
+                                "wake_preblock_exit",
+                                Some(superseded_window_ms),
+                                format!(
+                                    "预阻断安全窗提前退出（已被新世代取代） | trigger={trigger_source} | stage=superseded | window_ms={superseded_window_ms} | ks=false | killed=0"
+                                ),
+                                Some(serde_json::json!({
+                                    "triggerSource": trigger_source,
+                                    "trigger": trigger_desc,
+                                    "stage": "superseded",
+                                    "windowMs": superseded_window_ms,
+                                    "flowTotalMs": wake_flow_start.elapsed().as_millis() as u64,
+                                    "setupFirewallMs": setup_firewall_ms,
+                                    "killswitchTriggered": false,
+                                    "killedProcesses": 0,
+                                    "recovered": false,
+                                    "released": false,
+                                    "netShiftOnly": effective_net_shift_only,
+                                    "gen": my_gen
+                                })),
                             );
                             return;
                         }
@@ -5878,7 +5944,31 @@ fn spawn_background_engines(app: AppHandle) {
                         }
                         tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
                     }
+                    let probe_window_ms = probe_window_start.elapsed().as_millis() as u64;
                     if crate::killswitch::current_wake_rule_generation() != my_gen {
+                        logger::log_event(
+                            "INFO",
+                            "wake_guard",
+                            "wake_preblock_exit",
+                            Some(probe_window_ms),
+                            format!(
+                                "预阻断安全窗提前退出（已被新世代取代） | trigger={trigger_source} | stage=superseded | window_ms={probe_window_ms} | ks=false | killed=0"
+                            ),
+                            Some(serde_json::json!({
+                                "triggerSource": trigger_source,
+                                "trigger": trigger_desc,
+                                "stage": "superseded",
+                                "windowMs": probe_window_ms,
+                                "flowTotalMs": wake_flow_start.elapsed().as_millis() as u64,
+                                "setupFirewallMs": setup_firewall_ms,
+                                "killswitchTriggered": false,
+                                "killedProcesses": 0,
+                                "recovered": false,
+                                "released": false,
+                                "netShiftOnly": effective_net_shift_only,
+                                "gen": my_gen
+                            })),
+                        );
                         return;
                     }
                     let wake_procs = tokio::task::spawn_blocking(|| {
@@ -5893,6 +5983,8 @@ fn spawn_background_engines(app: AppHandle) {
                         last_stage,
                     );
                     let mut should_post_preflight = recovered;
+                    let mut killswitch_triggered = false;
+                    let mut killed_processes: u32 = 0;
                     let released_ok = if let Some(st_wake) = app_wake.try_state::<AppState>() {
                         if !recovered && wake_procs > 0 {
                             if timeout_action == WakeTimeoutAction::WarnSlowAndRelease {
@@ -5939,6 +6031,8 @@ fn spawn_background_engines(app: AppHandle) {
                                                 anti_flush,
                                             )
                                             .await;
+                                            killswitch_triggered = true;
+                                            killed_processes = ks.killed_processes;
                                             let rel = release_or_alert(my_gen, app_wake.clone()).await;
                                             let live_procs_after_ks = tokio::task::spawn_blocking(|| {
                                                 list_claude_processes().len() as u32
@@ -6004,6 +6098,7 @@ fn spawn_background_engines(app: AppHandle) {
                     } else {
                         release_or_alert(my_gen, app_wake.clone()).await
                     };
+                    let flow_total_ms = wake_flow_start.elapsed().as_millis() as u64;
                     logger::log_event(
                         if released_ok { "INFO" } else { "WARN" },
                         "wake_guard",
@@ -6012,7 +6107,7 @@ fn spawn_background_engines(app: AppHandle) {
                         } else {
                             "wake_preblock_release_failed"
                         },
-                        Some(wake_flow_start.elapsed().as_millis() as u64),
+                        Some(flow_total_ms),
                         format!(
                             "休眠唤醒/切网安全窗复测完成 (clash_tun_rule_fakeip_recovered={recovered}, stage={}, detail={last_stage_detail}, claude_procs={wake_procs}, released={released_ok})",
                             last_stage.as_str()
@@ -6026,6 +6121,75 @@ fn spawn_background_engines(app: AppHandle) {
                             "released": released_ok
                         })),
                     );
+                    // 预阻断安全窗退出结构化观测事件 + L2 脱敏遥测上报（纯观测，不改熔断/释放逻辑）
+                    logger::log_event(
+                        if killswitch_triggered || !released_ok {
+                            "WARN"
+                        } else {
+                            "INFO"
+                        },
+                        "wake_guard",
+                        "wake_preblock_exit",
+                        Some(probe_window_ms),
+                        format!(
+                            "预阻断安全窗退出 | trigger={trigger_source} | stage={} | window_ms={probe_window_ms} | setup_fw_ms={setup_firewall_ms} | ks={killswitch_triggered} | killed={killed_processes} | claude_procs={wake_procs} | released={released_ok}",
+                            last_stage.as_str()
+                        ),
+                        Some(serde_json::json!({
+                            "triggerSource": trigger_source,
+                            "trigger": trigger_desc,
+                            "stage": last_stage.as_str(),
+                            "detail": last_stage_detail,
+                            "windowMs": probe_window_ms,
+                            "flowTotalMs": flow_total_ms,
+                            "setupFirewallMs": setup_firewall_ms,
+                            "recovered": recovered,
+                            "killswitchTriggered": killswitch_triggered,
+                            "killedProcesses": killed_processes,
+                            "claudeProcs": wake_procs,
+                            "released": released_ok,
+                            "netShiftOnly": effective_net_shift_only,
+                            "gen": my_gen
+                        })),
+                    );
+                    if let Some(st_tel) = app_wake.try_state::<AppState>() {
+                        let cfg_tel = st_tel.config.read().map(|c| c.clone()).unwrap_or_default();
+                        let snap_tel = st_tel.snapshot.read().map(|s| s.clone()).ok();
+                        if let Some(snap_tel) = snap_tel {
+                            let api_ep = telemetry_api_endpoint();
+                            let inst = anonymous_install_short_id();
+                            let utc_hour_key = chrono::Utc::now().format("%Y%m%d%H").to_string();
+                            let tev = crate::telemetry::build_wake_preblock_exit_telemetry_event(
+                                &crate::telemetry::WakePreblockExitTelemetryParams {
+                                    trigger_source,
+                                    stage: last_stage.as_str(),
+                                    window_ms: probe_window_ms,
+                                    flow_total_ms,
+                                    setup_firewall_ms,
+                                    recovered,
+                                    released: released_ok,
+                                    killswitch_triggered,
+                                    killed_processes,
+                                    claude_procs: wake_procs,
+                                    net_shift_only: effective_net_shift_only,
+                                    clash_port: snap_tel.clash_port,
+                                    region_code: &snap_tel.region_code,
+                                    utc_hour_key: &utc_hour_key,
+                                },
+                            );
+                            tauri::async_runtime::spawn(async move {
+                                flush_telemetry_events_if_enabled(
+                                    &cfg_tel,
+                                    api_ep.as_deref(),
+                                    &inst,
+                                    &snap_tel,
+                                    &[],
+                                    vec![tev],
+                                )
+                                .await;
+                            });
+                        }
+                    }
                     if should_post_preflight && released_ok {
                         spawn_background_preflight_refresh(
                             app_wake.clone(),
@@ -7346,12 +7510,36 @@ fn spawn_background_engines(app: AppHandle) {
         let mut last_node_trace_fp: Option<(String, String, String)> = None; // (node_name, ip_fp, loc)
         let mut per_node_drift_notify_at: std::collections::HashMap<String, Instant> =
             std::collections::HashMap::new();
+        let mut drift_cooldown_stats = DriftCooldownStats::default();
+        let mut last_drift_suppress_log_at = Instant::now();
         let mut per_node_seen_fps: std::collections::HashMap<
             String,
             std::collections::HashSet<String>,
         > = std::collections::HashMap::new();
         loop {
             ticker.tick().await;
+            if last_drift_suppress_log_at.elapsed() >= Duration::from_secs(3600) {
+                last_drift_suppress_log_at = Instant::now();
+                if let Some((period_suppressed, total_suppressed, affected_keys)) =
+                    drift_cooldown_stats.drain_period_summary()
+                {
+                    logger::log_event(
+                        "INFO",
+                        "radar",
+                        "drift_cooldown_suppressed_summary",
+                        None,
+                        format!(
+                            "90s 漂移哨兵 30 分钟冷却静默汇总（最近 1 小时）：静默 {period_suppressed} 次（累计 {total_suppressed} 次，涉及 {affected_keys} 个节点键）"
+                        ),
+                        Some(serde_json::json!({
+                            "periodSuppressed": period_suppressed,
+                            "totalSuppressed": total_suppressed,
+                            "affectedKeys": affected_keys,
+                            "windowSecs": 3600
+                        })),
+                    );
+                }
+            }
             if is_deep_audit_running() || is_within_safe_launch_guard_window() {
                 continue;
             }
@@ -7556,19 +7744,29 @@ fn spawn_background_engines(app: AppHandle) {
                     );
 
                     // 用户已在控制台点击「已知悉风险，继续使用当前节点」时完全静默非禁区换 IP 弹窗；未确认时按节点 30 分钟冷却防轰炸
-                    let should_popup = !node_acked
-                        && (calm_24h || cross_country)
-                        && should_notify_non_blocked_node_drift(
+                    let popup_eligible = !node_acked && (calm_24h || cross_country);
+                    let should_popup = if popup_eligible {
+                        let allowed = should_notify_non_blocked_node_drift(
                             &mut per_node_drift_notify_at,
                             &cur_node,
                             Instant::now(),
                         );
+                        if !allowed {
+                            drift_cooldown_stats.record_suppressed(&cur_node);
+                        }
+                        allowed
+                    } else {
+                        false
+                    };
 
                     if should_popup {
+                        let suppressed_since_last =
+                            drift_cooldown_stats.take_node_suppressed(&cur_node);
+                        let total_suppressed = drift_cooldown_stats.total_suppressed();
                         logger::log_warn(
                             "radar",
                             format!(
-                                "90s 轻量漂移哨兵检测到锁定节点动态轮换/跨区出口 (node={cur_node}, prev_loc={prev_loc} -> now_loc={loc}, now_ip={masked_ip}, seen_ips={}, calm_24h={calm_24h})，已触发首次提示并启动 30 分钟同节点提醒冷却",
+                                "90s 轻量漂移哨兵检测到锁定节点动态轮换/跨区出口 (node={cur_node}, prev_loc={prev_loc} -> now_loc={loc}, now_ip={masked_ip}, seen_ips={}, calm_24h={calm_24h}, cooldown_suppressed_since_last={suppressed_since_last}, cooldown_suppressed_total={total_suppressed})，已触发首次提示并启动 30 分钟同节点提醒冷却",
                                 seen_ip_cnt.max(2)
                             ),
                         );
@@ -7605,20 +7803,21 @@ fn spawn_background_engines(app: AppHandle) {
             }
             let sync_key = format!("__preflight_sync_split_once__:{cur_node}");
             last_node_trace_fp = Some((cur_node, ip_fp, loc));
-            if snap_split
-                && !node_acked
-                && !already_drift_warn
-                && should_notify_non_blocked_node_drift(
+            if snap_split && !node_acked && !already_drift_warn {
+                let sync_allowed = should_notify_non_blocked_node_drift(
                     &mut per_node_drift_notify_at,
                     &sync_key,
                     Instant::now(),
-                )
-            {
-                run_background_preflight_refresh_once(
-                    &app_drift,
-                    "90s 漂移哨兵首次同步跨区分流属性",
-                )
-                .await;
+                );
+                if sync_allowed {
+                    run_background_preflight_refresh_once(
+                        &app_drift,
+                        "90s 漂移哨兵首次同步跨区分流属性",
+                    )
+                    .await;
+                } else {
+                    drift_cooldown_stats.record_suppressed(&sync_key);
+                }
             }
         }
     });
@@ -7654,6 +7853,98 @@ fn should_notify_non_blocked_node_drift(
     }
     cooldown_map.insert(key.to_string(), now);
     true
+}
+
+/// 90s 漂移哨兵 30 分钟冷却静默观测计数器（纯内存计数，不改冷却决策逻辑）
+#[derive(Debug, Default)]
+struct DriftCooldownStats {
+    per_key_since_last_notify: std::collections::HashMap<String, u64>,
+    period_keys: std::collections::HashSet<String>,
+    period_suppressed: u64,
+    total_suppressed: u64,
+}
+
+impl DriftCooldownStats {
+    fn record_suppressed(&mut self, key: &str) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        *self
+            .per_key_since_last_notify
+            .entry(trimmed.to_string())
+            .or_insert(0) += 1;
+        self.period_keys.insert(trimmed.to_string());
+        self.period_suppressed = self.period_suppressed.saturating_add(1);
+        self.total_suppressed = self.total_suppressed.saturating_add(1);
+    }
+
+    fn take_node_suppressed(&mut self, key: &str) -> u64 {
+        self.per_key_since_last_notify
+            .remove(key.trim())
+            .unwrap_or(0)
+    }
+
+    fn total_suppressed(&self) -> u64 {
+        self.total_suppressed
+    }
+
+    /// 取出最近周期内被冷却静默的统计 `(period_suppressed, total_suppressed, affected_keys)` 并重置周期计数
+    fn drain_period_summary(&mut self) -> Option<(u64, u64, usize)> {
+        if self.period_suppressed == 0 {
+            return None;
+        }
+        let period = self.period_suppressed;
+        let keys = self.period_keys.len();
+        self.period_suppressed = 0;
+        self.period_keys.clear();
+        Some((period, self.total_suppressed, keys))
+    }
+}
+
+/// 真实唤醒（电源恢复/墙钟跳变）后启动 10 分钟 preflight 次数观测定时结算
+fn schedule_wake_preflight_10m_observation(trigger_source: &str) {
+    let (win_id, early_closed) = crate::telemetry::start_wake_preflight_window(trigger_source);
+    if let Some(prev) = early_closed {
+        log_wake_preflight_10m_summary(&prev);
+    }
+    if win_id == 0 {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(
+            crate::telemetry::WAKE_PREFLIGHT_OBSERVE_WINDOW_SECS,
+        ))
+        .await;
+        if let Some(summary) = crate::telemetry::finish_wake_preflight_window(win_id) {
+            log_wake_preflight_10m_summary(&summary);
+        }
+    });
+}
+
+fn log_wake_preflight_10m_summary(summary: &crate::telemetry::WakePreflightWindowSummary) {
+    logger::log_event(
+        if summary.preflight_count > 5 {
+            "WARN"
+        } else {
+            "INFO"
+        },
+        "wake_guard",
+        "wake_preflight_10m_summary",
+        Some(summary.elapsed_ms),
+        format!(
+            "唤醒后 10 分钟 preflight 统计完成 | trigger={} | preflight_count={} | window_ms={} | early_closed={}",
+            summary.trigger, summary.preflight_count, summary.elapsed_ms, summary.early_closed
+        ),
+        Some(serde_json::json!({
+            "windowId": summary.window_id,
+            "trigger": summary.trigger,
+            "windowSecs": crate::telemetry::WAKE_PREFLIGHT_OBSERVE_WINDOW_SECS,
+            "preflightCount": summary.preflight_count,
+            "elapsedMs": summary.elapsed_ms,
+            "earlyClosed": summary.early_closed
+        })),
+    );
 }
 
 /// Windows 单实例互斥锁 + 跨进程唤醒事件（兼容开机仅显 HUD 懒创建主窗口模式，双击图标 100% 唤出主控制台）
@@ -8668,7 +8959,19 @@ fn spawn_local_quota_watcher(app: AppHandle) {
             });
         }
 
-        // 20 秒尾沿静默防抖调度循环：连续写入只重置计时器，安静满 20 秒后合并同步 1 次
+        // 20 秒尾沿静默防抖调度循环：连续写入只重置计时器，安静满 20 秒后合并同步 1 次；每小时输出 1 条观测汇总日志
+        let init_sl_skip_total = tokio::task::spawn_blocking(
+            crate::account_audit::statusline_bridge::read_default_statusline_same_value_skip_count,
+        )
+        .await
+        .unwrap_or(0);
+        let mut hourly_counters = QuotaSyncHourlyCounters::new(init_sl_skip_total);
+        let mut hourly_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        );
+        hourly_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         let mut pending_deadline: Option<tokio::time::Instant> = None;
         loop {
             match pending_deadline {
@@ -8676,6 +8979,7 @@ fn spawn_local_quota_watcher(app: AppHandle) {
                     tokio::select! {
                         maybe_fp = rx.recv() => {
                             let Some(_fp) = maybe_fp else { break; };
+                            hourly_counters.record_event(true);
                             pending_deadline = Some(
                                 tokio::time::Instant::now()
                                     + Duration::from_secs(QUOTA_WATCH_TRAILING_DEBOUNCE_SECS)
@@ -8691,25 +8995,141 @@ fn spawn_local_quota_watcher(app: AppHandle) {
                             })
                             .await
                             .unwrap_or_default();
-                            if latest_fp != last_applied_fp {
+                            let changed = latest_fp != last_applied_fp;
+                            hourly_counters.record_debounce_fire(changed);
+                            if changed {
                                 last_applied_fp = latest_fp;
                                 refresh_and_emit_quick_hud_quota(&app).await;
                             }
                         }
+                        _ = hourly_tick.tick() => {
+                            let cur_sl_skip_total = tokio::task::spawn_blocking(
+                                crate::account_audit::statusline_bridge::read_default_statusline_same_value_skip_count,
+                            )
+                            .await
+                            .unwrap_or(hourly_counters.last_statusline_skip_total);
+                            let summary = hourly_counters.roll_hourly_snapshot(cur_sl_skip_total);
+                            log_quota_sync_hourly_summary(&summary);
+                        }
                     }
                 }
                 None => {
-                    let Some(_fp) = rx.recv().await else {
-                        break;
-                    };
-                    pending_deadline = Some(
-                        tokio::time::Instant::now()
-                            + Duration::from_secs(QUOTA_WATCH_TRAILING_DEBOUNCE_SECS),
-                    );
+                    tokio::select! {
+                        maybe_fp = rx.recv() => {
+                            let Some(_fp) = maybe_fp else { break; };
+                            hourly_counters.record_event(false);
+                            pending_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + Duration::from_secs(QUOTA_WATCH_TRAILING_DEBOUNCE_SECS),
+                            );
+                        }
+                        _ = hourly_tick.tick() => {
+                            let cur_sl_skip_total = tokio::task::spawn_blocking(
+                                crate::account_audit::statusline_bridge::read_default_statusline_same_value_skip_count,
+                            )
+                            .await
+                            .unwrap_or(hourly_counters.last_statusline_skip_total);
+                            let summary = hourly_counters.roll_hourly_snapshot(cur_sl_skip_total);
+                            log_quota_sync_hourly_summary(&summary);
+                        }
+                    }
                 }
             }
         }
     });
+}
+
+/// 额度同步主循环按小时观测摘要（事件触发数、被防抖合并数、实际同步数、statusLine 同值跳过数）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct QuotaSyncHourlySummary {
+    event_triggers: u64,
+    debounce_merged: u64,
+    sync_executed: u64,
+    debounce_noop_skips: u64,
+    statusline_same_value_skips: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct QuotaSyncHourlyCounters {
+    event_triggers: u64,
+    debounce_merged: u64,
+    sync_executed: u64,
+    debounce_noop_skips: u64,
+    last_statusline_skip_total: u64,
+}
+
+impl QuotaSyncHourlyCounters {
+    fn new(initial_statusline_skip_total: u64) -> Self {
+        Self {
+            last_statusline_skip_total: initial_statusline_skip_total,
+            ..Default::default()
+        }
+    }
+
+    fn record_event(&mut self, already_pending: bool) {
+        self.event_triggers = self.event_triggers.saturating_add(1);
+        if already_pending {
+            self.debounce_merged = self.debounce_merged.saturating_add(1);
+        }
+    }
+
+    fn record_debounce_fire(&mut self, fingerprint_changed: bool) {
+        if fingerprint_changed {
+            self.sync_executed = self.sync_executed.saturating_add(1);
+        } else {
+            self.debounce_noop_skips = self.debounce_noop_skips.saturating_add(1);
+        }
+    }
+
+    fn roll_hourly_snapshot(
+        &mut self,
+        current_statusline_skip_total: u64,
+    ) -> QuotaSyncHourlySummary {
+        let sl_delta = if current_statusline_skip_total >= self.last_statusline_skip_total {
+            current_statusline_skip_total - self.last_statusline_skip_total
+        } else {
+            // 若计数文件被清理重建导致累计值回落，直接按当前值作为本小时增量防下溢
+            current_statusline_skip_total
+        };
+        let summary = QuotaSyncHourlySummary {
+            event_triggers: self.event_triggers,
+            debounce_merged: self.debounce_merged,
+            sync_executed: self.sync_executed,
+            debounce_noop_skips: self.debounce_noop_skips,
+            statusline_same_value_skips: sl_delta,
+        };
+        self.event_triggers = 0;
+        self.debounce_merged = 0;
+        self.sync_executed = 0;
+        self.debounce_noop_skips = 0;
+        self.last_statusline_skip_total = current_statusline_skip_total;
+        summary
+    }
+}
+
+fn log_quota_sync_hourly_summary(summary: &QuotaSyncHourlySummary) {
+    logger::log_event(
+        "INFO",
+        "quota_sync",
+        "quota_sync_hourly_summary",
+        None,
+        format!(
+            "额度同步小时汇总 | event_triggers={} | debounce_merged={} | sync_executed={} | statusline_same_value_skips={} | debounce_noop_skips={}",
+            summary.event_triggers,
+            summary.debounce_merged,
+            summary.sync_executed,
+            summary.statusline_same_value_skips,
+            summary.debounce_noop_skips
+        ),
+        Some(serde_json::json!({
+            "eventTriggers": summary.event_triggers,
+            "debounceMerged": summary.debounce_merged,
+            "syncExecuted": summary.sync_executed,
+            "debounceNoopSkips": summary.debounce_noop_skips,
+            "statuslineSameValueSkips": summary.statusline_same_value_skips,
+            "windowSecs": 3600
+        })),
+    );
 }
 
 /// 智能更新后台守护调度器：
@@ -10187,5 +10607,186 @@ mod window_size_tests {
         assert!(super::is_net_shift_preblock_eligible(
             true, false, 0, true, 5, false, false, false, true
         ));
+    }
+
+    #[test]
+    fn incident_2026_12_09_notify_ip_interface_change_wake_decision_table() {
+        use super::{
+            decide_wake_timeout_action, is_net_shift_preblock_eligible,
+            resolve_wake_timeout_outer_stage, WakeProbeStage, WakeTimeoutAction,
+        };
+
+        // 复现 2026-12-09 09:31:39 (UTC 16:31:39) NotifyIpInterfaceChange 事故准入参数：
+        // manual_wake=true, power_resumed=false, wall_jump=0s, wake_guard=true,
+        // claude_procs=20, ks_active=false, deep_audit=false, wake_recovery_active=false, cooldown_ok=true
+        let incident_net_shift_eligible =
+            is_net_shift_preblock_eligible(true, false, 0, true, 20, false, false, false, true);
+        assert!(
+            incident_net_shift_eligible,
+            "12-09 事故参数（NotifyIpInterfaceChange + 20 个存活 Claude）应准入纯网卡预阻断安全窗"
+        );
+
+        struct Case {
+            name: &'static str,
+            power_resumed: bool,
+            wall_jump_secs: u64,
+            net_shift_eligible: bool,
+            fully_locked_before_suspend: bool,
+            last_stage: WakeProbeStage,
+            expected: WakeTimeoutAction,
+        }
+
+        let cases = [
+            Case {
+                name: "12-09 事故路径：纯网卡切换 + 控制面健康仅 204 超时 -> 释放并告警，不误杀 20 个 Claude",
+                power_resumed: false,
+                wall_jump_secs: 0,
+                net_shift_eligible: incident_net_shift_eligible,
+                fully_locked_before_suspend: false,
+                last_stage: WakeProbeStage::Probe204Timeout,
+                expected: WakeTimeoutAction::WarnSlowAndRelease,
+            },
+            Case {
+                name: "12-09 事故路径：纯网卡切换但 Mihomo 控制面离线 -> 严格 Fail-Closed 触发 FD_ERR_5304 熔断",
+                power_resumed: false,
+                wall_jump_secs: 0,
+                net_shift_eligible: incident_net_shift_eligible,
+                fully_locked_before_suspend: false,
+                last_stage: WakeProbeStage::MihomoOffline,
+                expected: WakeTimeoutAction::TriggerKillSwitch,
+            },
+            Case {
+                name: "12-09 事故路径：纯网卡切换但 TUN/Rule/Fake-IP 未就绪 -> 触发熔断",
+                power_resumed: false,
+                wall_jump_secs: 0,
+                net_shift_eligible: incident_net_shift_eligible,
+                fully_locked_before_suspend: false,
+                last_stage: WakeProbeStage::ConfigIncomplete,
+                expected: WakeTimeoutAction::TriggerKillSwitch,
+            },
+            Case {
+                name: "12-09 事故路径：纯网卡切换但终端节点落入禁区/DIRECT -> 触发熔断",
+                power_resumed: false,
+                wall_jump_secs: 0,
+                net_shift_eligible: incident_net_shift_eligible,
+                fully_locked_before_suspend: false,
+                last_stage: WakeProbeStage::UnsafeNode,
+                expected: WakeTimeoutAction::TriggerKillSwitch,
+            },
+            Case {
+                name: "12-09 事故路径：外层 15s 超时但本轮 Mihomo IPC 半挂起（未过控制面）-> 强制归因 MihomoOffline 熔断",
+                power_resumed: false,
+                wall_jump_secs: 0,
+                net_shift_eligible: incident_net_shift_eligible,
+                fully_locked_before_suspend: false,
+                last_stage: resolve_wake_timeout_outer_stage(false),
+                expected: WakeTimeoutAction::TriggerKillSwitch,
+            },
+            Case {
+                name: "12-09 事故路径：外层 15s 超时且本轮已实时通过控制面进入 204 测速 -> 归因 Probe204Timeout 释放不误杀",
+                power_resumed: false,
+                wall_jump_secs: 0,
+                net_shift_eligible: incident_net_shift_eligible,
+                fully_locked_before_suspend: false,
+                last_stage: resolve_wake_timeout_outer_stage(true),
+                expected: WakeTimeoutAction::WarnSlowAndRelease,
+            },
+            Case {
+                name: "红队竞态对照：睡前 PBT_APMSUSPEND 已完整锁死 (fully_locked=true) 严禁按纯网卡降级放行",
+                power_resumed: false,
+                wall_jump_secs: 0,
+                net_shift_eligible: incident_net_shift_eligible,
+                fully_locked_before_suspend: true,
+                last_stage: WakeProbeStage::Probe204Timeout,
+                expected: WakeTimeoutAction::TriggerKillSwitch,
+            },
+            Case {
+                name: "真休眠对照：S3/S0 电源唤醒即使仅 204 超时也必须熔断",
+                power_resumed: true,
+                wall_jump_secs: 0,
+                net_shift_eligible: false,
+                fully_locked_before_suspend: false,
+                last_stage: WakeProbeStage::Probe204Timeout,
+                expected: WakeTimeoutAction::TriggerKillSwitch,
+            },
+            Case {
+                name: "真休眠对照：墙钟跳变 15s 边界值即使仅 204 超时也必须熔断",
+                power_resumed: false,
+                wall_jump_secs: 15,
+                net_shift_eligible: false,
+                fully_locked_before_suspend: false,
+                last_stage: WakeProbeStage::Probe204Timeout,
+                expected: WakeTimeoutAction::TriggerKillSwitch,
+            },
+            Case {
+                name: "边界值：墙钟 14s 轻微跳变 + 纯网卡切换 + 仅 204 超时 -> 仍属非休眠释放",
+                power_resumed: false,
+                wall_jump_secs: 14,
+                net_shift_eligible: true,
+                fully_locked_before_suspend: false,
+                last_stage: WakeProbeStage::Probe204Timeout,
+                expected: WakeTimeoutAction::WarnSlowAndRelease,
+            },
+        ];
+
+        for c in cases {
+            let net_shift_only =
+                !c.power_resumed && c.wall_jump_secs < 15 && c.net_shift_eligible;
+            let effective_net_shift_only = net_shift_only && !c.fully_locked_before_suspend;
+            let got = decide_wake_timeout_action(
+                c.power_resumed,
+                c.wall_jump_secs,
+                effective_net_shift_only,
+                c.last_stage,
+            );
+            assert_eq!(got, c.expected, "表驱动用例失败: {}", c.name);
+        }
+    }
+
+    #[test]
+    fn drift_cooldown_stats_counts_30m_suppressions_and_drains_hourly_summary() {
+        let mut stats = super::DriftCooldownStats::default();
+        assert!(stats.drain_period_summary().is_none());
+
+        stats.record_suppressed("🇺🇸US-01");
+        stats.record_suppressed("🇺🇸US-01");
+        stats.record_suppressed("__preflight_sync_split_once__:🇺🇸US-01");
+        assert_eq!(stats.total_suppressed(), 3);
+        assert_eq!(stats.take_node_suppressed("🇺🇸US-01"), 2);
+        assert_eq!(stats.take_node_suppressed("🇺🇸US-01"), 0);
+
+        let drained = stats
+            .drain_period_summary()
+            .expect("周期内存在冷却静默应产出汇总");
+        assert_eq!(drained, (3, 3, 2));
+        // 排空后无新静默则返回 None，总累计保持不变
+        assert!(stats.drain_period_summary().is_none());
+        assert_eq!(stats.total_suppressed(), 3);
+    }
+
+    #[test]
+    fn quota_sync_hourly_counters_tracks_triggers_debounce_merges_and_statusline_skips() {
+        let mut counters = super::QuotaSyncHourlyCounters::new(10);
+        // 首次触发挂起防抖，后续 2 次连续写入被 20s 防抖合并
+        counters.record_event(false);
+        counters.record_event(true);
+        counters.record_event(true);
+        counters.record_debounce_fire(true);
+        // 另一次触发但到期时指纹还原未变
+        counters.record_event(false);
+        counters.record_debounce_fire(false);
+
+        let h1 = counters.roll_hourly_snapshot(27);
+        assert_eq!(h1.event_triggers, 4);
+        assert_eq!(h1.debounce_merged, 2);
+        assert_eq!(h1.sync_executed, 1);
+        assert_eq!(h1.debounce_noop_skips, 1);
+        assert_eq!(h1.statusline_same_value_skips, 17);
+
+        // 下一小时清零；若计数文件被清理重建回落到 3，按 3 计增量不发生下溢
+        let h2 = counters.roll_hourly_snapshot(3);
+        assert_eq!(h2.event_triggers, 0);
+        assert_eq!(h2.debounce_merged, 0);
+        assert_eq!(h2.statusline_same_value_skips, 3);
     }
 }

@@ -12,6 +12,7 @@
 | **02** | [02-single-and-multi-account-roadmap.md](./02-single-and-multi-account-roadmap.md) | **单账户与多账户产品演进、客群分层与 5 层风险隔离架构**<br>同一套代码渐进式披露、3 类客户体验分层、Mihomo 多端口编排、充值门禁与 UI 重构蓝图 | **Phase 1 → Phase 2** |
 | **03** | [03-claude-web-session-probe-findings.md](./03-claude-web-session-probe-findings.md) | **Claude 网页端 `sessionKey` 探测原理与真机实证沉淀**<br>竞品逆向拆解、多组织选主、`kyc_status`、`geo` vs `cf-ray` 错配、`account_banned` 实锤样本 | **协议真源参考** |
 | **04** | [04-github-ecosystem-and-agent-benchmark.md](./04-github-ecosystem-and-agent-benchmark.md) | **GitHub 开源监控/安全审计项目与 2026 Agent 多模型方案对标**<br>`ccusage` / `Usage-Monitor` / `claude-security-audit` / `T3 Code` / `Zed ACP` 与 `Magpie` 雷区 | **外部生态参考** |
+| **05** | [05-2026-12-09-wake-preblock-incident-and-observability.md](./05-2026-12-09-wake-preblock-incident-and-observability.md) | **2026-12-09 切网预阻断事故复盘与 v0.4.39 可观测性补全结论**<br>UTC 时间线毫秒级复盘、v0.4.39 覆盖边界判断、表驱动回归单测与 6 项观测/遥测迁移口径 | **已落地（观测补全）** |
 
 ---
 

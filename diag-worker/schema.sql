@@ -90,6 +90,8 @@ CREATE TABLE IF NOT EXISTS device_daily_activity (
   web_minutes INTEGER NOT NULL DEFAULT 0,
   desktop_minutes INTEGER NOT NULL DEFAULT 0,
   cli_minutes INTEGER NOT NULL DEFAULT 0,
+  preflight_p50_ms INTEGER NOT NULL DEFAULT 0,
+  preflight_p95_ms INTEGER NOT NULL DEFAULT 0,
   heartbeat_count INTEGER NOT NULL DEFAULT 1,
   first_seen_unix INTEGER NOT NULL,
   last_seen_unix INTEGER NOT NULL,

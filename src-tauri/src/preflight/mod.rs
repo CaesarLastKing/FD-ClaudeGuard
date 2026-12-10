@@ -720,6 +720,8 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         .map(|i| i.id.as_str())
         .collect();
     let elapsed_ms = total_start.elapsed().as_millis() as u64;
+    crate::telemetry::record_preflight_latency_ms(elapsed_ms);
+    crate::telemetry::record_preflight_for_wake_window();
     crate::logger::log_event(
         "INFO",
         "preflight",

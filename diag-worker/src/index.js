@@ -541,6 +541,16 @@ async function handleFetch(request, env) {
         cliMinutes
       );
 
+      const clampMs = (v) => {
+        if (typeof v !== "number" && typeof v !== "string") return 0;
+        const num = Number(v);
+        if (!Number.isFinite(num)) return 0;
+        const n = Math.floor(num);
+        return Math.max(0, Math.min(600000, n));
+      };
+      const preflightP50Ms = clampMs(parsed.preflight_p50_ms ?? parsed.preflightP50Ms);
+      const preflightP95Ms = clampMs(parsed.preflight_p95_ms ?? parsed.preflightP95Ms);
+
       const now = new Date();
       const nowUnix = Math.floor(now.getTime() / 1000);
       const nowIso = now.toISOString();
@@ -549,12 +559,12 @@ async function handleFetch(request, env) {
       const countryCode = country.slice(0, 8);
 
       // 写入极简优化：
-      // - device_daily_activity 每次仅 1 行 UPSERT（记录日活、总守护及网页/客户端/CLI 三端独立分钟数）
+      // - device_daily_activity 每次仅 1 行 UPSERT（记录日活、总守护、三端独立分钟数与 preflight 耗时 p50/p95）
       // - device_installs 每次同步 UPSERT（保持 last_seen_unix / last_version / last_event / total_heartbeats 实时准确，支持精确在线判定）
       const dailyStmt = env.DB.prepare(
         `INSERT INTO device_daily_activity
-         (install_id_hash, day_utc, app_version, os_arch, ip_masked, client_country, guard_minutes, claude_minutes, web_minutes, desktop_minutes, cli_minutes, heartbeat_count, first_seen_unix, last_seen_unix, last_event)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+         (install_id_hash, day_utc, app_version, os_arch, ip_masked, client_country, guard_minutes, claude_minutes, web_minutes, desktop_minutes, cli_minutes, preflight_p50_ms, preflight_p95_ms, heartbeat_count, first_seen_unix, last_seen_unix, last_event)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
          ON CONFLICT(install_id_hash, day_utc) DO UPDATE SET
            app_version = excluded.app_version,
            os_arch = excluded.os_arch,
@@ -565,6 +575,8 @@ async function handleFetch(request, env) {
            web_minutes = MAX(device_daily_activity.web_minutes, excluded.web_minutes),
            desktop_minutes = MAX(device_daily_activity.desktop_minutes, excluded.desktop_minutes),
            cli_minutes = MAX(device_daily_activity.cli_minutes, excluded.cli_minutes),
+           preflight_p50_ms = CASE WHEN excluded.preflight_p50_ms > 0 THEN excluded.preflight_p50_ms ELSE device_daily_activity.preflight_p50_ms END,
+           preflight_p95_ms = CASE WHEN excluded.preflight_p95_ms > 0 THEN excluded.preflight_p95_ms ELSE device_daily_activity.preflight_p95_ms END,
            heartbeat_count = device_daily_activity.heartbeat_count + 1,
            last_seen_unix = excluded.last_seen_unix,
            last_event = excluded.last_event`
@@ -580,6 +592,8 @@ async function handleFetch(request, env) {
         webMinutes,
         desktopMinutes,
         cliMinutes,
+        preflightP50Ms,
+        preflightP95Ms,
         nowUnix,
         nowUnix,
         event
@@ -765,7 +779,9 @@ async function handleFetch(request, env) {
                       SUM(claude_minutes) AS total_claude_min,
                       SUM(web_minutes) AS total_web_min,
                       SUM(desktop_minutes) AS total_desktop_min,
-                      SUM(cli_minutes) AS total_cli_min
+                      SUM(cli_minutes) AS total_cli_min,
+                      ROUND(AVG(CASE WHEN preflight_p50_ms > 0 THEN preflight_p50_ms END), 0) AS avg_preflight_p50_ms,
+                      ROUND(AVG(CASE WHEN preflight_p95_ms > 0 THEN preflight_p95_ms END), 0) AS avg_preflight_p95_ms
                FROM device_daily_activity
                GROUP BY day_utc
                ORDER BY day_utc DESC

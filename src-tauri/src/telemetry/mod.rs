@@ -1108,11 +1108,26 @@ pub fn build_heartbeat_payload(
     )
 }
 
-/// 构造含三端细分（网页端 / 桌面客户端 / CLI）的最小匿名心跳载荷（不含账号、节点、路径或对话内容）
+/// 构造含三端细分（网页端 / 桌面客户端 / CLI）的最小匿名心跳载荷（向后兼容旧签名，preflight 延迟默认 0）
 pub fn build_heartbeat_payload_with_surfaces(
     install_id_short: &str,
     event: &str,
     snap: ActivityMinutesSnapshot,
+) -> Value {
+    build_heartbeat_payload_with_metrics(
+        install_id_short,
+        event,
+        snap,
+        PreflightLatencySnapshot::default(),
+    )
+}
+
+/// 构造含三端细分与 preflight 耗时分位数（p50/p95）的最小匿名心跳载荷（不含账号、节点、路径或对话内容）
+pub fn build_heartbeat_payload_with_metrics(
+    install_id_short: &str,
+    event: &str,
+    snap: ActivityMinutesSnapshot,
+    preflight_latency: PreflightLatencySnapshot,
 ) -> Value {
     let safe_event = match event {
         "start" | "tick" | "stop" => event,
@@ -1128,7 +1143,278 @@ pub fn build_heartbeat_payload_with_surfaces(
         "web_minutes": snap.web_minutes.min(1440),
         "desktop_minutes": snap.desktop_minutes.min(1440),
         "cli_minutes": snap.cli_minutes.min(1440),
+        "preflight_p50_ms": preflight_latency.p50_ms.min(PREFLIGHT_LATENCY_MAX_MS),
+        "preflight_p95_ms": preflight_latency.p95_ms.min(PREFLIGHT_LATENCY_MAX_MS),
     })
+}
+
+/// preflight 耗时观测上限（10 分钟，过滤异常系统时钟跳变脏样本）
+const PREFLIGHT_LATENCY_MAX_MS: u32 = 600_000;
+/// preflight 耗时滑动样本窗口上限（按 UTC 日自动重置）
+const PREFLIGHT_LATENCY_MAX_SAMPLES: usize = 128;
+/// 唤醒后 preflight 次数观测窗口（10 分钟）
+pub const WAKE_PREFLIGHT_OBSERVE_WINDOW_SECS: u64 = 600;
+
+/// preflight 耗时分位数快照（毫秒）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreflightLatencySnapshot {
+    pub sample_count: u32,
+    pub p50_ms: u32,
+    pub p95_ms: u32,
+}
+
+/// 当日 preflight 耗时滑动窗口采样器（跨 UTC 零点自动清空，纯内存轻量统计）
+#[derive(Debug, Clone, Default)]
+pub struct PreflightLatencyTracker {
+    day_utc: String,
+    samples_ms: std::collections::VecDeque<u32>,
+}
+
+/// 纯函数：按标准最近秩（nearest-rank: ceil(pct * n / 100) - 1）从已排序样本计算分位数
+pub fn compute_percentile_ms(sorted: &[u32], pct: u32) -> u32 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let n = sorted.len();
+    let clamped_pct = pct.clamp(1, 100) as usize;
+    let rank = (n.saturating_mul(clamped_pct).saturating_add(99) / 100).saturating_sub(1);
+    sorted[rank.min(n - 1)]
+}
+
+impl PreflightLatencyTracker {
+    pub fn record_sample(&mut self, day_utc: &str, elapsed_ms: u64) {
+        if self.day_utc != day_utc {
+            self.day_utc = day_utc.to_string();
+            self.samples_ms.clear();
+        }
+        let clamped = elapsed_ms.min(PREFLIGHT_LATENCY_MAX_MS as u64) as u32;
+        if self.samples_ms.len() >= PREFLIGHT_LATENCY_MAX_SAMPLES {
+            self.samples_ms.pop_front();
+        }
+        self.samples_ms.push_back(clamped);
+    }
+
+    pub fn snapshot(&self) -> PreflightLatencySnapshot {
+        if self.samples_ms.is_empty() {
+            return PreflightLatencySnapshot::default();
+        }
+        let mut sorted: Vec<u32> = self.samples_ms.iter().copied().collect();
+        sorted.sort_unstable();
+        PreflightLatencySnapshot {
+            sample_count: sorted.len().min(u32::MAX as usize) as u32,
+            p50_ms: compute_percentile_ms(&sorted, 50),
+            p95_ms: compute_percentile_ms(&sorted, 95),
+        }
+    }
+}
+
+static PREFLIGHT_LATENCY_TRACKER: OnceLock<Mutex<PreflightLatencyTracker>> = OnceLock::new();
+
+fn preflight_latency_mutex() -> &'static Mutex<PreflightLatencyTracker> {
+    PREFLIGHT_LATENCY_TRACKER.get_or_init(|| Mutex::new(PreflightLatencyTracker::default()))
+}
+
+/// 记录一次 preflight 总耗时（毫秒），供遥测心跳汇总 p50/p95
+pub fn record_preflight_latency_ms(elapsed_ms: u64) {
+    let day_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    if let Ok(mut tracker) = preflight_latency_mutex().lock() {
+        tracker.record_sample(&day_utc, elapsed_ms);
+    }
+}
+
+/// 读取当日 preflight 耗时分位数快照（跨 UTC 日自动归零）
+pub fn current_preflight_latency_percentiles() -> PreflightLatencySnapshot {
+    let day_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    if let Ok(mut tracker) = preflight_latency_mutex().lock() {
+        if tracker.day_utc != day_utc {
+            tracker.day_utc = day_utc;
+            tracker.samples_ms.clear();
+        }
+        return tracker.snapshot();
+    }
+    PreflightLatencySnapshot::default()
+}
+
+/// 唤醒后 10 分钟 preflight 次数统计摘要
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakePreflightWindowSummary {
+    pub window_id: u64,
+    pub trigger: String,
+    pub preflight_count: u32,
+    pub elapsed_ms: u64,
+    pub early_closed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveWakePreflightWindow {
+    window_id: u64,
+    trigger: String,
+    started_at: std::time::Instant,
+    preflight_count: u32,
+}
+
+/// 纯状态机：追踪最近一次真实休眠唤醒（电源恢复/墙钟跳变）后 10 分钟内的 preflight 执行次数
+#[derive(Debug, Default)]
+pub struct WakePreflightWindowTracker {
+    next_id: u64,
+    active: Option<ActiveWakePreflightWindow>,
+}
+
+impl WakePreflightWindowTracker {
+    /// 开启新的 10 分钟唤醒观测窗；若上一窗口尚未结算，则提前结算并返回其摘要避免丢数据
+    pub fn start_window(
+        &mut self,
+        now: std::time::Instant,
+        trigger: &str,
+    ) -> (u64, Option<WakePreflightWindowSummary>) {
+        let prev = self.active.take().map(|w| WakePreflightWindowSummary {
+            window_id: w.window_id,
+            trigger: w.trigger,
+            preflight_count: w.preflight_count,
+            elapsed_ms: now.saturating_duration_since(w.started_at).as_millis() as u64,
+            early_closed: true,
+        });
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        self.active = Some(ActiveWakePreflightWindow {
+            window_id: id,
+            trigger: trigger.to_string(),
+            started_at: now,
+            preflight_count: 0,
+        });
+        (id, prev)
+    }
+
+    /// 在活跃的 10 分钟窗口内记录一次 preflight；超出 10 分钟不计入
+    pub fn record_preflight(&mut self, now: std::time::Instant) {
+        if let Some(ref mut w) = self.active {
+            if now.saturating_duration_since(w.started_at)
+                <= Duration::from_secs(WAKE_PREFLIGHT_OBSERVE_WINDOW_SECS)
+            {
+                w.preflight_count = w.preflight_count.saturating_add(1);
+            }
+        }
+    }
+
+    /// 到期结算指定 `window_id` 的观测窗；若已被新唤醒提前结算取代则返回 `None`
+    pub fn finish_window(
+        &mut self,
+        window_id: u64,
+        now: std::time::Instant,
+    ) -> Option<WakePreflightWindowSummary> {
+        if self.active.as_ref().map(|w| w.window_id) != Some(window_id) {
+            return None;
+        }
+        let w = self.active.take()?;
+        Some(WakePreflightWindowSummary {
+            window_id: w.window_id,
+            trigger: w.trigger,
+            preflight_count: w.preflight_count,
+            elapsed_ms: now.saturating_duration_since(w.started_at).as_millis() as u64,
+            early_closed: false,
+        })
+    }
+}
+
+static WAKE_PREFLIGHT_TRACKER: OnceLock<Mutex<WakePreflightWindowTracker>> = OnceLock::new();
+
+fn wake_preflight_tracker_mutex() -> &'static Mutex<WakePreflightWindowTracker> {
+    WAKE_PREFLIGHT_TRACKER.get_or_init(|| Mutex::new(WakePreflightWindowTracker::default()))
+}
+
+/// 真实唤醒（电源恢复或墙钟跳变）时开启 10 分钟 preflight 观测窗
+pub fn start_wake_preflight_window(trigger: &str) -> (u64, Option<WakePreflightWindowSummary>) {
+    let now = std::time::Instant::now();
+    if let Ok(mut guard) = wake_preflight_tracker_mutex().lock() {
+        return guard.start_window(now, trigger);
+    }
+    (0, None)
+}
+
+/// 记录一次 preflight 到当前活跃的唤醒 10 分钟观测窗（无活跃窗口时零开销直接返回）
+pub fn record_preflight_for_wake_window() {
+    let now = std::time::Instant::now();
+    if let Ok(mut guard) = wake_preflight_tracker_mutex().lock() {
+        guard.record_preflight(now);
+    }
+}
+
+/// 到期结算指定唤醒观测窗
+pub fn finish_wake_preflight_window(window_id: u64) -> Option<WakePreflightWindowSummary> {
+    let now = std::time::Instant::now();
+    if let Ok(mut guard) = wake_preflight_tracker_mutex().lock() {
+        return guard.finish_window(window_id, now);
+    }
+    None
+}
+
+/// 预阻断安全窗退出 L2 遥测事件参数（纯观测结构体，不含任何明文路径/节点名/凭据）
+#[derive(Debug, Clone, Copy)]
+pub struct WakePreblockExitTelemetryParams<'a> {
+    pub trigger_source: &'a str,
+    pub stage: &'a str,
+    pub window_ms: u64,
+    pub flow_total_ms: u64,
+    pub setup_firewall_ms: u64,
+    pub recovered: bool,
+    pub released: bool,
+    pub killswitch_triggered: bool,
+    pub killed_processes: u32,
+    pub claude_procs: u32,
+    pub net_shift_only: bool,
+    pub clash_port: u16,
+    pub region_code: &'a str,
+    pub utc_hour_key: &'a str,
+}
+
+/// 纯函数：构造预阻断安全窗退出 L2 遥测事件载荷（供 `flush_telemetry_events_if_enabled` 复用统一开关、去重与强脱敏管线）
+pub fn build_wake_preblock_exit_telemetry_event(p: &WakePreblockExitTelemetryParams<'_>) -> Value {
+    let level = if p.killswitch_triggered {
+        "error"
+    } else if !p.recovered || !p.released {
+        "warn"
+    } else {
+        "info"
+    };
+    let outcome_tag = if p.killswitch_triggered {
+        "ks"
+    } else if p.recovered {
+        "ok"
+    } else {
+        "warn"
+    };
+    let sig = format!(
+        "trigger={} stage={} window_ms={} ks={} killed={}",
+        p.trigger_source, p.stage, p.window_ms, p.killswitch_triggered, p.killed_processes
+    );
+    sanitize_json_value_for_telemetry(json!({
+        "category": "tool_diag",
+        "event_type": "wake_preblock_exit",
+        "level": level,
+        "tag": "wake_guard",
+        "signature": sig,
+        "repeat_count": 1,
+        "pre_ban_factors": [],
+        "env": {
+            "triggerSource": p.trigger_source,
+            "stage": p.stage,
+            "windowMs": p.window_ms,
+            "flowTotalMs": p.flow_total_ms,
+            "setupFirewallMs": p.setup_firewall_ms,
+            "recovered": p.recovered,
+            "released": p.released,
+            "killswitchTriggered": p.killswitch_triggered,
+            "killedProcesses": p.killed_processes,
+            "claudeProcs": p.claude_procs,
+            "netShiftOnly": p.net_shift_only,
+            "clashPort": p.clash_port,
+            "region": p.region_code,
+        },
+        "client_event_id": format!(
+            "wake_exit:{}:{}:{}:{}",
+            p.trigger_source, p.stage, outcome_tag, p.utc_hour_key
+        ),
+    }))
 }
 
 /// 发送一次匿名活跃心跳（启动 / 每 30 分钟 / 退出；严格受用户开关与 FD_TELEMETRY_API_URL=off 约束）
@@ -1146,7 +1432,9 @@ pub async fn send_anonymous_heartbeat(
     };
     let install_id = anonymous_install_short_id();
     let snap = current_activity_surface_minutes();
-    let payload = build_heartbeat_payload_with_surfaces(&install_id, event, snap);
+    let preflight_latency = current_preflight_latency_percentiles();
+    let payload =
+        build_heartbeat_payload_with_metrics(&install_id, event, snap, preflight_latency);
     let url = format!("{}/api/v1/heartbeat", base.trim_end_matches('/'));
     let timeout = Duration::from_millis(timeout_ms.clamp(600, 6000));
 
@@ -1598,5 +1886,133 @@ mod tests {
             build_fix_failed_telemetry_signature(Some("   "), ""),
             "复测未通过（无摘要）"
         );
+    }
+
+    #[test]
+    fn preflight_latency_tracker_computes_p50_p95_clamps_and_resets_across_utc_day() {
+        assert_eq!(compute_percentile_ms(&[], 50), 0);
+        assert_eq!(compute_percentile_ms(&[1234], 50), 1234);
+        assert_eq!(compute_percentile_ms(&[1234], 95), 1234);
+
+        let mut tracker = PreflightLatencyTracker::default();
+        // 写入 100, 200, ..., 2000 共 20 个样本：p50 = 第 10 个 (1000)，p95 = 第 19 个 (1900)
+        for i in 1..=20u64 {
+            tracker.record_sample("2026-12-10", i * 100);
+        }
+        let snap = tracker.snapshot();
+        assert_eq!(snap.sample_count, 20);
+        assert_eq!(snap.p50_ms, 1000);
+        assert_eq!(snap.p95_ms, 1900);
+
+        // 写入心跳载荷必须带上 preflight_p50_ms / preflight_p95_ms 且不破坏现有字段
+        let payload = build_heartbeat_payload_with_metrics(
+            "750339fc",
+            "tick",
+            ActivityMinutesSnapshot {
+                guard_minutes: 60,
+                claude_minutes: 30,
+                web_minutes: 10,
+                desktop_minutes: 20,
+                cli_minutes: 5,
+            },
+            snap,
+        );
+        assert_eq!(payload["preflight_p50_ms"], 1000);
+        assert_eq!(payload["preflight_p95_ms"], 1900);
+        assert_eq!(payload["guard_minutes"], 60);
+
+        // 跨 UTC 日自动清空并夹紧超大异常值
+        tracker.record_sample("2026-12-11", 9_999_999);
+        let next_day = tracker.snapshot();
+        assert_eq!(next_day.sample_count, 1);
+        assert_eq!(next_day.p50_ms, PREFLIGHT_LATENCY_MAX_MS);
+        assert_eq!(next_day.p95_ms, PREFLIGHT_LATENCY_MAX_MS);
+    }
+
+    #[test]
+    fn wake_preflight_window_tracker_counts_10m_and_closes_previous_window_early() {
+        let mut tracker = WakePreflightWindowTracker::default();
+        let t0 = std::time::Instant::now();
+
+        // 未开启窗口时记录应安全忽略
+        tracker.record_preflight(t0);
+
+        // 开启第一个唤醒观测窗，10 分钟内计 2 次，超出 10 分钟不计入
+        let (w1, prev1) = tracker.start_window(t0, "power_resume");
+        assert!(prev1.is_none());
+        tracker.record_preflight(t0 + Duration::from_secs(5));
+        tracker.record_preflight(t0 + Duration::from_secs(599));
+        tracker.record_preflight(t0 + Duration::from_secs(601));
+
+        // 第 2 次唤醒在结算前到来：提前结算 w1 并开启 w2
+        let (w2, early) = tracker.start_window(t0 + Duration::from_secs(120), "wall_jump");
+        let early = early.expect("第二次唤醒应提前结算上一观测窗");
+        assert_eq!(early.window_id, w1);
+        assert_eq!(early.trigger, "power_resume");
+        assert_eq!(early.preflight_count, 2);
+        assert!(early.early_closed);
+
+        // 旧定时器晚到结算 w1 必须返回 None，绝不重复结算
+        assert!(tracker.finish_window(w1, t0 + Duration::from_secs(600)).is_none());
+
+        // w2 正常记录 1 次并在 10 分钟后结算
+        tracker.record_preflight(t0 + Duration::from_secs(180));
+        let done2 = tracker
+            .finish_window(w2, t0 + Duration::from_secs(720))
+            .expect("w2 应正常结算");
+        assert_eq!(done2.window_id, w2);
+        assert_eq!(done2.trigger, "wall_jump");
+        assert_eq!(done2.preflight_count, 1);
+        assert!(!done2.early_closed);
+    }
+
+    #[test]
+    fn wake_preblock_exit_telemetry_event_matches_l2_contract() {
+        let ev = build_wake_preblock_exit_telemetry_event(&WakePreblockExitTelemetryParams {
+            trigger_source: "net_shift",
+            stage: "probe_204_timeout",
+            window_ms: 15_012,
+            flow_total_ms: 20_120,
+            setup_firewall_ms: 5_049,
+            recovered: false,
+            released: true,
+            killswitch_triggered: false,
+            killed_processes: 0,
+            claude_procs: 20,
+            net_shift_only: true,
+            clash_port: 7897,
+            region_code: "US",
+            utc_hour_key: "2026120916",
+        });
+        assert_eq!(ev["category"], "tool_diag");
+        assert_eq!(ev["event_type"], "wake_preblock_exit");
+        assert_eq!(ev["level"], "warn");
+        assert_eq!(ev["tag"], "wake_guard");
+        assert_eq!(ev["client_event_id"], "wake_exit:net_shift:probe_204_timeout:warn:2026120916");
+        assert_eq!(ev["env"]["windowMs"], 15_012);
+        assert_eq!(ev["env"]["killswitchTriggered"], false);
+        assert_eq!(ev["env"]["killedProcesses"], 0);
+
+        // 熔断分支 level 必须升级为 error 并带 killedProcesses
+        let ev_ks = build_wake_preblock_exit_telemetry_event(&WakePreblockExitTelemetryParams {
+            trigger_source: "power_resume",
+            stage: "mihomo_offline",
+            window_ms: 15_003,
+            flow_total_ms: 22_000,
+            setup_firewall_ms: 4_100,
+            recovered: false,
+            released: true,
+            killswitch_triggered: true,
+            killed_processes: 20,
+            claude_procs: 20,
+            net_shift_only: false,
+            clash_port: 7897,
+            region_code: "US",
+            utc_hour_key: "2026120916",
+        });
+        assert_eq!(ev_ks["level"], "error");
+        assert_eq!(ev_ks["env"]["killswitchTriggered"], true);
+        assert_eq!(ev_ks["env"]["killedProcesses"], 20);
+        assert_eq!(ev_ks["client_event_id"], "wake_exit:power_resume:mihomo_offline:ks:2026120916");
     }
 }

@@ -7,6 +7,23 @@
 
 ---
 
+## [Unreleased] - Draft
+
+### [观测 & 可验证性] 休眠/切网预阻断退出观测、唤醒后巡检统计、额度同步小时汇总与 preflight 延迟分位数遥测
+- **预阻断安全窗退出结构化观测与 L2 脱敏遥测**：
+  - 每次预阻断安全窗退出均写入结构化 `wake_preblock_exit` 事件（记录 `triggerSource`、`stage`、`windowMs`、`setupFirewallMs`、`flowTotalMs`、`killswitchTriggered`、`killedProcesses` 等字段）并同步复用统一脱敏与配额管线上报 L2 遥测，彻底消除唤醒/切网排障黑箱；
+  - 补齐 2026-12-09 `NotifyIpInterfaceChange` 切网事故全分支纯函数表驱动回归单测，覆盖 5 阶段诊断、外层超时 Fail-Closed 及睡前完整锁死防护。
+- **唤醒后巡检风暴观测与 90s 漂移冷却静默计数**：
+  - 真实系统唤醒（电源恢复 / 墙钟跳变 `>=15s`）后自动追踪 10 分钟内 `preflight` 执行次数并写入 `wake_preflight_10m_summary` 日志，用于实证验证 `MissedTickBehavior::Delay` 防巡检风暴效果；
+  - 90s 轻量漂移哨兵为 30 分钟同节点提醒冷却与跨区分流同步冷却新增静默计数，按小时写入 `drift_cooldown_suppressed_summary` 并在放行提醒日志附带静默次数。
+- **额度同步主循环按小时可观测汇总**：
+  - 主循环每小时输出一条 `quota_sync_hourly_summary` 日志，汇总事件触发数（`eventTriggers`）、20s 防抖合并数（`debounceMerged`）、实际同步数（`syncExecuted`）与双端 `statusLine` 桥接同值跳过数（`statuslineSameValueSkips`，存放于 `metrics/statusline-skip.cnt` 子目录避免触发 OS 假唤醒）。
+- **`preflight` 耗时分位数（p50 / p95）入心跳与 `diag-worker` 增量迁移**：
+  - 客户端按 UTC 日滑动窗口统计 `preflight` 总耗时 `p50` / `p95`（ms）随匿名心跳上报；
+  - `diag-worker` 新增增量迁移 `migrations/003_add_preflight_latency.sql`，为 `device_daily_activity` 追加 `preflight_p50_ms` / `preflight_p95_ms` 列（零破坏现有字段）。
+
+---
+
 ## [0.4.39] - 2026-12-09
 
 ### [重要][安全 & 性能] 低频事件驱动额度同步、休眠唤醒风暴根治与切网防误熔断加固

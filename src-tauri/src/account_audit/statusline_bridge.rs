@@ -83,6 +83,60 @@ pub fn default_statusline_chain_path() -> PathBuf {
     base.join("FDClaudeGuard").join("statusline-chain.json")
 }
 
+/// 同值跳过轻量观测计数文件路径：`%LOCALAPPDATA%\FDClaudeGuard\metrics\statusline-skip.cnt`
+/// 放在 `metrics` 子目录下，配合主进程 `FindFirstChangeNotificationW(bWatchSubtree=0)` 非递归监听，绝不触发 OS 假唤醒
+pub fn default_statusline_skip_counter_path() -> PathBuf {
+    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join("FDClaudeGuard")
+        .join("metrics")
+        .join("statusline-skip.cnt")
+}
+
+/// 同值跳过计数文件最大字节上限（1 MiB），防止长期极端刷屏导致文件无限增长
+const STATUSLINE_SKIP_COUNTER_MAX_BYTES: u64 = 1024 * 1024;
+
+/// 记录一次 statusLine 同值跳过（追加 1 字节，零读改写竞态、零临时文件、拒绝重解析点）
+pub fn record_statusline_same_value_skip_at(path: &Path) {
+    if crate::config::ensure_no_reparse_point_in_path(path, "statusLine 同值跳过计数路径异常")
+        .is_err()
+    {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if crate::config::ensure_no_reparse_point_in_path(path, "statusLine 同值跳过计数路径异常")
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.len() >= STATUSLINE_SKIP_COUNTER_MAX_BYTES {
+            return;
+        }
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(b"1");
+    }
+}
+
+/// 读取当前累计的 statusLine 同值跳过计数（文件字节长度即为累计次数；拒绝重解析点）
+pub fn read_statusline_same_value_skip_count_at(path: &Path) -> u64 {
+    if crate::config::ensure_no_reparse_point_in_path(path, "读取 statusLine 同值跳过计数异常")
+        .is_err()
+    {
+        return 0;
+    }
+    fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// 读取默认路径的累计 statusLine 同值跳过次数（供主进程额度同步按小时做差值统计）
+pub fn read_default_statusline_same_value_skip_count() -> u64 {
+    read_statusline_same_value_skip_count_at(&default_statusline_skip_counter_path())
+}
+
 fn now_epoch_ms_i64() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -361,6 +415,8 @@ pub fn run_statusline_bridge_cli() {
                 if let Ok(text) = serde_json::to_string_pretty(&parsed) {
                     let _ = atomic_write_text(&target, &text, "写入 statusline-quota.json 失败");
                 }
+            } else {
+                record_statusline_same_value_skip_at(&default_statusline_skip_counter_path());
             }
         }
         forward_chained_statusline(&buf, &default_statusline_chain_path());
@@ -836,5 +892,14 @@ mod tests {
         );
         let ours_settings = r#"{"statusLine":{"type":"command","command":"\"C:\\Program Files\\FD\\fd-quota-bridge.exe\" --statusline-bridge"}}"#;
         assert_eq!(detect_external_statusline_command(Some(ours_settings)), None);
+
+        // 同值跳过轻量计数读写验证（隔离临时目录，不污染生产目录）
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let skip_file = tmp.path().join("metrics").join("statusline-skip.cnt");
+        assert_eq!(read_statusline_same_value_skip_count_at(&skip_file), 0);
+        record_statusline_same_value_skip_at(&skip_file);
+        record_statusline_same_value_skip_at(&skip_file);
+        record_statusline_same_value_skip_at(&skip_file);
+        assert_eq!(read_statusline_same_value_skip_count_at(&skip_file), 3);
     }
 }

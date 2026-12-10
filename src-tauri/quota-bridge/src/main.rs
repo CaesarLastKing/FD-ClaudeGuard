@@ -662,12 +662,40 @@ fn load_existing_quota(path: &Path) -> Option<StatusLineQuotaFile> {
     serde_json::from_str::<StatusLineQuotaFile>(raw.trim_start_matches('\u{feff}')).ok()
 }
 
+/// 同值跳过计数文件最大字节上限（1 MiB），与主程序 statusline_bridge.rs 保持 100% 契约一致
+const SKIP_COUNTER_MAX_BYTES: u64 = 1024 * 1024;
+
+/// 记录一次 statusLine 同值跳过：向 `metrics/statusline-skip.cnt` 追加 1 字节
+/// （放在子目录中可避免触发主进程非递归 FindFirstChangeNotificationW 假唤醒，拒绝重解析点）
+fn record_same_value_skip_at(path: &Path) {
+    if is_reparse_or_symlink_path(path) {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if is_reparse_or_symlink_path(path) {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.len() >= SKIP_COUNTER_MAX_BYTES {
+            return;
+        }
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(b"1");
+    }
+}
+
 fn main() {
     let mut raw = String::new();
     let _ = io::stdin().take(256 * 1024).read_to_string(&mut raw);
     let data_dir = app_data_dir();
     let quota_path = data_dir.join("statusline-quota.json");
     let chain_path = data_dir.join("statusline-chain.json");
+    let skip_counter_path = data_dir.join("metrics").join("statusline-skip.cnt");
 
     if !raw.trim().is_empty() {
         if let Some(parsed) = parse_stdin_payload(&raw, now_epoch_ms_i64()) {
@@ -676,6 +704,8 @@ fn main() {
                 if let Ok(json_text) = serde_json::to_string_pretty(&parsed) {
                     atomic_write_text(&quota_path, &json_text);
                 }
+            } else {
+                record_same_value_skip_at(&skip_counter_path);
             }
         }
         if let Some(forwarded) = forward_to_original_chain(&chain_path, &raw) {
@@ -825,5 +855,17 @@ mod tests {
         let mut heartbeat = base.clone();
         heartbeat.captured_at_ms += SAME_VALUE_REFRESH_MS;
         assert!(should_persist_quota(Some(&base), &heartbeat));
+
+        // 同值跳过计数落盘验证（隔离临时目录，零污染生产目录）
+        let ts = now_epoch_ms_i64();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "fd-quota-bridge-skip-test-{}-{ts}",
+            std::process::id()
+        ));
+        let skip_path = tmp_dir.join("metrics").join("statusline-skip.cnt");
+        record_same_value_skip_at(&skip_path);
+        record_same_value_skip_at(&skip_path);
+        assert_eq!(fs::metadata(&skip_path).map(|m| m.len()).unwrap_or(0), 2);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
