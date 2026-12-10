@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Loader2, Radar, RefreshCw } from "lucide-react";
 import { HoverTooltip, useHoverTooltip } from "@/components/HoverTooltip";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
+import { usePageVisiblePolling } from "@/hooks/usePageVisiblePolling";
 import { ipc } from "@/lib/ipc";
 import {
   DROP_RATE_REDLINE,
@@ -471,49 +472,46 @@ export function NodesTrafficPage() {
     }
   };
 
+  const connsPollInFlightRef = useRef(false);
+
   useEffect(() => {
     hideTip();
-    if (subTab !== "traffic") return;
-    let cancelled = false;
-    let pollInFlight = false;
-    const pullLive = () => {
-      if (pollInFlight) return;
-      pollInFlight = true;
+  }, [subTab, hideTip]);
+
+  usePageVisiblePolling({
+    enabled: subTab === "traffic",
+    pollMs: 3000,
+    tickMs: 1000,
+    onPoll: () => {
+      if (connsPollInFlightRef.current) return;
+      connsPollInFlightRef.current = true;
       const seq = ++connsReqSeqRef.current;
       void ipc
         .getLiveConnections()
         .then((list) => {
-          if (cancelled || seq !== connsReqSeqRef.current) return;
+          if (seq !== connsReqSeqRef.current) return;
           setConns(list);
           connsErrorRef.current = null;
           setConnsError(null);
           setNowMs(Date.now());
         })
         .catch((err) => {
-          if (cancelled || seq !== connsReqSeqRef.current) return;
+          if (seq !== connsReqSeqRef.current) return;
           const msg = String(err);
           connsErrorRef.current = msg;
           setConnsError(msg);
           void ipc.logFrontendEvent("WARN", "NodesTrafficPage", `拉取实时连接失败: ${msg}`);
         })
         .finally(() => {
-          pollInFlight = false;
+          connsPollInFlightRef.current = false;
         });
-    };
-    pullLive();
-    // 仅在停留在「实时连接」子页时以 3s 单飞同步真实活跃连接；拉取失联时冻结 1s 计时，避免僵尸连接时长假增长
-    const pollTimer = window.setInterval(pullLive, 3000);
-    const tickTimer = window.setInterval(() => {
+    },
+    onTick: () => {
       if (!connsErrorRef.current) {
         setNowMs(Date.now());
       }
-    }, 1000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(pollTimer);
-      window.clearInterval(tickTimer);
-    };
-  }, [subTab, hideTip]);
+    },
+  });
 
   const handleCloseConn = async (id: string) => {
     if (closingConnId) return;
