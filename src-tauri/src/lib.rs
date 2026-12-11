@@ -2264,6 +2264,7 @@ async fn fix_preflight_item(
     mark_preflight_started(&state);
     let bg_procs = list_claude_processes_fresh().len() as u32;
 
+    let _fix_tx = crate::engines::node_lock::begin_fix_node_switch_tx();
     let mut result = execute_fix_item(&item_id, &cfg, bg_procs).await?;
     crate::engines::node_lock::commit_intentional_lock_if_recent(&state, &result.snapshot.current_node);
     merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
@@ -2333,6 +2334,7 @@ async fn one_click_fix_all(
     mark_preflight_started(&state);
     let bg_procs = list_claude_processes_fresh().len() as u32;
 
+    let _fix_tx = crate::engines::node_lock::begin_fix_node_switch_tx();
     let mut result = execute_one_click_fix_all(&cfg, bg_procs).await?;
     crate::engines::node_lock::commit_intentional_lock_if_recent(&state, &result.snapshot.current_node);
     merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
@@ -3086,8 +3088,7 @@ fn spawn_deep_node_audit_task(
         let manual_switched =
             MANUAL_NODE_SWITCH_GEN.load(std::sync::atomic::Ordering::SeqCst) != audit_gen;
         if !manual_switched && !original_node.is_empty() && !original_node.eq_ignore_ascii_case("未创建") {
-            record_intentional_node_switch(&original_node);
-            let _ = select_proxy_in_group(&ep, "Claude-Fixed", &original_node).await;
+            crate::engines::node_lock::restore_node_after_deep_audit(&ep, &original_node).await;
             tokio::time::sleep(Duration::from_millis(550)).await;
         }
 

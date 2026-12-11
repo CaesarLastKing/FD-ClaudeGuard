@@ -14,15 +14,68 @@ use crate::mihomo::is_blocked_node_name;
 
 /// 本工具内显式主动切换的目标节点与时间戳（15 秒内视为合法切换，豁免 ND-02 偷换告警并允许锁定值跟随）
 static LAST_INTENTIONAL_NODE_SWITCH: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+/// 修复事务内（`fix_preflight_item` / `one_click_fix_all` 持 `preflight_gate` 期间）主动切换记录（不依赖 15s 短 TTL）：
+/// `(in_fix_tx, switched_node)`，确保弱网/多项修复+复测超 15 秒时仍确定性落盘且串行步骤间不会反切回旧磁盘锁
+static FIX_TX_NODE_SWITCH: OnceLock<Mutex<(bool, Option<String>)>> = OnceLock::new();
 
 fn intentional_slot() -> &'static Mutex<Option<(String, Instant)>> {
     LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| Mutex::new(None))
+}
+
+fn fix_tx_slot() -> &'static Mutex<(bool, Option<String>)> {
+    FIX_TX_NODE_SWITCH.get_or_init(|| Mutex::new((false, None)))
+}
+
+/// 修复事务作用域守卫（Drop 自动复位，防异常/提前返回残留状态）
+pub struct FixNodeSwitchTxGuard;
+
+impl Drop for FixNodeSwitchTxGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = fix_tx_slot().lock() {
+            *guard = (false, None);
+        }
+    }
+}
+
+/// 开启修复事务内的节点切换追踪（须在持有 `preflight_gate` 时调用）
+pub fn begin_fix_node_switch_tx() -> FixNodeSwitchTxGuard {
+    if let Ok(mut guard) = fix_tx_slot().lock() {
+        *guard = (true, None);
+    }
+    FixNodeSwitchTxGuard
+}
+
+/// 读取当前修复事务内已记录的主动切换目标（若存在，优先级高于尚未落盘的磁盘旧锁）
+pub fn current_fix_tx_switched_node() -> Option<String> {
+    fix_tx_slot()
+        .lock()
+        .ok()
+        .and_then(|g| if g.0 { g.1.clone() } else { None })
 }
 
 /// 记录本工具主动把 `Claude-Fixed` 切到 `node_name`（切换前调用）
 pub fn record_intentional_node_switch(node_name: &str) {
     if let Ok(mut guard) = intentional_slot().lock() {
         *guard = Some((node_name.to_string(), Instant::now()));
+    }
+    if let Ok(mut tx) = fix_tx_slot().lock() {
+        if tx.0 {
+            tx.1 = Some(node_name.to_string());
+        }
+    }
+}
+
+/// 当主动切换目标节点失败时清理被污染的豁免槽与修复事务记录，避免残余错误目标阻断后续校验或误落盘
+pub fn clear_intentional_node_switch_if(node_name: &str) {
+    if let Ok(mut guard) = intentional_slot().lock() {
+        if guard.as_ref().map(|(n, _)| n.as_str()) == Some(node_name) {
+            *guard = None;
+        }
+    }
+    if let Ok(mut tx) = fix_tx_slot().lock() {
+        if tx.1.as_deref() == Some(node_name) {
+            tx.1 = None;
+        }
     }
 }
 
@@ -134,14 +187,71 @@ pub fn select_locked_or_fallback(
         .map(str::to_string)
 }
 
-/// 读取持久化锁定节点并优先于回退节点返回合规目标（供热重载/重启恢复共用，防覆写用户锁定）
+/// 读取持久化锁定节点并优先于回退节点返回合规目标（若正处于修复事务中已主动切换，优先保留事务内新节点，防串行修复反切旧磁盘锁）
 pub fn pick_locked_or_fallback_node(
     fallback: Option<&str>,
     allowed: Option<&[String]>,
 ) -> Option<String> {
+    if let Some(tx_node) = current_fix_tx_switched_node() {
+        if let Some(chosen) = select_locked_or_fallback(Some(&tx_node), fallback, allowed) {
+            return Some(chosen);
+        }
+    }
     let saved_lock =
         crate::config::load_config(&crate::config::default_config_path()).locked_node_for_ip;
     select_locked_or_fallback(saved_lock.as_deref(), fallback, allowed)
+}
+
+/// DNS 热重载后恢复合规节点：拉取当前 `Claude-Fixed.all` 作为白名单，优先保留修复事务内新节点或持久化锁定值，失败自动清豁免槽并回退 `prev_selected`
+pub async fn restore_node_after_dns_reload(
+    ep: &crate::mihomo::MihomoEndpoint,
+    prev_selected: Option<&str>,
+) {
+    let allowed = crate::mihomo::fetch_proxies_raw(ep)
+        .await
+        .ok()
+        .and_then(|p| crate::mihomo::extract_proxy_group(&p, "Claude-Fixed"))
+        .map(|g| g.all);
+    if let Some(target) = pick_locked_or_fallback_node(prev_selected, allowed.as_deref()) {
+        if crate::preflight::sync_clash_selection_everywhere(ep, &target)
+            .await
+            .is_err()
+        {
+            if let Some(prev) = prev_selected.filter(|p| *p != target) {
+                let _ = crate::preflight::sync_clash_selection_everywhere(ep, prev).await;
+            }
+        }
+    }
+}
+
+/// 深度核验结束/中止后恢复节点：拉取 `Claude-Fixed.all` 校验有效锁定值（防止把启动前外部漂移节点覆写成锁定值），失败自动清豁免槽并回退 `original_node`
+pub async fn restore_node_after_deep_audit(
+    ep: &crate::mihomo::MihomoEndpoint,
+    original_node: &str,
+) {
+    let allowed = crate::mihomo::fetch_proxies_raw(ep)
+        .await
+        .ok()
+        .and_then(|p| crate::mihomo::extract_proxy_group(&p, "Claude-Fixed"))
+        .map(|g| g.all);
+    let target = pick_locked_or_fallback_node(Some(original_node), allowed.as_deref())
+        .unwrap_or_else(|| original_node.to_string());
+    record_intentional_node_switch(&target);
+    if crate::mihomo::select_proxy_in_group(ep, "Claude-Fixed", &target)
+        .await
+        .is_err()
+    {
+        clear_intentional_node_switch_if(&target);
+        if target != original_node {
+            record_intentional_node_switch(original_node);
+            if crate::mihomo::select_proxy_in_group(ep, "Claude-Fixed", original_node)
+                .await
+                .is_err()
+            {
+                clear_intentional_node_switch_if(original_node);
+            }
+        }
+    }
 }
 
 /// 纯函数：判断当前守卫冻结/恢复态是否必须屏蔽后台节点对账，避免与熔断、事务锁、深度测速或唤醒窗并发冲突
@@ -169,22 +279,34 @@ fn guard_blocks_reconcile(st: &crate::state::AppState) -> bool {
     )
 }
 
-/// 当本工具刚通过单项修复或一键处理主动切换了合规节点时，在仍持有 preflight_gate 期间立即落盘锁定值，
-/// 彻底消除 15s 主动切换豁免过期后被后台对账抢回旧故障节点的竞态。
+/// 当修复事务（单项修复或一键处理）内发生过本工具主动切换合规节点时，在仍持有 `preflight_gate` 期间无条件同步落盘锁定值，
+/// 完全不依赖 15s 墙钟 TTL，彻底消除弱网/多步修复耗时超 15 秒后被后台对账抢回旧故障节点的竞态。
 pub fn commit_intentional_lock_if_recent(st: &crate::state::AppState, current_node: &str) {
+    let tx_switched = current_fix_tx_switched_node();
     let cur = current_node.trim();
-    if !is_adoptable_node(cur) || !is_recent_intentional_node_switch(cur) {
+    let target = tx_switched
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| is_adoptable_node(n))
+        .or_else(|| {
+            if is_adoptable_node(cur) && is_recent_intentional_node_switch(cur) {
+                Some(cur)
+            } else {
+                None
+            }
+        });
+    let Some(target) = target else {
         return;
-    }
+    };
     let already_same = st
         .config
         .read()
         .ok()
         .and_then(|c| c.locked_node_for_ip.clone())
         .as_deref()
-        == Some(cur);
+        == Some(target);
     if !already_same {
-        adopt_current_as_lock(st, cur);
+        adopt_current_as_lock(st, target);
     }
 }
 
@@ -464,5 +586,22 @@ mod tests {
         assert!(is_reconcile_blocked_by_guard_state(false, true, false, false));
         assert!(is_reconcile_blocked_by_guard_state(false, false, true, false));
         assert!(is_reconcile_blocked_by_guard_state(false, false, false, true));
+    }
+
+    #[test]
+    fn fix_tx_tracks_switched_node_independently_of_ttl_and_clears_on_failure_or_drop() {
+        {
+            let _tx = begin_fix_node_switch_tx();
+            assert_eq!(current_fix_tx_switched_node(), None);
+            record_intentional_node_switch(US2);
+            assert_eq!(current_fix_tx_switched_node().as_deref(), Some(US2));
+            clear_intentional_node_switch_if(US2);
+            assert_eq!(current_fix_tx_switched_node(), None);
+            assert!(!is_recent_intentional_node_switch(US2));
+            record_intentional_node_switch(US1);
+            assert_eq!(current_fix_tx_switched_node().as_deref(), Some(US1));
+        }
+        // Drop 自动清理事务状态
+        assert_eq!(current_fix_tx_switched_node(), None);
     }
 }

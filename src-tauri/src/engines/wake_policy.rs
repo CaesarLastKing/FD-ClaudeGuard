@@ -76,7 +76,7 @@ fn resolve_host_bypass_cache_blocking(host: &str) -> Vec<IpAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::ptr::null_mut;
     use windows_sys::Win32::NetworkManagement::Dns::{
-        DnsFree, DnsFreeRecordList, DnsQuery_W, DNS_QUERY_BYPASS_CACHE,
+        DnsFree, DnsFreeRecordList, DnsQuery_W, DnsSectionAnswer, DNS_QUERY_BYPASS_CACHE,
         DNS_QUERY_NO_HOSTS_FILE, DNS_RECORDA, DNS_TYPE_A, DNS_TYPE_AAAA,
     };
 
@@ -94,12 +94,16 @@ fn resolve_host_bypass_cache_blocking(host: &str) -> Vec<IpAddr> {
             while !cur.is_null() {
                 unsafe {
                     let rec = &*cur;
-                    if rec.wType == DNS_TYPE_A {
-                        let bytes = rec.Data.A.IpAddress.to_ne_bytes();
-                        ips.push(IpAddr::V4(Ipv4Addr::from(bytes)));
-                    } else if rec.wType == DNS_TYPE_AAAA {
-                        let bytes = rec.Data.AAAA.Ip6Address.IP6Byte;
-                        ips.push(IpAddr::V6(Ipv6Addr::from(bytes)));
+                    // 仅采纳 Answer 段记录，过滤 Authority/Additional 段可能夹带的公网 NS Glue Record
+                    let section = rec.Flags.DW & 0x3;
+                    if section == DnsSectionAnswer as u32 {
+                        if rec.wType == DNS_TYPE_A {
+                            let bytes = rec.Data.A.IpAddress.to_ne_bytes();
+                            ips.push(IpAddr::V4(Ipv4Addr::from(bytes)));
+                        } else if rec.wType == DNS_TYPE_AAAA {
+                            let bytes = rec.Data.AAAA.Ip6Address.IP6Byte;
+                            ips.push(IpAddr::V6(Ipv6Addr::from(bytes)));
+                        }
                     }
                     cur = rec.pNext;
                 }

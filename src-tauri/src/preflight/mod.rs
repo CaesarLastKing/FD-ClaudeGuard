@@ -8999,7 +8999,10 @@ pub async fn sync_clash_selection_everywhere(
 ) -> Result<Vec<String>, String> {
     let mut synced_groups = Vec::new();
     crate::engines::node_lock::record_intentional_node_switch(target_node);
-    select_proxy_in_group(endpoint, "Claude-Fixed", target_node).await?;
+    if let Err(err) = select_proxy_in_group(endpoint, "Claude-Fixed", target_node).await {
+        crate::engines::node_lock::clear_intentional_node_switch_if(target_node);
+        return Err(err);
+    }
 
     if let Ok(proxies) = fetch_proxies_raw(endpoint).await {
         if let Some(primary_group) = crate::mihomo::pick_primary_user_selector_group(&proxies) {
@@ -9786,9 +9789,7 @@ async fn apply_fake_ip_dns_and_reload_with_options(
                 "Fake-IP DNS 热重载失败（已自动回滚磁盘 clash-verge.yaml 原文件）：{reload_err}"
             ));
         }
-        if let Some(target) = crate::engines::node_lock::pick_locked_or_fallback_node(prev_selected.as_deref(), None) {
-            let _ = sync_clash_selection_everywhere(&ep, &target).await;
-        }
+        crate::engines::node_lock::restore_node_after_dns_reload(&ep, prev_selected.as_deref()).await;
         #[cfg(windows)]
         {
             let _ = tokio::task::spawn_blocking(|| {
