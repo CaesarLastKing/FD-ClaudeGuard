@@ -1,0 +1,187 @@
+//! Google Antigravity (AGY) 无状态地区准入与风控探针（独立子模块）。
+//!
+//! 优化要点：
+//! 1. 统一使用 `redirect::Policy::none()` 无跳转客户端：
+//!    - `www.google.com` 改用 `HEAD` 仅检查 `Location` 响应头，避免下载完整首页 HTML；
+//!    - `daily-cloudcode-pa.sandbox.googleapis.com` 禁止跟随 `302` 跳转到登录页，省去 2~3s 无谓往返；
+//! 2. 独立连接池 + 宽松超时 + 1 次冷握手重试（`6s -> 7s`），与 Claude 探针同级韧性，
+//!    彻底根治高延迟住宅节点（~300ms）切节点后因 4s 超时批量误判「AGY 待测」的问题。
+
+use std::time::Duration;
+
+use super::classify_gemini_probe_response;
+
+const AGY_PROBE_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36";
+const AGY_GOOGLE_GEO_URL: &str = "https://www.google.com/";
+const AGY_GENERATIVE_API_URL: &str =
+    "https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyA0000000000000000000000000000000";
+const AGY_CLOUDCODE_URL: &str = "https://daily-cloudcode-pa.sandbox.googleapis.com/";
+
+/// 纯函数：判定 `www.google.com` 的 `Location` 响应头是否指向中国大陆/香港送中域
+pub(crate) fn is_google_cn_or_hk_redirect(location: &str) -> bool {
+    let loc = location.trim().to_ascii_lowercase();
+    loc.contains("google.com.hk") || loc.contains("hkredirect") || loc.contains("google.cn")
+}
+
+/// 纯函数：融合三路无状态 AGY 探针信号（Google 送中头、GenerativeLanguage API 响应、CloudCode 状态码）
+pub(crate) fn combine_agy_probe_signals(
+    google_cn_redirect: bool,
+    api_result: Option<(u16, &str, &str)>,
+    cloudcode_restricted: Option<bool>,
+) -> (&'static str, &'static str) {
+    if google_cn_redirect {
+        return ("cn_redirect", "AGY 限区");
+    }
+    if let Some((status, final_url, snippet)) = api_result {
+        let (st, lbl) = classify_gemini_probe_response(status, final_url, snippet);
+        if st != "ok" {
+            return (st, lbl);
+        }
+        if cloudcode_restricted == Some(true) {
+            return ("restricted", "AGY 限区");
+        }
+        return ("ok", "AGY ✓");
+    }
+    match cloudcode_restricted {
+        Some(true) => ("restricted", "AGY 限区"),
+        Some(false) => ("ok", "AGY ✓"),
+        None => ("unknown", "AGY 待测"),
+    }
+}
+
+/// 纯函数：判断磁盘缓存中的节点记录是否缺失有效 AGY 实测结果（Claude 已测通但 AGY 仍待测时应自动补测）
+pub(crate) fn needs_agy_backfill(claude_status: &str, gemini_status: &str) -> bool {
+    gemini_status == "unknown" && claude_status != "unknown" && claude_status != "blocked"
+}
+
+fn build_no_redir_proxy_client(proxy_url: &str, timeout_secs: u64) -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(proxy_url).ok()?)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(AGY_PROBE_UA)
+        .build()
+        .ok()
+}
+
+async fn run_single_agy_probe_attempt(
+    proxy_url: &str,
+    timeout_secs: u64,
+) -> (&'static str, &'static str) {
+    let Some(client) = build_no_redir_proxy_client(proxy_url, timeout_secs) else {
+        return ("unknown", "AGY 待测");
+    };
+
+    let google_geo_fut = async {
+        match client.head(AGY_GOOGLE_GEO_URL).send().await {
+            Ok(resp) => resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(is_google_cn_or_hk_redirect)
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    };
+
+    let api_fut = async {
+        match client.get(AGY_GENERATIVE_API_URL).send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let final_url = resp.url().to_string();
+                let body = resp.text().await.unwrap_or_default();
+                let snippet: String = body.chars().take(1200).collect();
+                Some((status, final_url, snippet))
+            }
+            Err(_) => None,
+        }
+    };
+
+    let cloudcode_fut = async {
+        match client.get(AGY_CLOUDCODE_URL).send().await {
+            Ok(r) => Some(matches!(r.status().as_u16(), 403 | 451)),
+            Err(_) => None,
+        }
+    };
+
+    let (google_cn_redirect, api_res, cloudcode_restricted) =
+        tokio::join!(google_geo_fut, api_fut, cloudcode_fut);
+
+    let api_ref = api_res
+        .as_ref()
+        .map(|(st, url, snip)| (*st, url.as_str(), snip.as_str()));
+    combine_agy_probe_signals(google_cn_redirect, api_ref, cloudcode_restricted)
+}
+
+/// 经由本地 Clash 混合代理执行 AGY 无状态探测（带独立连接池 + 冷握手 1 次自动重试：`6s -> 7s`）
+pub(crate) async fn probe_agy_via_proxy(proxy_url: &str) -> (&'static str, &'static str) {
+    for (attempt, timeout_secs) in [(0usize, 6u64), (1usize, 7u64)] {
+        let res = run_single_agy_probe_attempt(proxy_url, timeout_secs).await;
+        if res.0 != "unknown" {
+            return res;
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+    ("unknown", "AGY 待测")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn google_redirect_detector_catches_hk_and_cn_only() {
+        assert!(is_google_cn_or_hk_redirect("https://www.google.com.hk/?gfe_rd=cr"));
+        assert!(is_google_cn_or_hk_redirect("https://www.google.com/ncr?hkredirect=1"));
+        assert!(is_google_cn_or_hk_redirect("https://www.google.cn/"));
+        assert!(!is_google_cn_or_hk_redirect("https://www.google.com/"));
+        assert!(!is_google_cn_or_hk_redirect(""));
+    }
+
+    #[test]
+    fn combine_agy_signals_handles_ok_restricted_cn_redirect_and_transport_timeout() {
+        let api_ok = Some((
+            400u16,
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#,
+        ));
+        // 正常美区节点：API 返回 API_KEY_INVALID 且 cloudcode 非 403/451（302 -> false）
+        assert_eq!(combine_agy_probe_signals(false, api_ok, Some(false)), ("ok", "AGY ✓"));
+        // 送中重定向优先级最高
+        assert_eq!(
+            combine_agy_probe_signals(true, api_ok, Some(false)),
+            ("cn_redirect", "AGY 限区")
+        );
+        // API 通过但 cloudcode 明确 403/451 仍判限区
+        assert_eq!(
+            combine_agy_probe_signals(false, api_ok, Some(true)),
+            ("restricted", "AGY 限区")
+        );
+        // API 传输超时但 cloudcode 302 可达仍可确认通过
+        assert_eq!(combine_agy_probe_signals(false, None, Some(false)), ("ok", "AGY ✓"));
+        // 全部传输超时才归 unknown / AGY 待测
+        assert_eq!(combine_agy_probe_signals(false, None, None), ("unknown", "AGY 待测"));
+    }
+
+    #[test]
+    fn needs_agy_backfill_triggers_only_when_agy_pending_on_usable_node() {
+        assert!(needs_agy_backfill("ok", "unknown"));
+        assert!(needs_agy_backfill("cf_challenge", "unknown"));
+        assert!(!needs_agy_backfill("ok", "ok"));
+        assert!(!needs_agy_backfill("ok", "restricted"));
+        assert!(!needs_agy_backfill("blocked", "unknown"));
+        assert!(!needs_agy_backfill("unknown", "unknown"));
+    }
+
+    #[tokio::test]
+    #[ignore = "真机只读 AGY 探针验收：经本机代理 127.0.0.1:7890 实测当前节点返回 AGY ✓（绝不长时间卡 AGY 待测）"]
+    async fn live_host_probe_agy_via_local_proxy_returns_conclusive_result() {
+        let t0 = std::time::Instant::now();
+        let (st, lbl) = probe_agy_via_proxy("http://127.0.0.1:7890").await;
+        println!("LIVE AGY PROBE: status={st} label={lbl} elapsed={}ms", t0.elapsed().as_millis());
+        assert_ne!(st, "unknown", "真机正常代理下 AGY 探针不应超时退回 AGY 待测");
+    }
+}

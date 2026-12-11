@@ -1513,13 +1513,8 @@ export function NodesTrafficPage() {
                     data-testid="btn-scope-retest"
                     disabled={deepAudit.running || fixing || displayedNodes.length === 0}
                     className="guard-btn guard-btn-flat guard-btn-xs"
-                    onClick={() =>
-                      void startDeepNodeAudit(
-                        true,
-                        undefined,
-                        displayedNodes.map((n) => n.name)
-                      )
-                    }
+                    title="强制重测当前列表节点的真实出口 IP、Claude 连通性与 AGY (Google Antigravity) 地区准入"
+                    onClick={() => void startDeepNodeAudit(true, undefined, displayedNodes.map((n) => n.name))}
                   >
                     {deepAudit.running ? (
                       <Loader2 size={11} strokeWidth={1.9} className="guard-spin" />

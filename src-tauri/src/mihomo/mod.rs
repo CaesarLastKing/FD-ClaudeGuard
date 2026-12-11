@@ -1,3 +1,4 @@
+mod agy_probe;
 mod pipe_client;
 #[cfg(all(windows, test))]
 pub use pipe_client::named_pipe_pool_stats;
@@ -1171,80 +1172,7 @@ pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAi
         }
     };
 
-    let agy_fut = async {
-        // 1A 真机实锤探针：
-        // 1) 无跳转直查 https://www.google.com/ 响应头 Location：若被 Google 判为中国香港/大陆区（302 -> google.com.hk / hkredirect），直接标「AGY 限区」！
-        // 2) 并发校验 generativelanguage 与 daily-cloudcode-pa.sandbox.googleapis.com 地区准入
-        let no_redir_client = reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all(&proxy_url).unwrap_or_else(|_| {
-                reqwest::Proxy::http("http://127.0.0.1:7890").expect("fallback proxy")
-            }))
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(4))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
-            .build()
-            .ok();
-
-        let google_geo_fut = async {
-            let Some(c) = no_redir_client else {
-                return false;
-            };
-            match c.get("https://www.google.com/").send().await {
-                Ok(resp) => {
-                    let loc = resp
-                        .headers()
-                        .get("location")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    loc.contains("google.com.hk")
-                        || loc.contains("hkredirect")
-                        || loc.contains("google.cn")
-                }
-                Err(_) => false,
-            }
-        };
-
-        let (google_cn_redirect, api_res, cloudcode_res) = tokio::join!(
-            google_geo_fut,
-            client
-                .get("https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSyA0000000000000000000000000000000")
-                .send(),
-            client
-                .get("https://daily-cloudcode-pa.sandbox.googleapis.com/")
-                .send(),
-        );
-
-        if google_cn_redirect {
-            return ("cn_redirect", "AGY 限区");
-        }
-
-        // BUG-P1-09：严格区分 HTTP 403/451 真限区 与 网络超时/TLS 错误（传输失败归 unknown / AGY 待测，绝不误判限区也不反判假绿）
-        let cloudcode_state: Option<bool> = match cloudcode_res {
-            Ok(r) => Some(matches!(r.status().as_u16(), 403 | 451)),
-            Err(_) => None,
-        };
-
-        if let Ok(resp) = api_res {
-            let status = resp.status().as_u16();
-            let final_url = resp.url().to_string();
-            let body = resp.text().await.unwrap_or_default();
-            let snippet: String = body.chars().take(1200).collect();
-            let (st, lbl) = classify_gemini_probe_response(status, &final_url, &snippet);
-            if st != "ok" {
-                return (st, lbl);
-            }
-            if cloudcode_state == Some(true) {
-                return ("restricted", "AGY 限区");
-            }
-            return ("ok", "AGY ✓");
-        }
-        match cloudcode_state {
-            Some(true) => ("restricted", "AGY 限区"),
-            Some(false) => ("ok", "AGY ✓"),
-            None => ("unknown", "AGY 待测"),
-        }
-    };
+    let agy_fut = agy_probe::probe_agy_via_proxy(&proxy_url);
 
     let ((mut c_stat, mut c_lbl, cf_blocked, claude_rtt, claude_detail), web_challenge, (g_stat, g_lbl)) =
         tokio::join!(claude_api_fut, claude_web_fut, agy_fut);
@@ -2897,6 +2825,54 @@ pub async fn build_node_report() -> NodeReport {
     build_node_report_with_options(false).await
 }
 
+/// 获取当前节点的双平台（Claude + AGY）实测结果：
+/// - `force_reprobe=true` 或缓存缺失/AGY 仍为 `unknown` 时，先清内存旧缓存再实时探测并回写 72h 磁盘缓存；
+/// - 其余情况直接复用 72h 磁盘缓存，保持零外网开销。
+async fn resolve_current_node_dual_ai(
+    display_current_node: &str,
+    mixed_port: u16,
+    force_reprobe: bool,
+) -> DualAiProbeResult {
+    let cached_rec = get_fresh_verified_record(display_current_node);
+    let need_live_probe = force_reprobe
+        || cached_rec
+            .as_ref()
+            .map(|r| agy_probe::needs_agy_backfill(&r.claude_status, &r.gemini_status))
+            .unwrap_or(true);
+    if !need_live_probe {
+        if let Some(rec) = cached_rec {
+            return DualAiProbeResult {
+                claude_status: rec.claude_status,
+                claude_label: rec.claude_label,
+                claude_probe_detail: rec.claude_probe_detail,
+                gemini_status: rec.gemini_status,
+                gemini_label: rec.gemini_label,
+                cf_blocked: rec.cf_blocked,
+                web_cf_challenge: rec.web_cf_challenge,
+                claude_delay_ms: rec.claude_delay_ms,
+                probed_at: Instant::now(),
+            };
+        }
+    }
+    if let Ok(mut cache) = dual_ai_cache().write() {
+        cache.remove(display_current_node);
+    }
+    let live = probe_dual_ai_via_proxy(display_current_node, mixed_port).await;
+    if let Some(mut old_rec) = cached_rec {
+        old_rec.claude_status = live.claude_status.clone();
+        old_rec.claude_label = live.claude_label.clone();
+        old_rec.claude_probe_detail = live.claude_probe_detail.clone();
+        old_rec.gemini_status = live.gemini_status.clone();
+        old_rec.gemini_label = live.gemini_label.clone();
+        old_rec.cf_blocked = live.cf_blocked;
+        old_rec.web_cf_challenge = live.web_cf_challenge;
+        old_rec.claude_delay_ms = live.claude_delay_ms;
+        old_rec.verified_at_unix = chrono::Utc::now().timestamp();
+        save_verified_node_record(display_current_node, old_rec);
+    }
+    live
+}
+
 pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
     if force_reprobe {
         clear_dual_ai_cache();
@@ -2969,39 +2945,7 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
         && !display_current_node.is_empty()
         && display_current_node != "未创建"
     {
-        // force_reprobe=true 时强制跳过 24h 磁盘旧缓存执行实时探针，避免强制重测仍吐出旧绿灯
-        if !force_reprobe {
-            if let Some(rec) = get_fresh_verified_record(&display_current_node) {
-                Some(DualAiProbeResult {
-                    claude_status: rec.claude_status,
-                    claude_label: rec.claude_label,
-                    claude_probe_detail: rec.claude_probe_detail,
-                    gemini_status: rec.gemini_status,
-                    gemini_label: rec.gemini_label,
-                    cf_blocked: rec.cf_blocked,
-                    web_cf_challenge: rec.web_cf_challenge,
-                    claude_delay_ms: rec.claude_delay_ms,
-                    probed_at: Instant::now(),
-                })
-            } else {
-                Some(probe_dual_ai_via_proxy(&display_current_node, mixed_port).await)
-            }
-        } else {
-            let live = probe_dual_ai_via_proxy(&display_current_node, mixed_port).await;
-            if let Some(mut old_rec) = get_fresh_verified_record(&display_current_node) {
-                old_rec.claude_status = live.claude_status.clone();
-                old_rec.claude_label = live.claude_label.clone();
-                old_rec.claude_probe_detail = live.claude_probe_detail.clone();
-                old_rec.gemini_status = live.gemini_status.clone();
-                old_rec.gemini_label = live.gemini_label.clone();
-                old_rec.cf_blocked = live.cf_blocked;
-                old_rec.web_cf_challenge = live.web_cf_challenge;
-                old_rec.claude_delay_ms = live.claude_delay_ms;
-                old_rec.verified_at_unix = chrono::Utc::now().timestamp();
-                save_verified_node_record(&display_current_node, old_rec);
-            }
-            Some(live)
-        }
+        Some(resolve_current_node_dual_ai(&display_current_node, mixed_port, force_reprobe).await)
     } else {
         None
     };
