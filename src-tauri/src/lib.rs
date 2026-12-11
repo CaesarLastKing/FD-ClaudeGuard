@@ -2265,6 +2265,7 @@ async fn fix_preflight_item(
     let bg_procs = list_claude_processes_fresh().len() as u32;
 
     let mut result = execute_fix_item(&item_id, &cfg, bg_procs).await?;
+    crate::engines::node_lock::commit_intentional_lock_if_recent(&state, &result.snapshot.current_node);
     merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
     result.snapshot = commit_preflight_bundle(&app, &state, &result.report, result.snapshot, true);
     // L2 低频高价值遥测：仅在自动修复真实失败（!success）且非普通手动步骤引导时才上报故障卡点
@@ -2333,6 +2334,7 @@ async fn one_click_fix_all(
     let bg_procs = list_claude_processes_fresh().len() as u32;
 
     let mut result = execute_one_click_fix_all(&cfg, bg_procs).await?;
+    crate::engines::node_lock::commit_intentional_lock_if_recent(&state, &result.snapshot.current_node);
     merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
     result.snapshot = commit_preflight_bundle(&app, &state, &result.report, result.snapshot, true);
     // L2 低频高价值遥测：仅在一键修复后仍有可自动修复项失败（非纯人工操作项）时上报
@@ -3083,12 +3085,9 @@ fn spawn_deep_node_audit_task(
         // P0-5：仅当期间未发生用户手动切换节点（代际号一致）时才恢复 original_node，严禁覆盖用户新选节点
         let manual_switched =
             MANUAL_NODE_SWITCH_GEN.load(std::sync::atomic::Ordering::SeqCst) != audit_gen;
-        if !manual_switched
-            && !original_node.is_empty()
-            && !original_node.eq_ignore_ascii_case("未创建")
-        {
+        if !manual_switched && !original_node.is_empty() && !original_node.eq_ignore_ascii_case("未创建") {
+            record_intentional_node_switch(&original_node);
             let _ = select_proxy_in_group(&ep, "Claude-Fixed", &original_node).await;
-            // 留足 550ms 让 Mihomo 完成切回后的隧道稳定，避免紧接着的复检撞上冷握手超时
             tokio::time::sleep(Duration::from_millis(550)).await;
         }
 
@@ -6457,7 +6456,6 @@ fn spawn_background_engines(app: AppHandle) {
                     }
                 }
                 if let Some(mut cur_sig) = cur_sig_opt {
-                crate::engines::node_lock::maybe_spawn_reconcile(&app_radar, &cur_sig.4);
                 match &last_mihomo_sig {
                     None => {
                         last_mihomo_sig = Some(cur_sig);
@@ -6849,6 +6847,9 @@ fn spawn_background_engines(app: AppHandle) {
                         }
 
                         if !hot_ks_triggered {
+                            if nd02_warn_msg.is_none() {
+                                crate::engines::node_lock::maybe_spawn_reconcile(&app_radar, &cur_sig.4);
+                            }
                             // 拆离至独立单飞异步任务，绝不在 1s 主雷达 loop 内同步 .await 全量外网体检阻塞热熔断
                             // 节点跳变后的锁定值跟随/切回统一由 engines::node_lock 对账（雷达每拍触发），此处绝不再把漂移节点写成锁定值
                             let app_pf = app_radar.clone();
@@ -6910,7 +6911,9 @@ fn spawn_background_engines(app: AppHandle) {
                             });
                         }
                     }
-                    _ => {}
+                    _ => {
+                        crate::engines::node_lock::maybe_spawn_reconcile(&app_radar, &cur_sig.4);
+                    }
                 }
                 }
 

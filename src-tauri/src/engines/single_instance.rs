@@ -10,9 +10,19 @@ pub const WAKE_EVENT_NAME: &str = "Local\\FDClaudeGuard_WakeEvent_v1";
 const MUTEX_NAME: &str = "Local\\FDClaudeGuard_SingleInstance_v1";
 const MAIN_WINDOW_TITLE: &str = "FD Claude 安全启动器 (FD Claude Guard)";
 
-/// 唤醒事件安全描述符：SYSTEM / 管理员全权，交互用户仅 `EVENT_MODIFY_STATE | SYNCHRONIZE`，
-/// 完整性标签降为 Medium（No-Write-Up），允许普通权限启动器 SetEvent，低完整性沙箱进程仍被拒绝。
-pub const WAKE_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100002;;;IU)S:(ML;;NW;;;ME)";
+/// 唤醒事件安全描述符：SYSTEM / 管理员全权，交互用户仅 `READ_CONTROL | SYNCHRONIZE | EVENT_MODIFY_STATE` (0x00120002)，
+/// 允许普通权限启动器验证管理员属主并 SetEvent；完整性标签降为 Medium（No-Write-Up），低完整性沙箱仍被拒绝。
+pub const WAKE_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00120002;;;IU)S:(ML;;NW;;;ME)";
+
+/// 唤醒回调最小节流间隔（防同会话恶意进程高频 SetEvent 洪水轰炸 GUI 线程）
+pub const WAKE_CALLBACK_MIN_INTERVAL_MS: u64 = 400;
+
+/// 纯函数：判断距上次唤醒是否仍处于节流冷却窗内
+pub fn should_throttle_wake(elapsed_ms: Option<u128>) -> bool {
+    elapsed_ms
+        .map(|ms| ms < WAKE_CALLBACK_MIN_INTERVAL_MS as u128)
+        .unwrap_or(false)
+}
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -72,18 +82,19 @@ pub fn acquire() -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard(handle))
 }
 
-/// 以放开给交互用户的安全描述符创建唤醒事件；SDDL 解析失败时回退默认安全属性（仅失去免 UAC 唤醒能力，不影响主流程）
+/// 以放开给交互用户的安全描述符创建唤醒事件；若同名事件已存在（可能被同会话普通进程以 Manual-Reset 抢注），
+/// 严格拒绝复用并关闭句柄（彻底阻断死循环 DoS）；SDDL 失败时回退默认 ACL（同样拒绝已存在抢注）。
 #[cfg(windows)]
-fn create_wake_event() -> windows_sys::Win32::Foundation::HANDLE {
+fn create_wake_event_named(name: &str) -> windows_sys::Win32::Foundation::HANDLE {
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::System::Threading::CreateEventW;
 
-    let ev_name = wide(WAKE_EVENT_NAME);
+    let ev_name = wide(name);
     let sddl = wide(WAKE_EVENT_SDDL);
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     let converted = unsafe {
@@ -94,41 +105,62 @@ fn create_wake_event() -> windows_sys::Win32::Foundation::HANDLE {
             null_mut(),
         )
     } != 0;
-    if !converted || sd.is_null() {
-        crate::logger::log_warn("lifecycle", "唤醒事件安全描述符解析失败，回退默认 ACL（开始菜单启动器将退化为 UAC 拉起）");
-        return unsafe { CreateEventW(null(), 0, 0, ev_name.as_ptr()) };
-    }
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
+    let ev = if !converted || sd.is_null() {
+        crate::logger::log_warn(
+            "lifecycle",
+            "唤醒事件安全描述符解析失败，回退默认 ACL（开始菜单启动器将退化为 UAC 拉起）",
+        );
+        unsafe { CreateEventW(null(), 0, 0, ev_name.as_ptr()) }
+    } else {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let handle = unsafe { CreateEventW(&sa, 0, 0, ev_name.as_ptr()) };
+        unsafe { LocalFree(sd as _) };
+        if handle.is_null() {
+            unsafe { CreateEventW(null(), 0, 0, ev_name.as_ptr()) }
+        } else {
+            handle
+        }
     };
-    let ev = unsafe { CreateEventW(&sa, 0, 0, ev_name.as_ptr()) };
-    unsafe {
-        LocalFree(sd as _);
-    }
     if ev.is_null() {
-        return unsafe { CreateEventW(null(), 0, 0, ev_name.as_ptr()) };
+        return null_mut();
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(ev) };
+        crate::logger::log_warn(
+            "lifecycle",
+            "检测到唤醒事件名已被预创建（疑似抢注），拒绝复用并关闭唤醒监听以防死循环 DoS",
+        );
+        return null_mut();
     }
     ev
 }
 
-/// 主实例启动后台轻量唤醒监听线程：收到副实例 / 免 UAC 启动器发来的命名事件后回调 `on_wake`
+/// 主实例启动后台轻量唤醒监听线程：收到副实例 / 免 UAC 启动器发来的命名事件后按最小节流间隔回调 `on_wake`
 #[cfg(windows)]
 pub fn spawn_wake_listener<F: Fn() + Send + 'static>(on_wake: F) {
     std::thread::spawn(move || {
+        use std::time::Instant;
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 
-        let ev = create_wake_event();
+        let ev = create_wake_event_named(WAKE_EVENT_NAME);
         if ev.is_null() {
             return;
         }
+        let mut last_wake: Option<Instant> = None;
         loop {
             let rc = unsafe { WaitForSingleObject(ev, INFINITE) };
             if rc != WAIT_OBJECT_0 {
                 break;
             }
+            if should_throttle_wake(last_wake.map(|t| t.elapsed().as_millis())) {
+                continue;
+            }
+            last_wake = Some(Instant::now());
             on_wake();
         }
     });
@@ -162,11 +194,45 @@ mod tests {
     }
 
     #[test]
-    fn wake_event_sddl_grants_only_signal_rights_to_interactive_users() {
-        // 0x00100002 = SYNCHRONIZE | EVENT_MODIFY_STATE，绝不给交互用户 GA/WRITE_DAC
-        assert!(WAKE_EVENT_SDDL.contains("(A;;0x00100002;;;IU)"));
+    fn wake_event_sddl_grants_only_signal_and_read_control_to_interactive_users() {
+        // 0x00120002 = READ_CONTROL | SYNCHRONIZE | EVENT_MODIFY_STATE，绝不给交互用户 GA/WD/WO
+        assert!(WAKE_EVENT_SDDL.contains("(A;;0x00120002;;;IU)"));
         assert!(!WAKE_EVENT_SDDL.contains("GA;;;IU"));
+        assert!(!WAKE_EVENT_SDDL.contains("WD;;;IU"));
+        assert!(!WAKE_EVENT_SDDL.contains("WO;;;IU"));
         assert!(WAKE_EVENT_SDDL.contains("S:(ML;;NW;;;ME)"));
+        assert!(LAUNCHER_SRC.contains("GetSecurityInfo"));
+        assert!(LAUNCHER_SRC.contains("WinBuiltinAdministratorsSid"));
+    }
+
+    #[test]
+    fn wake_throttle_blocks_flood_within_window() {
+        assert!(!should_throttle_wake(None));
+        assert!(should_throttle_wake(Some(0)));
+        assert!(should_throttle_wake(Some(WAKE_CALLBACK_MIN_INTERVAL_MS as u128 - 1)));
+        assert!(!should_throttle_wake(Some(WAKE_CALLBACK_MIN_INTERVAL_MS as u128)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wake_event_rejects_pre_squatted_manual_reset_event() {
+        use std::ptr::null;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        let name = format!("Local\\FDClaudeGuard_WakeSquat_test_{}", std::process::id());
+        let w = wide(&name);
+        let squatted = unsafe { CreateEventW(null(), 1, 1, w.as_ptr()) };
+        assert!(!squatted.is_null());
+        // 同名事件已被预创建时，create_wake_event_named 必须拒绝复用并返回 null，防死循环 DoS
+        let ev = create_wake_event_named(&name);
+        assert!(ev.is_null(), "检测到 ERROR_ALREADY_EXISTS 必须拒绝复用抢注事件");
+        unsafe { CloseHandle(squatted) };
+
+        // 释放后正常创建应当成功
+        let fresh = create_wake_event_named(&name);
+        assert!(!fresh.is_null());
+        unsafe { CloseHandle(fresh) };
     }
 
     #[cfg(windows)]

@@ -24,10 +24,12 @@ Function .onGUIEnd
           ${If} $0 P<> 0
             ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
             ${If} $1 P<> 0
-              ${IPersistFile::Load} $1 '("$DESKTOP\FD Claude Guard.lnk", ${STGM_READWRITE})'
-              ${IShellLink::SetPath} $0 '(w "$6\fd-launcher.exe")'
-              ${IShellLink::SetIconLocation} $0 '(w "$6\fd-claude-guard.exe", 0)'
-              ${IPersistFile::Save} $1 '("$DESKTOP\FD Claude Guard.lnk",1)'
+              ${IPersistFile::Load} $1 '("$DESKTOP\FD Claude Guard.lnk", ${STGM_READWRITE}).r2'
+              ${If} $2 >= 0
+                ${IShellLink::SetPath} $0 '(w "$6\fd-launcher.exe")'
+                ${IShellLink::SetIconLocation} $0 '(w "$6\fd-claude-guard.exe", 0)'
+                ${IPersistFile::Save} $1 '("$DESKTOP\FD Claude Guard.lnk",1)'
+              ${EndIf}
               ${IUnknown::Release} $1 ""
             ${EndIf}
             ${IUnknown::Release} $0 ""
@@ -56,6 +58,9 @@ FunctionEnd
     nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM fd-claude-guard.exe'
     Pop $0
     Pop $1
+    nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM fd-launcher.exe'
+    Pop $0
+    Pop $1
     Sleep 400
     StrCpy $INSTDIR "$PROGRAMFILES64\FD Claude Guard"
     ; P0 关键：Tauri v2 模板在调用 NSIS_HOOK_PREINSTALL 之前已先执行过 SetOutPath $INSTDIR，
@@ -64,8 +69,11 @@ FunctionEnd
     SetOutPath "$INSTDIR"
   ${EndIf}
 
-  ; 先静默结束可能仍在运行的旧实例（含旧版 currentUser 与 perMachine 实例），防止文件占用或单实例锁冲突
+  ; 先静默结束可能仍在运行的旧实例（含旧版 currentUser 与 perMachine 实例及残留启动器），防止文件占用或单实例锁冲突
   nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM fd-claude-guard.exe'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM fd-launcher.exe'
   Pop $0
   Pop $1
   Sleep 400
@@ -166,6 +174,9 @@ FunctionEnd
 
 !macro NSIS_HOOK_PREUNINSTALL
   nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM fd-claude-guard.exe'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM fd-launcher.exe'
   Pop $0
   Pop $1
   Sleep 500

@@ -144,15 +144,62 @@ pub fn pick_locked_or_fallback_node(
     select_locked_or_fallback(saved_lock.as_deref(), fallback, allowed)
 }
 
-/// 雷达每拍调用：`Claude-Fixed` 当前节点与锁定值不一致时（节流）派发后台对账任务；一致或深度测速中时零开销返回
+/// 纯函数：判断当前守卫冻结/恢复态是否必须屏蔽后台节点对账，避免与熔断、事务锁、深度测速或唤醒窗并发冲突
+pub fn is_reconcile_blocked_by_guard_state(
+    deep_audit_running: bool,
+    killswitch_active: bool,
+    kill_hold_tx_locked: bool,
+    wake_recovery_active: bool,
+) -> bool {
+    deep_audit_running || killswitch_active || kill_hold_tx_locked || wake_recovery_active
+}
+
+fn guard_blocks_reconcile(st: &crate::state::AppState) -> bool {
+    let ks_active = st.killswitch.read().map(|k| k.active).unwrap_or(true);
+    let tx_locked = st
+        .kill_hold
+        .read()
+        .map(|h| h.is_active_at(Instant::now()))
+        .unwrap_or(true);
+    is_reconcile_blocked_by_guard_state(
+        crate::mihomo::is_deep_audit_running(),
+        ks_active,
+        tx_locked,
+        crate::killswitch::is_wake_recovery_active(),
+    )
+}
+
+/// 当本工具刚通过单项修复或一键处理主动切换了合规节点时，在仍持有 preflight_gate 期间立即落盘锁定值，
+/// 彻底消除 15s 主动切换豁免过期后被后台对账抢回旧故障节点的竞态。
+pub fn commit_intentional_lock_if_recent(st: &crate::state::AppState, current_node: &str) {
+    let cur = current_node.trim();
+    if !is_adoptable_node(cur) || !is_recent_intentional_node_switch(cur) {
+        return;
+    }
+    let already_same = st
+        .config
+        .read()
+        .ok()
+        .and_then(|c| c.locked_node_for_ip.clone())
+        .as_deref()
+        == Some(cur);
+    if !already_same {
+        adopt_current_as_lock(st, cur);
+    }
+}
+
+/// 雷达每拍调用：`Claude-Fixed` 当前节点与锁定值不一致时（节流）派发后台对账任务；一致或处于冻结/恢复/深测态时零开销返回
 pub fn maybe_spawn_reconcile(app: &AppHandle, current_node: &str) {
     let current = current_node.trim();
-    if current.is_empty() || crate::mihomo::is_deep_audit_running() {
+    if current.is_empty() {
         return;
     }
     let Some(state) = app.try_state::<crate::state::AppState>() else {
         return;
     };
+    if guard_blocks_reconcile(&state) {
+        return;
+    }
     let locked = state
         .config
         .read()
@@ -192,6 +239,9 @@ async fn reconcile_locked_node(app: &AppHandle) {
         last_attempt_ms().store(retry_at, Ordering::SeqCst);
         return;
     };
+    if guard_blocks_reconcile(&st) {
+        return;
+    }
     let Some(ep) = crate::mihomo::discover_endpoint().await else {
         return;
     };
@@ -245,8 +295,14 @@ async fn restore_locked_node(
     drifted: &str,
     target: &str,
 ) {
-    // sync_clash_selection_everywhere 内部会登记主动切换并同步 Clash 主组与 profiles.yaml，防止 Clash 下次重启再次回落
-    let _ = crate::preflight::sync_clash_selection_everywhere(ep, target).await;
+    // sync_clash_selection_everywhere 内部先切 Claude-Fixed，失败即直接返回 Err（绝不误写 profiles.yaml、不掐连接、不弹假恢复通知）
+    if let Err(err) = crate::preflight::sync_clash_selection_everywhere(ep, target).await {
+        crate::logger::log_warn(
+            "node_lock",
+            format!("尝试将 Claude-Fixed 从「{drifted}」切回锁定节点「{target}」失败，已保留现场等待下次重试: {err}"),
+        );
+        return;
+    }
     let closed =
         crate::killswitch::close_all_live_claude_connections_except_node_on(ep, Some(target)).await;
     if let Ok(mut slot) = last_unavailable_notice().lock() {
@@ -399,5 +455,14 @@ mod tests {
             select_locked_or_fallback(Some("DIRECT"), Some("🇭🇰香港1|流媒体AI"), Some(&all)),
             None
         );
+    }
+
+    #[test]
+    fn guard_state_blocks_reconcile_during_freeze_or_recovery() {
+        assert!(!is_reconcile_blocked_by_guard_state(false, false, false, false));
+        assert!(is_reconcile_blocked_by_guard_state(true, false, false, false));
+        assert!(is_reconcile_blocked_by_guard_state(false, true, false, false));
+        assert!(is_reconcile_blocked_by_guard_state(false, false, true, false));
+        assert!(is_reconcile_blocked_by_guard_state(false, false, false, true));
     }
 }

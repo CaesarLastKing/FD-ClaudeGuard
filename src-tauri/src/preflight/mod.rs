@@ -6418,6 +6418,7 @@ pub async fn execute_fix_item(
         "node_group" => {
             let mut quick_actions: Vec<String> = Vec::new();
             let mut need_full_inject = false;
+            let mut quick_switched_node: Option<String> = None;
             let ep_opt = discover_endpoint().await;
             if let Some(ep) = ep_opt.as_ref() {
                 let m_cfg = fetch_configs(ep).await.ok();
@@ -6472,6 +6473,7 @@ pub async fn execute_fix_item(
                                 select_proxy_in_group(ep, "Claude-Fixed", &safe).await?;
                                 let _ = crate::killswitch::close_all_live_claude_connections_except_node_on(ep, Some(&safe)).await;
                                 quick_actions.push(format!("已将 Claude-Fixed 自动切回合规节点「{safe}」"));
+                                quick_switched_node = Some(safe);
                             } else {
                                 need_full_inject = true;
                             }
@@ -6500,7 +6502,7 @@ pub async fn execute_fix_item(
                     &cfg.custom_claude_domains,
                     &cfg.custom_reject_domains,
                     &[],
-                    cfg.locked_node_for_ip.as_deref(),
+                    quick_switched_node.as_deref().or(cfg.locked_node_for_ip.as_deref()),
                 )
                 .await
                 {
@@ -6558,7 +6560,7 @@ pub async fn execute_fix_item(
                             .collect();
                         if let Some(safe) = pick_best_compliant_node(&others) {
                             let _ = crate::killswitch::close_all_live_claude_connections_on(&ep).await;
-                            let _ = sync_clash_selection_everywhere(&ep, &safe).await;
+                            sync_clash_selection_everywhere(&ep, &safe).await?;
                             let _ = crate::killswitch::close_all_live_claude_connections_except_node_on(&ep, Some(&safe)).await;
                             #[cfg(windows)]
                             {
@@ -8994,10 +8996,10 @@ pub fn sync_clash_profiles_selected(dir: &Path, target_node: &str, synced_groups
 pub async fn sync_clash_selection_everywhere(
     endpoint: &MihomoEndpoint,
     target_node: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut synced_groups = Vec::new();
     crate::engines::node_lock::record_intentional_node_switch(target_node);
-    let _ = select_proxy_in_group(endpoint, "Claude-Fixed", target_node).await;
+    select_proxy_in_group(endpoint, "Claude-Fixed", target_node).await?;
 
     if let Ok(proxies) = fetch_proxies_raw(endpoint).await {
         if let Some(primary_group) = crate::mihomo::pick_primary_user_selector_group(&proxies) {
@@ -9031,7 +9033,7 @@ pub async fn sync_clash_selection_everywhere(
     if let Some(dir) = clash_verge_config_dir() {
         sync_clash_profiles_selected(&dir, target_node, &synced_groups);
     }
-    synced_groups
+    Ok(synced_groups)
 }
 
 /// 可配置版热注入：根据守卫配置 `lock_cf_and_stripe` 与自定义域同步无损更新 Script.js 并热重载 clash-verge.yaml
@@ -9175,16 +9177,17 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
                 .filter(|p| g.all.iter().any(|n| n == p))
                 .or_else(|| pick_best_compliant_node(&g.all));
             if let Some(pref) = target_node.as_deref() {
-                let synced = sync_clash_selection_everywhere(endpoint, pref).await;
-                if g.now != pref {
-                    crate::mihomo::reset_node_drift_history(pref);
+                if let Ok(synced) = sync_clash_selection_everywhere(endpoint, pref).await {
+                    if g.now != pref {
+                        crate::mihomo::reset_node_drift_history(pref);
+                    }
+                    let sync_hint = if synced.is_empty() {
+                        String::new()
+                    } else {
+                        format!("，已同步 Clash「{}」一致", synced.join(" / "))
+                    };
+                    chosen_node_note = format!("，默认锁定最佳合规节点「{pref}」{sync_hint}");
                 }
-                let sync_hint = if synced.is_empty() {
-                    String::new()
-                } else {
-                    format!("，已同步 Clash「{}」一致", synced.join(" / "))
-                };
-                chosen_node_note = format!("，默认锁定最佳合规节点「{pref}」{sync_hint}");
             }
         }
     }
@@ -9983,8 +9986,7 @@ async fn ensure_claude_group_locked_after_restart(preferred_node: Option<&str>) 
                     }
                 });
             if let Some(t) = target.as_deref() {
-                let _ = sync_clash_selection_everywhere(&ep, t).await;
-                if g.now != t {
+                if sync_clash_selection_everywhere(&ep, t).await.is_ok() && g.now != t {
                     crate::mihomo::reset_node_drift_history(t);
                     notes.push(format!("已恢复并同步锁定节点「{t}」"));
                 }

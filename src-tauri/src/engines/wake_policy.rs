@@ -53,23 +53,92 @@ pub(crate) fn classify_reported_dns_mode(dns_enhanced_mode: &str) -> Option<bool
 }
 
 /// 纯函数：判定单域名解析出的 IP 列表是否严格满足 Fake-IP 防泄漏要求：
-/// 至少含 1 个落入 `198.18.0.0/15` 的 IPv4，且严禁混入任何真实公网 IPv6 AAAA（防双栈逃逸）
+/// 至少含 1 个落入 `198.18.0.0/15` 的 IPv4，且严禁混入任何真实公网 IPv4 或真实公网 IPv6 AAAA（防混合 IPv4 / 双栈逃逸）
 pub(crate) fn is_fake_ip_dns_ips(ips: &[IpAddr]) -> bool {
     let has_fake_v4 = ips.iter().any(|ip| match ip {
         IpAddr::V4(v4) => crate::preflight::is_fake_ip_v4(*v4),
+        IpAddr::V6(_) => false,
+    });
+    let has_non_fake_v4 = ips.iter().any(|ip| match ip {
+        IpAddr::V4(v4) => !crate::preflight::is_fake_ip_v4(*v4),
         IpAddr::V6(_) => false,
     });
     let has_real_v6 = ips.iter().any(|ip| match ip {
         IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
         IpAddr::V4(_) => false,
     });
-    has_fake_v4 && !has_real_v6
+    has_fake_v4 && !has_non_fake_v4 && !has_real_v6
+}
+
+/// Windows 绕过 OS DNS Client 缓存直查当前生效 DNS（同时查 A 与 AAAA），杜绝休眠/重载后命中陈旧 Fake-IP 缓存导致 Fail-Open
+#[cfg(windows)]
+fn resolve_host_bypass_cache_blocking(host: &str) -> Vec<IpAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::NetworkManagement::Dns::{
+        DnsFree, DnsFreeRecordList, DnsQuery_W, DNS_QUERY_BYPASS_CACHE,
+        DNS_QUERY_NO_HOSTS_FILE, DNS_RECORDA, DNS_TYPE_A, DNS_TYPE_AAAA,
+    };
+
+    let wide: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
+    let opts = DNS_QUERY_BYPASS_CACHE | DNS_QUERY_NO_HOSTS_FILE;
+    let mut ips = Vec::new();
+
+    for qtype in [DNS_TYPE_A, DNS_TYPE_AAAA] {
+        let mut head: *mut DNS_RECORDA = null_mut();
+        let status = unsafe {
+            DnsQuery_W(wide.as_ptr(), qtype, opts, null_mut(), &mut head, null_mut())
+        };
+        if status == 0 && !head.is_null() {
+            let mut cur = head;
+            while !cur.is_null() {
+                unsafe {
+                    let rec = &*cur;
+                    if rec.wType == DNS_TYPE_A {
+                        let bytes = rec.Data.A.IpAddress.to_ne_bytes();
+                        ips.push(IpAddr::V4(Ipv4Addr::from(bytes)));
+                    } else if rec.wType == DNS_TYPE_AAAA {
+                        let bytes = rec.Data.AAAA.Ip6Address.IP6Byte;
+                        ips.push(IpAddr::V6(Ipv6Addr::from(bytes)));
+                    }
+                    cur = rec.pNext;
+                }
+            }
+            unsafe { DnsFree(head as _, DnsFreeRecordList) };
+        }
+    }
+    ips
+}
+
+async fn resolve_host_fresh_with_timeout(host: &str, timeout: Duration) -> Vec<IpAddr> {
+    #[cfg(windows)]
+    {
+        let host_owned = host.to_string();
+        tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || resolve_host_bypass_cache_blocking(&host_owned)),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        let target = format!("{host}:443");
+        tokio::time::timeout(timeout, tokio::net::lookup_host(&target))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    }
 }
 
 /// 运行态 Fake-IP 校验统一原语（供唤醒安全窗与断连 800ms 瞬态复查共用）：
 /// 解决 Mihomo v1.19+ `GET /configs` 不返回 `dns` 字段导致误判 `dns=normal` 触发必死熔断的问题；
-/// 若 `/configs` 未上报 `dns`，并发实测 `claude.ai` 与 `api.anthropic.com` 的系统解析结果，
-/// 全部严格落入 `198.18.0.0/15` 且无公网 IPv6 才放行，绝不降级安全基线。
+/// 若 `/configs` 未上报 `dns`，并发实测 `claude.ai` 与 `api.anthropic.com` 的实时 DNS 解析（Windows 下强制 `DNS_QUERY_BYPASS_CACHE` 绕过本地缓存），
+/// 全部严格落入 `198.18.0.0/15` 且无非 Fake-IP IPv4 与公网 IPv6 才放行，绝不降级安全基线。
 pub(crate) async fn verify_runtime_fake_ip_ready(
     dns_enhanced_mode: &str,
     timeout: Duration,
@@ -86,25 +155,11 @@ pub(crate) async fn verify_runtime_fake_ip_ready(
         );
     }
 
-    let (res_web, res_api) = tokio::join!(
-        async {
-            tokio::time::timeout(timeout, tokio::net::lookup_host("claude.ai:443"))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
-        },
-        async {
-            tokio::time::timeout(timeout, tokio::net::lookup_host("api.anthropic.com:443"))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
-        }
+    let (web_ips, api_ips) = tokio::join!(
+        resolve_host_fresh_with_timeout("claude.ai", timeout),
+        resolve_host_fresh_with_timeout("api.anthropic.com", timeout),
     );
 
-    let web_ips = res_web.unwrap_or_default();
-    let api_ips = res_api.unwrap_or_default();
     if is_fake_ip_dns_ips(&web_ips) && is_fake_ip_dns_ips(&api_ips) {
         return (true, "fake-ip(live-probe)".to_string());
     }
@@ -196,6 +251,11 @@ mod tests {
         assert!(is_fake_ip_dns_ips(&[IpAddr::V4(Ipv4Addr::new(198, 18, 0, 7))]));
         assert!(is_fake_ip_dns_ips(&[IpAddr::V4(Ipv4Addr::new(198, 19, 255, 1))]));
         assert!(!is_fake_ip_dns_ips(&[IpAddr::V4(Ipv4Addr::new(160, 79, 104, 10))]));
+        // 混合 Fake-IP 与真实公网 IPv4 必须 Fail-Closed 拒绝
+        assert!(!is_fake_ip_dns_ips(&[
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 7)),
+            IpAddr::V4(Ipv4Addr::new(160, 79, 104, 10)),
+        ]));
         assert!(!is_fake_ip_dns_ips(&[]));
         // 双栈同时返回公网 IPv6 AAAA 时必须 Fail-Closed 拒绝
         assert!(!is_fake_ip_dns_ips(&[
