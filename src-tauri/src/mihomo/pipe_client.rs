@@ -550,13 +550,13 @@ pub(super) fn parse_configs_body_cached(
     let dns_ipv6 = val
         .get("dns")
         .and_then(|d| d.get("ipv6"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        .and_then(|v| v.as_bool());
     let find_process_mode = val
         .get("find-process-mode")
         .and_then(|v| v.as_str())
-        .unwrap_or("strict")
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mode = val
         .get("mode")
         .and_then(|v| v.as_str())
@@ -580,6 +580,24 @@ pub(super) fn parse_configs_body_cached(
         guard.insert(cache_key.to_string(), (fp, cfg.clone()));
     }
     Ok(cfg)
+}
+
+/// 诚实格式化 `dns.ipv6` 审计详情：未上报时明确标注「未上报（以实测 DNS 为准）」，严禁误标 "(OK)"
+pub fn format_dns_ipv6_audit_label(dns_ipv6: Option<bool>) -> &'static str {
+    match dns_ipv6 {
+        Some(true) => "true (FAIL)",
+        Some(false) => "false (OK)",
+        None => "未上报（以实测 DNS 为准）",
+    }
+}
+
+/// 诚实格式化 `find-process-mode` 审计详情：未上报时绝不默认成 strict 再标 "(OK)"
+pub fn format_find_process_mode_audit_label(mode: Option<&str>) -> String {
+    match mode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) if m.eq_ignore_ascii_case("off") => "off (FAIL)".to_string(),
+        Some(m) => format!("{m} (OK)"),
+        None => "未上报（以实测规则为准）".to_string(),
+    }
 }
 
 /// 按响应体哈希缓存 `/proxies/{name}` 的 `now` 字段：响应字节完全未变时跳过 JSON 反序列化，内容任意变化立即重解
@@ -812,15 +830,30 @@ mod tests {
         let mihomo_v119_body = r#"{"mixed-port":7890,"mode":"rule","ipv6":false,"tun":{"enable":true},"find-process-mode":"strict"}"#;
         let cfg = parse_configs_body_cached("test-missing-dns", mihomo_v119_body).unwrap();
         assert_eq!(cfg.dns_enhanced_mode, "unreported");
+        assert_eq!(cfg.dns_ipv6, None);
+        assert_eq!(cfg.find_process_mode.as_deref(), Some("strict"));
         assert!(cfg.tun_enable);
         assert_eq!(cfg.mode, "rule");
 
-        let explicit_redir = r#"{"mixed-port":7890,"mode":"rule","tun":{"enable":true},"dns":{"enhanced-mode":"redir-host"}}"#;
+        let explicit_redir = r#"{"mixed-port":7890,"mode":"rule","tun":{"enable":true},"dns":{"enhanced-mode":"redir-host","ipv6":true}}"#;
         let cfg_redir = parse_configs_body_cached("test-explicit-redir", explicit_redir).unwrap();
         assert_eq!(cfg_redir.dns_enhanced_mode, "redir-host");
+        assert_eq!(cfg_redir.dns_ipv6, Some(true));
+        assert_eq!(cfg_redir.find_process_mode, None);
 
-        let explicit_fake = r#"{"mixed-port":7890,"mode":"rule","tun":{"enable":true},"dns":{"enhanced-mode":"fake-ip"}}"#;
+        let explicit_fake = r#"{"mixed-port":7890,"mode":"rule","tun":{"enable":true},"dns":{"enhanced-mode":"fake-ip","ipv6":false}}"#;
         let cfg_fake = parse_configs_body_cached("test-explicit-fake", explicit_fake).unwrap();
         assert_eq!(cfg_fake.dns_enhanced_mode, "fake-ip");
+        assert_eq!(cfg_fake.dns_ipv6, Some(false));
+        assert_eq!(cfg_fake.find_process_mode, None);
+
+        // 缺失字段格式化后绝不含 "(OK)"
+        let missing_dns_label = format_dns_ipv6_audit_label(None);
+        assert!(!missing_dns_label.contains("(OK)"));
+        assert!(missing_dns_label.contains("未上报（以实测 DNS 为准）"));
+
+        let missing_fpm_label = format_find_process_mode_audit_label(None);
+        assert!(!missing_fpm_label.contains("(OK)"));
+        assert!(missing_fpm_label.contains("未上报"));
     }
 }

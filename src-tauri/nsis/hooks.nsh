@@ -78,20 +78,10 @@ FunctionEnd
   Pop $1
   Sleep 400
 
-  ; 显式切至 current 用户上下文，安全清理历史 currentUser 模式（%LOCALAPPDATA%\FD Claude Guard）残留
-  ; 绝对红线（封堵 LPE 与 Junction 攻击）：管理员安装器严禁执行用户可写目录中的 uninstall.exe，严禁对用户目录使用 RMDir /r！
+  ; 显式切至 current 用户上下文，清理旧版 currentUser 模式的快捷方式与 HKCU 卸载注册表项
+  ; 绝对红线（封堵 LPE 与 TOCTOU 攻击）：管理员安装器不再对用户可写目录 %LOCALAPPDATA%\FD Claude Guard 执行任何 Delete/RMDir，
+  ; 旧版 currentUser 二进制进程已在上方结束、入口快捷方式与卸载注册表项在下方清除，原目录残留文件留着无害且彻底消除 TOCTOU 窗口。
   SetShellVarContext current
-  System::Call 'kernel32::GetFileAttributesW(w "$LOCALAPPDATA\FD Claude Guard") i .r2'
-  ${If} $2 <> -1
-    IntOp $2 $2 & 0x0400
-    ${If} $2 = 0
-      Delete "$LOCALAPPDATA\FD Claude Guard\fd-claude-guard.exe"
-      Delete "$LOCALAPPDATA\FD Claude Guard\fd-quota-bridge.exe"
-      Delete "$LOCALAPPDATA\FD Claude Guard\fd-launcher.exe"
-      Delete "$LOCALAPPDATA\FD Claude Guard\uninstall.exe"
-      RMDir "$LOCALAPPDATA\FD Claude Guard"
-    ${EndIf}
-  ${EndIf}
   ; 清理可能残留的旧 currentUser 桌面/开始菜单快捷方式与 HKCU 卸载注册表项（均禁 RMDir /r）
   Delete "$DESKTOP\FD Claude Guard.lnk"
   Delete "$SMPROGRAMS\FD Claude Guard.lnk"

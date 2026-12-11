@@ -1283,9 +1283,9 @@ fn probe_group_and_rules_with_script(
                 } else {
                     format!("缺 {}", audit.missing_processes.join(", "))
                 },
-                if audit.find_process_mode_off { "off (FAIL)" } else { "strict/always (OK)" },
+                crate::mihomo::format_find_process_mode_audit_label(mihomo_cfg.and_then(|c| c.find_process_mode.as_deref())),
                 if mihomo_ipv6_off { "false (OK)" } else { "true (FAIL)" },
-                if audit.dns_ipv6_enabled { "true (FAIL)" } else { "false (OK)" }
+                crate::mihomo::format_dns_ipv6_audit_label(mihomo_cfg.and_then(|c| c.dns_ipv6))
             );
 
             let fix_label = if passed {
@@ -1312,7 +1312,7 @@ fn probe_group_and_rules_with_script(
                     gap_msgs.join("；")
                 )
             } else if passed {
-                "手动固定单节点策略组、Claude 全家桶/KYC、14 项第三方遥测 REJECT、出口探针同源、进程匹配及 ipv6/dns.ipv6:false 均已实测通过；仅锁 Claude 关联流量，不干扰其他软件分流。".into()
+                "手动固定单节点策略组、Claude 全家桶/KYC、14 项第三方遥测 REJECT、出口探针同源、进程匹配及 ipv6:false（dns.ipv6 未上报时以实测 DNS 为准）均已通过；仅锁 Claude 关联流量，不干扰其他软件分流。".into()
             } else {
                 "点击下方直接向 Clash 生效配置注入 Claude-Fixed 策略组与规则并自动热重载内核（1 秒内立即生效，无需手动操作），同时无损更新全局 Script.js 确保重启/更新订阅后持久保留。".into()
             };
@@ -10353,8 +10353,8 @@ mod tests {
             tun_enable: true,
             dns_enhanced_mode: "fake-ip".into(),
             mode: "global".into(),
-            dns_ipv6: false,
-            find_process_mode: "strict".into(),
+            dns_ipv6: Some(false),
+            find_process_mode: Some("strict".into()),
         };
         let (fresh_script, _) = merge_clash_override_script(None, true);
         let (escaped_item, _, escaped_ok, escaped_danger, _) = probe_group_and_rules_with_script(
@@ -12689,3 +12689,6 @@ State                   : qualified
         println!("[SUMMARY] totals={totals:?} median={med}ms");
     }
 }
+
+#[cfg(test)]
+mod tests_config_honesty;

@@ -4,6 +4,7 @@ mod pipe_client;
 pub use pipe_client::named_pipe_pool_stats;
 #[cfg(windows)]
 use pipe_client::http_over_named_pipe_async;
+pub use pipe_client::{format_dns_ipv6_audit_label, format_find_process_mode_audit_label};
 use pipe_client::{parse_configs_body_cached, parse_proxies_raw_cached, parse_proxy_group_now_cached};
 
 use regex::Regex;
@@ -1934,9 +1935,9 @@ pub struct MihomoConfigs {
     pub dns_enhanced_mode: String,
     pub mode: String,
     #[serde(default)]
-    pub dns_ipv6: bool,
+    pub dns_ipv6: Option<bool>,
     #[serde(default)]
-    pub find_process_mode: String,
+    pub find_process_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4554,10 +4555,8 @@ pub fn audit_claude_rules(
     lock_cf_and_stripe: bool,
 ) -> ClaudeRuleAuditReport {
     let mut report = ClaudeRuleAuditReport {
-        find_process_mode_off: mihomo_cfg
-            .map(|c| c.find_process_mode.eq_ignore_ascii_case("off"))
-            .unwrap_or(false),
-        dns_ipv6_enabled: mihomo_cfg.map(|c| c.dns_ipv6).unwrap_or(false),
+        find_process_mode_off: mihomo_cfg.and_then(|c| c.find_process_mode.as_deref()).is_some_and(|m| m.eq_ignore_ascii_case("off")),
+        dns_ipv6_enabled: mihomo_cfg.and_then(|c| c.dns_ipv6).unwrap_or(false),
         ..Default::default()
     };
 
@@ -5245,8 +5244,8 @@ mod tests {
             tun_enable: true,
             dns_enhanced_mode: "fake-ip".into(),
             mode: "rule".into(),
-            dns_ipv6: true,
-            find_process_mode: "off".into(),
+            dns_ipv6: Some(true),
+            find_process_mode: Some("off".into()),
         };
         let rep_on = audit_claude_rules(&legacy_rules, Some(&proxies), Some(&bad_cfg), true);
         assert!(rep_on.has_hard_core_failure());
@@ -5318,8 +5317,8 @@ mod tests {
             tun_enable: true,
             dns_enhanced_mode: "fake-ip".into(),
             mode: "rule".into(),
-            dns_ipv6: false,
-            find_process_mode: "strict".into(),
+            dns_ipv6: Some(false),
+            find_process_mode: Some("strict".into()),
         };
         let rep_ok = audit_claude_rules(&upgraded_rules, Some(&proxies), Some(&good_cfg), true);
         assert!(!rep_ok.has_hard_core_failure(), "升级后不应有核心失败: {:?}", rep_ok);

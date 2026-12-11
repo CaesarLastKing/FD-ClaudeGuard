@@ -229,7 +229,13 @@ function extractSqlColumnRefs(expr) {
   return refs;
 }
 
-const workerJs = fs.readFileSync(path.join(ROOT, "diag-worker/src/index.js"), "utf8");
+const workerSrcDir = path.join(ROOT, "diag-worker/src");
+const workerJs = fs
+  .readdirSync(workerSrcDir)
+  .filter((name) => name.endsWith(".js"))
+  .sort()
+  .map((name) => fs.readFileSync(path.join(workerSrcDir, name), "utf8"))
+  .join("\n");
 for (const qm of workerJs.matchAll(/SELECT\s+([\s\S]+?)\s+FROM\s+([a-z_]+)/gi)) {
   const cols = tableCols.get(qm[2]);
   if (!cols) {

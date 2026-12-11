@@ -5,6 +5,7 @@
 //! - 绝不把漂移后的节点反向写成新的锁定值，仅本工具主动切换（含一键修复换节点）或首次建立基线时才更新锁定值；
 //! - 锁定节点已不在订阅或落入禁区时保留锁定值不覆盖，仅提醒用户重新选择。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -120,13 +121,18 @@ fn is_adoptable_node(name: &str) -> bool {
         && !n.eq_ignore_ascii_case("COMPATIBLE")
 }
 
-/// 纯函数：根据锁定值、`Claude-Fixed` 当前节点与组内候选，决定对账动作
-pub fn decide_node_lock(
+/// 纯函数：根据锁定值、`Claude-Fixed` 当前节点、组内候选与锁定节点测速连通性，决定对账动作。
+/// `locked_reachable`：
+/// - `None`：尚未执行网络测速（仅做静态候选判定）；
+/// - `Some(true)`：锁定节点延迟探测通过，允许切回；
+/// - `Some(false)`：锁定节点已失效/测速超时，转入 `LockedUnavailable` 提醒而不反复切回。
+pub fn decide_node_lock_with_health(
     locked: Option<&str>,
     current: &str,
     group_all: &[String],
     intentional_current: bool,
     deep_audit_running: bool,
+    locked_reachable: Option<bool>,
 ) -> NodeLockDecision {
     let current = current.trim();
     if deep_audit_running || current.is_empty() {
@@ -144,11 +150,95 @@ pub fn decide_node_lock(
         };
     }
     let locked = locked.unwrap_or_default();
-    if is_adoptable_node(locked) && group_all.iter().any(|n| n == locked) {
+    if is_adoptable_node(locked)
+        && group_all.iter().any(|n| n == locked)
+        && locked_reachable != Some(false)
+    {
         NodeLockDecision::RestoreLocked(locked.to_string())
     } else {
         NodeLockDecision::LockedUnavailable(locked.to_string())
     }
+}
+
+/// 纯函数：根据锁定值、`Claude-Fixed` 当前节点与组内候选，决定静态对账动作
+pub fn decide_node_lock(
+    locked: Option<&str>,
+    current: &str,
+    group_all: &[String],
+    intentional_current: bool,
+    deep_audit_running: bool,
+) -> NodeLockDecision {
+    decide_node_lock_with_health(
+        locked,
+        current,
+        group_all,
+        intentional_current,
+        deep_audit_running,
+        None,
+    )
+}
+
+/// 切回锁定节点前的连通性探测 URL（Mihomo `/proxies/{name}/delay`）
+const LOCKED_NODE_PROBE_URL: &str = "http://cp.cloudflare.com/generate_204";
+/// 切回锁定节点前的延迟探测超时（3 秒）
+const LOCKED_NODE_PROBE_TIMEOUT_MS: u32 = 3_000;
+/// 锁定节点测速失败后的探测冷却窗口（60 秒，避免死节点每 8 秒重复发起 3s 测速）
+const PROBE_FAIL_COOLDOWN: Duration = Duration::from_secs(60);
+/// `node_lock:restored` 通知对同一组 `(漂移节点, 锁定节点)` 的去重冷却窗口（10 分钟）
+const RESTORED_NOTICE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+
+/// 纯函数：判断 `(target, current)` 是否仍处于锁定节点探测失败冷却窗口内
+pub fn is_probe_in_failure_cooldown(
+    history: &mut HashMap<(String, String), Instant>,
+    target: &str,
+    current: &str,
+    now: Instant,
+) -> bool {
+    history.retain(|_, ts| now.saturating_duration_since(*ts) < PROBE_FAIL_COOLDOWN);
+    let key = (target.trim().to_string(), current.trim().to_string());
+    history.contains_key(&key)
+}
+
+fn record_probe_failure(
+    history: &mut HashMap<(String, String), Instant>,
+    target: &str,
+    current: &str,
+    now: Instant,
+) {
+    history.retain(|_, ts| now.saturating_duration_since(*ts) < PROBE_FAIL_COOLDOWN);
+    if history.len() >= 32 {
+        history.clear();
+    }
+    history.insert((target.trim().to_string(), current.trim().to_string()), now);
+}
+
+fn failed_probe_history() -> &'static Mutex<HashMap<(String, String), Instant>> {
+    static HISTORY: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    HISTORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 纯函数：判定同一组 `(drifted, target)` 的 `node_lock:restored` 通知是否允许弹出（10 分钟内仅弹一次）
+pub fn should_emit_restored_notice(
+    history: &mut HashMap<(String, String), Instant>,
+    drifted: &str,
+    target: &str,
+    now: Instant,
+) -> bool {
+    history.retain(|_, ts| now.saturating_duration_since(*ts) < RESTORED_NOTICE_COOLDOWN);
+    let key = (drifted.trim().to_string(), target.trim().to_string());
+    if history.contains_key(&key) {
+        return false;
+    }
+    if history.len() >= 32 {
+        history.clear();
+    }
+    history.insert(key, now);
+    true
+}
+
+fn restored_notice_history() -> &'static Mutex<HashMap<(String, String), Instant>> {
+    static HISTORY: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    HISTORY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 两次真实对账之间的最小间隔（防雷达每拍重复拉取节点表）
@@ -355,18 +445,82 @@ async fn reconcile_locked_node(app: &AppHandle) {
     let Some(st) = app.try_state::<crate::state::AppState>() else {
         return;
     };
-    // 与手动切节点 / 一键修复 / 体检共用预检闸门，杜绝与正在进行的主动切换互抢
+    let (ep, probe_candidate) = {
+        // 阶段 1：短持 preflight_gate 读取初始静态决策，绝不持锁等待 3s 网络探测
+        let Ok(_gate) = st.preflight_gate.try_lock() else {
+            let retry_at =
+                now_ms().saturating_sub(RECONCILE_MIN_INTERVAL_MS - RECONCILE_BUSY_RETRY_MS);
+            last_attempt_ms().store(retry_at, Ordering::SeqCst);
+            return;
+        };
+        if guard_blocks_reconcile(&st) {
+            return;
+        }
+        let Some(ep) = crate::mihomo::discover_endpoint().await else {
+            return;
+        };
+        let Ok(proxies) = crate::mihomo::fetch_proxies_raw(&ep).await else {
+            return;
+        };
+        let Some(group) = crate::mihomo::extract_proxy_group(&proxies, "Claude-Fixed") else {
+            return;
+        };
+        let locked = st
+            .config
+            .read()
+            .ok()
+            .and_then(|c| c.locked_node_for_ip.clone());
+        let initial_decision = decide_node_lock(
+            locked.as_deref(),
+            &group.now,
+            &group.all,
+            is_recent_intentional_node_switch(&group.now),
+            crate::mihomo::is_deep_audit_running(),
+        );
+        match initial_decision {
+            NodeLockDecision::Keep => return,
+            NodeLockDecision::AdoptCurrent => {
+                adopt_current_as_lock(&st, &group.now);
+                return;
+            }
+            NodeLockDecision::LockedUnavailable(target) => {
+                notify_locked_unavailable(app, &st, &group.now, &target, false);
+                return;
+            }
+            NodeLockDecision::RestoreLocked(candidate) => {
+                // 同一 (锁定节点, 当前节点) 60s 内已测速失败则直接跳过重复 3s 探测
+                let in_cooldown = failed_probe_history()
+                    .lock()
+                    .map(|mut h| {
+                        is_probe_in_failure_cooldown(&mut h, &candidate, &group.now, Instant::now())
+                    })
+                    .unwrap_or(false);
+                if in_cooldown {
+                    return;
+                }
+                (ep, candidate)
+            }
+        }
+    };
+
+    // 阶段 2（无锁）：切回前对锁定节点做 3s Mihomo `/proxies/{name}/delay` 连通性探测，不阻塞前台体检/修复
+    let probe_ok = crate::mihomo::probe_node_delay_via_mihomo(
+        &ep,
+        &probe_candidate,
+        LOCKED_NODE_PROBE_URL,
+        LOCKED_NODE_PROBE_TIMEOUT_MS,
+        "204",
+    )
+    .await
+    .is_some();
+
+    // 阶段 3：重新获取 preflight_gate，二次复核熔断/唤醒态并重读最新配置与组状态，杜绝 3s 窗口 TOCTOU 竞态
     let Ok(_gate) = st.preflight_gate.try_lock() else {
-        let retry_at = now_ms().saturating_sub(RECONCILE_MIN_INTERVAL_MS - RECONCILE_BUSY_RETRY_MS);
-        last_attempt_ms().store(retry_at, Ordering::SeqCst);
         return;
     };
     if guard_blocks_reconcile(&st) {
         return;
     }
-    let Some(ep) = crate::mihomo::discover_endpoint().await else {
-        return;
-    };
     let Ok(proxies) = crate::mihomo::fetch_proxies_raw(&ep).await else {
         return;
     };
@@ -378,22 +532,35 @@ async fn reconcile_locked_node(app: &AppHandle) {
         .read()
         .ok()
         .and_then(|c| c.locked_node_for_ip.clone());
-    let decision = decide_node_lock(
+    // 若 3s 探测期间锁定值已变更为其他节点，本次探测结论作废，等待下轮重新评估
+    if locked.as_deref().map(str::trim) != Some(probe_candidate.as_str()) {
+        return;
+    }
+    let final_decision = decide_node_lock_with_health(
         locked.as_deref(),
         &group.now,
         &group.all,
         is_recent_intentional_node_switch(&group.now),
         crate::mihomo::is_deep_audit_running(),
+        Some(probe_ok),
     );
-    match decision {
-        NodeLockDecision::Keep => {}
-        NodeLockDecision::AdoptCurrent => adopt_current_as_lock(&st, &group.now),
+    match final_decision {
         NodeLockDecision::RestoreLocked(target) => {
+            if let Ok(mut h) = failed_probe_history().lock() {
+                h.remove(&(target.clone(), group.now.clone()));
+            }
             restore_locked_node(app, &st, &ep, &group.now, &target).await;
         }
         NodeLockDecision::LockedUnavailable(target) => {
-            notify_locked_unavailable(app, &st, &group.now, &target);
+            if !probe_ok {
+                if let Ok(mut h) = failed_probe_history().lock() {
+                    record_probe_failure(&mut h, &target, &group.now, Instant::now());
+                }
+            }
+            notify_locked_unavailable(app, &st, &group.now, &target, !probe_ok);
         }
+        NodeLockDecision::Keep => {}
+        NodeLockDecision::AdoptCurrent => adopt_current_as_lock(&st, &group.now),
     }
 }
 
@@ -436,16 +603,22 @@ async fn restore_locked_node(
             "Claude-Fixed 被外部改为「{drifted}」，已自动切回锁定节点「{target}」（掐断旧节点残留连接 {closed} 条）"
         ),
     );
-    crate::dispatch_native_alert(
-        app,
-        st,
-        "node_lock:restored",
-        false,
-        "已恢复你锁定的节点",
-        &format!(
-            "Claude-Fixed 被 Clash 重启/订阅更新/外部切换改成了「{drifted}」，已自动切回你锁定的「{target}」。如需更换节点，请在 FD「节点流量」页切换锁定。"
-        ),
-    );
+    let emit_alert = restored_notice_history()
+        .lock()
+        .map(|mut h| should_emit_restored_notice(&mut h, drifted, target, Instant::now()))
+        .unwrap_or(true);
+    if emit_alert {
+        crate::dispatch_native_alert(
+            app,
+            st,
+            "node_lock:restored",
+            false,
+            "已恢复你锁定的节点",
+            &format!(
+                "Claude-Fixed 被 Clash 重启/订阅更新/外部切换改成了「{drifted}」，已自动切回你锁定的「{target}」。如需更换节点，请在 FD「节点流量」页切换锁定。"
+            ),
+        );
+    }
 }
 
 fn notify_locked_unavailable(
@@ -453,6 +626,7 @@ fn notify_locked_unavailable(
     st: &crate::state::AppState,
     current: &str,
     target: &str,
+    failed_health_probe: bool,
 ) {
     let pair = (target.to_string(), current.to_string());
     if let Ok(mut slot) = last_unavailable_notice().lock() {
@@ -461,9 +635,14 @@ fn notify_locked_unavailable(
         }
         *slot = Some(pair);
     }
+    let reason = if failed_health_probe {
+        "连通性测速失败/超时（可能已失效）"
+    } else {
+        "已不在当前订阅中或被判为禁区"
+    };
     crate::logger::log_warn(
         "node_lock",
-        format!("锁定节点「{target}」已不在当前订阅或被判为禁区，Claude-Fixed 当前为「{current}」，保留锁定值待用户重新选择"),
+        format!("锁定节点「{target}」{reason}，Claude-Fixed 当前为「{current}」，暂不切回并保留锁定值待用户重新选择"),
     );
     crate::dispatch_native_alert(
         app,
@@ -472,7 +651,7 @@ fn notify_locked_unavailable(
         false,
         "锁定节点不可用",
         &format!(
-            "你锁定的「{target}」已不在当前订阅中（或被判为禁区），当前使用「{current}」。请在 FD「节点流量」页重新选择并锁定节点。"
+            "你锁定的「{target}」{reason}，已保持当前节点「{current}」不强行切回。请在 FD「节点流量」页重新选择并锁定节点。"
         ),
     );
 }
@@ -603,5 +782,68 @@ mod tests {
         }
         // Drop 自动清理事务状态
         assert_eq!(current_fix_tx_switched_node(), None);
+    }
+
+    #[test]
+    fn f8_unreachable_locked_node_does_not_restore_and_healthy_node_restores_normally() {
+        let all = group(&[US1, US2]);
+        // 锁定节点仍在 group.all 中但测速失效：不得切回，转为 LockedUnavailable 提醒
+        assert_eq!(
+            decide_node_lock_with_health(Some(US2), US1, &all, false, false, Some(false)),
+            NodeLockDecision::LockedUnavailable(US2.to_string())
+        );
+        // 锁定节点测速正常：照常切回
+        assert_eq!(
+            decide_node_lock_with_health(Some(US2), US1, &all, false, false, Some(true)),
+            NodeLockDecision::RestoreLocked(US2.to_string())
+        );
+    }
+
+    #[test]
+    fn f8_restored_notice_deduplicates_same_pair_for_ten_minutes() {
+        let mut history = HashMap::new();
+        let t0 = Instant::now();
+        assert!(should_emit_restored_notice(&mut history, US1, US2, t0));
+        // 同一组 (drifted, target) 在 10 分钟内静默
+        assert!(!should_emit_restored_notice(
+            &mut history,
+            US1,
+            US2,
+            t0 + Duration::from_secs(599)
+        ));
+        // 不同漂移节点或不同锁定节点不受影响
+        assert!(should_emit_restored_notice(
+            &mut history,
+            "🇯🇵 Japan 01",
+            US2,
+            t0 + Duration::from_secs(10)
+        ));
+        // 满 10 分钟后允许再次弹出
+        assert!(should_emit_restored_notice(
+            &mut history,
+            US1,
+            US2,
+            t0 + Duration::from_secs(600)
+        ));
+    }
+
+    #[test]
+    fn f8_failed_probe_cooldown_prevents_repeated_dead_node_probing() {
+        let mut history = HashMap::new();
+        let t0 = Instant::now();
+        assert!(!is_probe_in_failure_cooldown(&mut history, US2, US1, t0));
+        record_probe_failure(&mut history, US2, US1, t0);
+        assert!(is_probe_in_failure_cooldown(
+            &mut history,
+            US2,
+            US1,
+            t0 + Duration::from_secs(59)
+        ));
+        assert!(!is_probe_in_failure_cooldown(
+            &mut history,
+            US2,
+            US1,
+            t0 + Duration::from_secs(60)
+        ));
     }
 }

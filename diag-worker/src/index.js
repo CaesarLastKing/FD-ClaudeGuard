@@ -8,6 +8,8 @@
  * - GET  /health                  健康探针
  */
 
+import { handleHeartbeatRequest, queryGrowthDailyRowsWithFallback } from "./heartbeat.js";
+
 const MAX_FEEDBACK_BYTES = 512 * 1024; // 单次主动排障上报上限 512 KB
 const MAX_BATCH_BYTES = 128 * 1024; // 单次 L2 批量事件上限 128 KB
 const MAX_EVENTS_PER_BATCH = 15;
@@ -257,7 +259,14 @@ export default {
   async fetch(request, env) {
     try {
       return await handleFetch(request, env);
-    } catch {
+    } catch (err) {
+      let safePath = "<invalid-url>";
+      try {
+        safePath = new URL(request.url).pathname;
+      } catch {}
+      console.error(
+        `[diag-worker] unhandled error on ${request?.method || "UNKNOWN"} ${safePath}: ${String(err?.message || err || "unknown")}`
+      );
       return jsonResp({ ok: false, message: "服务内部处理异常，请稍后重试" }, 500);
     }
   },
@@ -448,9 +457,11 @@ async function handleFetch(request, env) {
         parsed.install_id_hash ?? parsed.installIdHash,
         "anonymous"
       ).slice(0, 64) || "anonymous";
-      const deviceInfo = safeScalarStr(
-        parsed.device_info ?? parsed.deviceInfo ?? request.headers.get("User-Agent"),
-        ""
+      const deviceInfo = scrubSensitiveText(
+        safeScalarStr(
+          parsed.device_info ?? parsed.deviceInfo ?? request.headers.get("User-Agent"),
+          ""
+        )
       ).slice(0, 240);
       const appVersion = safeScalarStr(
         parsed.app_version ?? parsed.appVersion,
@@ -481,153 +492,18 @@ async function handleFetch(request, env) {
       return jsonResp({ ok: true, created_at: createdAtIso });
     }
 
-    // 2.6 匿名设备活跃心跳（启动 / 每 30 分钟 / 退出；不落盘明文 IP，仅保留脱敏网段与国家码）
+    // 2.6 匿名设备活跃心跳（启动 / 每 30 分钟 / 退出；不落盘明文 IP，仅保留脱敏网段与国家码，含 003 迁移缺失列降级）
     if (request.method === "POST" && path === "/api/v1/heartbeat") {
-      // P1-12：双层限流防绕过——外层 per-IP 总量上限（300/小时，防随机 install_id_hash 打爆 D1 写配额与投毒统计），
-      // 内层按 (ip + installHash) 精细分桶（60/小时，避免共享机场/NAT 出口下正常多设备互相误杀）
-      const ipAllowed = await checkRateLimit(env.DB, "hb_ip", ip, 300, 3600, rlSalt);
-      if (!ipAllowed) {
-        return jsonResp({ ok: false, message: "同出口 IP 心跳频率超限，已静默限流" }, 429);
-      }
-
-      const body = await readJsonWithLimit(request, 4 * 1024);
-      if (body.error) {
-        return jsonResp({ ok: false, message: body.error }, body.status);
-      }
-
-      const parsed = body.parsed || {};
-      const installHash = safeScalarStr(
-        parsed.install_id_hash ?? parsed.installIdHash,
-        ""
-      )
-        .trim()
-        .slice(0, 32);
-      if (!installHash || installHash === "anonymous") {
-        return jsonResp({ ok: false, message: "缺少有效的匿名设备标识" }, 400);
-      }
-
-      const allowed = await checkRateLimit(env.DB, "hb", `${ip}:${installHash}`, 60, 3600, rlSalt);
-      if (!allowed) {
-        return jsonResp({ ok: false, message: "心跳频率超限，已静默限流" }, 429);
-      }
-
-      const appVersion = safeScalarStr(
-        parsed.app_version ?? parsed.appVersion,
-        "unknown"
-      )
-        .trim()
-        .slice(0, 32) || "unknown";
-      const osArch = safeScalarStr(parsed.os_arch ?? parsed.osArch, "windows/x86_64")
-        .trim()
-        .slice(0, 48) || "windows/x86_64";
-      const rawEvent = safeScalarStr(parsed.event, "tick").trim().toLowerCase();
-      const event = ["start", "tick", "stop"].includes(rawEvent) ? rawEvent : "tick";
-
-      const clampMins = (v) => {
-        if (typeof v !== "number" && typeof v !== "string") return 0;
-        const num = Number(v);
-        if (!Number.isFinite(num)) return 0;
-        const n = Math.floor(num);
-        return Math.max(0, Math.min(1440, n));
-      };
-      const guardMinutes = clampMins(parsed.guard_minutes ?? parsed.guardMinutes);
-      const webMinutes = clampMins(parsed.web_minutes ?? parsed.webMinutes);
-      const desktopMinutes = clampMins(parsed.desktop_minutes ?? parsed.desktopMinutes);
-      const cliMinutes = clampMins(parsed.cli_minutes ?? parsed.cliMinutes);
-      const claudeMinutes = Math.max(
-        clampMins(parsed.claude_minutes ?? parsed.claudeMinutes),
-        webMinutes,
-        desktopMinutes,
-        cliMinutes
-      );
-
-      const clampMs = (v) => {
-        if (typeof v !== "number" && typeof v !== "string") return 0;
-        const num = Number(v);
-        if (!Number.isFinite(num)) return 0;
-        const n = Math.floor(num);
-        return Math.max(0, Math.min(600000, n));
-      };
-      const preflightP50Ms = clampMs(parsed.preflight_p50_ms ?? parsed.preflightP50Ms);
-      const preflightP95Ms = clampMs(parsed.preflight_p95_ms ?? parsed.preflightP95Ms);
-
-      const now = new Date();
-      const nowUnix = Math.floor(now.getTime() / 1000);
-      const nowIso = now.toISOString();
-      const dayUtc = nowIso.slice(0, 10);
-      const ipMasked = maskIpAddress(ip).slice(0, 48);
-      const countryCode = country.slice(0, 8);
-
-      // 写入极简优化：
-      // - device_daily_activity 每次仅 1 行 UPSERT（记录日活、总守护、三端独立分钟数与 preflight 耗时 p50/p95）
-      // - device_installs 每次同步 UPSERT（保持 last_seen_unix / last_version / last_event / total_heartbeats 实时准确，支持精确在线判定）
-      const dailyStmt = env.DB.prepare(
-        `INSERT INTO device_daily_activity
-         (install_id_hash, day_utc, app_version, os_arch, ip_masked, client_country, guard_minutes, claude_minutes, web_minutes, desktop_minutes, cli_minutes, preflight_p50_ms, preflight_p95_ms, heartbeat_count, first_seen_unix, last_seen_unix, last_event)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-         ON CONFLICT(install_id_hash, day_utc) DO UPDATE SET
-           app_version = excluded.app_version,
-           os_arch = excluded.os_arch,
-           ip_masked = CASE WHEN excluded.ip_masked != '' THEN excluded.ip_masked ELSE device_daily_activity.ip_masked END,
-           client_country = CASE WHEN excluded.client_country != '' THEN excluded.client_country ELSE device_daily_activity.client_country END,
-           guard_minutes = MAX(device_daily_activity.guard_minutes, excluded.guard_minutes),
-           claude_minutes = MAX(device_daily_activity.claude_minutes, excluded.claude_minutes),
-           web_minutes = MAX(device_daily_activity.web_minutes, excluded.web_minutes),
-           desktop_minutes = MAX(device_daily_activity.desktop_minutes, excluded.desktop_minutes),
-           cli_minutes = MAX(device_daily_activity.cli_minutes, excluded.cli_minutes),
-           preflight_p50_ms = CASE WHEN excluded.preflight_p50_ms > 0 THEN excluded.preflight_p50_ms ELSE device_daily_activity.preflight_p50_ms END,
-           preflight_p95_ms = CASE WHEN excluded.preflight_p95_ms > 0 THEN excluded.preflight_p95_ms ELSE device_daily_activity.preflight_p95_ms END,
-           heartbeat_count = device_daily_activity.heartbeat_count + 1,
-           last_seen_unix = excluded.last_seen_unix,
-           last_event = excluded.last_event`
-      ).bind(
-        installHash,
-        dayUtc,
-        appVersion,
-        osArch,
-        ipMasked,
-        countryCode,
-        guardMinutes,
-        claudeMinutes,
-        webMinutes,
-        desktopMinutes,
-        cliMinutes,
-        preflightP50Ms,
-        preflightP95Ms,
-        nowUnix,
-        nowUnix,
-        event
-      );
-
-      const installStmt = env.DB.prepare(
-        `INSERT INTO device_installs
-         (install_id_hash, first_seen_unix, first_seen_iso, last_seen_unix, last_seen_iso, first_version, last_version, os_arch, ip_masked, client_country, last_event, total_heartbeats)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-         ON CONFLICT(install_id_hash) DO UPDATE SET
-           last_seen_unix = excluded.last_seen_unix,
-           last_seen_iso = excluded.last_seen_iso,
-           last_version = excluded.last_version,
-           os_arch = excluded.os_arch,
-           ip_masked = CASE WHEN excluded.ip_masked != '' THEN excluded.ip_masked ELSE device_installs.ip_masked END,
-           client_country = CASE WHEN excluded.client_country != '' THEN excluded.client_country ELSE device_installs.client_country END,
-           last_event = excluded.last_event,
-           total_heartbeats = device_installs.total_heartbeats + 1`
-      ).bind(
-        installHash,
-        nowUnix,
-        nowIso,
-        nowUnix,
-        nowIso,
-        appVersion,
-        appVersion,
-        osArch,
-        ipMasked,
-        countryCode,
-        event
-      );
-      await env.DB.batch([dailyStmt, installStmt]);
-
-      return jsonResp({ ok: true, server_unix: nowUnix });
+      return await handleHeartbeatRequest(request, env, {
+        ip,
+        country,
+        rlSalt,
+        checkRateLimit,
+        readJsonWithLimit,
+        safeScalarStr,
+        maskIpAddress,
+        jsonResp,
+      });
     }
 
     // 3. 作者私有查单接口（必须配置 wrangler secret ADMIN_QUERY_KEY，带每 IP 限流、失败熔断与恒定时间鉴权）
@@ -770,23 +646,7 @@ async function handleFetch(request, env) {
             env.DB.prepare(
               "SELECT last_version AS version, COUNT(*) AS cnt FROM device_installs GROUP BY last_version ORDER BY cnt DESC"
             ).all(),
-            env.DB.prepare(
-              `SELECT day_utc AS day,
-                      COUNT(DISTINCT install_id_hash) AS dau,
-                      ROUND(AVG(guard_minutes), 1) AS avg_guard_min,
-                      ROUND(AVG(claude_minutes), 1) AS avg_claude_min,
-                      SUM(guard_minutes) AS total_guard_min,
-                      SUM(claude_minutes) AS total_claude_min,
-                      SUM(web_minutes) AS total_web_min,
-                      SUM(desktop_minutes) AS total_desktop_min,
-                      SUM(cli_minutes) AS total_cli_min,
-                      ROUND(AVG(CASE WHEN preflight_p50_ms > 0 THEN preflight_p50_ms END), 0) AS avg_preflight_p50_ms,
-                      ROUND(AVG(CASE WHEN preflight_p95_ms > 0 THEN preflight_p95_ms END), 0) AS avg_preflight_p95_ms
-               FROM device_daily_activity
-               GROUP BY day_utc
-               ORDER BY day_utc DESC
-               LIMIT 30`
-            ).all(),
+            queryGrowthDailyRowsWithFallback(env.DB),
           ]);
 
         return jsonResp({
