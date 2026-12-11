@@ -7,6 +7,20 @@
 
 ---
 
+## [0.5.1] - 2026-12-10
+
+### [重要][安全] 根治 Mihomo v1.19+ 切网/唤醒 Fake-IP 误熔断、锁定节点防漂移与免 UAC 快捷启动器
+- **根治休眠唤醒与网卡抖动安全窗误熔断（`wake_policy` + `pipe_client`）**：
+  - 修复 Mihomo v1.19+ `GET /configs` 默认不返回 `dns` 字段时被错误回落为 `dns=normal`、导致 15s 唤醒/切网安全窗与 800ms 断连瞬态复查持续判定 `config_incomplete` 并 100% 升级 4 层误熔断的严重缺陷；
+  - `parse_configs_body_cached` 对缺失 `dns` 诚实标注 `unreported`；安全窗与瞬态复查接入统一实时 Fake-IP 探针（Windows 下使用 `DnsQuery_W` + `DNS_QUERY_BYPASS_CACHE | DNS_QUERY_NO_HOSTS_FILE` 并严格过滤 `DnsSectionAnswer`，同步阻断非 Fake-IP IPv4、混合 IPv4 与公网 IPv6 AAAA 逃逸）。
+- **锁定节点唯一真源与自动防漂移对账（`engines::node_lock`）**：
+  - 用户在 FD 内锁定的节点成为 `Claude-Fixed` 唯一权威真源：Clash 重启、订阅刷新或外部误切导致节点漂移时自动切回锁定节点（与熔断冻结态、Kill-Hold 盯防、深度测速及 15s 唤醒安全窗严格互斥）；
+  - `sync_clash_selection_everywhere` 改为显式传播错误并在失败时清理豁免槽，杜绝切换失败仍误写 `profiles.yaml` 或弹假恢复通知；新增无 TTL 依赖的修复事务追踪守卫，确保弱网/多步一键修复后确定性落盘新锁；DNS 热重载与深度核验恢复统一校验 `Claude-Fixed` 白名单并优先恢复有效锁定节点。
+- **免 UAC 快捷方式启动器与 NSIS 完整生命周期（`fd-launcher.exe` + `single_instance` + `hooks.nsh`）**：
+  - 新增无管理员清单的轻量启动器 `fd-launcher.exe`，桌面与开始菜单快捷方式（含开始屏幕磁贴与 GUI Finish 页创建路径）统一指向启动器：主程序已运行时直接触发命名唤醒事件零 UAC 唤出主控制台，未运行时再经 `ShellExecute` 走正常 UAC 拉起；
+  - 唤醒事件采用最小权限 SDDL（优先显式 `O:BA` 兼容域控 `Nodefaultadminowner=1`，交互用户仅 `READ_CONTROL | SYNCHRONIZE | EVENT_MODIFY_STATE`）、`CreateEventW` 后紧接检查 `ERROR_ALREADY_EXISTS` 拒绝复用抢注事件、400ms 节流退避防洪水，启动器端经 `GetSecurityInfo` + `IsWellKnownSid` 验明属主为 `Administrators`/`SYSTEM` 后才置位；
+  - NSIS 卸载钩子补齐指向 `fd-launcher.exe` 快捷方式的 `UnpinShortcut` 与删除清理，安装/卸载前同步结束残留 `fd-launcher.exe`，`.onGUIEnd` 校验 `IPersistFile::Load` 返回值防空壳覆写。
+
 ## [0.5.0] - 2026-12-10
 
 ### [重要][安全] Windows 外部字节无损解码、熔断状态机全量收口与安装器防 LPE 加固
