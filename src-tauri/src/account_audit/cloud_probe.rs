@@ -84,6 +84,9 @@ pub struct CloudProbeSnapshot {
     #[serde(default)]
     pub subscription_created_at: Option<String>,
     pub subscription_ends_at: Option<String>,
+    /// `subscription_ends_at` 的语义来源：`"next_charge"`（下次扣款日，不参与过期判断）| `"plan_ending"`（周期到期日）
+    #[serde(default)]
+    pub subscription_ends_at_kind: Option<String>,
     pub chat_available: bool,
     /// P0-5：对话域探针三态（"ok" | "restricted" | "unknown"），防止网络超时/CF 弹盾/5xx 被误判为半封号 ≤15 分
     #[serde(default)]
@@ -1095,6 +1098,7 @@ pub fn assemble_cloud_snapshot(
                 subscription_age_hours: None,
                 subscription_created_at: None,
                 subscription_ends_at: None,
+                subscription_ends_at_kind: None,
                 chat_available: false,
                 chat_probe_state: "restricted".into(),
                 is_banned: true,
@@ -1260,19 +1264,7 @@ pub fn assemble_cloud_snapshot(
     let subscription_created_at = if is_free_plan {
         None
     } else {
-        sub_data
-            .and_then(|s| {
-                s.get("current_period_start")
-                    .or_else(|| s.get("start_date"))
-                    .or_else(|| s.get("created_at"))
-                    .and_then(|v| v.as_str())
-            })
-            .or_else(|| {
-                primary_org
-                    .and_then(|o| o.get("created_at"))
-                    .and_then(|v| v.as_str())
-            })
-            .map(ToString::to_string)
+        super::subscription_label::extract_subscription_created_at(sub_data)
     };
     let subscription_age_hours = if is_free_plan {
         None
@@ -1280,14 +1272,11 @@ pub fn assemble_cloud_snapshot(
         parse_hours(subscription_created_at.as_deref())
     };
     let subscription_age_days = subscription_age_hours.map(|h| h / 24);
-    let subscription_ends_at = sub_data
-        .and_then(|s| {
-            s.get("current_period_end")
-                .or_else(|| s.get("ends_at"))
-                .or_else(|| s.get("renewal_date"))
-                .and_then(|v| v.as_str())
-        })
-        .map(|s| s.chars().take(10).collect::<String>());
+    let (subscription_ends_at, subscription_ends_at_kind) = if is_free_plan {
+        (None, None)
+    } else {
+        super::subscription_label::extract_subscription_end_date(sub_data)
+    };
 
     // 官方 4 大风控标记槽位 + active_flags
     let mut active_flag_types: Vec<String> = Vec::new();
@@ -1572,6 +1561,7 @@ pub fn assemble_cloud_snapshot(
         subscription_age_hours,
         subscription_created_at,
         subscription_ends_at,
+        subscription_ends_at_kind,
         chat_available,
         chat_probe_state,
         is_banned: false,

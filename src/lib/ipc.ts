@@ -1,6 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  buildMockArchivedSummaryList,
+  buildMockHistoryReport,
+  buildMockVerifiedCloudSnapshot,
+} from "@/lib/mockAccountAudit";
 import { DIAG_MANIFEST_MAGIC, FULL_AUDIT_INTERVAL_MS } from "@/lib/protocol";
 import type {
   AccountAuditActionResult,
@@ -123,7 +128,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
 };
 export const FALLBACK_PREFLIGHT: PreflightReport = {
   checkedAt: "",
-  stage: "v0.5.3",
+  stage: "v0.5.4",
   items: [
     // 1. 代理与节点（改 Clash 配置 · 5 项）
     {
@@ -2051,200 +2056,15 @@ let mockTelemetryDirBytes = 0;
 const mockDeletedHistoryOrgs = new Set<string>();
 
 function buildMockArchivedSummaries(): ArchivedAccountSummary[] {
-  const all: ArchivedAccountSummary[] = [
-    {
-      orgPrefix8: "a4722ea6",
-      emailMasked: "jaso***11@gmail.com",
-      plan: "Pro",
-      merchantChannel: "Stripe 直付",
-      workspaceGeo: "US",
-      exitCountry: "US",
-      score: 96,
-      scoreLevel: "safe",
-      scoreLevelLabel: "低危稳健",
-      scoreColorToken: "green",
-      cloudVerified: true,
-      verifyCount: 2,
-      hasDangerIssue: false,
-      pendingIssueCount: 0,
-      personaKycStatus: "verified",
-      hasMonitoringNotice: false,
-      isBanned: false,
-      portalHold: false,
-      fiveHourPct: 12,
-      sevenDayPct: 28,
-      auditedAtMs: Date.now() - 3 * 3600_000,
-      hasFullReport: true,
-    },
-    {
-      orgPrefix8: "0ffb0302",
-      emailMasked: "star***at@outlook.com",
-      plan: "Free",
-      merchantChannel: "Free 无订阅",
-      workspaceGeo: "US",
-      exitCountry: "US",
-      score: 88,
-      scoreLevel: "safe",
-      scoreLevelLabel: "低危稳健",
-      scoreColorToken: "green",
-      cloudVerified: true,
-      verifyCount: 1,
-      hasDangerIssue: false,
-      pendingIssueCount: 1,
-      personaKycStatus: "expired",
-      hasMonitoringNotice: true,
-      isBanned: false,
-      portalHold: false,
-      fiveHourPct: null,
-      sevenDayPct: null,
-      auditedAtMs: Date.now() - 45 * 60_000,
-      hasFullReport: true,
-    },
-  ];
-  return all.filter((x) => !mockDeletedHistoryOrgs.has(x.orgPrefix8.toLowerCase()));
+  return buildMockArchivedSummaryList(mockDeletedHistoryOrgs);
 }
 
 function buildMockHistoryReportByOrg(orgKey: string): AccountAuditReport | null {
-  if (mockDeletedHistoryOrgs.has(orgKey)) return null;
-  const base = buildMockAccountAuditReport("default");
-  if (orgKey === "a4722ea6") {
-    return {
-      ...base,
-      profileId: "history:a4722ea6",
-      auditedAtMs: Date.now() - 3 * 3600_000,
-      emailMasked: "jaso***11@gmail.com",
-      orgIdPrefix8: "a4722ea6",
-      plan: "Pro",
-      merchantChannel: "Stripe 直付",
-      accountAgeDays: 85,
-      subscriptionAgeDays: 19,
-      subscriptionRenewLabel: "到期 2026-12-08",
-      workspaceGeo: "US",
-      exitCountry: "US",
-      exitColo: "SJC",
-      geoConsistency: "match",
-      cloudVerified: true,
-      cloudStale: false,
-      cloudAgeDays: 0,
-      verifyCount: 2,
-      cloudSnapshot: {
-        verifiedAtMs: Date.now() - 3 * 3600_000,
-        checkedAtIso: new Date(Date.now() - 3 * 3600_000).toISOString(),
-        emailMasked: "jaso***11@gmail.com",
-        orgIdPrefix8: "a4722ea6",
-        plan: "Pro",
-        merchantChannel: "Stripe 直付",
-        workspaceGeo: "US",
-        edgeCountry: "US",
-        edgeColo: "SJC",
-        accountAgeDays: 85,
-        subscriptionAgeDays: 19,
-        subscriptionEndsAt: "2026-12-08",
-        chatAvailable: true,
-        isBanned: false,
-        appealsRedirectEnabled: false,
-        hasMonitoringNotice: false,
-        activeFlagTypes: [],
-        warningSummaryZh: null,
-        personaKycStatus: "verified",
-        personaKycCompletedAt: "2026-11-20T06:02:33Z",
-        personaKycAgeHours: 140,
-        portalHold: false,
-        portalState: "clear",
-        fiveHourPct: 12,
-        fiveHourResetsAt: null,
-        sevenDayPct: 28,
-        sevenDayResetsAt: null,
-        warnings: [],
-      },
-      quota: {
-        ...base.quota,
-        fiveHourPct: 12,
-        sevenDayPct: 28,
-        stampShort: "3小时前",
-      },
-      scoreResult: {
-        ...base.scoreResult,
-        score: 96,
-        level: "safe",
-        levelLabel: "低危稳健",
-        colorToken: "green",
-        confidence: "full_combined",
-        confidenceLabel: "本地+云端综合",
-        blindSpotNote: null,
-        deductions: [],
-      },
-      pendingIssueCount: 0,
-      hasDangerIssue: false,
-      archivedAccounts: [],
-    };
-  }
-  if (orgKey === "0ffb0302") {
-    return {
-      ...base,
-      profileId: "history:0ffb0302",
-      auditedAtMs: Date.now() - 45 * 60_000,
-      emailMasked: "star***at@outlook.com",
-      orgIdPrefix8: "0ffb0302",
-      plan: "Free",
-      merchantChannel: "Free 无订阅",
-      accountAgeDays: 86,
-      subscriptionAgeDays: null,
-      subscriptionRenewLabel: "Free 无订阅",
-      workspaceGeo: "US",
-      exitCountry: "US",
-      exitColo: "SJC",
-      geoConsistency: "match",
-      cloudVerified: true,
-      cloudStale: false,
-      cloudAgeDays: 0,
-      verifyCount: 1,
-      cloudSnapshot: {
-        verifiedAtMs: Date.now() - 45 * 60_000,
-        checkedAtIso: new Date(Date.now() - 45 * 60_000).toISOString(),
-        emailMasked: "star***at@outlook.com",
-        orgIdPrefix8: "0ffb0302",
-        plan: "Free",
-        merchantChannel: "Free 无订阅",
-        workspaceGeo: "US",
-        edgeCountry: "US",
-        edgeColo: "SJC",
-        accountAgeDays: 86,
-        subscriptionAgeDays: null,
-        subscriptionEndsAt: null,
-        chatAvailable: true,
-        isBanned: false,
-        appealsRedirectEnabled: false,
-        hasMonitoringNotice: true,
-        activeFlagTypes: ["access_block", "api_disabled:kyc_pending"],
-        warningSummaryZh: "访问封锁 · API 受限(kyc_pending)",
-        personaKycStatus: "expired",
-        personaKycCompletedAt: null,
-        personaKycAgeHours: null,
-        portalHold: false,
-        portalState: "unknown",
-        fiveHourPct: null,
-        fiveHourResetsAt: null,
-        sevenDayPct: null,
-        sevenDayResetsAt: null,
-        warnings: [],
-      },
-      scoreResult: {
-        ...base.scoreResult,
-        score: 88,
-        level: "safe",
-        levelLabel: "低危稳健",
-        colorToken: "green",
-        confidence: "full_combined",
-        confidenceLabel: "本地+云端综合",
-        blindSpotNote: null,
-      },
-      pendingIssueCount: 1,
-      hasDangerIssue: false,
-      archivedAccounts: [],
-    };
-  }
-  return null;
+  return buildMockHistoryReport(
+    orgKey,
+    buildMockAccountAuditReport("default"),
+    mockDeletedHistoryOrgs,
+  );
 }
 
 export function buildMockAccountAuditReport(profileId = "default"): AccountAuditReport {
@@ -2282,36 +2102,7 @@ export function buildMockAccountAuditReport(profileId = "default"): AccountAudit
     cloudStale: false,
     cloudAgeDays: verified ? 0 : null,
     verifyCount: mockAccountCloudVerifiedCount,
-    cloudSnapshot: verified
-      ? {
-          verifiedAtMs: Date.now(),
-          checkedAtIso: new Date().toISOString(),
-          emailMasked: "stev***88@gmail.com",
-          orgIdPrefix8: "7aacf131",
-          plan: "Pro",
-          merchantChannel: "Stripe 直付",
-          workspaceGeo: "US",
-          edgeCountry: secondVerify ? "US" : "AU",
-          edgeColo: secondVerify ? "SJC" : "SYD",
-          accountAgeDays: 33,
-          subscriptionAgeDays: 33,
-          subscriptionEndsAt: "2026-12-22",
-          chatAvailable: true,
-          isBanned: false,
-          appealsRedirectEnabled: false,
-          hasMonitoringNotice: !secondVerify,
-          activeFlagTypes: secondVerify ? [] : ["monitoring_notice"],
-          warningSummaryZh: secondVerify ? null : "后台观察标",
-          personaKycStatus: "verified",
-          personaKycCompletedAt: "2026-10-24T00:00:00Z",
-          personaKycAgeHours: 720,
-          portalHold: false,
-          portalState: "clear",
-          fiveHourPct: secondVerify ? 18 : 34,
-          sevenDayPct: secondVerify ? 42 : 64,
-          warnings: [],
-        }
-      : null,
+    cloudSnapshot: verified ? buildMockVerifiedCloudSnapshot(secondVerify) : null,
     quota: {
       fiveHourPct: mockStatuslineBridgeEnabled ? 24 : !verified ? 22 : secondVerify ? 18 : 34,
       sevenDayPct: mockStatuslineBridgeEnabled ? 12 : !verified ? 72 : secondVerify ? 42 : 64,

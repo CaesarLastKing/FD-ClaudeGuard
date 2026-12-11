@@ -26,6 +26,13 @@ import {
   isQuotaResetOutOfBounds,
   resolveAgeHours,
 } from "@/lib/protocol";
+import {
+  formatRenewLabelForDisplay,
+  isStoreManagedNoDate as checkStoreManagedNoDate,
+  isStoreManagedRenewLabel,
+  isSubscriptionExpired,
+  payWindowSummary as formatPayWindowSummary,
+} from "@/lib/subscriptionDisplay";
 import { LogAnalysisPage } from "@/pages/LogAnalysisPage";
 import { useGuardStore } from "@/stores/guardStore";
 import type { AccountAuditReport, ArchivedAccountSummary } from "@/types/guard";
@@ -835,28 +842,14 @@ export function AccountAuditPage() {
       ? "KYC 状态探测未完成（接口或网络波动）"
       : "未触发实名抽检";
 
-    const safeSubDays =
-      subDays != null && Number.isFinite(subDays)
-        ? Math.max(0, Math.floor(subDays))
-        : subHours != null && Number.isFinite(subHours)
-        ? Math.max(0, Math.floor(subHours / 24))
-        : null;
-    const subCycleDay = safeSubDays != null ? (safeSubDays % 30) + 1 : null;
-    const subSummaryPart = isFreePlan
-      ? "Free 无订阅"
-      : subCycleDay != null
-      ? `本月订阅第 ${subCycleDay} 天`
-      : "订阅状态待核";
-
-    const payWindowSummary = isFreePlan
-      ? "Free 无订阅"
-      : recentLocalUpgrade24h && subAgeText == null
-      ? "24h 内本地升级（敏感期）"
-      : subAgeText == null
-      ? "支付时间待核"
-      : inPayWindow
-      ? `支付 ${subAgeText}（24h 敏感期）`
-      : `支付 ${subAgeText}（已过 24h）`;
+    const isStoreManagedNoDate = checkStoreManagedNoDate(cur, subAgeText);
+    const payWindowSummary = formatPayWindowSummary({
+      isFreePlan,
+      recentLocalUpgrade24h,
+      isStoreManagedNoDate,
+      subAgeText,
+      inPayWindow,
+    });
 
     const gWindow: AuditGroupView = {
       part: "user",
@@ -889,6 +882,8 @@ export function AccountAuditPage() {
             ? "Free 无订阅（不适用支付复审）"
             : recentLocalUpgrade24h
             ? `本地观测到 24h 内升级${subAgeText ? `（距今 ${subAgeText}）` : ""} · 敏感期内`
+            : isStoreManagedNoDate
+            ? "未返回扣款日 · 24h 内新购请自查"
             : subAgeText == null
             ? "未读到订阅开通时间（待核验）"
             : inPayWindow
@@ -969,7 +964,7 @@ export function AccountAuditPage() {
         ? "Free 无订阅，暂不涉及支付渠道复审；未来升级订阅请严守一卡一号与四同原则。"
         : hasBillingFlag
         ? `云端检出账单/订阅受限标记（${billingDangerFlags.join(" / ")}），建议优先核实官方账单状态。`
-        : `${paymentChannelText} · ${subSummaryPart} · 云端 0 条账单异常 · 卡源需自行核对。`,
+        : `${paymentChannelText} · 云端 0 条账单异常 · 卡源需自行核对。`,
       cols: 3,
       metrics: [
         {
@@ -3035,11 +3030,9 @@ export function AccountAuditPage() {
                     isViewingHistory && viewReport.auditedAtMs > 0
                       ? viewReport.auditedAtMs
                       : Date.now();
-                  const endsAtRaw = viewReport.cloudSnapshot?.subscriptionEndsAt;
-                  const isExpired = Boolean(
-                    endsAtRaw &&
-                      /^\d{4}-\d{2}-\d{2}/.test(endsAtRaw) &&
-                      Date.parse(endsAtRaw) < profileNowMs - 86_400_000
+                  const isExpired = isSubscriptionExpired(viewReport, profileNowMs);
+                  const displayRenewLabel = formatRenewLabelForDisplay(
+                    viewReport.subscriptionRenewLabel,
                   );
                   const rawDays = viewReport.subscriptionAgeDays;
                   const allowProfileCliFallback = canFallbackCliAges(viewReport);
@@ -3095,6 +3088,10 @@ export function AccountAuditPage() {
                   const profileSubText = isFreeAccount
                     ? null
                     : formatDurationAge(profileSubHours, rawDays);
+                  const isStoreOnlyRenewLabel =
+                    !isExpired &&
+                    profileSubText == null &&
+                    isStoreManagedRenewLabel(displayRenewLabel);
                   const profileDeviceText = formatDurationAge(
                     viewReport.localDeviceAgeHours != null
                       ? resolveAgeHours(viewReport.localDeviceAgeHours, null, profileNowMs)
@@ -3107,19 +3104,10 @@ export function AccountAuditPage() {
                       : null,
                     viewReport.localDeviceAgeDays,
                   );
-                  const safeProfileRawDays =
-                    rawDays != null && Number.isFinite(rawDays)
-                      ? Math.max(0, Math.floor(rawDays))
-                      : profileSubHours != null && Number.isFinite(profileSubHours)
-                      ? Math.max(0, Math.floor(profileSubHours / 24))
-                      : null;
-                  const cycleDay = safeProfileRawDays != null ? (safeProfileRawDays % 30) + 1 : null;
                   const planTag =
                     viewReport.plan && viewReport.plan !== "未知" ? viewReport.plan : "订阅";
                   const subPrimaryLabel = isExpired
                     ? `${planTag} 已过期`
-                    : cycleDay != null
-                    ? `${planTag} 订阅 · 第 ${cycleDay} 天`
                     : `${planTag} 订阅`;
                   const channelLabel =
                     viewReport.merchantChannel && viewReport.merchantChannel.trim()
@@ -3205,6 +3193,13 @@ export function AccountAuditPage() {
                         <span style={{ opacity: 0.55 }}>·</span>
                         {isFreeAccount ? (
                           <span>Free 免费版</span>
+                        ) : isStoreOnlyRenewLabel ? (
+                          <span
+                            data-testid="audit-sub-store-label"
+                            title="应用商店内购的续费周期由商店托管，官方网页接口不返回具体日期"
+                          >
+                            {displayRenewLabel}
+                          </span>
                         ) : (
                           <button
                             type="button"
@@ -3231,7 +3226,7 @@ export function AccountAuditPage() {
                           >
                             <span>
                               {subShowExpire
-                                ? viewReport.subscriptionRenewLabel
+                                ? displayRenewLabel
                                 : isExpired
                                 ? `${planTag} 已过期`
                                 : profileSubText != null

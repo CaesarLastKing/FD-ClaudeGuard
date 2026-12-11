@@ -98,6 +98,9 @@ pub struct ClaudeConn {
     #[serde(default)]
     pub started_at_ms: Option<i64>,
     pub bytes_label: String,
+    /// 连接累计字节数（upload + download，仅后端内部用于网页端真实流量增长判定，不序列化给前端）
+    #[serde(skip)]
+    pub total_bytes: u64,
     /// 域名业务分类（core_api / web_chat / feature_flag / asset_cdn / kyc_verify / cf_shield / payment / telemetry / update_status / oauth / local_ip / unknown_new）
     #[serde(default)]
     pub domain_category: String,
@@ -797,15 +800,14 @@ fn load_live_conn_domain_rules_cached() -> (Vec<String>, Vec<String>, bool) {
     val
 }
 
-/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接（单次 JSON 解析 + 按需懒加载 Win32 端口表，消除重复反序列化与冗余内核态大表复制）
-pub async fn get_live_claude_connections_on(ep: &MihomoEndpoint) -> Vec<ClaudeConn> {
+/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接，区分「拉取成功（含空列表）」与「请求/解析失败（None）」；
+/// 供防泄漏雷达与网页端流量追踪器在瞬态拉取失败时保留基线，防止误清连接表导致恢复首拍集体误判活跃。
+pub async fn try_get_live_claude_connections_on(ep: &MihomoEndpoint) -> Option<Vec<ClaudeConn>> {
     let Ok((200, body)) = mihomo_request(ep, "GET", "/connections", None).await else {
-        return Vec::new();
+        return None;
     };
     tokio::task::spawn_blocking(move || {
-        let Ok(val) = serde_json::from_str::<Value>(&body) else {
-            return Vec::new();
-        };
+        let val = serde_json::from_str::<Value>(&body).ok()?;
         let (tcp_map, udp_map) = if mihomo_connections_value_need_local_port_lookup(&val) {
             build_local_port_process_map()
         } else {
@@ -815,17 +817,25 @@ pub async fn get_live_claude_connections_on(ep: &MihomoEndpoint) -> Vec<ClaudeCo
             )
         };
         let (custom_claude, custom_reject, lock_cf) = load_live_conn_domain_rules_cached();
-        parse_claude_connections_value_with_options(
+        Some(parse_claude_connections_value_with_options(
             &val,
             &tcp_map,
             &udp_map,
             &custom_claude,
             &custom_reject,
             lock_cf,
-        )
+        ))
     })
     .await
-    .unwrap_or_default()
+    .ok()
+    .flatten()
+}
+
+/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接（失败回退空表，供列表展示接口使用）
+pub async fn get_live_claude_connections_on(ep: &MihomoEndpoint) -> Vec<ClaudeConn> {
+    try_get_live_claude_connections_on(ep)
+        .await
+        .unwrap_or_default()
 }
 
 /// 毫秒级自动掐断明确直连（DIRECT）或命中禁区节点（HK/MO/CN/RU 等）的高危泄漏连接，先止血再预警。

@@ -24,9 +24,9 @@ use crate::killswitch::safety::{read_rwlock_recover, write_rwlock_recover};
 use crate::killswitch::{
     auto_cut_severe_leaks_on, cleanup_all_guard_firewall_rules,
     close_all_live_claude_connections_on, close_mihomo_connection, get_live_claude_connections,
-    get_live_claude_connections_on, has_active_guard_firewall_rules, has_active_wake_rules,
-    release_killswitch, trigger_four_layer_killswitch,
-    try_acquire_killswitch_trigger_lock, ClaudeConn, KillSwitchState,
+    has_active_guard_firewall_rules, has_active_wake_rules, release_killswitch,
+    trigger_four_layer_killswitch, try_acquire_killswitch_trigger_lock, ClaudeConn,
+    KillSwitchState,
 };
 use crate::maintenance::{
     backups_dir, clear_all_backups_in,
@@ -6716,7 +6716,7 @@ fn spawn_background_engines(app: AppHandle) {
                                         let tev = serde_json::json!({
                                             "category": "tool_diag",
                                             "event_type": "runtime_hot_killswitch",
-                                            "level": "error",
+                                            "level": "warn",
                                             "tag": "killswitch",
                                             "signature": hot_reason,
                                             "repeat_count": 1,
@@ -6942,7 +6942,12 @@ fn spawn_background_engines(app: AppHandle) {
                             .read()
                             .map(|c| c.auto_kill_switch)
                             .unwrap_or(true);
-                        let live_conns = get_live_claude_connections_on(ep).await;
+                        let Some(live_conns) =
+                            killswitch::try_get_live_claude_connections_on(ep).await
+                        else {
+                            // Mihomo /connections 瞬态拉取失败时保留既有流量追踪基线与上次告警态，绝不喂空表导致恢复首拍集体误判活跃
+                            continue;
+                        };
                         let mut cut_summaries: Vec<String> = Vec::new();
                         let mut cut_ids = std::collections::HashSet::<String>::new();
                         if auto_cut_enabled {
@@ -6981,7 +6986,9 @@ fn spawn_background_engines(app: AppHandle) {
                             }
                         }
                         // 复用已拉取的 Mihomo 实时连接，零额外开销记录网页端/客户端/CLI 活跃时间戳
-                        let (mut seen_web, mut seen_desktop, mut seen_cli) = (false, false, false);
+                        // 网页端仅统计 claude.ai 且有真实流量字节增长的连接，避免浏览器后台空挂标签页虚增时长
+                        let (mut seen_desktop, mut seen_cli) = (false, false);
+                        let mut web_conns: Vec<(&str, &str, u64)> = Vec::new();
                         for c in &live_conns {
                             if cut_ids.contains(&c.id)
                                 || !crate::telemetry::is_core_claude_activity_conn(
@@ -6993,17 +7000,14 @@ fn spawn_background_engines(app: AppHandle) {
                                 continue;
                             }
                             match c.client_surface.as_str() {
-                                "web" => seen_web = true,
+                                "web" => web_conns.push((&c.id, &c.host, c.total_bytes)),
                                 "desktop" => seen_desktop = true,
                                 "cli" => seen_cli = true,
                                 _ => {}
                             }
                         }
-                        crate::telemetry::note_live_claude_surfaces(
-                            seen_web,
-                            seen_desktop,
-                            seen_cli,
-                        );
+                        let seen_web = crate::process::surface::observe_web_chat_traffic_active(web_conns);
+                        crate::telemetry::note_live_claude_surfaces(seen_web, seen_desktop, seen_cli);
                         // P2-4：仅按实际 DELETE 成功的连接 ID 精确隐藏，掐流失败的高危连接继续保持告警不漏报
                         let live_anom = live_conns
                             .into_iter()
@@ -10368,7 +10372,7 @@ mod window_size_tests {
                 let _ = super::fetch_configs(&ep_now).await;
                 if i.is_multiple_of(3) {
                     let _ = crate::killswitch::build_local_port_process_map();
-                    let _ = super::get_live_claude_connections_on(&ep_now).await;
+                    let _ = crate::killswitch::get_live_claude_connections_on(&ep_now).await;
                 }
             }
             if i.is_multiple_of(2) {
@@ -10387,7 +10391,7 @@ mod window_size_tests {
         for i in 0..ticks {
             let _ = super::fetch_configs(&cached_ep).await;
             if i.is_multiple_of(3) {
-                let _ = super::get_live_claude_connections_on(&cached_ep).await;
+                let _ = crate::killswitch::get_live_claude_connections_on(&cached_ep).await;
             }
             if i.is_multiple_of(2) {
                 let _ = crate::process::list_claude_processes();

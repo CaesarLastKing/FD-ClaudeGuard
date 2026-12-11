@@ -177,7 +177,8 @@ fn build_claude_conn_from_item(
 
     let upload = item.get("upload").and_then(|v| v.as_u64()).unwrap_or(0);
     let download = item.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
-    let bytes_label = format_bytes(upload + download);
+    let total_bytes = upload.saturating_add(download);
+    let bytes_label = format_bytes(total_bytes);
     let start_raw = item.get("start").and_then(|v| v.as_str()).unwrap_or("");
     let time = start_raw.get(11..19).unwrap_or("--:--:--").to_string();
     let started_at_ms = parse_rfc3339_start_ms(start_raw);
@@ -205,6 +206,7 @@ fn build_claude_conn_from_item(
         time,
         started_at_ms,
         bytes_label,
+        total_bytes,
         domain_category: domain_category.into(),
         purpose_label: purpose_label.into(),
         purpose_detail: purpose_detail.into(),

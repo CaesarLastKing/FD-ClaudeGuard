@@ -12,8 +12,15 @@ pub mod disambiguate;
 pub mod local_scan;
 pub mod score;
 pub mod statusline_bridge;
+pub mod subscription_label;
 
 use chrono::{DateTime, Utc};
+#[cfg(test)]
+use subscription_label::estimate_next_renew_mmdd;
+use subscription_label::{
+    is_store_managed_without_dates, pick_trusted_cloud_subscription_date,
+    resolve_subscription_renew_label, should_suppress_cli_sub_age,
+};
 use cloud_probe::{
     probe_session_key_readonly, CloudProbeError, CloudProbeErrorCode, CloudProbeOptions,
     CloudProbeSnapshot,
@@ -1935,19 +1942,6 @@ fn format_short_age(ts_ms: i64, now_ms: i64) -> String {
     }
 }
 
-/// 计算指定公历年月的真实天数（精确处理 28/29/30/31 与闰年）
-fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-            if is_leap { 29 } else { 28 }
-        }
-        _ => 28,
-    }
-}
-
 /// 有效当前订阅周期起点的胜出真源（确保订阅时长与预计续费日永远同源，杜绝同页分裂）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SubscriptionAnchorSource {
@@ -2029,26 +2023,6 @@ fn resolve_effective_subscription_anchor_iso(
     (None, None)
 }
 
-/// R2-P1 + R3-P1-2 纯函数：判定云端缓存的 `subscription_ends_at` 是否仍属于当前有效付费周期
-fn should_trust_cloud_subscription_ends_at(
-    local_paid_overrides_cloud_free: bool,
-    anchor_source: Option<SubscriptionAnchorSource>,
-    cloud_verified_at_ms: i64,
-    inferred_upgrade_at_ms: Option<i64>,
-) -> bool {
-    if local_paid_overrides_cloud_free {
-        return false;
-    }
-    if anchor_source == Some(SubscriptionAnchorSource::InferredReupgrade) {
-        if let Some(inf_ms) = inferred_upgrade_at_ms {
-            if cloud_verified_at_ms < inf_ms {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 /// 安全红队 P0-6 + R4-P0-1 + R5-P0-1 纯函数：校验实时 Mihomo 状态是否允许携带明文 `sessionKey` 发起云端只读核验
 /// 强制 Fail-Closed：严禁 `DIRECT`/`COMPATIBLE`/`PASS`/`REJECT-DROP`/禁区节点、严禁 `Rule` 模式缺失 `claude.ai -> Claude-Fixed` 首命中
 fn validate_clash_route_for_cloud_sk_probe(
@@ -2093,32 +2067,6 @@ fn validate_clash_route_for_cloud_sk_probe(
         ));
     }
     Ok(())
-}
-
-fn estimate_next_renew_mmdd(sub_created_iso: Option<&str>, now_ms: i64) -> Option<String> {
-    let dt = DateTime::parse_from_rfc3339(sub_created_iso?)
-        .ok()?
-        .with_timezone(&Utc);
-    // P2-3 修复：拒绝未来/时钟倒拨时间戳，防止算出早于订阅创建日的荒谬续费日
-    crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms)?;
-    let day = dt.format("%d").to_string().parse::<u32>().ok()?;
-    let now = DateTime::<Utc>::from_timestamp_millis(now_ms)?;
-    let (mut y, mut m) = (
-        now.format("%Y").to_string().parse::<i32>().ok()?,
-        now.format("%m").to_string().parse::<u32>().ok()?,
-    );
-    let cur_day = now.format("%d").to_string().parse::<u32>().ok()?;
-    // P1-5 修复：先按当月真实天数夹逼出当月账单日再比较翻页，防止 31 日订阅在 2 月 28 日或小月 30 日当天卡死不翻月
-    let due_day_this_month = day.min(days_in_month(y, m));
-    if cur_day >= due_day_this_month {
-        m += 1;
-        if m > 12 {
-            m = 1;
-            y += 1;
-        }
-    }
-    let clamped_day = day.min(days_in_month(y, m));
-    Some(format!("预计续费 ~{:02}-{:02}", m, clamped_day))
 }
 
 /// 纯函数：检测本机近 7 天是否存在「多号额度用尽高频接替」特征
@@ -2636,7 +2584,11 @@ pub fn build_account_audit_report_with_known(
     };
     let inferred_sub_age_days = inferred_sub_age_hours.map(|h| h / 24);
     let inferred_sub_pair = (inferred_sub_age_days, inferred_sub_age_hours);
-    let cli_sub_pair = if allow_cli_ages {
+    let is_iap_without_cloud_dates =
+        is_store_managed_without_dates(cloud_verified, &merchant_channel, cloud_snap.as_ref());
+    let allow_cli_sub = allow_cli_ages
+        && !should_suppress_cli_sub_age(cloud_verified, &merchant_channel, cloud_snap.as_ref());
+    let cli_sub_pair = if allow_cli_sub {
         (
             local.claude_json.subscription_age_days,
             local.claude_json.subscription_age_hours,
@@ -2651,8 +2603,7 @@ pub fn build_account_audit_report_with_known(
     let has_recent_inferred_upgrade_24h = !plan.eq_ignore_ascii_case("Free")
         && inferred_local_upgrade_at_ms
             .and_then(|ts| crate::config::elapsed_ms_checked(ts, now_ms))
-            .map(|elapsed| elapsed < 86_400_000)
-            .unwrap_or(false);
+            .is_some_and(|e| e < 86_400_000);
     let primary_is_free = plan.eq_ignore_ascii_case("Free");
     let prefer_inferred_upgrade =
         local_paid_overrides_cloud_free || (!cloud_verified && has_recent_inferred_upgrade_24h);
@@ -2666,7 +2617,7 @@ pub fn build_account_audit_report_with_known(
                 .and_then(|s| s.subscription_created_at.as_deref()),
             cloud_snap.as_ref().map(|s| s.verified_at_ms),
             inferred_local_upgrade_at_ms,
-            allow_cli_ages,
+            allow_cli_sub,
             prefer_inferred_upgrade,
             now_ms,
         )
@@ -2777,27 +2728,21 @@ pub fn build_account_audit_report_with_known(
 
     // BUG-P1-16 + v0.4.35 + P1-4 + R2-P1：预计续费与订阅时长共用前置唯一 `effective_sub_anchor_iso`；
     // 若本地复购覆盖旧 Free 快照或云端快照核验时间早于新复购时间，绝不展示旧周期过期的 `subscription_ends_at`
-    let (subscription_renew_label, subscription_renew_is_estimated) = if primary_is_free {
-        ("Free 无订阅".into(), false)
-    } else {
-        let trusted_cloud_ends = cloud_snap.as_ref().and_then(|s| {
-            let ends = s.subscription_ends_at.as_deref()?;
-            should_trust_cloud_subscription_ends_at(
-                local_paid_overrides_cloud_free,
-                anchor_source,
-                s.verified_at_ms,
-                inferred_local_upgrade_at_ms,
-            )
-            .then_some(ends)
-        });
-        match trusted_cloud_ends {
-            Some(ends) => (format!("到期 {ends}"), false),
-            None => match estimate_next_renew_mmdd(effective_sub_anchor_iso.as_deref(), now_ms) {
-                Some(est) => (est, true),
-                None => ("预计续费 未知".into(), true),
-            },
-        }
-    };
+    let trusted_cloud_date = pick_trusted_cloud_subscription_date(
+        cloud_snap.as_ref(),
+        local_paid_overrides_cloud_free,
+        anchor_source == Some(SubscriptionAnchorSource::InferredReupgrade),
+        inferred_local_upgrade_at_ms,
+    );
+    let (subscription_renew_label, subscription_renew_is_estimated) =
+        resolve_subscription_renew_label(
+            primary_is_free,
+            trusted_cloud_date,
+            effective_sub_anchor_iso.as_deref(),
+            is_iap_without_cloud_dates,
+            &merchant_channel,
+            now_ms,
+        );
 
     // 3 层零风控额度计算（跨端不同号或桌面 Free 号绝不误借 CLI 旧号额度缓存）
     let allow_cli_usage_fallback = !primary_is_free && primary_matches_cli;
@@ -4454,6 +4399,8 @@ pub struct CheckSkAccountDto {
     pub account_age_days: Option<u64>,
     pub subscription_age_days: Option<u64>,
     pub subscription_ends_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_ends_at_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4601,6 +4548,7 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
             account_age_days: snap.account_age_days,
             subscription_age_days: snap.subscription_age_days,
             subscription_ends_at: snap.subscription_ends_at,
+            subscription_ends_at_kind: snap.subscription_ends_at_kind,
         },
         cloud_status: CheckSkCloudStatusDto {
             chat_available: snap.chat_available,
@@ -4838,6 +4786,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: Some("2026-12-22".into()),
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -5068,6 +5017,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -5583,6 +5533,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -5678,6 +5629,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -5836,6 +5788,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -5915,6 +5868,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -6160,6 +6114,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: Some("2026-11-15T00:00:00Z".into()),
             subscription_ends_at: Some("2026-12-15".into()),
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -6244,6 +6199,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -6339,6 +6295,7 @@ mod tests {
                 subscription_age_hours: None,
                 subscription_created_at: None,
                 subscription_ends_at: None,
+                subscription_ends_at_kind: None,
                 chat_available: true,
                 chat_probe_state: "ok".into(),
                 is_banned: false,
@@ -6437,6 +6394,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
+            subscription_ends_at_kind: None,
             chat_available: !banned,
             chat_probe_state: if banned { "restricted" } else { "ok" }.into(),
             is_banned: banned,
@@ -6584,6 +6542,7 @@ mod tests {
                 subscription_age_hours: None,
                 subscription_created_at: None,
                 subscription_ends_at: None,
+                subscription_ends_at_kind: None,
                 chat_available: true,
                 chat_probe_state: "ok".into(),
                 is_banned: false,
@@ -6731,6 +6690,7 @@ mod tests {
                 subscription_age_hours: None,
                 subscription_created_at: None,
                 subscription_ends_at: None,
+                subscription_ends_at_kind: None,
                 chat_available: true,
                 chat_probe_state: "ok".into(),
                 is_banned: false,
@@ -6864,6 +6824,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: None,
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -7015,6 +6976,7 @@ mod tests {
                 subscription_age_hours: None,
                 subscription_created_at: None,
                 subscription_ends_at: None,
+                subscription_ends_at_kind: None,
                 chat_available: true,
                 chat_probe_state: "ok".into(),
                 is_banned: false,
@@ -7111,6 +7073,7 @@ mod tests {
                 subscription_age_hours: sub_h,
                 subscription_created_at: None,
                 subscription_ends_at: None,
+                subscription_ends_at_kind: None,
                 chat_available: true,
                 chat_probe_state: "ok".into(),
                 is_banned: false,
@@ -7364,6 +7327,7 @@ mod tests {
             subscription_age_hours: None,
             subscription_created_at: None,
             subscription_ends_at: subscription_ends_at.map(str::to_string),
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -7853,6 +7817,7 @@ mod tests {
             subscription_age_hours: Some(30 * 24),
             subscription_created_at: None,
             subscription_ends_at: None,
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,
@@ -7926,6 +7891,7 @@ mod tests {
             subscription_age_hours: Some(720),
             subscription_created_at: None,
             subscription_ends_at: None,
+            subscription_ends_at_kind: None,
             chat_available: true,
             chat_probe_state: "ok".into(),
             is_banned: false,

@@ -7,11 +7,19 @@
 
 ---
 
-## [0.5.3] - 2026-12-10
+## [0.5.4] - 2026-12-10
 
-> 本版本是自 `v0.4.39` 之后的首个正式发布版本，完整包含 `v0.4.40 ~ v0.5.3` 内部迭代的全部新功能、优化与修复。
+> 本版本是自 `v0.4.39` 之后的首个正式发布版本，完整包含 `v0.4.40 ~ v0.5.4` 内部迭代的全部新功能、优化与修复。
 
 ### [重要][安全] 根治 Mihomo v1.19+ 切网/唤醒 Fake-IP 误熔断、锁定节点防漂移、免 UAC 启动器与 AGY 探测升级
+- **订阅周期真实化与简约 UI 展示（`account_audit` + `AccountAuditPage`）**：
+  - 拆分 `account_audit::subscription_label` 与前端 `src/lib/subscriptionDisplay.ts` 独立纯函数模块，恢复标准格式并同步压缩存量超大文件体积；
+  - 补齐 Anthropic `/subscription_details` 候选到期/下次扣款字段（`next_charge_at` / `next_charge_date` / `plan_ending_at` / `plan_ending_before`，按优先级跳过 `null` 提取），严格区分「下次扣款 YYYY-MM-DD」（不参与过期判断）与「到期 YYYY-MM-DD」语义，统一友好日期展示杜绝原始 ISO 时间串渗入标签，彻底移除组织创建日兜底与残留 `% 30` 伪算；
+  - 对 Apple / Google 应用商店托管内购（官方网页接口日期字段全 `null`），禁用本地 `.claude.json` 旧订阅时长回退，简约诚实展示「周期见 App Store / Google Play · 扣款日见商店 / 未返回扣款日 · 24h 内新购请自查」。
+- **网页端时长统计去噪、AGY 假绿修复与热熔断遥测级别修正（`process::surface` + `mihomo::agy_probe` + `lib.rs`）**：
+  - 网页端活跃统计收窄为仅认 `claude.ai` 且按连接累计自上次判活以来的流量增量（达到 `>= 512B` 判活并重置，或新建显著有效连接 `>= 8192B`），并在 `/connections` 瞬态拉取失败时保留追踪基线，兼顾过滤后台空挂/重连噪声与识别缓慢流式输出（涓流）对话；
+  - 修复 AGY `cloudcode` 路将 5xx / 429 / 未知状态误判为 `Some(false)` 导致 API 超时时假绿成 `AGY ✓` 的缺陷（抽离 `classify_cloudcode_status`，仅 2xx 及跳转 Google 登录页判可达，403/451 及跳往限区页判限区，5xx/429 等一律归无结论）；
+  - `runtime_hot_killswitch` L2 遥测级别由 `error` 修正为 `warn`（防护生效告警而非程序故障）。
 - **根治休眠唤醒与网卡抖动安全窗误熔断（`wake_policy` + `pipe_client`）**：
   - 修复 Mihomo v1.19+ `GET /configs` 默认不返回 `dns` 字段时被错误回落为 `dns=normal`、导致 15s 唤醒/切网安全窗与 800ms 断连瞬态复查持续判定 `config_incomplete` 并 100% 升级 4 层误熔断的严重缺陷；
   - `parse_configs_body_cached` 对缺失 `dns` 诚实标注 `unreported`；安全窗与瞬态复查接入统一实时 Fake-IP 探针（Windows 下使用 `DnsQuery_W` 绕过本地缓存直查 `DNS_TYPE_A` 并严格过滤 `DnsSectionAnswer`，同步阻断非 Fake-IP IPv4 与混合公网 IPv4，同时规避 `dns.ipv6: false` 下显式强查 `AAAA` 诱发 Windows SMHNR 副网卡回出公网 IPv6 导致误熔断）。
@@ -37,7 +45,7 @@
   - 开机自启托盘初始化改为多轮退避重试 + 幂等检查，彻底避免 Windows 登录 Shell 尚未就绪时静默崩溃退出；
   - 安全关键路径（Kill-Hold 盯防、500ms 防裸奔雷达、深度核验防撞、热熔断残留统计）全部强制直读内核实时进程快照（`list_claude_processes_fresh`），常规缓存收紧至 `200ms`；背靠背后台预检改按采样起点时间戳判定，消除事件驱动安全复检 TOCTOU 漏检。
 - **安装器与 Sidecar 安全/体验加固**：
-  - NSIS 管理员安装钩子彻底移除对任意用户可控旧目录执行 `Delete`/`RMDir` 的代码路径（根除祖先 Junction LPE 隐患），补齐 `HKCU\Software\fdtools\FD Claude Guard` 残留清理，并精准识别双击新版安装包触发的「升级前先卸旧」场景，避免覆盖升级时误拆用户 `statusLine` 与误弹卸载提示；
+  - NSIS 管理员安装钩子移除对用户可控旧安装目录（自定义旧路径与 `%LOCALAPPDATA%\FD Claude Guard`）的文件删除与 `RMDir` 路径（消除安装目录重解析点 / TOCTOU 任意文件删除风险，仅清理旧 currentUser 快捷方式与 HKCU 注册表项），补齐 `HKCU\Software\fdtools\FD Claude Guard` 残留清理，并精准识别双击新版安装包触发的「升级前先卸旧」场景，避免覆盖升级时误拆用户 `statusLine` 与误弹卸载提示；
   - `fd-quota-bridge.exe` 对 `.claude.json` 的读取上限同步提升至 `8 MiB`（与主程序对齐），并新增 `metrics/statusline-skip.cnt` 超 `512 KiB` 按小时自动轮转与卸载清理。
 
 ### [性能] 后台常驻 CPU 与磁盘 IO 全面降耗（防封 300ms 检出延迟零劣化）

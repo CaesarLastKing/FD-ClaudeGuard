@@ -66,6 +66,36 @@ pub(crate) fn region_block_redirect_target(location: &str) -> Option<String> {
     }
 }
 
+/// 纯函数：分类 `daily-cloudcode-pa.sandbox.googleapis.com` 在无跳转模式下的 HTTP 响应：
+/// - `Some(true)`（明确限区）：`403` / `451`，或 `3xx` 且 `Location` 指向送中/限区页；
+/// - `Some(false)`（确认可达）：`2xx`，或 `3xx` 且 `Location` 经严格 URL 解析为 `https://accounts.google.com` / `https://accounts.youtube.com` 登录页；
+/// - `None`（无结论）：`5xx`、`429`、其他 `4xx`、伪造子域/查询串欺骗或未知 `3xx` 跳转，绝不把服务异常或门户劫持假绿成 `AGY ✓`。
+pub(crate) fn classify_cloudcode_status(status: u16, location: &str) -> Option<bool> {
+    if matches!(status, 403 | 451) {
+        return Some(true);
+    }
+    if (300..400).contains(&status) {
+        if region_block_redirect_target(location).is_some() {
+            return Some(true);
+        }
+        if let Ok(parsed) = reqwest::Url::parse(location.trim()) {
+            if parsed.scheme() == "https"
+                && matches!(
+                    parsed.host_str(),
+                    Some("accounts.google.com" | "accounts.youtube.com")
+                )
+            {
+                return Some(false);
+            }
+        }
+        return None;
+    }
+    if (200..300).contains(&status) {
+        return Some(false);
+    }
+    None
+}
+
 fn location_header(resp: &reqwest::Response) -> &str {
     resp.headers()
         .get("location")
@@ -123,11 +153,7 @@ async fn run_single_agy_probe_attempt(
 
     let cloudcode_fut = async {
         match client.get(AGY_CLOUDCODE_URL).send().await {
-            Ok(r) => Some(
-                matches!(r.status().as_u16(), 403 | 451)
-                    || (r.status().is_redirection()
-                        && region_block_redirect_target(location_header(&r)).is_some()),
-            ),
+            Ok(r) => classify_cloudcode_status(r.status().as_u16(), location_header(&r)),
             Err(_) => None,
         }
     };
@@ -225,6 +251,67 @@ mod tests {
         assert!(!needs_agy_backfill("ok", "restricted"));
         assert!(!needs_agy_backfill("blocked", "unknown"));
         assert!(!needs_agy_backfill("unknown", "unknown"));
+    }
+
+    #[test]
+    fn classify_cloudcode_status_prevents_false_green_on_5xx_429_and_unknown_3xx() {
+        // 5xx、429 及其他未明确状态必须返回 None（无结论），不得在 API 路超时时假绿为 AGY ✓
+        for status in [500u16, 502, 503, 504, 429, 404, 400] {
+            assert_eq!(
+                classify_cloudcode_status(status, ""),
+                None,
+                "status={status} 不得被判成可达或限区"
+            );
+            assert_eq!(
+                combine_agy_probe_signals(false, None, classify_cloudcode_status(status, "")),
+                ("unknown", "AGY 待测")
+            );
+        }
+        // 403 / 451 与跳往限区页/送中页 → Some(true)
+        assert_eq!(classify_cloudcode_status(403, ""), Some(true));
+        assert_eq!(classify_cloudcode_status(451, ""), Some(true));
+        assert_eq!(
+            classify_cloudcode_status(302, "https://ai.google.dev/unavailable"),
+            Some(true)
+        );
+        assert_eq!(
+            classify_cloudcode_status(302, "https://www.google.com.hk/?hkredirect=1"),
+            Some(true)
+        );
+        // 2xx 与跳往 Google 登录页 → Some(false)（保持 API 超时但 cloudcode 302 登录页仍判通过）
+        assert_eq!(classify_cloudcode_status(200, ""), Some(false));
+        assert_eq!(
+            classify_cloudcode_status(302, "https://accounts.google.com/ServiceLogin?continue=..."),
+            Some(false)
+        );
+        assert_eq!(
+            combine_agy_probe_signals(
+                false,
+                None,
+                classify_cloudcode_status(302, "https://accounts.google.com/ServiceLogin"),
+            ),
+            ("ok", "AGY ✓")
+        );
+        // 空 Location、门户劫持或伪造子域/查询参数/明文 HTTP 欺骗的 302 → 一律返回 None（绝不假绿）
+        for spoof in [
+            "",
+            "https://captive.portal.local/",
+            "https://captive.portal.local/auth?next=https://accounts.google.com/ServiceLogin",
+            "https://accounts.google.com.evil.example/login",
+            "https://proxy.blocked.example/ServiceLogin",
+            "http://accounts.google.com/ServiceLogin",
+            "/ServiceLogin",
+        ] {
+            assert_eq!(
+                classify_cloudcode_status(302, spoof),
+                None,
+                "欺骗 Location={spoof:?} 绝不得判为可达"
+            );
+            assert_eq!(
+                combine_agy_probe_signals(false, None, classify_cloudcode_status(302, spoof)),
+                ("unknown", "AGY 待测")
+            );
+        }
     }
 
     #[tokio::test]
