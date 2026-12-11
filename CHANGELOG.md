@@ -9,6 +9,8 @@
 
 ## [0.5.3] - 2026-12-10
 
+> 本版本是自 `v0.4.39` 之后的首个正式发布版本，完整包含 `v0.4.40 ~ v0.5.3` 内部迭代的全部新功能、优化与修复。
+
 ### [重要][安全] 根治 Mihomo v1.19+ 切网/唤醒 Fake-IP 误熔断、锁定节点防漂移、免 UAC 启动器与 AGY 探测升级
 - **根治休眠唤醒与网卡抖动安全窗误熔断（`wake_policy` + `pipe_client`）**：
   - 修复 Mihomo v1.19+ `GET /configs` 默认不返回 `dns` 字段时被错误回落为 `dns=normal`、导致 15s 唤醒/切网安全窗与 800ms 断连瞬态复查持续判定 `config_incomplete` 并 100% 升级 4 层误熔断的严重缺陷；
@@ -18,13 +20,11 @@
   - `sync_clash_selection_everywhere` 改为显式传播错误并在失败时清理豁免槽，杜绝切换失败仍误写 `profiles.yaml` 或弹假恢复通知；新增无 TTL 依赖的修复事务追踪守卫，确保弱网/多步一键修复后确定性落盘新锁；DNS 热重载与深度核验恢复统一校验 `Claude-Fixed` 白名单并优先恢复有效锁定节点。
 - **优化 AGY (Google Antigravity) 节点探测流程与强制重测闭环（`mihomo::agy_probe`）**：
   - 拆分独立 AGY 探针子模块：`www.google.com` 改用 `HEAD` 仅检查 `Location` 送中头，`daily-cloudcode-pa.sandbox.googleapis.com` 改用无跳转模式省去 302 登录页拉取开销，并配备独立代理连接池与 `6s → 7s` 冷握手自动重试，根治高延迟住宅节点因 4s 超时批量误判「AGY 待测」的问题；
-  - 强制重测当前分组/固定单 IP 与刷新当前节点前自动清除内存旧缓存，且当前节点磁盘缓存为「AGY 待测」时自动补测并回写 72h 缓存。
+  - 强制重测当前分组/固定单 IP 与刷新当前节点前自动清除内存旧缓存，且当前节点磁盘缓存为「AGY 待测」时自动补测（受 5 分钟内存缓存节流，杜绝每次刷新重复外连），仅拿到确定结论时回写 72h 缓存；无跳转模式下 3xx 改按 `Location` 判定，跳往送中/限区页一律判「AGY 限区」，其余跳转视为无结论，绝不误判「AGY ✓」。
 - **免 UAC 快捷方式启动器与 NSIS 完整生命周期（`fd-launcher.exe` + `single_instance` + `hooks.nsh`）**：
   - 新增无管理员清单的轻量启动器 `fd-launcher.exe`，桌面与开始菜单快捷方式（含开始屏幕磁贴与 GUI Finish 页创建路径）统一指向启动器：主程序已运行时直接触发命名唤醒事件零 UAC 唤出主控制台，未运行时再经 `ShellExecute` 走正常 UAC 拉起；
   - 唤醒事件采用最小权限 SDDL（优先显式 `O:BA` 兼容域控 `Nodefaultadminowner=1`，交互用户仅 `READ_CONTROL | SYNCHRONIZE | EVENT_MODIFY_STATE`）、`CreateEventW` 后紧接检查 `ERROR_ALREADY_EXISTS` 拒绝复用抢注事件、400ms 节流退避防洪水，启动器端经 `GetSecurityInfo` + `IsWellKnownSid` 验明属主为 `Administrators`/`SYSTEM` 后才置位；
   - NSIS 卸载钩子补齐指向 `fd-launcher.exe` 快捷方式的 `UnpinShortcut` 与删除清理，安装/卸载前同步结束残留 `fd-launcher.exe`，`.onGUIEnd` 校验 `IPersistFile::Load` 返回值防空壳覆写。
-
-## [0.5.0] - 2026-12-10
 
 ### [重要][安全] Windows 外部字节无损解码、熔断状态机全量收口与安装器防 LPE 加固
 - **根治 Windows 注册表 UTF-16LE 与中文 GBK 控制台输出解码缺陷**：

@@ -2826,7 +2826,8 @@ pub async fn build_node_report() -> NodeReport {
 }
 
 /// 获取当前节点的双平台（Claude + AGY）实测结果：
-/// - `force_reprobe=true` 或缓存缺失/AGY 仍为 `unknown` 时，先清内存旧缓存再实时探测并回写 72h 磁盘缓存；
+/// - `force_reprobe=true`（调用方已清空内存缓存）或磁盘缓存缺失/AGY 仍为 `unknown` 时实时探测（补测受 5 分钟内存缓存节流），
+///   仅强制重测或拿到 AGY 确定结论时回写 72h 磁盘缓存；
 /// - 其余情况直接复用 72h 磁盘缓存，保持零外网开销。
 async fn resolve_current_node_dual_ai(
     display_current_node: &str,
@@ -2854,11 +2855,11 @@ async fn resolve_current_node_dual_ai(
             };
         }
     }
-    if let Ok(mut cache) = dual_ai_cache().write() {
-        cache.remove(display_current_node);
-    }
+    // 补测仍受 `probe_dual_ai_via_proxy` 内 5 分钟内存缓存节流（强制重测已由调用方 `clear_dual_ai_cache` 清空），
+    // 杜绝 AGY 持续待测时每次刷新都对 Anthropic / Google 重复外连；仅强制重测或拿到 AGY 确定结论时才回写磁盘，避免续期陈旧记录
     let live = probe_dual_ai_via_proxy(display_current_node, mixed_port).await;
-    if let Some(mut old_rec) = cached_rec {
+    let should_persist = force_reprobe || live.gemini_status != "unknown";
+    if let Some(mut old_rec) = cached_rec.filter(|_| should_persist) {
         old_rec.claude_status = live.claude_status.clone();
         old_rec.claude_label = live.claude_label.clone();
         old_rec.claude_probe_detail = live.claude_probe_detail.clone();

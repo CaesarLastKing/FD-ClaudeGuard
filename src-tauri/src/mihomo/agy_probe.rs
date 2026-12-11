@@ -55,6 +55,24 @@ pub(crate) fn needs_agy_backfill(claude_status: &str, gemini_status: &str) -> bo
     gemini_status == "unknown" && claude_status != "unknown" && claude_status != "blocked"
 }
 
+/// 纯函数：无跳转模式下收到 3xx 时，仅当 `Location` 指向送中/限区页（google.com.hk / google.cn / hkredirect / `/unavailable`）
+/// 才返回该跳转目标供分类器判限区；其余 3xx（如登录页）不足以证明地区准入，返回 `None` 视为本路无结论，绝不反判 `AGY ✓`。
+pub(crate) fn region_block_redirect_target(location: &str) -> Option<String> {
+    let loc = location.trim();
+    if is_google_cn_or_hk_redirect(loc) || loc.to_ascii_lowercase().contains("/unavailable") {
+        Some(loc.to_string())
+    } else {
+        None
+    }
+}
+
+fn location_header(resp: &reqwest::Response) -> &str {
+    resp.headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+}
+
 fn build_no_redir_proxy_client(proxy_url: &str, timeout_secs: u64) -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(proxy_url).ok()?)
@@ -89,6 +107,11 @@ async fn run_single_agy_probe_attempt(
         match client.get(AGY_GENERATIVE_API_URL).send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
+                // 无跳转模式下 `resp.url()` 恒为请求地址：3xx 必须改用 `Location` 判定，否则跳往限区页会因状态码落入 200..400 被误判通过
+                if resp.status().is_redirection() {
+                    return region_block_redirect_target(location_header(&resp))
+                        .map(|target| (status, target, String::new()));
+                }
                 let final_url = resp.url().to_string();
                 let body = resp.text().await.unwrap_or_default();
                 let snippet: String = body.chars().take(1200).collect();
@@ -100,7 +123,11 @@ async fn run_single_agy_probe_attempt(
 
     let cloudcode_fut = async {
         match client.get(AGY_CLOUDCODE_URL).send().await {
-            Ok(r) => Some(matches!(r.status().as_u16(), 403 | 451)),
+            Ok(r) => Some(
+                matches!(r.status().as_u16(), 403 | 451)
+                    || (r.status().is_redirection()
+                        && region_block_redirect_target(location_header(&r)).is_some()),
+            ),
             Err(_) => None,
         }
     };
@@ -163,6 +190,30 @@ mod tests {
         // API 传输超时但 cloudcode 302 可达仍可确认通过
         assert_eq!(combine_agy_probe_signals(false, None, Some(false)), ("ok", "AGY ✓"));
         // 全部传输超时才归 unknown / AGY 待测
+        assert_eq!(combine_agy_probe_signals(false, None, None), ("unknown", "AGY 待测"));
+    }
+
+    #[test]
+    fn redirect_to_region_block_page_is_restricted_and_other_3xx_is_inconclusive() {
+        // 跳往送中/限区页：必须保留跳转目标交给分类器判限区，绝不因 302 落入 200..400 误判 AGY ✓
+        let hk = region_block_redirect_target("https://www.google.com.hk/url?hkredirect=1");
+        assert_eq!(
+            combine_agy_probe_signals(false, hk.as_deref().map(|u| (302u16, u, "")), Some(false)),
+            ("cn_redirect", "AGY 限区")
+        );
+        let unavailable = region_block_redirect_target("https://ai.google.dev/unavailable");
+        assert!(unavailable.is_some());
+        assert_eq!(
+            combine_agy_probe_signals(
+                false,
+                unavailable.as_deref().map(|u| (302u16, u, "")),
+                None
+            ),
+            ("cn_redirect", "AGY 限区")
+        );
+        // 普通登录页跳转与空 Location：本路无结论，仅凭 cloudcode 无结论时退回待测而非假绿
+        assert_eq!(region_block_redirect_target("https://accounts.google.com/ServiceLogin"), None);
+        assert_eq!(region_block_redirect_target(""), None);
         assert_eq!(combine_agy_probe_signals(false, None, None), ("unknown", "AGY 待测"));
     }
 
