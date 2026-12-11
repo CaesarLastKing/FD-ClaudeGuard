@@ -20,6 +20,12 @@
   - 网页端活跃统计收窄为仅认 `claude.ai` 且按连接累计自上次判活以来的流量增量（达到 `>= 512B` 判活并重置，或新建显著有效连接 `>= 8192B`），并在 `/connections` 瞬态拉取失败时保留追踪基线，兼顾过滤后台空挂/重连噪声与识别缓慢流式输出（涓流）对话；
   - 修复 AGY `cloudcode` 路将 5xx / 429 / 未知状态误判为 `Some(false)` 导致 API 超时时假绿成 `AGY ✓` 的缺陷（抽离 `classify_cloudcode_status`，仅 2xx 及跳转 Google 登录页判可达，403/451 及跳往限区页判限区，5xx/429 等一律归无结论）；
   - `runtime_hot_killswitch` L2 遥测级别由 `error` 修正为 `warn`（防护生效告警而非程序故障）。
+- **隐私外发零直连、锁定节点健康切回与退出/监听稳定性加固（`telemetry` + `node_lock` + `log_watch` + `fd-launcher`）**：
+  - 本机 Clash 在线时，排障上报、L2 遥测与匿名心跳一律只经本机代理发送，代理失败即放弃本轮，绝不回退直连暴露住宅真实公网 IP；
+  - 锁定节点被外部改动后，切回前先经 Mihomo 实测连通性：锁定节点已失效时改为提醒重新选择而不强行切回，同一组切回通知 10 分钟内只弹一次；
+  - Mihomo v1.19+ 未上报 `dns.ipv6` / `find-process-mode` 时如实标注「未上报（以实测为准）」，不再默认显示 `(OK)`；
+  - 正常退出前先落盘运行日志；Claude 日志监听在持续写入期也会定时发现新目录并可即时停止；复用的命名管道遇空闲回收时切节点与掐连接自动重试（强制重载配置除外）；日志异常去重集合超限裁剪后不再重复弹窗；
+  - 管理员安装器不再触碰任何用户可写子目录，旧版 currentUser 安装残留改由免 UAC 启动器以普通权限按固定文件名清理（状态栏仍在引用的旧额度桥接器会保留）。
 - **根治休眠唤醒与网卡抖动安全窗误熔断（`wake_policy` + `pipe_client`）**：
   - 修复 Mihomo v1.19+ `GET /configs` 默认不返回 `dns` 字段时被错误回落为 `dns=normal`、导致 15s 唤醒/切网安全窗与 800ms 断连瞬态复查持续判定 `config_incomplete` 并 100% 升级 4 层误熔断的严重缺陷；
   - `parse_configs_body_cached` 对缺失 `dns` 诚实标注 `unreported`；安全窗与瞬态复查接入统一实时 Fake-IP 探针（Windows 下使用 `DnsQuery_W` 绕过本地缓存直查 `DNS_TYPE_A` 并严格过滤 `DnsSectionAnswer`，同步阻断非 Fake-IP IPv4 与混合公网 IPv4，同时规避 `dns.ipv6: false` 下显式强查 `AAAA` 诱发 Windows SMHNR 副网卡回出公网 IPv6 导致误熔断）。
