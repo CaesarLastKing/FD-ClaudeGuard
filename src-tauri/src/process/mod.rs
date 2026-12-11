@@ -954,28 +954,8 @@ pub fn list_claude_processes_fresh() -> Vec<ClaudeProcessInfo> {
     { invalidate_process_snapshot_cache(); list_claude_processes() }
 }
 
-/// 纯函数：依据进程名与可选映像路径区分本地 Claude 进程属于 `"cli"` 还是 `"desktop"`
-pub fn classify_claude_process_surface(exe_name: &str, image_path: Option<&str>) -> &'static str {
-    let lower_name = exe_name.trim().to_ascii_lowercase();
-    if is_cli_script_interpreter_exe(&lower_name)
-        || lower_name.contains("claude-code")
-        || lower_name.contains("claude-cli")
-    {
-        return "cli";
-    }
-    if let Some(raw_path) = image_path {
-        let norm = raw_path.trim().replace('/', "\\").to_ascii_lowercase();
-        if norm.contains("\\.claude\\local\\")
-            || norm.contains("\\anthropic.claude-code-")
-            || norm.contains("\\@anthropic-ai\\claude-code\\")
-            || norm.contains("\\claude-code\\")
-            || norm.contains("\\.local\\bin\\claude")
-        {
-            return "cli";
-        }
-    }
-    "desktop"
-}
+pub(crate) mod surface;
+pub use surface::classify_claude_process_surface;
 
 /// 轻量识别当前存活本地 Claude 进程的来源端，返回 `(desktop_running, cli_running)`
 pub fn detect_local_claude_process_surfaces() -> (bool, bool) {

@@ -47,6 +47,8 @@
   - `diag-worker` 新增增量迁移 `migrations/003_add_preflight_latency.sql`，为 `device_daily_activity` 追加 `preflight_p50_ms` / `preflight_p95_ms` 列（零破坏现有字段）；同步强化 `migrations/002_telemetry_dedup_unique.sql` 空白值兜底与线上可重入说明。
 - **跨语言代码体积守卫与发版防覆写强门禁**：
   - `check:contracts` 升级至 16 维门禁，新增 Rust/TS/JS 文件与函数体积只降不升守卫，并同步校验官网兜底版本与发布工作流防覆写已有 Tag。
+- **修正三端活跃时长统计口径（桌面客户端内置 Claude Code 不再误计为 CLI）**：
+  - Claude 桌面客户端 Code 标签页内置的 Claude Code（`Claude-Data\claude_<pkg>\claude-code\` 与 `%APPDATA%\Claude\claude-code\`）统一计入「客户端」，仅独立安装的 CLI 及 IDE / 终端拉起的 Claude Code 计入「CLI」；本地进程与实时连接两套识别同源收口至 `process/surface.rs`，并补齐连接侧对 `.claude\local\` 旧版本地安装 CLI 的识别。仅影响时长统计与界面标签，熔断判定口径不变。
 
 ---
 

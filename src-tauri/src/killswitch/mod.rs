@@ -9,6 +9,8 @@ use crate::mihomo::{discover_endpoint, mihomo_request, MihomoEndpoint};
 use crate::process::{
     kill_claude_process_tree, resolve_all_claude_firewall_targets, resolve_claude_exe_path,
 };
+pub use crate::process::surface::classify_connection_client_surface;
+use crate::process::surface::is_browser_process_name;
 use crate::protocol::FD_ERR_KILL_SWITCH;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -412,109 +414,6 @@ impl Default for KillSwitchState {
             updated_at: String::new(),
         }
     }
-}
-
-fn is_browser_process_name(proc_name: &str) -> bool {
-    let lower = proc_name.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "chrome.exe"
-            | "msedge.exe"
-            | "firefox.exe"
-            | "brave.exe"
-            | "opera.exe"
-            | "arc.exe"
-            | "vivaldi.exe"
-            | "chromium.exe"
-            | "zen.exe"
-            | "waterfox.exe"
-            | "floorp.exe"
-            | "thorium.exe"
-            | "centbrowser.exe"
-            | "360chrome.exe"
-            | "360se.exe"
-            | "qqbrowser.exe"
-            | "yandex.exe"
-            | "chrome"
-            | "msedge"
-            | "firefox"
-            | "brave"
-            | "opera"
-            | "arc"
-            | "vivaldi"
-            | "chromium"
-            | "safari"
-    )
-}
-
-fn is_cli_or_ide_process_name(proc_name: &str, lower_path: &str) -> bool {
-    let lower = proc_name.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "node.exe"
-            | "node"
-            | "bun.exe"
-            | "bun"
-            | "deno.exe"
-            | "deno"
-            | "claude-code.exe"
-            | "claude-code"
-            | "pwsh.exe"
-            | "powershell.exe"
-            | "wt.exe"
-            | "cmd.exe"
-            | "code.exe"
-            | "cursor.exe"
-            | "windsurf.exe"
-    ) {
-        return true;
-    }
-    if matches!(lower.as_str(), "claude.exe" | "claude") && !lower_path.is_empty() {
-        return lower_path.contains("\\.local\\bin\\")
-            || lower_path.contains("/.local/bin/")
-            || lower_path.contains("\\npm\\")
-            || lower_path.contains("node_modules")
-            || lower_path.contains("claude-code")
-            || lower_path.contains("\\.volta\\")
-            || lower_path.contains("\\.fnm\\")
-            || lower_path.contains("\\.nvm\\")
-            || lower_path.contains("\\.bun\\");
-    }
-    false
-}
-
-/// 区分单条实时连接的来源端：浏览器网页端 / 桌面客户端 / CLI 终端 / 未识别
-pub fn classify_connection_client_surface(
-    raw_proc: &str,
-    resolved_proc: Option<&str>,
-    process_path: &str,
-) -> (&'static str, &'static str) {
-    let chosen = if raw_proc.trim().is_empty() {
-        resolved_proc.unwrap_or("").trim()
-    } else {
-        raw_proc.trim()
-    };
-    let lower_proc = chosen.to_ascii_lowercase();
-    let lower_path = process_path.trim().to_ascii_lowercase();
-
-    if lower_proc.is_empty() {
-        return ("unknown", "未识别");
-    }
-    if is_browser_process_name(&lower_proc) {
-        return ("web", "网页端");
-    }
-    if is_cli_or_ide_process_name(&lower_proc, &lower_path) {
-        return ("cli", "CLI");
-    }
-    if lower_proc.contains("claude")
-        || lower_proc == "chrome-native-host.exe"
-        || lower_proc == "cowork-svc.exe"
-        || lower_path.contains("anthropicclaude")
-        || lower_path.contains("windowsapps\\claude")
-    {
-        return ("desktop", "客户端");
-    }
-    ("unknown", "未识别")
 }
 
 fn is_self_guard_process_name(proc_name: &str) -> bool {
