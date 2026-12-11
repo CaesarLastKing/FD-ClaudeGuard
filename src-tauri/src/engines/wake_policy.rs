@@ -70,46 +70,42 @@ pub(crate) fn is_fake_ip_dns_ips(ips: &[IpAddr]) -> bool {
     has_fake_v4 && !has_non_fake_v4 && !has_real_v6
 }
 
-/// Windows 绕过 OS DNS Client 缓存直查当前生效 DNS（同时查 A 与 AAAA），杜绝休眠/重载后命中陈旧 Fake-IP 缓存导致 Fail-Open
+/// Windows 绕过 OS DNS Client 缓存直查当前生效 DNS 的 A 记录，杜绝休眠/重载后命中陈旧 Fake-IP 缓存导致 Fail-Open；
+/// 故意不显式强查 `DNS_TYPE_AAAA`：当 Mihomo 正确配置 `dns.ipv6: false` 时对 AAAA 返回空，Windows 多网卡并行解析（SMHNR）会
+/// 自动将显式 AAAA 查询回退给物理网卡路由器并带回公网 IPv6（即便物理网卡已禁用 IPv6、正常 `getaddrinfo` 根本不走 IPv6），
+/// 反而造成 100% 误熔断；IPv6 双栈逃逸仍由 `preflight::probe_dns_fake_ip`（真实 `lookup_host`）与 `node_ipv6` 独立守卫。
 #[cfg(windows)]
 fn resolve_host_bypass_cache_blocking(host: &str) -> Vec<IpAddr> {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv4Addr;
     use std::ptr::null_mut;
     use windows_sys::Win32::NetworkManagement::Dns::{
         DnsFree, DnsFreeRecordList, DnsQuery_W, DnsSectionAnswer, DNS_QUERY_BYPASS_CACHE,
-        DNS_QUERY_NO_HOSTS_FILE, DNS_RECORDA, DNS_TYPE_A, DNS_TYPE_AAAA,
+        DNS_QUERY_NO_HOSTS_FILE, DNS_RECORDA, DNS_TYPE_A,
     };
 
     let wide: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
     let opts = DNS_QUERY_BYPASS_CACHE | DNS_QUERY_NO_HOSTS_FILE;
     let mut ips = Vec::new();
 
-    for qtype in [DNS_TYPE_A, DNS_TYPE_AAAA] {
-        let mut head: *mut DNS_RECORDA = null_mut();
-        let status = unsafe {
-            DnsQuery_W(wide.as_ptr(), qtype, opts, null_mut(), &mut head, null_mut())
-        };
-        if status == 0 && !head.is_null() {
-            let mut cur = head;
-            while !cur.is_null() {
-                unsafe {
-                    let rec = &*cur;
-                    // 仅采纳 Answer 段记录，过滤 Authority/Additional 段可能夹带的公网 NS Glue Record
-                    let section = rec.Flags.DW & 0x3;
-                    if section == DnsSectionAnswer as u32 {
-                        if rec.wType == DNS_TYPE_A {
-                            let bytes = rec.Data.A.IpAddress.to_ne_bytes();
-                            ips.push(IpAddr::V4(Ipv4Addr::from(bytes)));
-                        } else if rec.wType == DNS_TYPE_AAAA {
-                            let bytes = rec.Data.AAAA.Ip6Address.IP6Byte;
-                            ips.push(IpAddr::V6(Ipv6Addr::from(bytes)));
-                        }
-                    }
-                    cur = rec.pNext;
+    let mut head: *mut DNS_RECORDA = null_mut();
+    let status = unsafe {
+        DnsQuery_W(wide.as_ptr(), DNS_TYPE_A, opts, null_mut(), &mut head, null_mut())
+    };
+    if status == 0 && !head.is_null() {
+        let mut cur = head;
+        while !cur.is_null() {
+            unsafe {
+                let rec = &*cur;
+                // 仅采纳 Answer 段 A 记录，过滤 Authority/Additional 段可能夹带的公网 NS Glue Record
+                let section = rec.Flags.DW & 0x3;
+                if section == DnsSectionAnswer as u32 && rec.wType == DNS_TYPE_A {
+                    let bytes = rec.Data.A.IpAddress.to_ne_bytes();
+                    ips.push(IpAddr::V4(Ipv4Addr::from(bytes)));
                 }
+                cur = rec.pNext;
             }
-            unsafe { DnsFree(head as _, DnsFreeRecordList) };
         }
+        unsafe { DnsFree(head as _, DnsFreeRecordList) };
     }
     ips
 }
@@ -288,5 +284,17 @@ mod tests {
             verify_runtime_fake_ip_ready("normal", Duration::from_millis(50)).await;
         assert!(!ok_norm);
         assert_eq!(label_norm, "normal");
+    }
+
+    /// 零干涉真机实测：在真实 Mihomo TUN + Fake-IP (dns.ipv6=false) 宿主上验证 `unreported` 模式必须实测放行，
+    /// 绝不因 Windows SMHNR 副网卡回出公网 AAAA 导致假阴性误熔断
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "真机只读 Fake-IP 实时探针验收：在运行 Mihomo Fake-IP 的本机验证 verify_runtime_fake_ip_ready(\"unreported\") 通过"]
+    async fn live_host_verify_runtime_fake_ip_ready_passes_under_smhnr() {
+        let (ok, label) =
+            verify_runtime_fake_ip_ready("unreported", Duration::from_millis(1500)).await;
+        assert!(ok, "真机 Fake-IP 实时探针不应误判失败: label={label}");
+        assert_eq!(label, "fake-ip(live-probe)");
     }
 }

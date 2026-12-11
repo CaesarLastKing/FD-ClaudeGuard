@@ -7,12 +7,12 @@
 
 ---
 
-## [0.5.1] - 2026-12-10
+## [0.5.2] - 2026-12-10
 
 ### [重要][安全] 根治 Mihomo v1.19+ 切网/唤醒 Fake-IP 误熔断、锁定节点防漂移与免 UAC 快捷启动器
 - **根治休眠唤醒与网卡抖动安全窗误熔断（`wake_policy` + `pipe_client`）**：
   - 修复 Mihomo v1.19+ `GET /configs` 默认不返回 `dns` 字段时被错误回落为 `dns=normal`、导致 15s 唤醒/切网安全窗与 800ms 断连瞬态复查持续判定 `config_incomplete` 并 100% 升级 4 层误熔断的严重缺陷；
-  - `parse_configs_body_cached` 对缺失 `dns` 诚实标注 `unreported`；安全窗与瞬态复查接入统一实时 Fake-IP 探针（Windows 下使用 `DnsQuery_W` + `DNS_QUERY_BYPASS_CACHE | DNS_QUERY_NO_HOSTS_FILE` 并严格过滤 `DnsSectionAnswer`，同步阻断非 Fake-IP IPv4、混合 IPv4 与公网 IPv6 AAAA 逃逸）。
+  - `parse_configs_body_cached` 对缺失 `dns` 诚实标注 `unreported`；安全窗与瞬态复查接入统一实时 Fake-IP 探针（Windows 下使用 `DnsQuery_W` 绕过本地缓存直查 `DNS_TYPE_A` 并严格过滤 `DnsSectionAnswer`，同步阻断非 Fake-IP IPv4 与混合公网 IPv4，同时规避 `dns.ipv6: false` 下显式强查 `AAAA` 诱发 Windows SMHNR 副网卡回出公网 IPv6 导致误熔断）。
 - **锁定节点唯一真源与自动防漂移对账（`engines::node_lock`）**：
   - 用户在 FD 内锁定的节点成为 `Claude-Fixed` 唯一权威真源：Clash 重启、订阅刷新或外部误切导致节点漂移时自动切回锁定节点（与熔断冻结态、Kill-Hold 盯防、深度测速及 15s 唤醒安全窗严格互斥）；
   - `sync_clash_selection_everywhere` 改为显式传播错误并在失败时清理豁免槽，杜绝切换失败仍误写 `profiles.yaml` 或弹假恢复通知；新增无 TTL 依赖的修复事务追踪守卫，确保弱网/多步一键修复后确定性落盘新锁；DNS 热重载与深度核验恢复统一校验 `Claude-Fixed` 白名单并优先恢复有效锁定节点。
