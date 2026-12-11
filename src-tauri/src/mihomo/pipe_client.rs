@@ -40,6 +40,12 @@ fn is_idempotent_http_method(method: &str) -> bool {
         .any(|m| method.eq_ignore_ascii_case(m))
 }
 
+/// 复用连接读头失败时是否可安全重放：幂等方法，且排除 `PUT /configs`（强制重载配置，重放会让 TUN 与连接二次抖动）
+fn is_safe_to_replay(method: &str, path: &str) -> bool {
+    is_idempotent_http_method(method)
+        && !(method.eq_ignore_ascii_case("PUT") && path.starts_with("/configs"))
+}
+
 /// 向异步流写入 HTTP/1.1 Keep-Alive 请求并 flush
 async fn write_http_keepalive_request<S>(
     reader: &mut tokio::io::BufReader<S>,
@@ -311,7 +317,7 @@ where
         .map_err(KeepAliveStreamErr::Retryable)?;
 
     let mut head = read_http_response_head(reader).await.map_err(|e| {
-        if is_idempotent_http_method(method) {
+        if is_safe_to_replay(method, path) {
             KeepAliveStreamErr::Retryable(e)
         } else {
             KeepAliveStreamErr::Fatal(e)
@@ -887,6 +893,15 @@ mod tests {
                 Ok(_) => panic!("{method} 不应成功"),
             }
         }
+    }
+
+    #[test]
+    fn config_reload_put_is_never_replayed() {
+        assert!(!is_safe_to_replay("PUT", "/configs?force=true"));
+        assert!(!is_safe_to_replay("put", "/configs"));
+        assert!(is_safe_to_replay("PUT", "/proxies/Claude-Fixed"));
+        assert!(is_safe_to_replay("DELETE", "/connections/abc"));
+        assert!(!is_safe_to_replay("POST", "/proxies/x/delay"));
     }
 
     #[test]

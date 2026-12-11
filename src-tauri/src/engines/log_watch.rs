@@ -245,7 +245,15 @@ fn windows_log_watch_loop(
                     WAIT_TIMEOUT
                 }
             };
-            if r != WAIT_TIMEOUT || tx.is_closed() || !reconcile_fp(&tx, &mut last_seen_fp) {
+            if r == WAIT_OBJECT_0 {
+                return; // 收到停止事件
+            }
+            if r != WAIT_TIMEOUT {
+                // WAIT_FAILED 等异常：绝不让监听线程永久退出（否则日志异常识别静默停摆），退避后重试
+                crate::logger::log_warn("log_watch", format!("等待停止事件异常 (r={r})，5s 后重试"));
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            if tx.is_closed() || !reconcile_fp(&tx, &mut last_seen_fp) {
                 return;
             }
             continue;

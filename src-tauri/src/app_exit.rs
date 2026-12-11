@@ -7,10 +7,10 @@ use tauri::AppHandle;
 pub fn flush_and_exit(app: &AppHandle) {
     crate::logger::flush_logger();
     app.exit(0);
-    // 兜底硬退出：确保后台 tokio 协程与 WebView2 句柄不拖尾残留进程；退出前再补一次 flush 收口 250ms 内新增日志
+    // 兜底硬退出：确保后台 tokio 协程与 WebView2 句柄不拖尾残留进程。
+    // 此处不再二次 flush：stop 心跳 1.2s + 首次 flush ≤0.5s + 250ms 已逼近 2s 退出红线，二次有界 flush 可能越线
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(250));
-        crate::logger::flush_logger();
         std::process::exit(0);
     });
 }

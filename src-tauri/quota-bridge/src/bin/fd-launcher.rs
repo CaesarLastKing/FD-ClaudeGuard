@@ -31,6 +31,15 @@ fn is_legacy_exe_name(name: &str) -> bool {
     LEGACY_EXE_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
+/// 纯判定：Claude Code `settings.json` 文本是否仍引用旧版目录下的 `fd-quota-bridge.exe`
+/// （JSON 转义反斜杠与正斜杠统一后大小写不敏感比较）；引用中则保留该文件，避免状态栏命令失效
+#[cfg_attr(not(windows), allow(dead_code))]
+fn settings_references_legacy_bridge(settings_text: &str, legacy_dir: &str) -> bool {
+    let norm = |s: &str| s.replace("\\\\", "\\").replace('/', "\\").to_lowercase();
+    let needle = format!("{}\\fd-quota-bridge.exe", normalize_dir_for_compare(legacy_dir));
+    !legacy_dir.trim().is_empty() && norm(settings_text).contains(&needle)
+}
+
 /// 路径规范化用于比较：去 `\\?\` 前缀、统一反斜杠、去尾部分隔符、转小写
 #[cfg_attr(not(windows), allow(dead_code))]
 fn normalize_dir_for_compare(p: &str) -> String {
@@ -157,8 +166,21 @@ mod win {
         // 2) 旧版 %LOCALAPPDATA%\FD Claude Guard 下固定文件名 exe（F9 起安装器不再删除）
         if let Some(ld) = legacy_dir {
             if is_plain_dir(&ld) {
+                // 旧版 statusLine 仍指向旧桥接器时保留它（读取失败按“仍引用”保守处理）
+                let keep_bridge = dirs::home_dir()
+                    .map(|h| h.join(".claude").join("settings.json"))
+                    .filter(|p| p.is_file())
+                    .map(|p| {
+                        std::fs::read_to_string(&p).map_or(true, |t| {
+                            super::settings_references_legacy_bridge(&t, &ld.to_string_lossy())
+                        })
+                    })
+                    .unwrap_or(false);
                 for name in super::LEGACY_EXE_NAMES {
                     debug_assert!(super::is_legacy_exe_name(name));
+                    if keep_bridge && name.eq_ignore_ascii_case("fd-quota-bridge.exe") {
+                        continue;
+                    }
                     let _ = std::fs::remove_file(ld.join(name));
                 }
                 let _ = std::fs::remove_dir(&ld);
@@ -228,6 +250,19 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_legacy_bridge_when_statusline_still_references_it() {
+        let legacy = "C:\\Users\\u\\AppData\\Local\\FD Claude Guard";
+        let escaped = r#"{"statusLine":{"command":"\"C:\\Users\\u\\AppData\\Local\\FD Claude Guard\\fd-quota-bridge.exe\""}}"#;
+        let forward = r#"{"statusLine":{"command":"c:/users/u/appdata/local/fd claude guard/fd-quota-bridge.exe"}}"#;
+        let program_files = r#"{"statusLine":{"command":"C:\\Program Files\\FD Claude Guard\\fd-quota-bridge.exe"}}"#;
+        assert!(settings_references_legacy_bridge(escaped, legacy));
+        assert!(settings_references_legacy_bridge(forward, legacy));
+        assert!(!settings_references_legacy_bridge(program_files, legacy));
+        assert!(!settings_references_legacy_bridge("{}", legacy));
+        assert!(!settings_references_legacy_bridge(escaped, ""));
+    }
 
     #[test]
     fn legacy_exe_whitelist_is_exact_and_case_insensitive() {
