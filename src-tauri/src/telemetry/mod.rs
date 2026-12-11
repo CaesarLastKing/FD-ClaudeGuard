@@ -42,6 +42,7 @@ static LAST_FEEDBACK_SUCCESS: OnceLock<Mutex<Option<(i64, String)>>> = OnceLock:
 static START_HEARTBEAT_SENT: AtomicBool = AtomicBool::new(false);
 /// start 心跳并发互斥标志（防止多路自检同时并发双发）
 static START_HEARTBEAT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+mod direct_fallback;
 /// 实时连接雷达最近一次观测到各端核心 Claude 活跃流量的 Unix 秒时间戳（零锁共享）
 static LAST_WEB_SURFACE_SEEN_UNIX: AtomicI64 = AtomicI64::new(0);
 static LAST_DESKTOP_SURFACE_SEEN_UNIX: AtomicI64 = AtomicI64::new(0);
@@ -243,19 +244,6 @@ fn feedback_http_client() -> &'static reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
-}
-
-/// TELEM-01：当本机 Clash 代理在线时优先构造走 `127.0.0.1:{port}` 的一次性 HTTP 客户端（隐藏用户家庭宽带真实公网 IP）
-fn build_proxied_http_client(clash_online: bool, clash_port: u16, timeout: Duration) -> Option<reqwest::Client> {
-    if !clash_online || clash_port == 0 {
-        return None;
-    }
-    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{clash_port}")).ok()?;
-    reqwest::Client::builder()
-        .proxy(proxy)
-        .timeout(timeout)
-        .build()
-        .ok()
 }
 
 /// TELEM-02：对拟上传云端的自由文本（`summary`、`signature`、日志 `message`）掩码当前代理节点原始名称（如自建 VPS / 专属专线名 -> `[NODE:US#a1b2]`）。
@@ -628,8 +616,8 @@ pub async fn submit_anonymous_feedback_report(
         serde_json::to_string(&payload).map_err(|e| format!("序列化脱敏载荷失败: {e}"))?;
     let uploaded_bytes = body_str.len();
 
-    // TELEM-01：Clash 在线时优先经本机代理上报工单（隐藏本机住宅真 IP），仅当代理未在线或代理请求失败时回退直连
-    let proxied_resp = if let Some(p_client) = build_proxied_http_client(
+    // TELEM-01：Clash 在线时仅经本机代理上报（隐藏住宅真 IP），代理失败不回退直连；仅 Clash 不在线才直连
+    let proxied_resp = if let Some(p_client) = direct_fallback::build_proxied_http_client(
         snapshot.clash_online,
         snapshot.clash_port,
         Duration::from_secs(6),
@@ -646,6 +634,9 @@ pub async fn submit_anonymous_feedback_report(
     };
     let resp = match proxied_resp {
         Some(r) => r,
+        None if !direct_fallback::allow_direct_fallback(snapshot.clash_online) => {
+            return Err("经本机代理上报失败，可稍后重试或改用本地导出脱敏诊断包".into());
+        }
         None => feedback_http_client()
             .post(&url)
             .header("Content-Type", "application/json")
@@ -814,7 +805,7 @@ pub async fn flush_telemetry_events_if_enabled(
 
     // TELEM-01：仅 HTTP 2xx 成功后落盘去重集与配额；本机 Clash 在线时优先经代理发送以隐藏宿主机真实公网 IP
     // 经代理发网放宽至 5s 超时，避免代理高延迟场景下请求已落库却被客户端判超时触发直连重发
-    let proxied_batch_resp = if let Some(p_client) = build_proxied_http_client(
+    let proxied_batch_resp = if let Some(p_client) = direct_fallback::build_proxied_http_client(
         snapshot.clash_online,
         snapshot.clash_port,
         Duration::from_secs(5),
@@ -825,6 +816,8 @@ pub async fn flush_telemetry_events_if_enabled(
     };
     let send_res = match proxied_batch_resp {
         Some(r) => Ok(r),
+        // Clash 在线但代理失败：放弃本批（不落盘去重，下次再报），绝不直连暴露真 IP
+        None if !direct_fallback::allow_direct_fallback(snapshot.clash_online) => return,
         None => telemetry_http_client().post(&url).json(&body).send().await,
     };
     if let Ok(resp) = send_res {
@@ -1458,13 +1451,13 @@ pub async fn send_anonymous_heartbeat(
                 }
             }
         }
-        // stop 退出阶段若已知本机代理在线但短超时未达，直接静默放弃，绝不回退直连暴露真 IP
-        if event == "stop" {
+        // start / tick / stop 一律：已知本机代理在线但请求未达则静默放弃，绝不回退直连暴露真 IP
+        if !direct_fallback::allow_direct_fallback(port > 0) {
             return false;
         }
     }
 
-    // 2) 仅当本机未开启代理（或非 stop 阶段代理不可达）时回退直连兜底一次
+    // 2) 仅当本机未开启代理时直连兜底一次
     if let Ok(client) = reqwest::Client::builder().timeout(timeout).build() {
         if let Ok(resp) = client.post(&url).json(&payload).send().await {
             if resp.status().is_success() {
@@ -1502,14 +1495,15 @@ pub async fn try_send_start_heartbeat_once(clash_port: Option<u16>, timeout_ms: 
     if START_HEARTBEAT_SENT.load(Ordering::Acquire) {
         return true;
     }
-    if START_HEARTBEAT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+    // RAII：future 被取消或 panic 时在途标记同样复位
+    let Some(_guard) = direct_fallback::InFlightGuard::try_acquire(&START_HEARTBEAT_IN_FLIGHT)
+    else {
         return false;
-    }
+    };
     let ok = send_anonymous_heartbeat(true, "start", clash_port, timeout_ms).await;
     if ok {
         START_HEARTBEAT_SENT.store(true, Ordering::Release);
     }
-    START_HEARTBEAT_IN_FLIGHT.store(false, Ordering::Release);
     ok
 }
 
@@ -1540,19 +1534,20 @@ pub fn trigger_start_heartbeat_if_preflight_passed(
 
     #[cfg(not(test))]
     {
+        let guard = direct_fallback::InFlightGuard::adopt(&START_HEARTBEAT_IN_FLIGHT);
         tauri::async_runtime::spawn(async move {
+            let _guard = guard;
             persist_activity_tracker();
             let ok = send_anonymous_heartbeat(true, "start", clash_port, 4000).await;
             if ok {
                 START_HEARTBEAT_SENT.store(true, Ordering::Release);
             }
-            START_HEARTBEAT_IN_FLIGHT.store(false, Ordering::Release);
         });
     }
     #[cfg(test)]
     {
         let _ = clash_port;
-        START_HEARTBEAT_IN_FLIGHT.store(false, Ordering::Release);
+        drop(direct_fallback::InFlightGuard::adopt(&START_HEARTBEAT_IN_FLIGHT));
     }
 }
 

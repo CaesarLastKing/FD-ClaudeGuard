@@ -5,13 +5,47 @@
 //! 1. 已有实例运行：直接触发主程序放开给交互用户的唤醒事件，零 UAC 唤出主控制台；
 //! 2. 未运行：经 ShellExecute 拉起同目录主程序（此时才走正常 UAC 提权）。
 //!
-//! 仅 Windows GUI 子系统，无控制台窗口闪烁；不读写任何用户数据。
+//! 仅 Windows GUI 子系统，无控制台窗口闪烁；仅清理本产品旧版 currentUser 安装残留的固定文件
+//! （见 `cleanup_legacy_leftovers`：固定文件名白名单、非递归、重解析点跳过、失败静默），不读写其他用户数据。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 /// 与主程序 `engines::single_instance::WAKE_EVENT_NAME` 为同一跨进程契约（主程序单测双向锁死）
 const WAKE_EVENT_NAME: &str = "Local\\FDClaudeGuard_WakeEvent_v1";
 /// 同目录主程序文件名
 const MAIN_EXE_NAME: &str = "fd-claude-guard.exe";
+/// 旧版 currentUser 安装目录名（%LOCALAPPDATA% 下）与开始菜单子目录名
+const LEGACY_DIR_NAME: &str = "FD Claude Guard";
+/// 旧版开始菜单子目录内唯一允许删除的快捷方式文件名
+const LEGACY_LNK_NAME: &str = "FD Claude Guard.lnk";
+/// 旧版 %LOCALAPPDATA%\FD Claude Guard 下允许删除的固定文件名白名单（绝不通配、绝不递归）
+const LEGACY_EXE_NAMES: [&str; 4] = [
+    "fd-claude-guard.exe",
+    "fd-quota-bridge.exe",
+    "fd-launcher.exe",
+    "uninstall.exe",
+];
+
+/// 纯判定：文件名是否在旧版残留白名单内（大小写不敏感，必须整名相等，不含任何路径分隔符）
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_legacy_exe_name(name: &str) -> bool {
+    LEGACY_EXE_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// 路径规范化用于比较：去 `\\?\` 前缀、统一反斜杠、去尾部分隔符、转小写
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_dir_for_compare(p: &str) -> String {
+    let t = p.strip_prefix("\\\\?\\").unwrap_or(p);
+    let t = t.replace('/', "\\");
+    t.trim_end_matches('\\').to_lowercase()
+}
+
+/// 纯判定：启动器自身所在目录即旧版目录时（说明旧版 currentUser 安装正在运行）必须整体跳过清理
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_skip_cleanup(self_dir: &str, legacy_dir: &str) -> bool {
+    let a = normalize_dir_for_compare(self_dir);
+    let b = normalize_dir_for_compare(legacy_dir);
+    a.is_empty() || b.is_empty() || a == b
+}
 
 fn main() {
     #[cfg(windows)]
@@ -77,7 +111,63 @@ mod win {
         trusted
     }
 
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    /// 目录存在、确为目录且不是重解析点（Junction / 符号链接）
+    fn is_plain_dir(p: &Path) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        match std::fs::symlink_metadata(p) {
+            Ok(m) => m.is_dir() && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+            Err(_) => false,
+        }
+    }
+
+    /// 一次性旧版残留清理（普通用户权限）：仅删除旧版 currentUser 安装遗留的固定文件，
+    /// 管理员安装器因 TOCTOU 风险不再触碰这些用户可写目录。全部失败静默忽略；只做少量文件系统调用。
+    /// - 严格固定文件名白名单、非递归（remove_file + 非递归 remove_dir，目录非空时 remove_dir 自然失败）
+    /// - 目录本身为重解析点则整体跳过；自身位于旧版目录（旧版在运行）则整体跳过
+    fn cleanup_legacy_leftovers() {
+        let self_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let legacy_dir = dirs::data_local_dir().map(|d| d.join(super::LEGACY_DIR_NAME));
+        if let (Some(sd), Some(ld)) = (self_dir.as_ref(), legacy_dir.as_ref()) {
+            if super::should_skip_cleanup(&sd.to_string_lossy(), &ld.to_string_lossy()) {
+                return;
+            }
+        } else {
+            // 无法确认自身位置时宁可不清理
+            return;
+        }
+
+        // 1) 旧版开始菜单子目录内的快捷方式（可能指向旧版 exe）
+        if let Some(sm_dir) = dirs::data_dir().map(|d| {
+            d.join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join(super::LEGACY_DIR_NAME)
+        }) {
+            if is_plain_dir(&sm_dir) {
+                let _ = std::fs::remove_file(sm_dir.join(super::LEGACY_LNK_NAME));
+                let _ = std::fs::remove_dir(&sm_dir);
+            }
+        }
+
+        // 2) 旧版 %LOCALAPPDATA%\FD Claude Guard 下固定文件名 exe（F9 起安装器不再删除）
+        if let Some(ld) = legacy_dir {
+            if is_plain_dir(&ld) {
+                for name in super::LEGACY_EXE_NAMES {
+                    debug_assert!(super::is_legacy_exe_name(name));
+                    let _ = std::fs::remove_file(ld.join(name));
+                }
+                let _ = std::fs::remove_dir(&ld);
+            }
+        }
+    }
+
     pub fn run() {
+        cleanup_legacy_leftovers();
         // 本进程由用户点击启动、持有前台权，先转授给任意进程，确保被唤醒的主程序能把控制台置前
         unsafe {
             AllowSetForegroundWindow(ASFW_ANY);
@@ -132,5 +222,46 @@ mod win {
                 SW_SHOWNORMAL,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_exe_whitelist_is_exact_and_case_insensitive() {
+        for n in ["fd-claude-guard.exe", "FD-Quota-Bridge.EXE", "fd-launcher.exe", "uninstall.exe"] {
+            assert!(is_legacy_exe_name(n), "{n}");
+        }
+        for n in [
+            "",
+            "evil.exe",
+            "fd-claude-guard.exe.bak",
+            "..\\fd-launcher.exe",
+            "sub\\uninstall.exe",
+            "a/uninstall.exe",
+            "*.exe",
+            "FD Claude Guard.lnk",
+        ] {
+            assert!(!is_legacy_exe_name(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn skip_when_self_dir_is_legacy_dir() {
+        let legacy = "C:\\Users\\u\\AppData\\Local\\FD Claude Guard";
+        assert!(should_skip_cleanup(legacy, legacy));
+        assert!(should_skip_cleanup("c:/users/U/appdata/local/fd claude guard/", legacy));
+        assert!(should_skip_cleanup("\\\\?\\C:\\Users\\u\\AppData\\Local\\FD Claude Guard\\", legacy));
+    }
+
+    #[test]
+    fn no_skip_for_program_files_or_empty_inputs_fail_closed() {
+        let legacy = "C:\\Users\\u\\AppData\\Local\\FD Claude Guard";
+        assert!(!should_skip_cleanup("C:\\Program Files\\FD Claude Guard", legacy));
+        assert!(!should_skip_cleanup("C:\\Users\\u\\AppData\\Local\\FD Claude Guard2", legacy));
+        assert!(should_skip_cleanup("", legacy));
+        assert!(should_skip_cleanup(legacy, ""));
     }
 }

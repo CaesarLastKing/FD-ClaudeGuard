@@ -82,17 +82,10 @@ FunctionEnd
   ; 绝对红线（封堵 LPE 与 TOCTOU 攻击）：管理员安装器不再对用户可写目录 %LOCALAPPDATA%\FD Claude Guard 执行任何 Delete/RMDir，
   ; 旧版 currentUser 二进制进程已在上方结束、入口快捷方式与卸载注册表项在下方清除，原目录残留文件留着无害且彻底消除 TOCTOU 窗口。
   SetShellVarContext current
-  ; 清理可能残留的旧 currentUser 桌面/开始菜单快捷方式与 HKCU 卸载注册表项（均禁 RMDir /r）
+  ; 仅删除用户目录【根部】固定文件名的单个 .lnk：DeleteFile 作用于符号链接时删除的是链接本身、不会穿透到目标，且路径不经过任何用户可控子目录，故无 Junction 穿越风险。
+  ; 严禁对 $SMPROGRAMS\FD Claude Guard\ 等用户可写子目录做 Delete/RMDir（检查与删除非原子，TOCTOU 可被换成 Junction）；该旧子目录快捷方式改由普通权限的 fd-launcher.exe 首次启动时清理。
   Delete "$DESKTOP\FD Claude Guard.lnk"
   Delete "$SMPROGRAMS\FD Claude Guard.lnk"
-  System::Call 'kernel32::GetFileAttributesW(w "$SMPROGRAMS\FD Claude Guard") i .r2'
-  ${If} $2 <> -1
-    IntOp $2 $2 & 0x0400
-    ${If} $2 = 0
-      Delete "$SMPROGRAMS\FD Claude Guard\FD Claude Guard.lnk"
-      RMDir "$SMPROGRAMS\FD Claude Guard"
-    ${EndIf}
-  ${EndIf}
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\FD Claude Guard"
   DeleteRegKey HKCU "Software\FD Claude Guard"
   DeleteRegKey HKCU "Software\fdtools\FD Claude Guard"

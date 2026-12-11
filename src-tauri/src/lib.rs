@@ -1,4 +1,6 @@
 pub mod account_audit;
+pub mod anomaly_seen;
+pub mod app_exit;
 pub mod config;
 pub mod engines;
 pub mod killswitch;
@@ -2098,12 +2100,7 @@ fn fast_hide_and_exit(app: &AppHandle, should_cleanup_fw: bool, log_msg: &str) {
         crate::telemetry::send_shutdown_heartbeat_blocking(enabled, clash_port);
     }
     logger::log_info("lifecycle", log_msg);
-    app.exit(0);
-    // 兜底硬退出：确保后台 tokio 协程与 WebView2 句柄不拖尾残留进程
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(250));
-        std::process::exit(0);
-    });
+    crate::app_exit::flush_and_exit(app);
 }
 
 #[tauri::command]
@@ -2175,9 +2172,7 @@ fn quit_app(
                 kill_claude_first
             ),
         );
-        app_clone.exit(0);
-        std::thread::sleep(Duration::from_millis(250));
-        std::process::exit(0);
+        crate::app_exit::flush_and_exit(&app_clone);
     });
     Ok(())
 }
@@ -6049,26 +6044,25 @@ fn spawn_background_engines(app: AppHandle) {
                 })
                 .await
                 .unwrap_or_default();
+                let window_ids: Vec<String> = events
+                    .iter()
+                    .filter(|e| e.anomaly)
+                    .map(|e| e.id.clone())
+                    .collect();
                 let new_anomalies: Vec<LogEvent> = events
                     .into_iter()
                     .filter(|e| e.anomaly && !e.acked && !seen_anomaly_ids.contains(&e.id))
                     .collect();
 
                 if !new_anomalies.is_empty() {
-                    // P2-5：控制 seen_anomaly_ids 上限，超出时仅保留仍存在于当前日志窗口的 ID，防长时运行内存只增不减
-                    if seen_anomaly_ids.len() > 4096 {
-                        let mut next_seen = std::collections::HashSet::with_capacity(
-                            new_anomalies.len().saturating_add(128),
-                        );
-                        for ev in &new_anomalies {
-                            next_seen.insert(ev.id.clone());
-                        }
-                        seen_anomaly_ids = next_seen;
-                    } else {
-                        for ev in &new_anomalies {
-                            seen_anomaly_ids.insert(ev.id.clone());
-                        }
-                    }
+                    // P2-5：超限时保留“当前窗口全部异常 ID ∪ 本拍新增”，既防内存只增不减，又避免旧异常下一拍重复告警
+                    let new_ids: Vec<String> = new_anomalies.iter().map(|e| e.id.clone()).collect();
+                    seen_anomaly_ids = crate::anomaly_seen::merge_seen_anomaly_ids(
+                        std::mem::take(&mut seen_anomaly_ids),
+                        window_ids.iter(),
+                        new_ids.iter(),
+                        crate::anomaly_seen::SEEN_ANOMALY_CAP,
+                    );
                     let has_critical = new_anomalies.iter().any(|e| e.level == "fail");
                     let latest_title = new_anomalies
                         .first()

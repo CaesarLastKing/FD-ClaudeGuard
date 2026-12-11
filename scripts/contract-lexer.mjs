@@ -620,10 +620,33 @@ export function validateCspDirectives(cspStr) {
 export function checkNsisHooksSafety(nsisHooks) {
   const issues = [];
   const lines = String(nsisHooks || "").split(/\r?\n/);
+  // 线性跟踪 SetShellVarContext 上下文：current 上下文下 $DESKTOP/$SMPROGRAMS 指向用户可写目录
+  let inCurrentCtx = false;
   for (let idx = 0; idx < lines.length; idx++) {
     const raw = lines[idx];
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith(";") || trimmed.startsWith("#")) continue;
+    const ctxMatch = /^SetShellVarContext\s+(current|all)\b/i.exec(trimmed);
+    if (ctxMatch) {
+      inCurrentCtx = ctxMatch[1].toLowerCase() === "current";
+    } else if (inCurrentCtx) {
+      if (/^RMDir\b/i.test(trimmed)) {
+        issues.push(
+          `[NsisCurrentCtxRmdir] hooks.nsh:${idx + 1} SetShellVarContext current 上下文下严禁任何 RMDir（用户可写目录 TOCTOU / Junction 任意删除红线）`
+        );
+      }
+      const del = /^Delete\b(?:\s+\/REBOOTOK)?\s+(?:"([^"]*)"|`([^`]*)`|'([^']*)'|(\S+))/i.exec(trimmed);
+      if (del) {
+        const target = del[1] ?? del[2] ?? del[3] ?? del[4] ?? "";
+        // 仅允许 "$VAR\固定文件名" 形式的根部单文件；变量之后再出现路径分隔符即视为穿过子目录
+        const rest = target.replace(/^\$\{?\w+\}?/, "");
+        if (!/^\\[^\\/]+$/.test(rest)) {
+          issues.push(
+            `[NsisCurrentCtxSubdirDelete] hooks.nsh:${idx + 1} SetShellVarContext current 上下文下 Delete 仅限用户目录根部单个固定文件，严禁带子目录路径`
+          );
+        }
+      }
+    }
     if (/nsExec::ExecToStack\s+'[^']*''/.test(trimmed)) {
       issues.push(
         `[NsisLexicalSplit] hooks.nsh:${idx + 1} 在 NSIS 单引号参数内使用 '' 会触发参数分裂与栈失衡，请改用反引号包裹命令`

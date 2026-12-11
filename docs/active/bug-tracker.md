@@ -8,7 +8,7 @@
 
 | 门禁项 | 状态 | 强制要求与执行说明 |
 | :--- | :---: | :--- |
-| **F6 `diag-worker` 远端发布顺序** | 待执行 | 严禁倒序上线：1) 在 `diag-worker/` 远端执行 `wrangler d1 migrations apply --remote` 应用 `003_add_preflight_latency.sql`；2) 再执行 `wrangler deploy`；3) 最后发布客户端安装包（Worker 侧已补缺列自动降级兜底，仍须按序迁移） |
+| **F6 `diag-worker` 远端发布顺序** | 迁移已就绪·待 deploy | 2026-12-11 只读核验远端 `fd_diag_db`：`001~003` 的列与 `idx_tel_device_cid_uniq` 索引**均已存在**（历史为手工执行，未登记 `d1_migrations` 表）。**严禁执行 `wrangler d1 migrations apply --remote`**（会重放 `ALTER TABLE ADD COLUMN` 报重复列）；发布时仅需 `wrangler deploy`，再发布客户端安装包 |
 | **管理员真机实测门禁** | 未执行 | 在**管理员 PowerShell** 中执行 `node scripts/check-realmachine.mjs`（2026-12-11 自动会话无管理员权限，尚未运行） |
 
 ## 2. `v0.4.39..HEAD` 全量零记忆复审遗留缺陷（待裁决修复）

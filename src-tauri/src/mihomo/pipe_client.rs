@@ -19,7 +19,7 @@ struct HttpResponseHead {
 }
 
 /// 区分 Keep-Alive 复用连接上的失败阶段：仅写前/写阶段失败或幂等方法读状态行前 EOF 允许静默建连重试，
-/// 防止非幂等请求（PUT/PATCH/DELETE）在已送达服务端后被重复重放。
+/// 防止非幂等请求（POST/PATCH）在已送达服务端后被重复重放。
 enum KeepAliveStreamErr {
     Retryable(String),
     Fatal(String),
@@ -33,8 +33,11 @@ impl KeepAliveStreamErr {
     }
 }
 
+/// 按 RFC 9110 幂等方法：GET/HEAD/PUT/DELETE（切节点 PUT、热熔断 DELETE 重放无副作用）；POST/PATCH 不重试
 fn is_idempotent_http_method(method: &str) -> bool {
-    method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+    ["GET", "HEAD", "PUT", "DELETE"]
+        .iter()
+        .any(|m| method.eq_ignore_ascii_case(m))
 }
 
 /// 向异步流写入 HTTP/1.1 Keep-Alive 请求并 flush
@@ -806,7 +809,7 @@ mod tests {
             .is_err());
         t3.await.unwrap();
 
-        // 4. 非幂等 PUT 写完后读响应遇 EOF 返回 Fatal，不静默重放
+        // 4. 非幂等 POST 写完后读响应遇 EOF 返回 Fatal，不静默重放（PUT/DELETE 幂等，见 eof_on_reused_connection 用例）
         let (client4, mut server4) = tokio::io::duplex(4096);
         let t4 = tokio::spawn(async move {
             let mut buf = [0u8; 512];
@@ -816,7 +819,7 @@ mod tests {
         let mut reader4 = tokio::io::BufReader::new(client4);
         let res = http_over_stream_keepalive_classified(
             &mut reader4,
-            "PUT",
+            "POST",
             "/configs?force=true",
             Some("{}"),
         )
@@ -855,5 +858,44 @@ mod tests {
         let missing_fpm_label = format_find_process_mode_audit_label(None);
         assert!(!missing_fpm_label.contains("(OK)"));
         assert!(missing_fpm_label.contains("未上报"));
+    }
+
+    /// 复用连接被服务端回收后读响应头遇 EOF：幂等方法（含 PUT/DELETE）归 Retryable，POST/PATCH 归 Fatal
+    #[tokio::test]
+    async fn eof_on_reused_connection_retries_only_idempotent_methods() {
+        for (method, retryable) in [
+            ("GET", true),
+            ("HEAD", true),
+            ("PUT", true),
+            ("DELETE", true),
+            ("POST", false),
+            ("PATCH", false),
+        ] {
+            use tokio::io::AsyncReadExt;
+            let (client, mut server) = tokio::io::duplex(4096);
+            // 对端收下请求后回收连接：写阶段成功，读响应头时遇 EOF
+            let srv = tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = server.read(&mut buf).await;
+            });
+            let mut reader = tokio::io::BufReader::new(client);
+            let res = http_over_stream_keepalive_classified(&mut reader, method, "/x", None).await;
+            srv.await.unwrap();
+            match res {
+                Err(KeepAliveStreamErr::Retryable(_)) => assert!(retryable, "{method}"),
+                Err(KeepAliveStreamErr::Fatal(_)) => assert!(!retryable, "{method}"),
+                Ok(_) => panic!("{method} 不应成功"),
+            }
+        }
+    }
+
+    #[test]
+    fn idempotent_method_set_is_exact() {
+        for m in ["GET", "head", "PUT", "delete"] {
+            assert!(is_idempotent_http_method(m), "{m}");
+        }
+        for m in ["POST", "PATCH"] {
+            assert!(!is_idempotent_http_method(m), "{m}");
+        }
     }
 }

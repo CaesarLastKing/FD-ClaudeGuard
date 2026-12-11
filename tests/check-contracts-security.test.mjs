@@ -858,3 +858,23 @@ fn other_fn() {
   assert.ok(nsisIssues.some((i) => i.includes("[NsisLpeGuard]")), "须拦截 $TEMP 下的管理员执行");
   assert.ok(nsisIssues.some((i) => i.includes("[NsisJunctionGuard]")), "须拦截 $TEMP 的 RMDir /r");
 });
+
+test("NSIS 守卫：SetShellVarContext current 下禁子目录 Delete 与任何 RMDir，all 上下文放行", () => {
+  const bad = [
+    "SetShellVarContext current",
+    'Delete "$SMPROGRAMS\\FD Claude Guard\\FD Claude Guard.lnk"',
+    'RMDir "$SMPROGRAMS\\FD Claude Guard"',
+  ].join("\n");
+  const issues = checkNsisHooksSafety(bad);
+  assert.ok(issues.some((i) => i.includes("[NsisCurrentCtxSubdirDelete]")));
+  assert.ok(issues.some((i) => i.includes("[NsisCurrentCtxRmdir]")));
+  const good = [
+    "SetShellVarContext current",
+    'Delete "$DESKTOP\\FD Claude Guard.lnk"',
+    'Delete "$SMPROGRAMS\\FD Claude Guard.lnk"',
+    "SetShellVarContext all",
+    'Delete "$SMPROGRAMS\\$AppStartMenuFolder\\x.lnk"',
+    'RMDir "$SMPROGRAMS\\$AppStartMenuFolder"',
+  ].join("\n");
+  assert.deepEqual(checkNsisHooksSafety(good), []);
+});
