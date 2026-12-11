@@ -543,7 +543,9 @@ pub(super) fn parse_configs_body_cached(
         .get("dns")
         .and_then(|d| d.get("enhanced-mode"))
         .and_then(|v| v.as_str())
-        .unwrap_or("normal")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unreported")
         .to_string();
     let dns_ipv6 = val
         .get("dns")
@@ -803,5 +805,22 @@ mod tests {
         .await;
         assert!(matches!(res, Err(KeepAliveStreamErr::Fatal(_))));
         t4.await.unwrap();
+    }
+
+    #[test]
+    fn parse_configs_body_cached_marks_missing_dns_as_unreported_instead_of_normal() {
+        let mihomo_v119_body = r#"{"mixed-port":7890,"mode":"rule","ipv6":false,"tun":{"enable":true},"find-process-mode":"strict"}"#;
+        let cfg = parse_configs_body_cached("test-missing-dns", mihomo_v119_body).unwrap();
+        assert_eq!(cfg.dns_enhanced_mode, "unreported");
+        assert!(cfg.tun_enable);
+        assert_eq!(cfg.mode, "rule");
+
+        let explicit_redir = r#"{"mixed-port":7890,"mode":"rule","tun":{"enable":true},"dns":{"enhanced-mode":"redir-host"}}"#;
+        let cfg_redir = parse_configs_body_cached("test-explicit-redir", explicit_redir).unwrap();
+        assert_eq!(cfg_redir.dns_enhanced_mode, "redir-host");
+
+        let explicit_fake = r#"{"mixed-port":7890,"mode":"rule","tun":{"enable":true},"dns":{"enhanced-mode":"fake-ip"}}"#;
+        let cfg_fake = parse_configs_body_cached("test-explicit-fake", explicit_fake).unwrap();
+        assert_eq!(cfg_fake.dns_enhanced_mode, "fake-ip");
     }
 }

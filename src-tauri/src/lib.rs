@@ -200,37 +200,11 @@ fn evaluate_unexpected_runtime_node_switch(
     ))
 }
 
-/// ND-02：记录本工具内显式主动切换的目标节点与时间戳（15 秒内豁免外部偷换告警）
-static LAST_INTENTIONAL_NODE_SWITCH: std::sync::OnceLock<
-    std::sync::Mutex<Option<(String, Instant)>>,
-> = std::sync::OnceLock::new();
-
-fn record_intentional_node_switch(node_name: &str) {
-    let lock = LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((node_name.to_string(), Instant::now()));
-    }
-}
-
-fn is_recent_intentional_node_switch(node_name: &str) -> bool {
-    let lock = LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some((ref target, ts)) = *guard {
-            return target == node_name && ts.elapsed() <= Duration::from_secs(15);
-        }
-    }
-    false
-}
-
-fn is_any_recent_intentional_node_switch() -> bool {
-    let lock = LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some((_, ts)) = *guard {
-            return ts.elapsed() <= Duration::from_secs(18);
-        }
-    }
-    false
-}
+// ND-02：本工具内显式主动切换登记已收口至 engines::node_lock（preflight 同步原语共用同一登记）
+use crate::engines::node_lock::{
+    is_any_recent_intentional_node_switch, is_recent_intentional_node_switch,
+    record_intentional_node_switch,
+};
 
 /// v0.4.27：防裸奔入口分级决策原语（区分「真实裸奔致命红灯」与「单号待确认/脚本升级等软性黄灯」，杜绝重启后误杀正常 Claude 会话）
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4575,13 +4549,11 @@ fn persist_baseline_if_needed(
         if let Some(sig) = landing_sig {
             // 符合 3A：当用户在空闲态或本工具主动切换 Claude-Fixed 里的合规节点时，自动跟随更新基线并刷新对应 IP；
             // 但遵循 ND-02：Claude 运行中发生非本工具主动触发的节点变化时，绝不静默覆写基线！
+            // 锁定值是唯一真源：仅首次建立基线或本工具主动切换时才允许改写，外部漂移交由 engines::node_lock 切回
             let node_changed = valid_node && cfg.locked_node_for_ip.as_deref() != Some(current_node);
-            let allow_node_overwrite = if node_changed {
-                let running = !list_claude_processes().is_empty();
-                !running || is_recent_intentional_node_switch(current_node)
-            } else {
-                true
-            };
+            let allow_node_overwrite = !node_changed
+                || cfg.locked_node_for_ip.is_none()
+                || is_recent_intentional_node_switch(current_node);
             if allow_node_overwrite
                 && (cfg.locked_node_for_ip.is_none() || cfg.locked_landing_ip.is_none() || node_changed)
                 && valid_node
@@ -5719,17 +5691,10 @@ fn spawn_background_engines(app: AppHandle) {
                                     "读取 Mihomo /configs 超时或失败".to_string(),
                                 );
                             };
-                            let cfg_ok = m_cfg.tun_enable
-                                && m_cfg.mode.eq_ignore_ascii_case("rule")
-                                && m_cfg.dns_enhanced_mode.eq_ignore_ascii_case("fake-ip");
-                            if !cfg_ok {
-                                return (
-                                    WakeProbeStage::ConfigIncomplete,
-                                    format!(
-                                        "代理配置未就绪 (tun={}, mode={}, dns={})",
-                                        m_cfg.tun_enable, m_cfg.mode, m_cfg.dns_enhanced_mode
-                                    ),
-                                );
+                            if let Err(detail) =
+                                crate::engines::wake_policy::verify_wake_config_ready(&m_cfg).await
+                            {
+                                return (WakeProbeStage::ConfigIncomplete, detail);
                             }
                             let Ok(proxies) = fetch_proxies_raw(&ep).await else {
                                 return (
@@ -6492,6 +6457,7 @@ fn spawn_background_engines(app: AppHandle) {
                     }
                 }
                 if let Some(mut cur_sig) = cur_sig_opt {
+                crate::engines::node_lock::maybe_spawn_reconcile(&app_radar, &cur_sig.4);
                 match &last_mihomo_sig {
                     None => {
                         last_mihomo_sig = Some(cur_sig);
@@ -6606,9 +6572,7 @@ fn spawn_background_engines(app: AppHandle) {
                                                         Ok(c) => {
                                                             let mode_low =
                                                                 c.mode.trim().to_ascii_lowercase();
-                                                            let fake_ip_ok = c
-                                                                .dns_enhanced_mode
-                                                                .eq_ignore_ascii_case("fake-ip");
+                                                            let (fake_ip_ok, _) = crate::engines::wake_policy::verify_runtime_fake_ip_ready(&c.dns_enhanced_mode, Duration::from_millis(1200)).await;
                                                             let group_now = fetch_proxy_group_now(
                                                                 &recheck_ep,
                                                                 "Claude-Fixed",
@@ -6886,26 +6850,14 @@ fn spawn_background_engines(app: AppHandle) {
 
                         if !hot_ks_triggered {
                             // 拆离至独立单飞异步任务，绝不在 1s 主雷达 loop 内同步 .await 全量外网体检阻塞热熔断
+                            // 节点跳变后的锁定值跟随/切回统一由 engines::node_lock 对账（雷达每拍触发），此处绝不再把漂移节点写成锁定值
                             let app_pf = app_radar.clone();
-                            let node_now = cur_sig.4.clone();
                             let nd02_warn_owned = nd02_warn_msg.clone();
                             tauri::async_runtime::spawn(async move {
                                 let Some(st) = app_pf.try_state::<AppState>() else {
                                     return;
                                 };
                                 if let Ok(_gate) = st.preflight_gate.try_lock() {
-                                    if node_changed_in_group
-                                        && !is_blocked_node_name(&node_now)
-                                        && !skip_baseline_overwrite
-                                    {
-                                        crate::mihomo::reset_node_drift_history(&node_now);
-                                        tokio::time::sleep(Duration::from_millis(350)).await;
-                                        if let Ok(mut guard) = st.config.write() {
-                                            guard.locked_node_for_ip = Some(node_now.clone());
-                                            guard.locked_landing_ip = None;
-                                            let _ = save_config(&st.config_path, &guard);
-                                        }
-                                    }
                                     mark_preflight_started(&st);
                                     let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
                                     let cur_procs = tokio::task::spawn_blocking(|| {
@@ -7719,100 +7671,11 @@ fn log_wake_preflight_10m_summary(summary: &crate::telemetry::WakePreflightWindo
     );
 }
 
-/// Windows 单实例互斥锁 + 跨进程唤醒事件（兼容开机仅显 HUD 懒创建主窗口模式，双击图标 100% 唤出主控制台）
-#[cfg(windows)]
-const SINGLE_INSTANCE_WAKE_EVENT: &str = "Local\\FDClaudeGuard_WakeEvent_v1\0";
-
-#[cfg(windows)]
-struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
-    use std::ptr::null;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::Threading::{
-        CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-    };
-
-    let name: Vec<u16> = "Local\\FDClaudeGuard_SingleInstance_v1\0"
-        .encode_utf16()
-        .collect();
-    let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
-    if handle.is_null() {
-        return Some(SingleInstanceGuard(std::ptr::null_mut()));
-    }
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe {
-            CloseHandle(handle);
-            // 优先通过命名事件通知已运行实例（即使主窗口尚未创建、仅显 HUD 也能即时拉起主控制台）
-            let ev_name: Vec<u16> = SINGLE_INSTANCE_WAKE_EVENT.encode_utf16().collect();
-            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr());
-            if !ev.is_null() {
-                SetEvent(ev);
-                CloseHandle(ev);
-            }
-            // 同时兜底尝试置前已创建的主窗口
-            let title: Vec<u16> = "FD Claude 安全启动器 (FD Claude Guard)\0"
-                .encode_utf16()
-                .collect();
-            let hwnd = FindWindowW(null(), title.as_ptr());
-            if !hwnd.is_null() {
-                ShowWindow(hwnd, SW_SHOW);
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
-            }
-        }
-        return None;
-    }
-    Some(SingleInstanceGuard(handle))
-}
-
-/// 主实例启动后台轻量唤醒监听线程：收到副实例发来的命名事件后立刻创建/显示并置前主控制台窗口
-#[cfg(windows)]
+/// 单实例唤醒监听（实现见 engines::single_instance）：副实例或免 UAC 启动器 fd-launcher 触发后唤出主控制台
 fn spawn_single_instance_wake_listener(app: AppHandle) {
-    std::thread::spawn(move || {
-        use std::ptr::null;
-        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
-
-        let ev_name: Vec<u16> = SINGLE_INSTANCE_WAKE_EVENT.encode_utf16().collect();
-        let ev = unsafe { CreateEventW(null(), 0, 0, ev_name.as_ptr()) };
-        if ev.is_null() {
-            return;
-        }
-        loop {
-            let rc = unsafe { WaitForSingleObject(ev, INFINITE) };
-            if rc != WAIT_OBJECT_0 {
-                break;
-            }
-            let _ = show_main_window(app.clone(), Some("console".into()), None, None, None);
-        }
+    crate::engines::single_instance::spawn_wake_listener(move || {
+        let _ = show_main_window(app.clone(), Some("console".into()), None, None, None);
     });
-}
-
-#[cfg(not(windows))]
-fn spawn_single_instance_wake_listener(_app: AppHandle) {}
-
-#[cfg(not(windows))]
-struct SingleInstanceGuard;
-
-#[cfg(not(windows))]
-fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
-    Some(SingleInstanceGuard)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -9188,7 +9051,7 @@ pub fn run() {
     let startup_t0 = Instant::now();
     install_panic_log_hook();
 
-    let Some(_instance_guard) = acquire_single_instance_guard() else {
+    let Some(_instance_guard) = crate::engines::single_instance::acquire() else {
         logger::log_info("lifecycle", "检测到已有 FD Claude Guard 实例运行，已尝试唤起原窗口并退出重复进程");
         return;
     };

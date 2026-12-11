@@ -1,7 +1,43 @@
 ; FD Claude Guard NSIS Install & Uninstall Hook
 ; 1. 安装前自动结束运行中实例，并检测静默卸载历史 currentUser（%LOCALAPPDATA%\FD Claude Guard）残留，避免双份共存
-; 2. 安装完成后自动跳过等待页并刷新图标缓存
-; 3. 仅在真正卸载（$UpdateMode <> 1）时清理防火墙守护规则与计划任务，确保卸载后网络恢复正常
+; 2. 安装完成后自动跳过等待页、将全部桌面/开始菜单快捷方式统一指向免 UAC 启动器 fd-launcher.exe 并刷新图标缓存
+; 3. 仅在真正卸载（$UpdateMode <> 1）时清理防火墙守护规则、计划任务与指向 fd-launcher.exe 的快捷方式，确保卸载零残留
+
+Var FDInstallDone
+
+; GUI 安装结束回调：Tauri 默认 Finish 页勾选「创建桌面快捷方式」时会在 NSIS_HOOK_POSTINSTALL 之后才执行 CreateOrUpdateDesktopShortcut
+; （会把目标写回 fd-claude-guard.exe）。此处仅在本次安装实际完成后，就地将桌面 .lnk 目标切为 fd-launcher.exe 并保留原 AppUserModelId 与主程序图标。
+Function .onGUIEnd
+  ${If} $FDInstallDone == "1"
+    SetShellVarContext all
+    GetFullPathName $6 "$INSTDIR"
+    StrLen $7 "$PROGRAMFILES64\"
+    StrCpy $8 "$6" $7
+    StrLen $9 "$PROGRAMFILES32\"
+    StrCpy $R0 "$6" $9
+    ${If} $6 != ""
+      ${If} $8 == "$PROGRAMFILES64\"
+      ${OrIf} $R0 == "$PROGRAMFILES32\"
+        ${If} ${FileExists} "$6\fd-launcher.exe"
+        ${AndIf} ${FileExists} "$DESKTOP\FD Claude Guard.lnk"
+          !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+          ${If} $0 P<> 0
+            ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+            ${If} $1 P<> 0
+              ${IPersistFile::Load} $1 '("$DESKTOP\FD Claude Guard.lnk", ${STGM_READWRITE})'
+              ${IShellLink::SetPath} $0 '(w "$6\fd-launcher.exe")'
+              ${IShellLink::SetIconLocation} $0 '(w "$6\fd-claude-guard.exe", 0)'
+              ${IPersistFile::Save} $1 '("$DESKTOP\FD Claude Guard.lnk",1)'
+              ${IUnknown::Release} $1 ""
+            ${EndIf}
+            ${IUnknown::Release} $0 ""
+          ${EndIf}
+          System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, i 0, i 0)'
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 !macro NSIS_HOOK_PREINSTALL
   ; 锁死受系统 ACL 保护的默认安装目录（不允许自定义用户可写目录，彻底根除 /RL HIGHEST 自启 LPE 攻击面）
@@ -43,6 +79,7 @@
     ${If} $2 = 0
       Delete "$LOCALAPPDATA\FD Claude Guard\fd-claude-guard.exe"
       Delete "$LOCALAPPDATA\FD Claude Guard\fd-quota-bridge.exe"
+      Delete "$LOCALAPPDATA\FD Claude Guard\fd-launcher.exe"
       Delete "$LOCALAPPDATA\FD Claude Guard\uninstall.exe"
       RMDir "$LOCALAPPDATA\FD Claude Guard"
     ${EndIf}
@@ -99,18 +136,28 @@
       ${EndIf}
     ${EndIf}
   ${EndIf}
-  ; 若覆盖升级时已存在旧桌面/开始菜单快捷方式（含旧版自定义目录迁回 Program Files 场景），刷新指向当前受保护主程序并保留 AppUserModelId
-  ${If} $UpdateMode == 1
-  ${AndIf} $6 != ""
+  ; 已存在的桌面/开始菜单快捷方式（全新安装与覆盖升级均适用，含旧版自定义目录迁回 Program Files 场景）统一刷新为指向免 UAC 启动器 fd-launcher.exe：
+  ; 主程序已运行时启动器直接触发唤醒事件零 UAC 唤出控制台，未运行时再由启动器 ShellExecute 走正常 UAC；图标沿用主程序并保留 AppUserModelId（开始屏幕磁贴随 .lnk 同步生效）
+  ${If} $6 != ""
+    StrCpy $R1 "$6\fd-claude-guard.exe"
+    ${If} ${FileExists} "$6\fd-launcher.exe"
+      StrCpy $R1 "$6\fd-launcher.exe"
+    ${EndIf}
     ${If} ${FileExists} "$DESKTOP\FD Claude Guard.lnk"
-      CreateShortCut "$DESKTOP\FD Claude Guard.lnk" "$6\fd-claude-guard.exe"
+      CreateShortCut "$DESKTOP\FD Claude Guard.lnk" "$R1" "" "$6\fd-claude-guard.exe" 0
       !insertmacro SetLnkAppUserModelId "$DESKTOP\FD Claude Guard.lnk"
     ${EndIf}
     ${If} ${FileExists} "$SMPROGRAMS\FD Claude Guard.lnk"
-      CreateShortCut "$SMPROGRAMS\FD Claude Guard.lnk" "$6\fd-claude-guard.exe"
+      CreateShortCut "$SMPROGRAMS\FD Claude Guard.lnk" "$R1" "" "$6\fd-claude-guard.exe" 0
       !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\FD Claude Guard.lnk"
     ${EndIf}
+    ${If} $AppStartMenuFolder != ""
+    ${AndIf} ${FileExists} "$SMPROGRAMS\$AppStartMenuFolder\FD Claude Guard.lnk"
+      CreateShortCut "$SMPROGRAMS\$AppStartMenuFolder\FD Claude Guard.lnk" "$R1" "" "$6\fd-claude-guard.exe" 0
+      !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\$AppStartMenuFolder\FD Claude Guard.lnk"
+    ${EndIf}
   ${EndIf}
+  StrCpy $FDInstallDone "1"
   ; 安装进度条完成后自动跳到「安装完成」页，不再停留在 Completed 界面多点一次 Next
   SetAutoClose true
   ; 安装或覆盖升级完成后主动通知 Windows Shell 刷新桌面/任务栏图标缓存
@@ -208,6 +255,35 @@
       nsExec::ExecToStack '"$SYSDIR\schtasks.exe" /Delete /F /TN "FDClaudeGuard_AutoStart"'
       Pop $0
       Pop $1
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ; Tauri 默认卸载仅清理目标为 fd-claude-guard.exe 的快捷方式；
+  ; 因安装阶段已将快捷方式统一指向免 UAC 启动器 fd-launcher.exe，此处在真正卸载时补齐 Unpin 与清理，杜绝卸载后遗留死链
+  ${If} $UpdateMode <> 1
+    SetShellVarContext all
+    ${If} $AppStartMenuFolder != ""
+      !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\fd-launcher.exe"
+      Pop $0
+      ${If} $0 = 1
+        !insertmacro UnpinShortcut "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+        Delete "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+        RMDir "$SMPROGRAMS\$AppStartMenuFolder"
+      ${EndIf}
+    ${EndIf}
+    !insertmacro IsShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\fd-launcher.exe"
+    Pop $0
+    ${If} $0 = 1
+      !insertmacro UnpinShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+      Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    ${EndIf}
+    !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\fd-launcher.exe"
+    Pop $0
+    ${If} $0 = 1
+      !insertmacro UnpinShortcut "$DESKTOP\${PRODUCTNAME}.lnk"
+      Delete "$DESKTOP\${PRODUCTNAME}.lnk"
     ${EndIf}
   ${EndIf}
 !macroend

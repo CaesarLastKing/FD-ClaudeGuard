@@ -1,3 +1,6 @@
+use std::net::IpAddr;
+use std::time::Duration;
+
 /// 唤醒/切网预阻断恢复探测的精确阶段（消除黑箱日志并支持分级防误杀）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WakeProbeStage {
@@ -36,6 +39,118 @@ pub(crate) fn resolve_wake_timeout_outer_stage(round_control_plane_ok: bool) -> 
     }
 }
 
+/// 纯函数：分类 Mihomo `/configs` 上报的 `dns.enhanced-mode` 字段
+/// - `Some(true)`: 内核明确汇报为 `fake-ip`
+/// - `None`: 内核未在 `/configs` 中返回 `dns` 字段（Mihomo v1.19+ 实测默认不暴露），需转实时 DNS 探针验证
+/// - `Some(false)`: 内核明确汇报为非 Fake-IP 模式（如 `redir-host` / `normal`），严格 Fail-Closed 拒绝
+pub(crate) fn classify_reported_dns_mode(dns_enhanced_mode: &str) -> Option<bool> {
+    let norm = dns_enhanced_mode.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "fake-ip" => Some(true),
+        "" | "unreported" | "unknown" => None,
+        _ => Some(false),
+    }
+}
+
+/// 纯函数：判定单域名解析出的 IP 列表是否严格满足 Fake-IP 防泄漏要求：
+/// 至少含 1 个落入 `198.18.0.0/15` 的 IPv4，且严禁混入任何真实公网 IPv6 AAAA（防双栈逃逸）
+pub(crate) fn is_fake_ip_dns_ips(ips: &[IpAddr]) -> bool {
+    let has_fake_v4 = ips.iter().any(|ip| match ip {
+        IpAddr::V4(v4) => crate::preflight::is_fake_ip_v4(*v4),
+        IpAddr::V6(_) => false,
+    });
+    let has_real_v6 = ips.iter().any(|ip| match ip {
+        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
+        IpAddr::V4(_) => false,
+    });
+    has_fake_v4 && !has_real_v6
+}
+
+/// 运行态 Fake-IP 校验统一原语（供唤醒安全窗与断连 800ms 瞬态复查共用）：
+/// 解决 Mihomo v1.19+ `GET /configs` 不返回 `dns` 字段导致误判 `dns=normal` 触发必死熔断的问题；
+/// 若 `/configs` 未上报 `dns`，并发实测 `claude.ai` 与 `api.anthropic.com` 的系统解析结果，
+/// 全部严格落入 `198.18.0.0/15` 且无公网 IPv6 才放行，绝不降级安全基线。
+pub(crate) async fn verify_runtime_fake_ip_ready(
+    dns_enhanced_mode: &str,
+    timeout: Duration,
+) -> (bool, String) {
+    if let Some(explicit_ok) = classify_reported_dns_mode(dns_enhanced_mode) {
+        let label = dns_enhanced_mode.trim();
+        return (
+            explicit_ok,
+            if label.is_empty() {
+                "unreported".to_string()
+            } else {
+                label.to_string()
+            },
+        );
+    }
+
+    let (res_web, res_api) = tokio::join!(
+        async {
+            tokio::time::timeout(timeout, tokio::net::lookup_host("claude.ai:443"))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
+        },
+        async {
+            tokio::time::timeout(timeout, tokio::net::lookup_host("api.anthropic.com:443"))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
+        }
+    );
+
+    let web_ips = res_web.unwrap_or_default();
+    let api_ips = res_api.unwrap_or_default();
+    if is_fake_ip_dns_ips(&web_ips) && is_fake_ip_dns_ips(&api_ips) {
+        return (true, "fake-ip(live-probe)".to_string());
+    }
+
+    let fmt_ips = |ips: &[IpAddr]| -> String {
+        if ips.is_empty() {
+            "resolve_failed".to_string()
+        } else {
+            ips.iter()
+                .take(2)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    };
+    (
+        false,
+        format!(
+            "unreported(claude.ai={},api={})",
+            fmt_ips(&web_ips),
+            fmt_ips(&api_ips)
+        ),
+    )
+}
+
+/// 唤醒/切网安全窗配置就绪校验（TUN + Rule + 实时 Fake-IP 校验）
+pub(crate) async fn verify_wake_config_ready(
+    m_cfg: &crate::mihomo::MihomoConfigs,
+) -> Result<(), String> {
+    if !m_cfg.tun_enable || !m_cfg.mode.eq_ignore_ascii_case("rule") {
+        return Err(format!(
+            "代理配置未就绪 (tun={}, mode={}, dns={})",
+            m_cfg.tun_enable, m_cfg.mode, m_cfg.dns_enhanced_mode
+        ));
+    }
+    let (fake_ip_ok, dns_label) =
+        verify_runtime_fake_ip_ready(&m_cfg.dns_enhanced_mode, Duration::from_millis(1500)).await;
+    if !fake_ip_ok {
+        return Err(format!(
+            "代理配置未就绪 (tun={}, mode={}, dns={dns_label})",
+            m_cfg.tun_enable, m_cfg.mode
+        ));
+    }
+    Ok(())
+}
+
 /// 纯函数：判定网卡/路由抖动事件是否允许启动纯网卡预阻断窗（P1-2 加固：若已有休眠或切网恢复安全窗运行中，严禁顶替、降级或无限续命）
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn is_net_shift_preblock_eligible(
@@ -58,4 +173,56 @@ pub(crate) fn is_net_shift_preblock_eligible(
         && !deep_audit_running
         && !wake_recovery_active
         && cooldown_elapsed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn classify_reported_dns_mode_handles_unreported_and_explicit_values() {
+        assert_eq!(classify_reported_dns_mode("fake-ip"), Some(true));
+        assert_eq!(classify_reported_dns_mode(" FAKE-IP "), Some(true));
+        assert_eq!(classify_reported_dns_mode("unreported"), None);
+        assert_eq!(classify_reported_dns_mode("unknown"), None);
+        assert_eq!(classify_reported_dns_mode(""), None);
+        assert_eq!(classify_reported_dns_mode("redir-host"), Some(false));
+        assert_eq!(classify_reported_dns_mode("normal"), Some(false));
+    }
+
+    #[test]
+    fn is_fake_ip_dns_ips_requires_fake_v4_and_rejects_public_v6() {
+        assert!(is_fake_ip_dns_ips(&[IpAddr::V4(Ipv4Addr::new(198, 18, 0, 7))]));
+        assert!(is_fake_ip_dns_ips(&[IpAddr::V4(Ipv4Addr::new(198, 19, 255, 1))]));
+        assert!(!is_fake_ip_dns_ips(&[IpAddr::V4(Ipv4Addr::new(160, 79, 104, 10))]));
+        assert!(!is_fake_ip_dns_ips(&[]));
+        // 双栈同时返回公网 IPv6 AAAA 时必须 Fail-Closed 拒绝
+        assert!(!is_fake_ip_dns_ips(&[
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 7)),
+            IpAddr::V6(Ipv6Addr::new(0x2607, 0x6bc0, 0, 0, 0, 0, 0, 10)),
+        ]));
+        // 仅含回环 IPv6 不应误判为公网泄漏
+        assert!(is_fake_ip_dns_ips(&[
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 7)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ]));
+    }
+
+    #[tokio::test]
+    async fn verify_runtime_fake_ip_ready_respects_explicit_modes_without_dns_io() {
+        let (ok, label) = verify_runtime_fake_ip_ready("fake-ip", Duration::from_millis(50)).await;
+        assert!(ok);
+        assert_eq!(label, "fake-ip");
+
+        let (ok_bad, label_bad) =
+            verify_runtime_fake_ip_ready("redir-host", Duration::from_millis(50)).await;
+        assert!(!ok_bad);
+        assert_eq!(label_bad, "redir-host");
+
+        let (ok_norm, label_norm) =
+            verify_runtime_fake_ip_ready("normal", Duration::from_millis(50)).await;
+        assert!(!ok_norm);
+        assert_eq!(label_norm, "normal");
+    }
 }

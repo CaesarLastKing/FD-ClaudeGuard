@@ -35,7 +35,7 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "targets": ["nsis"],
-    "externalBin": ["binaries/fd-quota-bridge"],
+    "externalBin": ["binaries/fd-quota-bridge", "binaries/fd-launcher"],
     "windows": {
       "nsis": {
         "installMode": "perMachine",

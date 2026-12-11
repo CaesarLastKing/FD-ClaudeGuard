@@ -6465,18 +6465,10 @@ pub async fn execute_fix_item(
                             || g.now.eq_ignore_ascii_case("REJECT")
                             || g.now.eq_ignore_ascii_case("REJECT-DROP")
                         {
-                            let safe_candidates: Vec<String> = g
-                                .all
-                                .iter()
-                                .filter(|n| {
-                                    !is_blocked_node_name(n)
-                                        && !n.eq_ignore_ascii_case("DIRECT")
-                                        && !n.eq_ignore_ascii_case("REJECT")
-                                })
-                                .cloned()
-                                .collect();
+                            let safe_candidates = crate::engines::node_lock::filter_adoptable_nodes(&g.all);
                             if let Some(safe) = pick_best_compliant_node(&safe_candidates) {
                                 let _ = crate::killswitch::close_all_live_claude_connections_on(ep).await;
+                                crate::engines::node_lock::record_intentional_node_switch(&safe);
                                 select_proxy_in_group(ep, "Claude-Fixed", &safe).await?;
                                 let _ = crate::killswitch::close_all_live_claude_connections_except_node_on(ep, Some(&safe)).await;
                                 quick_actions.push(format!("已将 Claude-Fixed 自动切回合规节点「{safe}」"));
@@ -9004,6 +8996,7 @@ pub async fn sync_clash_selection_everywhere(
     target_node: &str,
 ) -> Vec<String> {
     let mut synced_groups = Vec::new();
+    crate::engines::node_lock::record_intentional_node_switch(target_node);
     let _ = select_proxy_in_group(endpoint, "Claude-Fixed", target_node).await;
 
     if let Ok(proxies) = fetch_proxies_raw(endpoint).await {
@@ -9790,8 +9783,8 @@ async fn apply_fake_ip_dns_and_reload_with_options(
                 "Fake-IP DNS 热重载失败（已自动回滚磁盘 clash-verge.yaml 原文件）：{reload_err}"
             ));
         }
-        if let Some(prev) = prev_selected {
-            let _ = select_proxy_in_group(&ep, "Claude-Fixed", &prev).await;
+        if let Some(target) = crate::engines::node_lock::pick_locked_or_fallback_node(prev_selected.as_deref(), None) {
+            let _ = sync_clash_selection_everywhere(&ep, &target).await;
         }
         #[cfg(windows)]
         {
@@ -9950,7 +9943,7 @@ async fn snapshot_current_claude_node() -> Option<String> {
         .filter(|n| !n.is_empty() && !is_blocked_node_name(n))
 }
 
-/// Clash Verge 重启上线后自动核查并锁回 GLOBAL → Claude-Fixed 与重启前合规节点（若策略组丢失则自动补注入）
+/// Clash Verge 重启上线后自动核查并锁回 GLOBAL → Claude-Fixed 与用户锁定节点（锁定值优先于重启前快照，快照可能已是漂移节点；策略组丢失则自动补注入）
 async fn ensure_claude_group_locked_after_restart(preferred_node: Option<&str>) -> String {
     let Some(ep) = discover_endpoint().await else {
         return String::new();
@@ -9981,9 +9974,7 @@ async fn ensure_claude_group_locked_after_restart(preferred_node: Option<&str>) 
     let mut notes: Vec<String> = Vec::new();
     if let Some(proxies) = proxies_opt {
         if let Some(g) = extract_proxy_group(&proxies, "Claude-Fixed") {
-            let target = preferred_node
-                .filter(|p| !p.is_empty() && !is_blocked_node_name(p) && g.all.iter().any(|n| n == p))
-                .map(|s| s.to_string())
+            let target = crate::engines::node_lock::pick_locked_or_fallback_node(preferred_node, Some(&g.all))
                 .or_else(|| {
                     if !g.now.is_empty() && !is_blocked_node_name(&g.now) {
                         Some(g.now.clone())
