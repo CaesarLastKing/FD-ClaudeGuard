@@ -9061,6 +9061,7 @@ fn install_panic_log_hook() {
                     "payload": payload,
                 })),
             );
+            logger::flush_logger();
             prev(info);
         }));
     });
@@ -9804,6 +9805,7 @@ pub fn run() {
                 "error": err.to_string(),
             })),
         );
+        logger::flush_logger();
     }
 }
 

@@ -1,4 +1,6 @@
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 /// 唤醒预阻断防火墙规则释放策略（显式区分「按世代释放」与「显式强制全量释放」，杜绝 `Option<u64>` 为 `None` 时静默放行）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +22,7 @@ pub(crate) fn should_allow_gen_gated_release(expected_gen: Option<u64>, current_
     }
 }
 
-/// 安全路径 Mutex 获取：若锁因他处 panic 中毒，记录 WARN 日志并通过 `into_inner()` 恢复写入，
+/// 安全路径 Mutex 获取：若锁因他处 panic 中毒，记录 WARN 日志、清除 poison 标志并通过 `into_inner()` 恢复写入，
 /// 绝不因 `if let Ok(...)` 静默跳过熔断/预阻断等关键安全状态写入。
 pub(crate) fn lock_mutex_recover<'a, T>(
     lock: &'a Mutex<T>,
@@ -30,13 +32,14 @@ pub(crate) fn lock_mutex_recover<'a, T>(
     lock.lock().unwrap_or_else(|poisoned| {
         crate::logger::log_warn(
             module,
-            format!("检测到安全路径 Mutex 锁中毒 ({lock_name})，已通过 into_inner 恢复并继续执行"),
+            format!("检测到安全路径 Mutex 锁中毒 ({lock_name})，已通过 into_inner 恢复并清除 poison 标志"),
         );
+        lock.clear_poison();
         poisoned.into_inner()
     })
 }
 
-/// 安全路径 RwLock 写锁获取：中毒时记录 WARN 日志并通过 `into_inner()` 恢复写入。
+/// 安全路径 RwLock 写锁获取：中毒时记录 WARN 日志、清除 poison 标志并通过 `into_inner()` 恢复写入。
 pub(crate) fn write_rwlock_recover<'a, T>(
     lock: &'a RwLock<T>,
     module: &str,
@@ -45,13 +48,14 @@ pub(crate) fn write_rwlock_recover<'a, T>(
     lock.write().unwrap_or_else(|poisoned| {
         crate::logger::log_warn(
             module,
-            format!("检测到安全路径 RwLock 写锁中毒 ({lock_name})，已通过 into_inner 恢复并继续写入"),
+            format!("检测到安全路径 RwLock 写锁中毒 ({lock_name})，已通过 into_inner 恢复并清除 poison 标志"),
         );
+        lock.clear_poison();
         poisoned.into_inner()
     })
 }
 
-/// 安全路径 RwLock 读锁获取：中毒时记录 WARN 日志并通过 `into_inner()` 恢复读取。
+/// 安全路径 RwLock 读锁获取：中毒时记录 WARN 日志、清除 poison 标志并通过 `into_inner()` 恢复读取。
 pub(crate) fn read_rwlock_recover<'a, T>(
     lock: &'a RwLock<T>,
     module: &str,
@@ -60,10 +64,54 @@ pub(crate) fn read_rwlock_recover<'a, T>(
     lock.read().unwrap_or_else(|poisoned| {
         crate::logger::log_warn(
             module,
-            format!("检测到安全路径 RwLock 读锁中毒 ({lock_name})，已通过 into_inner 恢复并继续读取"),
+            format!("检测到安全路径 RwLock 读锁中毒 ({lock_name})，已通过 into_inner 恢复并清除 poison 标志"),
         );
+        lock.clear_poison();
         poisoned.into_inner()
     })
+}
+
+/// 可按世代号随时中断的外部命令执行原语：
+/// 在等待子进程结束期间按 `poll_interval` 轮询 `should_continue()`；
+/// 一旦新休眠/新世代到来导致 `should_continue()` 返回 `false`，立即 `kill()` + `wait()` 回收子进程并返回 `false`，
+/// 彻底避免慢速 PowerShell 持 `WAKE_RULE_OP_LOCK` 阻塞睡前 2s 硬窗口或 800ms 瞬断缓冲盾。
+pub(crate) fn run_interruptible_command<F>(
+    cmd: &mut Command,
+    mut should_continue: F,
+    poll_interval: Duration,
+) -> bool
+where
+    F: FnMut() -> bool,
+{
+    if !should_continue() {
+        return false;
+    }
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if !should_continue() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(poll_interval);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -127,5 +175,40 @@ mod tests {
         let mut recovered = lock_mutex_recover(&m, "killswitch", "test_wake_targets");
         recovered.push("active_rule".into());
         assert_eq!(recovered.as_slice(), &["stale", "active_rule"]);
+        drop(recovered);
+        assert!(!m.is_poisoned(), "clear_poison 后后续普通 lock() 必须恢复正常");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interruptible_command_aborts_slow_child_promptly_on_generation_bump() {
+        use std::os::windows::process::CommandExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_bg = alive.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            alive_bg.store(false, Ordering::SeqCst);
+        });
+
+        let mut cmd = crate::config::system_command("ping");
+        cmd.creation_flags(0x0800_0000)
+            .args(["-n", "6", "127.0.0.1"]);
+        let t0 = Instant::now();
+        let completed = run_interruptible_command(
+            &mut cmd,
+            || alive.load(Ordering::SeqCst),
+            Duration::from_millis(20),
+        );
+        let elapsed = t0.elapsed();
+        let _ = stopper.join();
+
+        assert!(!completed, "世代推进后慢子进程必须被强制打断并返回 false");
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "打断慢释放子进程耗时过长 ({elapsed:?})，不得阻塞睡前 2s 硬窗口"
+        );
     }
 }

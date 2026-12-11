@@ -12,11 +12,28 @@ fn normalize_path(raw: &str) -> String {
 
 /// 判断路径是否为 Claude 桌面客户端内置的 Claude Code 二进制：
 /// - MSIX 版：`%LOCALAPPDATA%\Claude-Data\claude_<pkg>\claude-code\<ver>\...\claude.exe`
+/// - MSIX 虚拟化 Roaming：`%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\claude-code\...`
 /// - 非 MSIX 版：`%APPDATA%\Claude\claude-code\<ver>\...\claude.exe`
 pub(crate) fn is_desktop_embedded_claude_code_path(path: &str) -> bool {
     let norm = normalize_path(path);
     (norm.contains("\\claude-data\\") && norm.contains("\\claude-code\\"))
         || norm.contains("\\appdata\\roaming\\claude\\claude-code\\")
+        || norm.contains("\\localcache\\roaming\\claude\\claude-code\\")
+}
+
+/// 进程侧与连接侧共用的独立 CLI 路径判据（排除桌面客户端内置 Claude Code 后生效）
+fn is_standalone_cli_image_path(norm: &str) -> bool {
+    norm.contains("\\.local\\bin\\")
+        || norm.contains("\\.claude\\local\\")
+        || norm.contains("\\anthropic.claude-code-")
+        || norm.contains("\\@anthropic-ai\\claude-code\\")
+        || norm.contains("\\claude-code\\")
+        || norm.contains("\\npm\\")
+        || norm.contains("node_modules")
+        || norm.contains("\\.volta\\")
+        || norm.contains("\\.fnm\\")
+        || norm.contains("\\.nvm\\")
+        || norm.contains("\\.bun\\")
 }
 
 /// 纯函数：依据进程名与可选映像路径区分本地 Claude 进程属于 `"cli"` 还是 `"desktop"`
@@ -33,12 +50,7 @@ pub fn classify_claude_process_surface(exe_name: &str, image_path: Option<&str>)
             return "desktop";
         }
         let norm = normalize_path(raw_path);
-        if norm.contains("\\.claude\\local\\")
-            || norm.contains("\\anthropic.claude-code-")
-            || norm.contains("\\@anthropic-ai\\claude-code\\")
-            || norm.contains("\\claude-code\\")
-            || norm.contains("\\.local\\bin\\claude")
-        {
+        if is_standalone_cli_image_path(&norm) {
             return "cli";
         }
     }
@@ -104,16 +116,7 @@ fn is_cli_or_ide_process_name(proc_name: &str, lower_path: &str) -> bool {
         if is_desktop_embedded_claude_code_path(lower_path) {
             return false;
         }
-        return lower_path.contains("\\.local\\bin\\")
-            || lower_path.contains("/.local/bin/")
-            || lower_path.contains("\\.claude\\local\\")
-            || lower_path.contains("\\npm\\")
-            || lower_path.contains("node_modules")
-            || lower_path.contains("claude-code")
-            || lower_path.contains("\\.volta\\")
-            || lower_path.contains("\\.fnm\\")
-            || lower_path.contains("\\.nvm\\")
-            || lower_path.contains("\\.bun\\");
+        return is_standalone_cli_image_path(lower_path) || lower_path.contains("claude-code");
     }
     false
 }
@@ -130,7 +133,7 @@ pub fn classify_connection_client_surface(
         raw_proc.trim()
     };
     let lower_proc = chosen.to_ascii_lowercase();
-    let lower_path = process_path.trim().to_ascii_lowercase();
+    let lower_path = normalize_path(process_path);
 
     if lower_proc.is_empty() {
         return ("unknown", "未识别");
@@ -157,16 +160,20 @@ mod tests {
     use super::*;
 
     const MSIX_EMBEDDED: &str = r"C:\Users\demo\AppData\Local\Claude-Data\claude_pzs8sxrjxfjjc\claude-code\2.1.3\e781a361fa48\claude.exe";
+    const MSIX_LOCALCACHE_EMBEDDED: &str = r"C:\Users\demo\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code\2.1.3\claude.exe";
     const ROAMING_EMBEDDED: &str = r"C:\Users\demo\AppData\Roaming\Claude\claude-code\2.1.3\claude.exe";
 
     #[test]
     fn desktop_embedded_claude_code_counts_as_desktop_not_cli() {
         assert!(is_desktop_embedded_claude_code_path(MSIX_EMBEDDED));
+        assert!(is_desktop_embedded_claude_code_path(MSIX_LOCALCACHE_EMBEDDED));
         assert!(is_desktop_embedded_claude_code_path(ROAMING_EMBEDDED));
         assert!(is_desktop_embedded_claude_code_path(&MSIX_EMBEDDED.replace('\\', "/")));
         assert_eq!(classify_claude_process_surface("claude.exe", Some(MSIX_EMBEDDED)), "desktop");
+        assert_eq!(classify_claude_process_surface("claude.exe", Some(MSIX_LOCALCACHE_EMBEDDED)), "desktop");
         assert_eq!(classify_claude_process_surface("claude.exe", Some(ROAMING_EMBEDDED)), "desktop");
         assert_eq!(classify_connection_client_surface("claude.exe", None, MSIX_EMBEDDED).0, "desktop");
+        assert_eq!(classify_connection_client_surface("claude.exe", None, MSIX_LOCALCACHE_EMBEDDED).0, "desktop");
         assert_eq!(classify_connection_client_surface("claude.exe", None, ROAMING_EMBEDDED).0, "desktop");
     }
 
@@ -175,6 +182,8 @@ mod tests {
         for path in [
             r"C:\Users\demo\.local\bin\claude.exe",
             r"C:\Users\demo\.claude\local\claude.exe",
+            "C:/Users/demo/.claude/local/claude.exe",
+            "C:/Users/demo/AppData/Roaming/npm/claude.exe",
             r"C:\Users\demo\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe",
             r"C:\Users\demo\.vscode\extensions\anthropic.claude-code-1.0.24\resources\native-binary\claude.exe",
         ] {

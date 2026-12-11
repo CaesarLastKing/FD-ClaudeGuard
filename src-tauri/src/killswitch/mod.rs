@@ -1450,6 +1450,45 @@ pub fn set_wake_preblock_rule_release_if_gen(expected_gen: u64) -> Result<bool, 
     Err("唤醒预阻断防火墙规则释放失败（可能因非管理员权限不足），请前往「系统设置 → 清理恢复 → 一键网络急救」清理。".into())
 }
 
+/// 毫秒级直读 Windows 防火墙注册表，提取当前真实存在的唤醒预阻断规则名（避免对不存在的静态规则空跑 netsh/PowerShell）
+#[cfg(windows)]
+fn list_active_wake_rule_names_from_registry() -> Option<Vec<String>> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, REG_SZ};
+    use winreg::RegKey;
+    let fw_key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules")
+        .ok()?;
+    let mut decoded_rules = 0usize;
+    let mut names = Vec::new();
+    for (_val_name, val) in fw_key.enum_values().flatten() {
+        if !matches!(val.vtype, REG_SZ | REG_EXPAND_SZ) {
+            continue;
+        }
+        let record = decode_reg_sz_utf16le(&val.bytes);
+        if !record.contains("|Name=") {
+            continue;
+        }
+        decoded_rules += 1;
+        if matches_guard_firewall_rule_record(&record, true) {
+            if let Some(name) = record
+                .split('|')
+                .find_map(|p| p.strip_prefix("Name="))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !names.iter().any(|x| x == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    if decoded_rules > 0 {
+        Some(names)
+    } else {
+        None
+    }
+}
+
 fn set_wake_preblock_rule_inner_release(policy: safety::WakeReleasePolicy) -> bool {
     let lock = WAKE_RULE_OP_LOCK.get_or_init(|| std::sync::Mutex::new(()));
     let _guard = safety::lock_mutex_recover(lock, "killswitch", "WAKE_RULE_OP_LOCK");
@@ -1463,15 +1502,24 @@ fn set_wake_preblock_rule_inner_release(policy: safety::WakeReleasePolicy) -> bo
         safety::WakeReleasePolicy::ForceReleaseAll => Some(bump_wake_rule_generation()),
     };
     let still_valid = || safety::should_allow_gen_gated_release(effective_gen, current_wake_rule_generation());
-    let mut to_remove: Vec<String> = vec![
-        FIREWALL_WAKE_RULE_NAME.to_string(),
-        FIREWALL_WAKE_RULE_NATIVE_HOST_NAME.to_string(),
-        FIREWALL_WAKE_RULE_CLI_NAME.to_string(),
-        FIREWALL_WAKE_RULE_COWORK_SVC_NAME.to_string(),
-        FIREWALL_WAKE_RULE_HELPER_NAME.to_string(),
-        FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME.to_string(),
-        LEGACY_WAKE_HELPER_RULE_NAME.to_string(),
-    ];
+    // 优先毫秒级从注册表精准找出真实存在的唤醒规则，仅当注册表不可读时回退全量静态表（消除 6 次无意义 netsh 进程创建）
+    #[cfg(windows)]
+    let reg_active = list_active_wake_rule_names_from_registry();
+    #[cfg(not(windows))]
+    let reg_active: Option<Vec<String>> = None;
+
+    let mut to_remove: Vec<String> = match reg_active {
+        Some(active) => active,
+        None => vec![
+            FIREWALL_WAKE_RULE_NAME.to_string(),
+            FIREWALL_WAKE_RULE_NATIVE_HOST_NAME.to_string(),
+            FIREWALL_WAKE_RULE_CLI_NAME.to_string(),
+            FIREWALL_WAKE_RULE_COWORK_SVC_NAME.to_string(),
+            FIREWALL_WAKE_RULE_HELPER_NAME.to_string(),
+            FIREWALL_WAKE_RULE_ANTHROPIC_CIDR_NAME.to_string(),
+            LEGACY_WAKE_HELPER_RULE_NAME.to_string(),
+        ],
+    };
     if let Some(dlock) = DYNAMIC_GUARD_RULES.get() {
         let set = safety::lock_mutex_recover(dlock, "killswitch", "DYNAMIC_GUARD_RULES");
         for name in set.iter().filter(|n| n.contains("WakeWindow") || n.contains("WakePreBlock")) {
@@ -1491,23 +1539,27 @@ fn set_wake_preblock_rule_inner_release(policy: safety::WakeReleasePolicy) -> bo
             }
         }
     }
+    // 仅当精准 netsh 删除后仍存在残留唤醒规则时才启 PowerShell 兜底，且受世代号 25ms 轮询可中断守卫保护，绝不阻塞睡前 2s 硬窗口与 800ms 缓冲盾
     #[cfg(windows)]
-    if crate::rollback::is_current_process_elevated() {
+    if crate::rollback::is_current_process_elevated() && has_active_wake_rules() {
         if !still_valid() {
             WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
             return false;
         }
         use std::os::windows::process::CommandExt;
-        let _ = crate::config::system_command("powershell")
-            .creation_flags(0x0800_0000)
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!(
-                    "Get-NetFirewallRule -DisplayName '{FIREWALL_RULE_PREFIX}Wake*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"
-                ),
-            ])
-            .output();
+        let mut ps_cmd = crate::config::system_command("powershell");
+        ps_cmd.creation_flags(0x0800_0000).args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "Get-NetFirewallRule -DisplayName '{FIREWALL_RULE_PREFIX}Wake*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"
+            ),
+        ]);
+        let _ = safety::run_interruptible_command(
+            &mut ps_cmd,
+            still_valid,
+            std::time::Duration::from_millis(25),
+        );
     }
     if !still_valid() {
         WAKE_SUSPEND_ALL_APPLIED.store(false, std::sync::atomic::Ordering::Release);
