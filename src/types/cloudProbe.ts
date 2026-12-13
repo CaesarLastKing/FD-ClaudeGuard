@@ -17,6 +17,8 @@ export interface CloudProbeSnapshot {
   subscriptionAgeDays?: number | null;
   subscriptionAgeHours?: number | null;
   subscriptionCreatedAt?: string | null;
+  /** `subscriptionCreatedAt` 的字段来源：仅 `"current_period_start"` 表示官方当期计费周期起点 */
+  subscriptionCreatedAtSource?: "current_period_start" | string | null;
   subscriptionEndsAt?: string | null;
   /** `subscriptionEndsAt` 的语义来源：`"next_charge"`（下次扣款日，不参与过期判断）| `"plan_ending"`（到期日） */
   subscriptionEndsAtKind?: "next_charge" | "plan_ending" | string | null;

@@ -1,21 +1,40 @@
 use crate::maintenance::sanitize_sensitive_text;
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{sanitize_json_value, StructuredLogEntry, DEDUP_WINDOW_SECS, MAX_LOG_FILE_BYTES};
 
 const LOG_CHANNEL_CAPACITY: usize = 2048;
+/// P2-02：单目录最多缓存的待落盘去重汇总条数（有界防 OOM）
+const MAX_PENDING_SUMMARIES_PER_DIR: usize = 128;
+/// P2-02：最多同时维护的待落盘目录桶数量（超出淘汰最老桶，溢出状态仅按原目录隔离保留，严禁跨目录串写）
+const MAX_PENDING_SUMMARY_DIRS: usize = 16;
+/// FIX-01：被淘汰目录的自身溢出/IO 故障状态隔离缓存上限（仅同目录重开时恢复，绝不污染其他健康目录）
+const MAX_EVICTED_DIR_STATES: usize = 64;
 
-/// 高频同类 WARN/ERROR 折叠槽位（按 (dir, level, module, msg) 分桶，防止多模块交错写日志互相顶掉折叠态）
+/// 高频同类 WARN/ERROR 折叠槽位（按 (dir, level, module, msg) 分桶，使用单调 Instant 防墙钟回拨）
 struct DedupBucket {
-    first_ts_secs: i64,
+    first_seen: Instant,
     suppressed: u32,
+}
+
+/// P2-02：按目录隔离的有界待落盘去重汇总与 IO 故障恢复状态（严禁递归调用 `logger::*`）
+struct DirPendingSummaries {
+    created_order: u64,
+    lines: VecDeque<String>,
+    overflow_dropped: u64,
+    last_error: Option<String>,
+}
+
+enum DedupDecision {
+    Suppressed,
+    Proceed { inserted_key: Option<RepeatDedupKey> },
 }
 
 type RepeatDedupKey = (String, String, String, String);
@@ -36,8 +55,8 @@ enum LoggerCommand {
     WriteAsync(LogRecordPayload),
     /// 同步等待落盘并返回结果（供 `write_structured_to_dir` 与单测确定性断言复用同一写线程，零文件竞争）
     WriteSync(LogRecordPayload, SyncSender<Result<(), String>>),
-    /// 强制刷新缓冲句柄并确认此前所有入队日志均已落盘
-    Flush(SyncSender<()>),
+    /// 强制刷新指定目录（`None` 为全目录）的挂起汇总与文件缓冲，避免并发单测跨目录提前腰斩活跃 10s 去重窗口
+    Flush(Option<PathBuf>, SyncSender<()>),
 }
 
 struct ActiveLogFile {
@@ -48,9 +67,19 @@ struct ActiveLogFile {
     current_bytes: u64,
 }
 
+struct EvictedDirState {
+    evicted_order: u64,
+    overflow_dropped: u64,
+    last_error: Option<String>,
+}
+
 struct LogWriterState {
     active: Option<ActiveLogFile>,
     dedup_map: RepeatDedupMap,
+    pending_by_dir: HashMap<String, DirPendingSummaries>,
+    evicted_by_dir: HashMap<String, EvictedDirState>,
+    dir_order_seq: u64,
+    total_evicted_dir_overflow: u64,
     rotate_backoff_until: Option<std::time::Instant>,
 }
 
@@ -59,16 +88,29 @@ impl LogWriterState {
         Self {
             active: None,
             dedup_map: HashMap::new(),
+            pending_by_dir: HashMap::new(),
+            evicted_by_dir: HashMap::new(),
+            dir_order_seq: 0,
+            total_evicted_dir_overflow: 0,
             rotate_backoff_until: None,
         }
     }
 
     fn flush_active(&mut self) -> Result<(), String> {
-        if let Some(ref mut active) = self.active {
-            if let Err(e) = active.writer.flush() {
-                self.active = None;
-                return Err(format!("刷新日志缓冲失败: {e}"));
-            }
+        let flush_err = if let Some(ref mut active) = self.active {
+            active.writer.flush().err().map(|e| {
+                (
+                    active.dir.to_string_lossy().to_string(),
+                    format!("刷新日志缓冲失败: {e}"),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some((dir_key, msg)) = flush_err {
+            self.active = None;
+            self.record_dir_io_error(&dir_key, msg.clone());
+            return Err(msg);
         }
         Ok(())
     }
@@ -134,7 +176,10 @@ impl LogWriterState {
                     .unwrap_or(false);
             if need_rotate {
                 if let Some(mut old) = self.active.take() {
-                    let _ = old.writer.flush();
+                    if let Err(e) = old.writer.flush() {
+                        let old_dir = old.dir.to_string_lossy().to_string();
+                        self.record_dir_io_error(&old_dir, format!("刷新日志缓冲失败: {e}"));
+                    }
                     let path = old.path;
                     drop(old.writer);
                     self.try_rotate_file(dir, &path);
@@ -143,7 +188,10 @@ impl LogWriterState {
                 return Ok(act);
             }
         } else if let Some(mut old) = self.active.take() {
-            let _ = old.writer.flush();
+            if let Err(e) = old.writer.flush() {
+                let old_dir = old.dir.to_string_lossy().to_string();
+                self.record_dir_io_error(&old_dir, format!("刷新日志缓冲失败: {e}"));
+            }
         }
 
         fs::create_dir_all(dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
@@ -169,8 +217,236 @@ impl LogWriterState {
         Ok(self.active.as_mut().expect("active log file initialized"))
     }
 
+    fn ensure_dir_queue_mut(&mut self, dir_key: &str) -> &mut DirPendingSummaries {
+        if !self.pending_by_dir.contains_key(dir_key) {
+            let restored_evicted = self.evicted_by_dir.remove(dir_key);
+            if self.pending_by_dir.len() >= MAX_PENDING_SUMMARY_DIRS {
+                if let Some(oldest_dir) = self
+                    .pending_by_dir
+                    .iter()
+                    .min_by_key(|(_, q)| q.created_order)
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(evicted) = self.pending_by_dir.remove(&oldest_dir) {
+                        let dropped = (evicted.lines.len() as u64)
+                            .saturating_add(evicted.overflow_dropped);
+                        self.total_evicted_dir_overflow =
+                            self.total_evicted_dir_overflow.saturating_add(dropped);
+                        if dropped > 0 || evicted.last_error.is_some() {
+                            if !self.evicted_by_dir.contains_key(&oldest_dir)
+                                && self.evicted_by_dir.len() >= MAX_EVICTED_DIR_STATES
+                            {
+                                if let Some(oldest_ev_key) = self
+                                    .evicted_by_dir
+                                    .iter()
+                                    .min_by_key(|(_, st)| st.evicted_order)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    self.evicted_by_dir.remove(&oldest_ev_key);
+                                }
+                            }
+                            self.dir_order_seq = self.dir_order_seq.saturating_add(1);
+                            let ev_order = self.dir_order_seq;
+                            let entry = self.evicted_by_dir.entry(oldest_dir).or_insert(
+                                EvictedDirState {
+                                    evicted_order: ev_order,
+                                    overflow_dropped: 0,
+                                    last_error: None,
+                                },
+                            );
+                            entry.evicted_order = ev_order;
+                            entry.overflow_dropped = entry.overflow_dropped.saturating_add(dropped);
+                            if evicted.last_error.is_some() {
+                                entry.last_error = evicted.last_error;
+                            }
+                        }
+                    }
+                }
+            }
+            self.dir_order_seq = self.dir_order_seq.saturating_add(1);
+            let order = self.dir_order_seq;
+            let (init_overflow, init_err) = match restored_evicted {
+                Some(ev) => (ev.overflow_dropped, ev.last_error),
+                None => (0, None),
+            };
+            self.pending_by_dir.insert(
+                dir_key.to_string(),
+                DirPendingSummaries {
+                    created_order: order,
+                    lines: VecDeque::new(),
+                    overflow_dropped: init_overflow,
+                    last_error: init_err,
+                },
+            );
+        }
+        self.pending_by_dir
+            .get_mut(dir_key)
+            .expect("pending dir bucket initialized")
+    }
+
+    fn enqueue_dedup_summary(
+        &mut self,
+        dir_key: &str,
+        ts: &str,
+        level: &str,
+        module: &str,
+        suppressed: u32,
+        msg: &str,
+    ) {
+        if suppressed == 0 {
+            return;
+        }
+        let summary_entry = StructuredLogEntry {
+            ts: ts.to_string(),
+            level: level.to_string(),
+            module: module.to_string(),
+            event: "log_dedup_summary".into(),
+            duration_ms: None,
+            message: format!("[高频重复日志已合并 ×{suppressed}] {msg}"),
+            meta: None,
+        };
+        let Ok(mut line) = serde_json::to_string(&summary_entry) else {
+            return;
+        };
+        line.push('\n');
+        let q = self.ensure_dir_queue_mut(dir_key);
+        if q.lines.len() >= MAX_PENDING_SUMMARIES_PER_DIR {
+            q.lines.pop_front();
+            q.overflow_dropped = q.overflow_dropped.saturating_add(1);
+        }
+        q.lines.push_back(line);
+    }
+
+    fn record_dir_io_error(&mut self, dir_key: &str, err: String) {
+        let q = self.ensure_dir_queue_mut(dir_key);
+        q.last_error = Some(err);
+    }
+
+    /// 尝试将指定目录待写队列中的去重汇总及故障恢复诊断记录真正落盘并 `flush`；
+    /// 仅在 `open_or_rotate_active`、`write_all` 与 `flush` 全部成功后才从队列弹出。
+    fn flush_dir_pending_queue(
+        &mut self,
+        dir: &Path,
+        dir_key: &str,
+        now_dt: chrono::DateTime<chrono::Local>,
+        date_key: &str,
+    ) -> Result<(), String> {
+        if !self.pending_by_dir.contains_key(dir_key) && self.evicted_by_dir.contains_key(dir_key) {
+            let _ = self.ensure_dir_queue_mut(dir_key);
+        }
+        let (snapshot_lines, last_err, overflow_total) = match self.pending_by_dir.get(dir_key) {
+            Some(q) => {
+                let ov = q.overflow_dropped;
+                if q.lines.is_empty() && q.last_error.is_none() && ov == 0 {
+                    return Ok(());
+                }
+                (
+                    q.lines.iter().cloned().collect::<Vec<_>>(),
+                    q.last_error.clone(),
+                    ov,
+                )
+            }
+            None => return Ok(()),
+        };
+
+        let pending_count = snapshot_lines.len();
+        let recovery_line = if last_err.is_some() || overflow_total > 0 {
+            let rec_entry = StructuredLogEntry {
+                ts: now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
+                level: "WARN".into(),
+                module: "logger".into(),
+                event: "log_writer_recovery".into(),
+                duration_ms: None,
+                message: format!(
+                    "日志写线程已从 IO 失败或队列溢出恢复 (recovered_summaries={pending_count}, overflow_dropped={overflow_total})"
+                ),
+                meta: Some(sanitize_json_value(json!({
+                    "recovered_summaries": pending_count,
+                    "overflow_dropped": overflow_total,
+                    "last_error": last_err.as_deref().unwrap_or(""),
+                }))),
+            };
+            serde_json::to_string(&rec_entry).ok().map(|mut s| {
+                s.push('\n');
+                s
+            })
+        } else {
+            None
+        };
+
+        let mut flushed_lines = 0usize;
+        let io_res: Result<u64, String> = (|| {
+            let active = self.open_or_rotate_active(dir, date_key)?;
+            let mut written = 0u64;
+            for line in &snapshot_lines {
+                active
+                    .writer
+                    .write_all(line.as_bytes())
+                    .map_err(|e| format!("写入待刷去重汇总失败: {e}"))?;
+                active
+                    .writer
+                    .flush()
+                    .map_err(|e| format!("刷新待刷去重汇总缓冲失败: {e}"))?;
+                written = written.saturating_add(line.len() as u64);
+                active.current_bytes = active.current_bytes.saturating_add(line.len() as u64);
+                flushed_lines += 1;
+            }
+            if let Some(ref rec_line) = recovery_line {
+                active
+                    .writer
+                    .write_all(rec_line.as_bytes())
+                    .map_err(|e| format!("写入日志恢复诊断记录失败: {e}"))?;
+                active
+                    .writer
+                    .flush()
+                    .map_err(|e| format!("刷新日志恢复诊断缓冲失败: {e}"))?;
+                written = written.saturating_add(rec_line.len() as u64);
+                active.current_bytes = active.current_bytes.saturating_add(rec_line.len() as u64);
+            }
+            Ok(written)
+        })();
+
+        match io_res {
+            Ok(_) => {
+                let mut remove_bucket = false;
+                if let Some(q) = self.pending_by_dir.get_mut(dir_key) {
+                    for _ in 0..flushed_lines {
+                        q.lines.pop_front();
+                    }
+                    q.overflow_dropped = 0;
+                    q.last_error = None;
+                    remove_bucket = q.lines.is_empty();
+                }
+                if remove_bucket {
+                    self.pending_by_dir.remove(dir_key);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if flushed_lines > 0 {
+                    if let Some(q) = self.pending_by_dir.get_mut(dir_key) {
+                        for _ in 0..flushed_lines {
+                            q.lines.pop_front();
+                        }
+                    }
+                }
+                self.active = None;
+                self.record_dir_io_error(dir_key, err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    fn rollback_fresh_dedup_key(&mut self, inserted_key: Option<&RepeatDedupKey>) {
+        if let Some(k) = inserted_key {
+            if self.dedup_map.get(k).is_some_and(|b| b.suppressed == 0) {
+                self.dedup_map.remove(k);
+            }
+        }
+    }
+
     /// 对 10 秒内完全相同的 WARN/ERROR 日志按 `(dir, level, module, msg)` 分桶节流。
-    /// 返回 `None` 表示本次被抑制；返回 `Some(flushed_summaries)` 表示需要写出本条及已过期的折叠汇总。
+    /// 返回 `Suppressed` 表示本次被抑制；返回 `Proceed` 时携带本次新插入的 `inserted_key` 以便写盘失败时原子回滚。
     fn check_and_flush_dedup(
         &mut self,
         dir: &Path,
@@ -178,13 +454,14 @@ impl LogWriterState {
         clean_module: &str,
         clean_msg: &str,
         now_dt: chrono::DateTime<chrono::Local>,
-    ) -> Option<Vec<String>> {
-        let mut flushed_summaries = Vec::new();
+        now_mono: Instant,
+    ) -> DedupDecision {
         if level_up != "WARN" && level_up != "ERROR" {
-            return Some(flushed_summaries);
+            return DedupDecision::Proceed { inserted_key: None };
         }
-        let now_secs = now_dt.timestamp();
+        let window = Duration::from_secs(DEDUP_WINDOW_SECS.max(1) as u64);
         let dir_str = dir.to_string_lossy().to_string();
+        let ts = now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string();
         let key = (
             dir_str.clone(),
             level_up.to_string(),
@@ -192,62 +469,122 @@ impl LogWriterState {
             clean_msg.to_string(),
         );
         if let Some(bucket) = self.dedup_map.get_mut(&key) {
-            if now_secs.saturating_sub(bucket.first_ts_secs) < DEDUP_WINDOW_SECS {
+            if now_mono.saturating_duration_since(bucket.first_seen) < window {
                 bucket.suppressed = bucket.suppressed.saturating_add(1);
-                return None;
+                return DedupDecision::Suppressed;
             }
         }
+        let mut to_enqueue: Vec<(String, String, String, u32, String)> = Vec::new();
         let mut to_remove = Vec::new();
         for (k, b) in self.dedup_map.iter_mut() {
-            let expired = now_secs.saturating_sub(b.first_ts_secs) >= DEDUP_WINDOW_SECS;
+            let expired = now_mono.saturating_duration_since(b.first_seen) >= window;
             let same_dir = k.0 == dir_str;
-            // 严禁跨目录串写：仅将同目录（same_dir）的待汇总条目写入当前目录日志文件
+            // 同目录到期或切换新消息时将待汇总条目转入该目录专属有界队列（严禁跨目录串写）
             if same_dir && (expired || k != &key) && b.suppressed > 0 {
-                let summary_entry = StructuredLogEntry {
-                    ts: now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
-                    level: k.1.clone(),
-                    module: k.2.clone(),
-                    event: "log_dedup_summary".into(),
-                    duration_ms: None,
-                    message: format!("[高频重复日志已合并 ×{}] {}", b.suppressed, k.3),
-                    meta: None,
-                };
-                if let Ok(mut s) = serde_json::to_string(&summary_entry) {
-                    s.push('\n');
-                    flushed_summaries.push(s);
-                }
+                to_enqueue.push((
+                    k.0.clone(),
+                    k.1.clone(),
+                    k.2.clone(),
+                    b.suppressed,
+                    k.3.clone(),
+                ));
                 b.suppressed = 0;
             }
-            if expired {
+            // R-P2-1：跨目录过期桶若仍有 suppressed > 0 暂保留，防误丢
+            if expired && (same_dir || b.suppressed == 0) {
                 to_remove.push(k.clone());
             }
+        }
+        for (d, lv, md, sup, msg) in to_enqueue {
+            self.enqueue_dedup_summary(&d, &ts, &lv, &md, sup, &msg);
         }
         for k in to_remove {
             self.dedup_map.remove(&k);
         }
         if self.dedup_map.len() >= 64 {
-            if let Some(oldest_key) = self
+            let evict_key = self
                 .dedup_map
                 .iter()
-                .min_by_key(|(_, b)| b.first_ts_secs)
-                .map(|(k, _)| k.clone())
-            {
-                self.dedup_map.remove(&oldest_key);
+                .filter(|(_, b)| b.suppressed == 0)
+                .min_by_key(|(_, b)| b.first_seen)
+                .or_else(|| self.dedup_map.iter().min_by_key(|(_, b)| b.first_seen))
+                .map(|(k, _)| k.clone());
+            if let Some(oldest_key) = evict_key {
+                if let Some(evicted_bucket) = self.dedup_map.remove(&oldest_key) {
+                    // P2-02：64 桶全满需要淘汰 suppressed > 0 的旧桶时，必须先格式化入队其所属目录待写队列再淘汰
+                    if evicted_bucket.suppressed > 0 {
+                        self.enqueue_dedup_summary(
+                            &oldest_key.0,
+                            &ts,
+                            &oldest_key.1,
+                            &oldest_key.2,
+                            evicted_bucket.suppressed,
+                            &oldest_key.3,
+                        );
+                    }
+                }
             }
         }
         self.dedup_map.insert(
-            key,
+            key.clone(),
             DedupBucket {
-                first_ts_secs: now_secs,
+                first_seen: now_mono,
                 suppressed: 0,
             },
         );
-        Some(flushed_summaries)
+        DedupDecision::Proceed {
+            inserted_key: Some(key),
+        }
+    }
+
+    /// R-P2-1 + P2-02：在显式 `Flush` 时将各目录挂起的重复日志汇总先转入各目录待写队列，仅落盘并 `flush` 成功后才弹出
+    #[cfg(test)]
+    fn flush_pending_dedup_summaries(&mut self) {
+        self.flush_pending_dedup_summaries_for_dir(None);
+    }
+
+    fn flush_pending_dedup_summaries_for_dir(&mut self, only_dir: Option<&Path>) {
+        let now_dt = chrono::Local::now();
+        let date_key = now_dt.format("%Y%m%d").to_string();
+        let ts = now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string();
+        let filter_key = only_dir.map(|p| p.to_string_lossy().to_string());
+        let mut drained: Vec<(String, String, String, u32, String)> = Vec::new();
+        for (k, b) in self.dedup_map.iter_mut() {
+            if b.suppressed == 0 {
+                continue;
+            }
+            if let Some(ref want) = filter_key {
+                if &k.0 != want {
+                    continue;
+                }
+            }
+            drained.push((
+                k.0.clone(),
+                k.1.clone(),
+                k.2.clone(),
+                b.suppressed,
+                k.3.clone(),
+            ));
+            b.suppressed = 0;
+        }
+        for (d, lv, md, sup, msg) in drained {
+            self.enqueue_dedup_summary(&d, &ts, &lv, &md, sup, &msg);
+        }
+        let pending_dirs: Vec<String> = self
+            .pending_by_dir
+            .keys()
+            .filter(|d| filter_key.as_ref().map(|w| w == *d).unwrap_or(true))
+            .cloned()
+            .collect();
+        for dir_str in pending_dirs {
+            let _ = self.flush_dir_pending_queue(Path::new(&dir_str), &dir_str, now_dt, &date_key); // swallow-ok: 失败原因已存入该目录 pending_by_dir.last_error 待恢复补写
+        }
     }
 
     fn write_record(&mut self, rec: LogRecordPayload) -> Result<(), String> {
         let now_dt = chrono::Local::now();
         let date_key = now_dt.format("%Y%m%d").to_string();
+        let dir_str = rec.dir.to_string_lossy().to_string();
 
         let level_up = rec.level.to_uppercase();
         let clean_module = sanitize_sensitive_text(&rec.module)
@@ -264,11 +601,23 @@ impl LogWriterState {
             .replace('\r', "")
             .replace('\n', " | ");
 
-        let Some(flushed_summaries) =
-            self.check_and_flush_dedup(&rec.dir, &level_up, &clean_module, &clean_msg, now_dt)
-        else {
-            return Ok(());
+        let inserted_key = match self.check_and_flush_dedup(
+            &rec.dir,
+            &level_up,
+            &clean_module,
+            &clean_msg,
+            now_dt,
+            Instant::now(),
+        ) {
+            DedupDecision::Suppressed => return Ok(()),
+            DedupDecision::Proceed { inserted_key } => inserted_key,
         };
+
+        // 先尝试落盘该目录队列中待刷的去重汇总与恢复记录（若目录不可写则回滚新去重桶并保留队列错误状态）
+        if let Err(err) = self.flush_dir_pending_queue(&rec.dir, &dir_str, now_dt, &date_key) {
+            self.rollback_fresh_dedup_key(inserted_key.as_ref());
+            return Err(err);
+        }
 
         let entry = StructuredLogEntry {
             ts: now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
@@ -280,46 +629,42 @@ impl LogWriterState {
             meta: rec.meta.map(sanitize_json_value),
         };
 
-        let mut line =
-            serde_json::to_string(&entry).map_err(|e| format!("序列化日志失败: {e}"))?;
+        let mut line = match serde_json::to_string(&entry) {
+            Ok(s) => s,
+            Err(e) => {
+                self.rollback_fresh_dedup_key(inserted_key.as_ref());
+                return Err(format!("序列化日志失败: {e}"));
+            }
+        };
         line.push('\n');
 
-        let mut bytes_written = 0u64;
-        let write_attempt = {
+        let first_attempt: Result<(), String> = (|| {
             let active = self.open_or_rotate_active(&rec.dir, &date_key)?;
-            let mut res = Ok(());
-            for summary_line in &flushed_summaries {
-                if let Err(e) = active.writer.write_all(summary_line.as_bytes()) {
-                    res = Err(e);
-                    break;
-                }
-                bytes_written = bytes_written.saturating_add(summary_line.len() as u64);
-            }
-            if res.is_ok() {
-                res = active.writer.write_all(line.as_bytes());
-                if res.is_ok() {
-                    bytes_written = bytes_written.saturating_add(line.len() as u64);
-                    active.current_bytes = active.current_bytes.saturating_add(bytes_written);
-                }
-            }
-            res
-        };
-
-        if write_attempt.is_err() {
-            // 若句柄异常（如外部删除/锁定日志文件），释放旧句柄并重新打开写入一次
-            self.active = None;
-            let active = self.open_or_rotate_active(&rec.dir, &date_key)?;
-            let mut retry_bytes = 0u64;
-            for summary_line in &flushed_summaries {
-                let _ = active.writer.write_all(summary_line.as_bytes());
-                retry_bytes = retry_bytes.saturating_add(summary_line.len() as u64);
-            }
             active
                 .writer
                 .write_all(line.as_bytes())
                 .map_err(|e| format!("写入日志失败: {e}"))?;
-            retry_bytes = retry_bytes.saturating_add(line.len() as u64);
-            active.current_bytes = active.current_bytes.saturating_add(retry_bytes);
+            active.current_bytes = active.current_bytes.saturating_add(line.len() as u64);
+            Ok(())
+        })();
+
+        if first_attempt.is_err() {
+            // 若句柄异常（如外部删除/锁定日志文件），释放旧句柄并重新打开写入一次
+            self.active = None;
+            let retry_res: Result<(), String> = (|| {
+                let active = self.open_or_rotate_active(&rec.dir, &date_key)?;
+                active
+                    .writer
+                    .write_all(line.as_bytes())
+                    .map_err(|e| format!("写入日志失败: {e}"))?;
+                active.current_bytes = active.current_bytes.saturating_add(line.len() as u64);
+                Ok(())
+            })();
+            if let Err(err) = retry_res {
+                self.rollback_fresh_dedup_key(inserted_key.as_ref());
+                self.record_dir_io_error(&dir_str, err.clone());
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -348,7 +693,8 @@ fn logger_sender() -> &'static SyncSender<LoggerCommand> {
                                     .and_then(|()| state.flush_active());
                                 let _ = reply.send(res);
                             }
-                            LoggerCommand::Flush(ack) => {
+                            LoggerCommand::Flush(only_dir, ack) => {
+                                state.flush_pending_dedup_summaries_for_dir(only_dir.as_deref());
                                 let _ = state.flush_active();
                                 let _ = ack.send(());
                             }
@@ -390,7 +736,7 @@ pub(super) fn send_sync(rec: LogRecordPayload) -> Result<(), String> {
 pub fn flush_logger() {
     if let Some(tx) = LOGGER_TX.get() {
         let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-        let mut pending = Some(LoggerCommand::Flush(ack_tx));
+        let mut pending = Some(LoggerCommand::Flush(Some(super::guard_logs_dir()), ack_tx));
         let deadline = std::time::Instant::now() + Duration::from_millis(200);
         while let Some(cmd) = pending.take() {
             match tx.try_send(cmd) {
@@ -412,31 +758,5 @@ pub fn flush_logger() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::logger::read_recent_logs_in;
-    use tempfile::tempdir;
-
-    #[test]
-    fn async_logger_channel_batches_and_flushes_reliably() {
-        let dir = tempdir().unwrap();
-        for i in 0..10 {
-            logger_sender()
-                .try_send(LoggerCommand::WriteAsync(LogRecordPayload {
-                    dir: dir.path().to_path_buf(),
-                    level: "INFO".into(),
-                    module: "perf".into(),
-                    event: "async_batch".into(),
-                    duration_ms: Some(i),
-                    message: format!("async entry #{i}"),
-                    meta: None,
-                }))
-                .unwrap();
-        }
-        flush_logger();
-        let lines = read_recent_logs_in(dir.path(), 20);
-        assert_eq!(lines.len(), 10);
-        assert!(lines[0].contains("async entry #0"));
-        assert!(lines[9].contains("async entry #9"));
-    }
-}
+#[path = "writer_tests.rs"]
+mod tests;

@@ -12,11 +12,12 @@ pub(super) fn build_proxied_http_client(
     if !clash_online || clash_port == 0 {
         return None;
     }
-    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{clash_port}")).ok()?;
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{clash_port}")).map_err(|e| crate::cmd_obs::note("telemetry", "build_proxied_client", "proxy_url", &e.to_string())).ok()?;
     reqwest::Client::builder()
         .proxy(proxy)
         .timeout(timeout)
         .build()
+        .map_err(|e| crate::cmd_obs::note("telemetry", "build_proxied_client", "client_build", &e.to_string()))
         .ok()
 }
 

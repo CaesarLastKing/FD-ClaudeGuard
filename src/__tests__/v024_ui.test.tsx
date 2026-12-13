@@ -164,6 +164,7 @@ describe("v0.2.4 UI 核心回归门禁", () => {
           mustTotal: 12,
           nodeDown: false,
           killSwitchActive: true,
+          killSwitchFirewallApplied: true,
         },
       });
 

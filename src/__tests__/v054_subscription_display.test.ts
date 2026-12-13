@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD,
   SUBSCRIPTION_DATE_KIND_NEXT_CHARGE,
   SUBSCRIPTION_DATE_KIND_PLAN_ENDING,
   formatRenewLabelForDisplay,
   isStoreManagedNoDate,
   isSubscriptionExpired,
   payWindowSummary,
+  pickTrustedCloudSubscriptionAgeSeed,
 } from "../lib/subscriptionDisplay";
 
 describe("v0.5.4 订阅展示与日期语义纯函数（F1/F2/F3）", () => {
@@ -324,6 +326,47 @@ describe("v0.5.4 订阅展示与日期语义纯函数（F1/F2/F3）", () => {
       expect(formatRenewLabelForDisplay("周期见 App Store")).toBe("周期见 App Store");
       expect(formatRenewLabelForDisplay("Free 无订阅")).toBe("Free 无订阅");
       expect(formatRenewLabelForDisplay(null)).toBe("");
+    });
+  });
+
+  describe("pickTrustedCloudSubscriptionAgeSeed 历史无 source 缓存隔离（P2-01）", () => {
+    it("仅当 subscriptionCreatedAtSource === 'current_period_start' 时才允许回退云端订阅小时数与周期起点", () => {
+      expect(
+        pickTrustedCloudSubscriptionAgeSeed({
+          subscriptionAgeHours: 360,
+          subscriptionCreatedAt: "2026-11-25T00:00:00Z",
+          subscriptionCreatedAtSource: SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD,
+        }),
+      ).toEqual([360, "2026-11-25T00:00:00Z"]);
+    });
+
+    it("反例：v0.5.4 历史缓存缺失 source、source 为 null 或非 current_period_start 时一律返回 [null, null]", () => {
+      // v0.5.4 历史缓存对象未携带 subscriptionCreatedAtSource
+      expect(
+        pickTrustedCloudSubscriptionAgeSeed({
+          subscriptionAgeHours: 2040,
+          subscriptionCreatedAt: "2026-09-16T12:00:00Z",
+        }),
+      ).toEqual([null, null]);
+
+      expect(
+        pickTrustedCloudSubscriptionAgeSeed({
+          subscriptionAgeHours: 2040,
+          subscriptionCreatedAt: "2026-09-16T12:00:00Z",
+          subscriptionCreatedAtSource: null,
+        }),
+      ).toEqual([null, null]);
+
+      expect(
+        pickTrustedCloudSubscriptionAgeSeed({
+          subscriptionAgeHours: 2040,
+          subscriptionCreatedAt: "2026-09-16T12:00:00Z",
+          subscriptionCreatedAtSource: "legacy_start_date",
+        }),
+      ).toEqual([null, null]);
+
+      expect(pickTrustedCloudSubscriptionAgeSeed(null)).toEqual([null, null]);
+      expect(pickTrustedCloudSubscriptionAgeSeed(undefined)).toEqual([null, null]);
     });
   });
 });

@@ -7,6 +7,72 @@
 
 ---
 
+## [0.5.8] - 2026-12-13
+
+### [重要][安全] 核心防封裁决根治、三端日志单行分类防连坐与云端免日志自闭环诊断回执
+- **核心防封与运行态一致性加固（`FIX-01 ~ FIX-07`）**：
+  - **修复/重测统一运行时风险处置与规则完整性防护**：`fix_preflight_item`、`one_click_fix_all`、`switch_locked_node`、深检收尾、`retest_current_locked_node`、`reset_node_drift_baseline` 与账号确认入口统一经 `commit_preflight_with_risk_and_telemetry` 提交后评估运行期风险并同步最新快照 `rev`；`current_node_probe` 测速前实时校验 Mihomo 核心分流规则仍在位，防止规则丢失时直连出口污染 72h 节点缓存；
+  - **禁区过滤、唤醒安全窗与清理覆盖加固**：`BLOCKED_EXCLUDE_FILTER` 通过 Go RE2 局部大小写 `(?-i:...)` 补齐大写 `BY/CU/MO`（保留 `Powered by`/`CU9929`/`US-MO` 安全边界），纯 `proxy-providers` 展开 0 合规节点时 Fail-Closed 回退 `REJECT`；唤醒 15s 安全窗拆墙前增加核心规则快检并优先经 `mixed_port` 探测 `cdn-cgi/trace` 拦截禁区落地；`maintenance` 将 `service worker`/`blob_storage`/`webstorage`/`transportsecurity`/`network persistent state` 纳入登录态彻底清洗，`local_scan` 补齐 `Claude-Data` 根级与 MSIX 状态目录，封号闩锁按实际双端清理范围精准解锁；
+  - **三端统一日志单行分类器与主体精确归属（`account_audit::log_line_classifier`）**：统一修复 UTC 日志 `[2026-...Z]` / `2026-...Z:` 8 小时偏移与 `mcp*.log` 第三方 `orgId` 隔离；严格逐行词法匹配排除布尔假值（如 `"account_banned":false`、`revoked=false`）、紧邻英语否定短语（`not revoked`）、成功续期 `forced_renewal succeeded` 与 `len=1300` 误中（同时保留同行其他独立肯定封禁证据防掩盖），并对 128+ 组超长列表备注及非账号上下文中的 `disabled` 实施主体域隔离（仅紧邻账号/组织主体域才判封禁，杜绝分组/插件禁用备注误封），单独 `400 invalid_grant` 降级为会话失效提醒；封号闩锁严格按行内明确 `orgId` 归属（绝不嫁祸后登录健康组织）并由预检同步消费防日志轮转假绿；`claude_acct` 诚实区分「1 账号多组织」与「多账号混登」，`claude_ban` 与 `cloud_probe` 区分组织停用与个人封禁、明确官方验证/申诉与本机清理边界；
+  - **配置原子事务、快照撕裂、在线更新目标绑定与写线程隔离**：`config::tx` 新增 `mutate_config_and_save` 收口防抖与自定义域名局部更新（杜绝跨 `.await` 整包覆盖并发字段）；在线更新下载安装强制绑定用户确认的目标版本号（防后台新版本检查漂移错装未确认版本），并在复检已处最新版时即时同步 `up_to_date` 状态清理陈旧更新提示；清理凭据同步清空快照额度并在写锁内覆盖实时熔断与未重算流量异常；`logger::writer` 按目录隔离淘汰溢出状态消除跨目录 `log_writer_recovery` 污染；官网 `releaseSource.ts` 对齐双源超时预算并强制校验官方 GitHub Release 下载前缀与安全文件名白名单。
+- **零 D1 迁移云端免日志根因定位与发版修复配对回执（`DIAG-01 ~ DIAG-02`）**：
+  - **60 秒黑匣子尾迹、3KB 硬门禁与 14d 离线补传三端一致（`telemetry::diag_trail` + `diag-worker/src/admin_diag.js` + `resolution_matcher.js`）**：L2 工具故障事件自动挂载近 60s 内最近 10 条白名单强脱敏运行日志尾迹 `diagTrail` 与 `runtimeSnap`（新增必检项连续非离线失败与节点锁恢复失败事件，单条事件硬控 `<= 3072B`）；`diag-worker` 升级二级时间窗限流（单 IP `200/h` + 设备细粒度限流），管理端 `?kind=event`、`?kind=events`、`?kind=device` 三端同源按设备独立 `14d + 5m` 离线补传收件窗口合并拉取恢复记录（覆盖跨周断网补传并支持单设备窗口溢出靶向补查），支持按 `failedClientEventIds` 精确关联同事故周期多次修复尝试并分别返回单次尝试耗时 `elapsed_secs` 与整次事故总耗时 `incident_elapsed_secs`，同时区分客户端真实观测恢复时刻与服务端收件时刻；
+  - **本地挂起账本与同事故周期多尝试发版验证回执（`telemetry::incidents`）**：`pending-incidents.json` 支持同标签待补传恢复回执与新发未结故障并存，同一未结事故周期累加 `attempts` 时完整收集同周期全部失败 `failedClientEventIds` 与 `firstFailedAtUnix`，按编入稳定故障短哈希的 `incident_id` 精确销账（根除同批合发、恢复配额耗尽及同秒销账去重碰撞，销账后新发独立复发故障重新起算绝不跨周期串连），后续恢复为 `Ok` 时按严格 SemVer 升级方向与触发入口精确归因 `version_upgrade` / `auto_fix` / `one_click_fix` / `manual_preflight` / `background_preflight`，通过独立恢复日配额发送幂等 `fix_incident_resolved` 回执。
+
+---
+
+## [0.5.7] - 2026-12-13
+
+### [重要][体验][安全] 出口不可达原地重测首选、当前锁定节点零切点原子互斥单测与实时日志黄/红未读联动引导
+- **控制台「出口节点真实可达性」未通过主行动分级（`ConsolePage` + `NodeGeoFailActions`）**：
+  - 仅在探测超时 / 无法连通 Anthropic API 等瞬时波动导致的未通过状态下，将右侧详情底部首选主蓝 CTA 置为「重新实测当前节点」（直连原地单测通道与节点页缓存口径 100% 同步），次选提供「前往『节点流量』查看与切换节点 →」；
+  - 明确实测为禁区落地、Cloudflare 403 拉黑、高危 IP 或本地代理离线时，仍保持「前往更换节点 / 修复前置项」为主按钮，并保留次级「重新实测当前节点」入口。
+- **节点流量页当前锁定节点诚实不可用态与原子互斥原地单测通路（`engines::current_node_probe` + `mihomo` + `NodesTrafficPage` + `NodeQualityRow`）**：
+  - 新增主窗强隔离命令 `retest_current_locked_node` 与独立模块 `engines::current_node_probe`，与批量深度核验共享 `AtomicU8` 单飞互斥锁与 RAII Guard，彻底封堵并发切节点串 IP 与 72h 缓存污染；全程不调用 `select_proxy_in_group`，在 Claude 运行或节点不可用态下安全放行，探测后复核 `Claude-Fixed.now` 未被外部切走且严格排除 `abuser`/`proxy` 高危 IP 假绿；
+  - 修复重测期间 `guard://preflight-updated` 竞态丢包、去除重复第 3 轮外网探测，前端白名单诚实评估 Toast，并在当前节点被名称禁区过滤缺失时诚实标红顶部统计卡；
+  - 当前锁定节点不可用时，顶部统计卡与列表行统一切换为柔丹红「当前不可用」状态（默认「可用节点」首行置顶露出），紧邻左侧提供「重测」小按钮一键原地复核，重测期间自动禁用并发批量重测与切换锁定按钮。
+- **账户审计「实时日志」三处入口黄/红未读视觉联动（`AccountAuditPage` + `LogMonitorCard` + `account-audit.css`）**：
+  - 顶部「实时日志」分段 Tab、左下「日志监控」入口卡与日志列表「全部标为已读」按钮三处统一按红高危 / 黄警告 / 0 未读静默三态联动着色（补齐计数归一化与悬停告警边框保护）；保持普通警告切入自动清零、高危异常须人工确认清除策略不变。
+
+---
+
+## [0.5.6] - 2026-12-13
+
+### [优化][体验] 出口不可达原地重测首选、当前锁定节点零切点安全单测与实时日志黄/红未读联动引导
+- **控制台「出口节点真实可达性」未通过主行动分级（`ConsolePage` + `NodeGeoFailActions`）**：
+  - 仅在探测超时 / 无法连通 Anthropic API 等瞬时波动导致的未通过状态下，将右侧详情底部首选主蓝 CTA 置为「重新实测当前节点」，次选提供「前往『节点流量』查看与切换节点 →」；
+  - 明确实测为禁区落地、Cloudflare 403 拉黑、高危 IP 或本地代理离线时，仍保持「前往更换节点 / 修复前置项」为主按钮，并保留次级「重新实测当前节点」入口。
+- **节点流量页当前锁定节点诚实不可用态与原地单测通路（`engines::current_node_probe` + `NodesTrafficPage` + `NodeQualityRow`）**：
+  - 新增主窗强隔离命令 `retest_current_locked_node` 与独立模块 `engines::current_node_probe`：全程不调用 `select_proxy_in_group` 切换策略组，在 Claude 进程运行或节点不可用态下安全放行原地深度复核（仅拦截并发批量核验与 DIRECT/GLOBAL 模式），并同步刷新控制台与悬浮窗状态；
+  - 当前锁定节点不可用时，顶部统计卡与列表行统一切换为柔丹红「当前不可用」胶囊（不可用时在默认「可用节点」视图首行置顶露出），紧邻左侧提供「重测」按钮支持一键原地复核。
+- **账户审计「实时日志」三处入口黄/红未读视觉联动（`AccountAuditPage` + `LogMonitorCard`）**：
+  - 顶部「实时日志」分段 Tab、左下「日志监控」入口卡与日志列表「全部标为已读」按钮三处统一按红高危 / 黄警告 / 0 未读静默三态联动着色，明确指示查看与清除位置；保持普通警告切入自动清零、高危异常须人工确认清除策略不变。
+
+---
+
+## [0.5.5] - 2026-12-13
+
+### [重要][安全] 快照写锁原子继承、Windows 代码页防误判回归、历史订阅缓存迁移与单实例二次硬仲裁
+- **根治预检并发交错倒退覆盖最新额度快照（`lib.rs` + `snapshot_store.rs`）**：
+  - 移除 `merge_killswitch_and_log_triggers` 在写锁外提前预拷贝旧 `quota_*` 字段与预对齐 `snap.rev` 的竞态路径，全部预检/修复/换节点提交统一由 `SnapshotStore::commit_replaced` 在写锁临界区内继承当前最新内存额度并单调递增 `rev`（后台切号清空额度后亦保持空态，旧额度绝不复活）。
+- **修复 Windows 代码页繁体/GBK 字节被误判为无 BOM 纯中文 UTF-16LE 的乱码回归（`startup_audit`）**：
+  - 严格对齐 `decode_windows_bytes_with_code_page` 与 `decode_windows_cmd_output` 8 级解码优先级（空串 → UTF-16LE BOM → 含 `0x00` 特征无 BOM UTF-16LE → 合法 UTF-8 → 严格 `CP_OEMCP`/`CP_ACP` `MB_ERR_INVALID_CHARS` 且无除 `\t`/`\n`/`\r` 外的非法 C0 控制字符 → `try_decode_cjk_utf16le_no_bom` → 宽松代码页 → `from_utf8_lossy`），修复 CP936 繁体（如 `"測試"` `9C 79 D4 87`）被误判为乱码的问题，同时保留无 BOM 纯中文 UTF-16LE 还原能力。
+- **订阅周期修复补齐历史磁盘缓存平滑迁移（`account_audit` + `AccountAuditPage`）**：
+  - `CloudProbeSnapshot` 新增 `subscription_created_at_source` 来源标记（新核验命中 `current_period_start` 时显式标记 `"current_period_start"`）；
+  - 新增 `sanitize_legacy_cloud_snapshot_subscription_cycle`，在磁盘 `account-audit-cache.json` 加载与审计报告构建双入口清洗 `v0.5.4` 遗留无来源标记的旧 `subscription_created_at` 及派生天数（完整保留套餐、渠道、邮箱掩码、注册时长、KYC、额度与 `subscription_ends_at`），前端 `AccountAuditPage` 同步校验 `subscriptionCreatedAtSource === "current_period_start"` 后才允许回退云端周期起点。
+- **日志去重饱和零丢失与 IO 失败恢复（`logger::writer`）**：
+  - `LogWriter` 新增按目录隔离的有界待落盘汇总队列（单目录上限 128 条、最多 16 个目录桶，溢出累计非递归计数防 OOM）；64 个去重桶全满淘汰 `suppressed > 0` 旧桶前先格式化入队，且仅在日志文件打开、`write_all` 与 `flush` 全部成功后才弹出队列，目录不可写恢复后自动补写汇总及非递归 `log_writer_recovery` 诊断记录。
+- **单实例异常降级二次独占文件锁硬仲裁与可观测性门禁增强（`engines::single_instance` + `diag-worker` + CI）**：
+  - 当命名互斥锁创建失败或主/备双互斥锁均被同会话非管理员进程预占时，对 `%LOCALAPPDATA%\FDClaudeGuard\instance.lock`（缺失时回退 `temp_dir`）执行 Win32 `share_mode(0)` 独占读写文件锁二次硬仲裁，抢锁成功随进程生命周期持有句柄，遇共享冲突立即唤醒存活实例并退出，彻底封死双高权实例并发写；
+  - `diag-worker` 管理端祈愿池统计精确分离已识别独立设备 `unique_devices` 与匿名提交条数 `anonymous_submissions`，新增 `ranking_sample_limit: 5000` 采样上限元数据；
+  - `package.json` 与 `.github/workflows/ci.yml` 正式接入独立 `npm run check:swallow` 吞错留痕门禁及 `tests/website-release-source.test.mjs`、`tests/swallow-guard.test.mjs` 自动化回归。
+- **v0.5.5 终审合同缺陷与可观测性门禁闭环修复（`killswitch` + `preflight` + `config::tx` + 前端提示）**：
+  - **M-01 诚实熔断文案与证据三态透传**：清理 `lib.rs` 各自动熔断触发路径在执行前预写死「已自动 4 层热熔断」的文案，改为在 `trigger_four_layer_killswitch` 返回真实 `KillSwitchState` 后由 `killswitch::snap_sync` 纯函数按 `firewall_evidence_known` / `firewall_applied` 生成诚实 HUD 与通知文案；`KillSwitchState` 序列化 `firewallEvidenceKnown` 并对齐前端中性分支；
+  - **A2 × P-01 单项修复动作结果透传**：保留 `FixResult.success == item_ok` 语义，在 `FixResult` 新增 `actionOk` 字段并由 `finalize_fix_item` 透传，前端 `buildFixItemToast` 在 `res.success && !res.requiresManualStep && res.actionOk === false` 时如实提示「当前项实测已通过（自动写入未生效）」；
+  - **M-03 `/connections` 结构校验与 M-06 / 写盘竞态根治**：`parse_live_connections_http_response` 校验顶层 JSON 对象须含 `"connections"` 键且仅允许数组或 `null`（兼容 Mihomo 0 连接 `nil` slice），非法结构记 `parse_error` 保留上轮基线；`config::tx` 仅在 `boot_start` 实际翻转时同步/回滚开机自启，并通过 `append_acked_log_ids_and_save` 在同一写锁临界区合并落盘根除旧克隆覆盖新配置；`api_probe` 补齐客户端构建后 `< 400ms` 剩余预算边界阻断。
+
+---
+
 ## [0.5.4] - 2026-12-10
 
 > 本版本是自 `v0.4.39` 之后的首个正式发布版本，完整包含 `v0.4.40 ~ v0.5.4` 内部迭代的全部新功能、优化与修复。

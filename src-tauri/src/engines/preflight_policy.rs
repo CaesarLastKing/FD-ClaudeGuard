@@ -25,7 +25,7 @@ pub(crate) fn log_show_main_window_debounced(tab: &str) {
         .get_or_init(|| Mutex::new(None))
         .lock()
         .map(|mut g| should_log_show_main_window_at(&mut g, Instant::now()))
-        .unwrap_or(true);
+        .unwrap_or(true); // 锁中毒时宁可多记一条唤起日志（Fail-Open 于日志而非行为）
     if should_log {
         crate::logger::log_info("window", format!("唤起主控制台: tab={tab}"));
     }
@@ -57,6 +57,90 @@ pub(crate) fn should_skip_background_preflight(
         return Some("距上次体检完成不足 2 分钟，跳过本次例行巡检");
     }
     None
+}
+
+/// 运行中预检完成后风险分级处置动作（A 级致命泄露自动 4 层热熔断；B 级非断链必须项醒目警示不清退；C 级建议项忽略）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RuntimePreflightAction {
+    None,
+    HotKillSwitch(String),
+    NotifyMustFail(Vec<String>),
+}
+
+/// 纯函数：根据完整预检报告对运行中的 Claude 执行 A/B/C 三级风险处置判定（从 `lib.rs` 抽离减重）
+pub(crate) fn evaluate_preflight_runtime_risk(
+    report: &crate::state::PreflightReport,
+    clash_online: bool,
+    bg_claude_procs: u32,
+    auto_kill_switch: bool,
+    deep_audit_running: bool,
+    already_in_killswitch: bool,
+) -> RuntimePreflightAction {
+    if bg_claude_procs == 0 || deep_audit_running || already_in_killswitch {
+        return RuntimePreflightAction::None;
+    }
+
+    let failed_must: Vec<&crate::state::PreflightItem> = report
+        .items
+        .iter()
+        .filter(|i| {
+            i.part == crate::state::CheckPart::Must && i.status == crate::state::CheckStatus::Fail
+        })
+        .collect();
+    if failed_must.is_empty() {
+        return RuntimePreflightAction::None;
+    }
+
+    let mut level_a_reason: Option<String> = None;
+    for item in &failed_must {
+        match item.id.as_str() {
+            "node_proxy" if !clash_online => {
+                level_a_reason = Some("Claude 运行中预检确认代理引擎离线".into());
+                break;
+            }
+            "node_tun" => {
+                level_a_reason = Some("Claude 运行中预检确认 Clash TUN 虚拟网卡未接管".into());
+                break;
+            }
+            "node_dns" => {
+                level_a_reason = Some("Claude 运行中预检确认 Clash Fake-IP DNS 防泄漏失效".into());
+                break;
+            }
+            "node_group" if item.is_kill_item => {
+                level_a_reason = Some(format!(
+                    "Claude 运行中预检确认策略组失守（{}）",
+                    item.summary
+                ));
+                break;
+            }
+            "node_geo" if item.is_kill_item => {
+                level_a_reason = Some(format!(
+                    "Claude 运行中实测出口落入高危/禁区（{}）",
+                    item.summary
+                ));
+                break;
+            }
+            "sys_ipv6" if item.is_kill_item => {
+                level_a_reason = Some(format!(
+                    "Claude 运行中实测公网 IPv6 直连旁路泄漏（{}）",
+                    item.summary
+                ));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(reason) = level_a_reason {
+        if auto_kill_switch {
+            return RuntimePreflightAction::HotKillSwitch(reason);
+        }
+        return RuntimePreflightAction::NotifyMustFail(
+            failed_must.iter().map(|i| i.title.clone()).collect(),
+        );
+    }
+
+    RuntimePreflightAction::NotifyMustFail(failed_must.iter().map(|i| i.title.clone()).collect())
 }
 
 #[cfg(test)]

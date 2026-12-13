@@ -6,7 +6,7 @@
 
 ## 一、全部外连域名白名单（Rust 后端 + 前端）
 
-本软件的所有外部网络请求均受静态契约门禁 [`scripts/check-contracts.mjs`](./scripts/check-contracts.mjs)（14 维跨界静态安全守卫，含外连白名单、全量 77 IPC 反白名单主窗口隔离、全仓禁裸 `fs::write`、生产 CSP `frame-ancestors 'self'`、NSIS 词法校验与 PS 5.1 无引号注入守卫）强制约束：任何未登记在白名单中的 Rust 生产源码 `http://` / `https://` 目标域名，都会在 `npm run check:contracts` 阶段直接阻断构建。
+本软件的所有外部网络请求均受静态契约门禁 [`scripts/check-contracts.mjs`](./scripts/check-contracts.mjs)（17 维跨界静态安全守卫，含外连白名单、全量 77 IPC 反白名单主窗口隔离、全仓禁裸 `fs::write`、生产 CSP `frame-ancestors 'self'`、NSIS 词法校验与 PS 5.1 无引号注入守卫）强制约束：任何未登记在白名单中的 Rust 生产源码 `http://` / `https://` 目标域名，都会在 `npm run check:contracts` 阶段直接阻断构建。
 
 ### 1.1 Rust 后端生产代码外连白名单
 
@@ -43,9 +43,11 @@
 - **触发条件与默认策略**：
   1. **主动排障工单（`POST /api/v1/feedback/report`）**：仅在用户手动点击「提交脱敏排障报告」后发送，返回脱敏工单号；
   2. **高危日志静默遥测与极简匿名活跃心跳共用设置页同一开关（「允许自动上传脱敏诊断日志」，默认开启、随时可一键关闭）**：
-     - **高危故障遥测（`POST /api/v1/telemetry/batch`）**：仅在发生真实故障（4 层热熔断、防裸奔拦截、修复实测失败）或 Claude 高危实锤报错（`level == "fail"`）时低频上报强脱敏摘要（单机每日硬上限 10 条 / 3 批、7 天去重），绝不采集对话正文、代码、凭据或普通 `warn`；
+     - **高危故障遥测与一次性恢复配对回执（`POST /api/v1/telemetry/batch`）**：
+       - **故障事件与 60 秒黑匣子尾迹（`diagTrail` + `runtimeSnap`）**：仅在发生真实工具故障（4 层热熔断、防裸奔拦截、修复实测失败、节点锁恢复失败、必检项连续 `>=2` 次非离线失败）或 Claude 高危实锤报错（`level == "fail"`）时低频上报强脱敏摘要（单机每日硬上限 10 条 / 3 批、7 天去重）；工具故障事件仅附带故障前 60 秒内最近 10 条运行日志的严格白名单字段 `{ ts, level, module, event, reason, durationMs, msg }`（单条 `msg <= 120` 字符且私有节点名掩码为 `[NODE:CC#hash]`）与精简运行快照 `{ osArch, elevated, clashOnline, clashPort, clashVersion, region, mustPassed, mustTotal }`，单条事件 JSON 硬控 `<= 3072` 字节，绝不采集对话正文、代码、凭据或普通 `warn`；
+       - **一次性故障恢复配对回执（`fix_incident_resolved`）**：当上述已上报的工具故障项随后通过自动修复（`auto_fix`）、一键修复（`one_click_fix`）、手动复检（`manual_preflight`）、后台自动巡检（`background_preflight`）或软件版本升级（严格 SemVer `version_upgrade`）恢复为通过状态时，基于本地 `~/.fd-claude-guard/pending-incidents.json`（上限 20 条、7 天自动过期）发送一条幂等恢复回执 `{ incidentId, failedClientEventId, failedEventType, resolvedBy, firstFailedVersion, lastFailedVersion, resolvedVersion, attempts, elapsedSecs }`（独立每日上限 10 条 / 5 批，送达后按 `incidentId` 精确从本地销账移除），用于验证发版修复真实生效；
      - **极简匿名活跃心跳（`POST /api/v1/heartbeat`）**：仅在启动 / 每 30 分钟 / 退出时发送极简计数载荷（8 位随机 FNV-1a 匿名安装哈希 `install_id_hash`、`app_version`、`os_arch`、`event`、当日 `guard_minutes` / `claude_minutes`），服务端对来源 IP 执行不可逆网段脱敏（IPv4 抹去末段为 `x.x.x.*`、IPv6 仅保留前三组前缀）且不关联任何账号、邮箱、聊天记录或节点信息；
-     - 用户在「系统设置 → 诊断日志与隐私」关闭该开关后，两类自动上报将同时彻底停止；
+     - 用户在「系统设置 → 诊断日志与隐私」关闭该开关后，上述故障遥测、本地事故挂起记账、恢复回执与活跃心跳将同时彻底停止（零记账、零外发）；
   3. **功能祈愿池投票（`POST /api/v1/wishlist`）**：仅在用户于 AI 工具箱内主动点击祈愿提交时发送所选功能与自定义心愿（长期留存用于需求排期，来源 IP 经同源不可逆网段脱敏后入库）。
 - **强脱敏规则**：发送前经 [`src-tauri/src/maintenance/mod.rs:116-175`](./src-tauri/src/maintenance/mod.rs) 与 [`src-tauri/src/telemetry/mod.rs`](./src-tauri/src/telemetry/mod.rs) 执行二次正则强脱敏，自动抹除 JWT、`sk-ant-*`、`sk-*`、`sessionKey` / `oauth_token` / `cookie` / `cf_clearance`、代理账密、Windows 用户名路径、IPv4/IPv6 与订阅 Token。
 - **彻底禁发或自托管覆盖**：除在 UI 关闭开关外，启动前设置环境变量 `FD_TELEMETRY_API_URL=off`（或 `none` / `disabled`）可在代码层彻底阻断一切请求（含心跳），或将其指向自托管 Worker 地址（`src-tauri/src/telemetry/mod.rs:73-86`）。
@@ -103,7 +105,7 @@
 在仓库根目录执行以下命令即可复现静态安全契约与代码校验：
 
 ```bash
-# 运行 14 维跨界静态契约检查（含 Rust 外连域名白名单、全量 IPC 反白名单隔离、防裸连 sk、禁强杀 clash-verge、原子写、生产 CSP 与 UTF-8 门禁）
+# 运行 17 维跨界静态契约检查（含 Rust 外连域名白名单、全量 IPC 反白名单隔离、防裸连 sk、禁强杀 clash-verge、原子写、生产 CSP 与 UTF-8 门禁）
 npm run check:contracts
 ```
 

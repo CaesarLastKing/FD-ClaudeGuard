@@ -9,6 +9,15 @@
  */
 
 import { handleHeartbeatRequest, queryGrowthDailyRowsWithFallback } from "./heartbeat.js";
+import {
+  checkDeviceTierRateLimit,
+  handleAdminDeviceTimelineQuery,
+  handleAdminEventsListQuery,
+  handleAdminSingleEventQuery,
+  handleAdminWishlistQuery,
+  hashWindowRateBucketKey,
+  readJsonAfterIpRateLimit,
+} from "./admin_diag.js";
 
 const MAX_FEEDBACK_BYTES = 512 * 1024; // 单次主动排障上报上限 512 KB
 const MAX_BATCH_BYTES = 128 * 1024; // 单次 L2 批量事件上限 128 KB
@@ -124,9 +133,9 @@ function scrubSensitiveValue(val, depth = 0) {
 }
 
 /** 只读检查指定限流桶当前是否已达上限（不递增计数，供失败熔断桶前置拦截） */
-async function isRateLimitExceeded(db, scope, rawKey, maxHits, salt = "") {
+async function isRateLimitExceeded(db, scope, rawKey, maxHits, salt = "", windowSecs = 3600) {
   const now = Math.floor(Date.now() / 1000);
-  const bucketKey = await hashRateBucketKey(scope, rawKey, salt);
+  const bucketKey = await hashWindowRateBucketKey(scope, rawKey, windowSecs, salt, now);
   const row = await db
     .prepare("SELECT hits, expires_at_unix FROM rate_limits WHERE bucket_key = ?")
     .bind(bucketKey)
@@ -136,23 +145,12 @@ async function isRateLimitExceeded(db, scope, rawKey, maxHits, salt = "") {
   return Number(row.hits || 0) >= maxHits;
 }
 
-/** 生成日轮换不可逆限流桶键（支持可选服务端盐 RATE_LIMIT_SALT，绝不在 D1 rate_limits 表落盘明文公网 IP） */
-async function hashRateBucketKey(scope, rawKey, salt = "") {
-  const dayUtc = new Date().toISOString().slice(0, 10);
-  const input = new TextEncoder().encode(`fd-rl:${salt}:${dayUtc}:${scope}:${rawKey}`);
-  const digest = await crypto.subtle.digest("SHA-256", input);
-  const hex = Array.from(new Uint8Array(digest))
-    .slice(0, 12)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  return `${scope}:${hex}`;
-}
-
-/** 原子 SQL 限流（单条 UPSERT RETURNING hits，消除 SELECT+UPDATE 并发竞态，且不落盘明文 IP） */
+/** 原子 SQL 限流（基于整除时间窗桶 Math.floor(nowUnix / windowSecs)，消除跨 UTC 零点瞬时清零漏洞，且不落盘明文 IP） */
 async function checkRateLimit(db, scope, rawKey, maxHits, windowSecs, salt = "") {
   const now = Math.floor(Date.now() / 1000);
-  const nextExp = now + windowSecs;
-  const bucketKey = await hashRateBucketKey(scope, rawKey, salt);
+  const win = Math.max(1, Number(windowSecs) || 3600);
+  const nextExp = (Math.floor(now / win) + 1) * win;
+  const bucketKey = await hashWindowRateBucketKey(scope, rawKey, win, salt, now);
   const row = await db
     .prepare(
       `INSERT INTO rate_limits (bucket_key, hits, expires_at_unix)
@@ -185,15 +183,6 @@ async function verifyBearerTokenConstantTime(authHeader, expectedSecret) {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
   return diff === 0;
-}
-
-function safeParseJsonArray(raw) {
-  try {
-    const parsed = JSON.parse(raw || "[]");
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
 }
 
 async function readJsonWithLimit(request, maxBytes) {
@@ -280,25 +269,42 @@ export default {
   },
 };
 
+/**
+ * R-P3-1：安全提取客户端 IP（优先 CF-Connecting-IP，缺失时回退 X-Forwarded-For 首段 / X-Real-IP，
+ * 避免本地/反向代理缺失 CF 头时全部落入同一 "unknown" 限流与计数桶）。
+ */
+function resolveClientIp(request) {
+  const cfIp = (request.headers.get("CF-Connecting-IP") || "").trim();
+  if (cfIp) return cfIp;
+  const xff = (request.headers.get("X-Forwarded-For") || "")
+    .split(",")[0]
+    .trim();
+  if (xff) return xff;
+  const realIp = (request.headers.get("X-Real-IP") || "").trim();
+  if (realIp) return realIp;
+  return "unknown";
+}
+
 async function handleFetch(request, env) {
     const rlSalt = String(env.RATE_LIMIT_SALT || "");
     const url = new URL(request.url);
     const path = url.pathname;
-    const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+    const ip = resolveClientIp(request);
     const country = request.headers.get("CF-IPCountry") || "";
 
     if (request.method === "GET" && path === "/health") {
       return jsonResp({ ok: true, service: "fd-claude-guard-diag", storage: "d1" });
     }
 
-    // 1. 主动一键上报脱敏排障单号
+    // 1. 主动一键上报脱敏排障单号（前置单出口 IP 200/h 粗限流防大包耗 CPU + 单 ip:installHash 15/h 细限流）
     if (request.method === "POST" && path === "/api/v1/feedback/report") {
-      const allowed = await checkRateLimit(env.DB, "fb", ip, 10, 3600, rlSalt);
-      if (!allowed) {
-        return jsonResp({ ok: false, message: "上报过于频繁，请稍后再试" }, 429);
-      }
-
-      const body = await readJsonWithLimit(request, MAX_FEEDBACK_BYTES);
+      const body = await readJsonAfterIpRateLimit(request, env.DB, checkRateLimit, readJsonWithLimit, {
+        scopePrefix: "fb",
+        ip,
+        maxBytes: MAX_FEEDBACK_BYTES,
+        salt: rlSalt,
+        rateLimitMessage: "上报过于频繁，请稍后再试",
+      });
       if (body.error) {
         return jsonResp({ ok: false, message: body.error }, body.status);
       }
@@ -308,48 +314,33 @@ async function handleFetch(request, env) {
       const createdAtIso = now.toISOString();
       const ticketId = generateTicketId(now);
       const parsed = body.parsed || {};
-      const installHash = safeScalarStr(
-        parsed.install_id_hash ?? parsed.installIdHash,
-        "anonymous"
-      ).slice(0, 32) || "anonymous";
-      const appVersion = safeScalarStr(
-        parsed.app_version ?? parsed.appVersion,
-        "unknown"
-      ).slice(0, 32) || "unknown";
+      const installHash = safeScalarStr(parsed.install_id_hash ?? parsed.installIdHash, "anonymous").slice(0, 32) || "anonymous";
+      const allowed = await checkDeviceTierRateLimit(env.DB, checkRateLimit, "fb", ip, installHash, 15, 3600, rlSalt);
+      if (!allowed) {
+        return jsonResp({ ok: false, message: "上报过于频繁，请稍后再试" }, 429);
+      }
+      const appVersion = safeScalarStr(parsed.app_version ?? parsed.appVersion, "unknown").slice(0, 32) || "unknown";
 
       await env.DB.prepare(
         `INSERT INTO feedback_reports
          (ticket_id, install_id_hash, app_version, payload_json, bytes_size, client_country, created_at_unix, created_at_iso)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-        .bind(
-          ticketId,
-          installHash,
-          appVersion,
-          body.rawClean,
-          body.bytes,
-          country.slice(0, 8),
-          nowUnix,
-          createdAtIso
-        )
+        .bind(ticketId, installHash, appVersion, body.rawClean, body.bytes, country.slice(0, 8), nowUnix, createdAtIso)
         .run();
 
-      return jsonResp({
-        ok: true,
-        ticket_id: ticketId,
-        created_at: createdAtIso,
-        uploaded_bytes: body.bytes,
-      });
+      return jsonResp({ ok: true, ticket_id: ticketId, created_at: createdAtIso, uploaded_bytes: body.bytes });
     }
 
-    // 2. 后台 L2 低频高价值脱敏故障事件批量上报
+    // 2. 后台 L2 低频高价值脱敏故障事件批量上报（前置单出口 IP 200/h 粗限流 + 单 ip:installHash 30/h 细限流）
     if (request.method === "POST" && path === "/api/v1/telemetry/batch") {
-      const allowed = await checkRateLimit(env.DB, "tel", ip, 20, 3600, rlSalt);
-      if (!allowed) {
-        return jsonResp({ ok: false, message: "rate limited" }, 429);
-      }
-
-      const body = await readJsonWithLimit(request, MAX_BATCH_BYTES);
+      const body = await readJsonAfterIpRateLimit(request, env.DB, checkRateLimit, readJsonWithLimit, {
+        scopePrefix: "tel",
+        ip,
+        maxBytes: MAX_BATCH_BYTES,
+        salt: rlSalt,
+        rateLimitMessage: "rate limited",
+      });
       if (body.error) {
         return jsonResp({ ok: false, message: body.error }, body.status);
       }
@@ -358,26 +349,21 @@ async function handleFetch(request, env) {
       if (rawEvents.length === 0 || rawEvents.length > MAX_EVENTS_PER_BATCH) {
         return jsonResp({ ok: false, message: "事件数组为空或超过单批上限" }, 400);
       }
-      const events = rawEvents.filter(
-        (ev) => ev && typeof ev === "object" && !Array.isArray(ev)
-      );
+      const events = rawEvents.filter((ev) => ev && typeof ev === "object" && !Array.isArray(ev));
       if (events.length !== rawEvents.length) {
         return jsonResp({ ok: false, message: "事件数组元素必须为 JSON 对象" }, 400);
       }
 
       const parsed = body.parsed || {};
-      const installHash = safeScalarStr(
-        parsed.install_id_hash ?? parsed.installIdHash,
-        "anonymous"
-      ).slice(0, 32) || "anonymous";
-      const appVersion = safeScalarStr(
-        parsed.app_version ?? parsed.appVersion,
-        "unknown"
-      ).slice(0, 32) || "unknown";
+      const installHash = safeScalarStr(parsed.install_id_hash ?? parsed.installIdHash, "anonymous").slice(0, 32) || "anonymous";
+      const allowed = await checkDeviceTierRateLimit(env.DB, checkRateLimit, "tel", ip, installHash, 30, 3600, rlSalt);
+      if (!allowed) {
+        return jsonResp({ ok: false, message: "rate limited" }, 429);
+      }
+      const appVersion = safeScalarStr(parsed.app_version ?? parsed.appVersion, "unknown").slice(0, 32) || "unknown";
       const nowUnix = Math.floor(Date.now() / 1000);
 
-      // 服务端原子幂等去重：依靠 (install_id_hash, client_event_id) 唯一索引 + 单条 UPSERT
-      // 消除 SELECT+INSERT 并发竞态，并在冲突时累加 repeat_count、刷新 last_seen_at，完整保留用户重试次数信号
+      // 服务端原子幂等去重：依靠 (install_id_hash, client_event_id) 唯一索引 + 单条 UPSERT 累加 repeat_count
       const stmts = events.map((ev) => {
         const rawCid = safeScalarStr(ev?.client_event_id, "").trim().slice(0, 96);
         const cid = rawCid || `srv:${crypto.randomUUID()}`;
@@ -410,32 +396,31 @@ async function handleFetch(request, env) {
       let deduped = 0;
       for (let i = 0; i < events.length; i++) {
         const rep = Number(batchResults?.[i]?.results?.[0]?.repeat_count ?? 1);
-        if (rep > 1) {
-          deduped += 1;
-        } else {
-          accepted += 1;
-        }
+        if (rep > 1) deduped += 1;
+        else accepted += 1;
       }
-      return jsonResp({
-        ok: true,
-        accepted,
-        deduped,
-      });
+      return jsonResp({ ok: true, accepted, deduped });
     }
 
-    // 2.5 AI 工具箱「功能祈愿池」投票与自定义心愿提交（记录设备识别、IP 与提交内容）
+    // 2.5 AI 工具箱「功能祈愿池」投票与自定义心愿提交（前置单出口 IP 200/h 粗限流 + 单 ip:installHash 20/h 细限流）
     if (request.method === "POST" && path === "/api/v1/wishlist") {
-      const allowed = await checkRateLimit(env.DB, "wish", ip, 20, 3600, rlSalt);
-      if (!allowed) {
-        return jsonResp({ ok: false, message: "提交过于频繁，请稍后再试" }, 429);
-      }
-
-      const body = await readJsonWithLimit(request, 16 * 1024);
+      const body = await readJsonAfterIpRateLimit(request, env.DB, checkRateLimit, readJsonWithLimit, {
+        scopePrefix: "wish",
+        ip,
+        maxBytes: 16 * 1024,
+        salt: rlSalt,
+        rateLimitMessage: "提交过于频繁，请稍后再试",
+      });
       if (body.error) {
         return jsonResp({ ok: false, message: body.error }, body.status);
       }
 
       const parsed = body.parsed || {};
+      const installHash = safeScalarStr(parsed.install_id_hash ?? parsed.installIdHash, "anonymous").slice(0, 64) || "anonymous";
+      const allowed = await checkDeviceTierRateLimit(env.DB, checkRateLimit, "wish", ip, installHash, 20, 3600, rlSalt);
+      if (!allowed) {
+        return jsonResp({ ok: false, message: "提交过于频繁，请稍后再试" }, 429);
+      }
       const selectedItems = Array.isArray(parsed.selected_items || parsed.selectedItems)
         ? (parsed.selected_items || parsed.selectedItems)
             .map((s) => safeScalarStr(s, "").trim().slice(0, 32))
@@ -452,21 +437,10 @@ async function handleFetch(request, env) {
       if (selectedItems.length === 0 && customWishes.length === 0) {
         return jsonResp({ ok: false, message: "祈愿内容为空" }, 400);
       }
-
-      const installHash = safeScalarStr(
-        parsed.install_id_hash ?? parsed.installIdHash,
-        "anonymous"
-      ).slice(0, 64) || "anonymous";
       const deviceInfo = scrubSensitiveText(
-        safeScalarStr(
-          parsed.device_info ?? parsed.deviceInfo ?? request.headers.get("User-Agent"),
-          ""
-        )
+        safeScalarStr(parsed.device_info ?? parsed.deviceInfo ?? request.headers.get("User-Agent"), "")
       ).slice(0, 240);
-      const appVersion = safeScalarStr(
-        parsed.app_version ?? parsed.appVersion,
-        "unknown"
-      ).slice(0, 32) || "unknown";
+      const appVersion = safeScalarStr(parsed.app_version ?? parsed.appVersion, "unknown").slice(0, 32) || "unknown";
       const now = new Date();
       const nowUnix = Math.floor(now.getTime() / 1000);
       const createdAtIso = now.toISOString();
@@ -508,147 +482,55 @@ async function handleFetch(request, env) {
 
     // 3. 作者私有查单接口（必须配置 wrangler secret ADMIN_QUERY_KEY，带每 IP 限流、失败熔断与恒定时间鉴权）
     if (request.method === "GET" && path === "/api/v1/admin/ticket") {
-      const admAllowed = await checkRateLimit(env.DB, "adm", ip, 60, 3600, rlSalt);
-      if (!admAllowed) {
+      if (!(await checkRateLimit(env.DB, "adm", ip, 60, 3600, rlSalt))) {
         return jsonResp({ ok: false, message: "请求过于频繁，请稍后再试" }, 429);
       }
       // 先检查失败防爆破熔断桶（同 IP 连续 10 次鉴权失败后 1 小时内直接 429 拒绝，不再参与鉴权）
-      const failBlocked = await isRateLimitExceeded(env.DB, "adm_fail", ip, 10, rlSalt);
-      if (failBlocked) {
+      if (await isRateLimitExceeded(env.DB, "adm_fail", ip, 10, rlSalt)) {
         return jsonResp({ ok: false, message: "鉴权失败次数过多，已临时限流" }, 429);
       }
-      const adminKey = env.ADMIN_QUERY_KEY;
-      const auth = request.headers.get("Authorization") || "";
-      const authed = await verifyBearerTokenConstantTime(auth, adminKey);
+      const authed = await verifyBearerTokenConstantTime(
+        request.headers.get("Authorization") || "",
+        env.ADMIN_QUERY_KEY
+      );
       if (!authed) {
-        const failWithinLimit = await checkRateLimit(env.DB, "adm_fail", ip, 10, 3600, rlSalt);
-        if (!failWithinLimit) {
+        if (!(await checkRateLimit(env.DB, "adm_fail", ip, 10, 3600, rlSalt))) {
           return jsonResp({ ok: false, message: "鉴权失败次数过多，已临时限流" }, 429);
         }
         return jsonResp({ ok: false, message: "Unauthorized" }, 401);
       }
 
+      const kind = (url.searchParams.get("kind") || "").trim();
+      if (kind === "event") return await handleAdminSingleEventQuery(env, url, jsonResp);
+      if (kind === "events") return await handleAdminEventsListQuery(env, url, jsonResp);
+      if (kind === "device") return await handleAdminDeviceTimelineQuery(env, url, jsonResp);
+      if (kind === "wishlist") return await handleAdminWishlistQuery(env, safeScalarStr, jsonResp);
       const ticketId = (url.searchParams.get("id") || "").trim();
       if (ticketId) {
         const row = await env.DB.prepare(
           "SELECT ticket_id, install_id_hash, app_version, bytes_size, client_country, created_at_iso, payload_json FROM feedback_reports WHERE ticket_id = ?"
-        )
-          .bind(ticketId)
-          .first();
-        if (!row) {
-          return jsonResp({ ok: false, message: "未找到该排障单号" }, 404);
-        }
+        ).bind(ticketId).first();
+        if (!row) return jsonResp({ ok: false, message: "未找到该排障单号" }, 404);
         let parsedPayload = null;
         try {
           parsedPayload = JSON.parse(row.payload_json || "null");
         } catch {
           parsedPayload = { _corrupted_raw: String(row.payload_json || "").slice(0, 512) };
         }
-        return jsonResp({
-          ok: true,
-          report: { ...row, payload: parsedPayload, payload_json: undefined },
-        });
-      }
-
-      const kind = (url.searchParams.get("kind") || "").trim();
-      if (kind === "wishlist") {
-        const rows = (
-          await env.DB.prepare(
-            "SELECT id, install_id_hash, device_info, client_ip, client_country, app_version, selected_items_json, custom_wishes_json, created_at_iso FROM wishlist_submissions ORDER BY created_at_unix DESC LIMIT 200"
-          ).all()
-        ).results || [];
-
-        // 使用无原型空对象 / Map 彻底杜绝外部提交 "toString"/"__proto__"/"constructor" 触发原型链污染
-        const itemCounts = new Map();
-        const customCounts = new Map();
-        const uniqueDevices = new Set();
-        const uniqueIps = new Set();
-
-        // 同一设备投不同功能全部有效，仅对「同设备 + 同功能项 / 同自定义心愿」去重计票
-        const seenItemVote = new Set();
-        const seenCustomVote = new Set();
-        for (const r of rows) {
-          uniqueDevices.add(r.install_id_hash);
-          uniqueIps.add(r.client_ip);
-          const devKey = r.install_id_hash && r.install_id_hash !== "anonymous" ? r.install_id_hash : `row:${r.id}`;
-          for (const rawItem of safeParseJsonArray(r.selected_items_json)) {
-            const s = safeScalarStr(rawItem, "").trim();
-            if (!s) continue;
-            const voteKey = `${devKey}\0${s}`;
-            if (seenItemVote.has(voteKey)) continue;
-            seenItemVote.add(voteKey);
-            itemCounts.set(s, (itemCounts.get(s) || 0) + 1);
-          }
-          for (const rawCustom of safeParseJsonArray(r.custom_wishes_json)) {
-            const c = safeScalarStr(rawCustom, "").trim();
-            if (!c) continue;
-            const voteKey = `${devKey}\0${c}`;
-            if (seenCustomVote.has(voteKey)) continue;
-            seenCustomVote.add(voteKey);
-            customCounts.set(c, (customCounts.get(c) || 0) + 1);
-          }
-        }
-
-        const ranking = Array.from(itemCounts.entries())
-          .sort((a, b) => b[1] - a[1])
-          .map(([name, votes]) => ({ name, votes }));
-        const customWishesObj = Object.create(null);
-        for (const [k, v] of customCounts.entries()) {
-          if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-          customWishesObj[k] = v;
-        }
-
-        return jsonResp({
-          ok: true,
-          summary: {
-            total_submissions: rows.length,
-            unique_devices: uniqueDevices.size,
-            unique_ips: uniqueIps.size,
-            ranking,
-            custom_wishes: customWishesObj,
-          },
-          recent: rows.slice(0, 50).map((r) => ({
-            id: r.id,
-            install_id_hash: r.install_id_hash,
-            device_info: r.device_info,
-            client_ip: r.client_ip,
-            client_country: r.client_country,
-            app_version: r.app_version,
-            selected_items: safeParseJsonArray(r.selected_items_json),
-            custom_wishes: safeParseJsonArray(r.custom_wishes_json),
-            created_at_iso: r.created_at_iso,
-          })),
-        });
+        return jsonResp({ ok: true, report: { ...row, payload: parsedPayload, payload_json: undefined } });
       }
       if (kind === "growth") {
-        const nowUnix = Math.floor(Date.now() / 1000);
-        const onlineCutoff = nowUnix - 35 * 60;
+        const onlineCutoff = Math.floor(Date.now() / 1000) - 35 * 60;
         const todayUtc = new Date().toISOString().slice(0, 10);
-        const [totalRow, onlineRow, dauRow, wauRow, mauRow, versionRows, dailyRows] =
-          await Promise.all([
-            env.DB.prepare("SELECT COUNT(*) AS cnt FROM device_installs").first(),
-            env.DB.prepare(
-              "SELECT COUNT(*) AS cnt FROM device_installs WHERE last_seen_unix >= ? AND last_event != 'stop'"
-            )
-              .bind(onlineCutoff)
-              .first(),
-            env.DB.prepare(
-              "SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE day_utc = ?"
-            )
-              .bind(todayUtc)
-              .first(),
-            env.DB.prepare(
-              "SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE day_utc >= date('now', '-6 days')"
-            ).first(),
-            env.DB.prepare(
-              "SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE day_utc >= date('now', '-29 days')"
-            ).first(),
-            env.DB.prepare(
-              "SELECT last_version AS version, COUNT(*) AS cnt FROM device_installs GROUP BY last_version ORDER BY cnt DESC"
-            ).all(),
-            queryGrowthDailyRowsWithFallback(env.DB),
-          ]);
-
+        const [totalRow, onlineRow, dauRow, wauRow, mauRow, versionRows, dailyRows] = await Promise.all([
+          env.DB.prepare("SELECT COUNT(*) AS cnt FROM device_installs").first(),
+          env.DB.prepare("SELECT COUNT(*) AS cnt FROM device_installs WHERE last_seen_unix >= ? AND last_event != 'stop'").bind(onlineCutoff).first(),
+          env.DB.prepare("SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE day_utc = ?").bind(todayUtc).first(),
+          env.DB.prepare("SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE day_utc >= date('now', '-6 days')").first(),
+          env.DB.prepare("SELECT COUNT(DISTINCT install_id_hash) AS cnt FROM device_daily_activity WHERE day_utc >= date('now', '-29 days')").first(),
+          env.DB.prepare("SELECT last_version AS version, COUNT(*) AS cnt FROM device_installs GROUP BY last_version ORDER BY cnt DESC").all(),
+          queryGrowthDailyRowsWithFallback(env.DB),
+        ]);
         return jsonResp({
           ok: true,
           summary: {
@@ -661,12 +543,6 @@ async function handleFetch(request, env) {
           versions: versionRows.results || [],
           daily: dailyRows.results || [],
         });
-      }
-      if (kind === "events") {
-        const evList = await env.DB.prepare(
-          "SELECT id, client_event_id, install_id_hash, app_version, category, event_type, level, tag, signature, repeat_count, last_seen_at, created_at_unix FROM telemetry_events ORDER BY last_seen_at DESC, created_at_unix DESC LIMIT 30"
-        ).all();
-        return jsonResp({ ok: true, items: evList.results || [] });
       }
 
       const list = await env.DB.prepare(

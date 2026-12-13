@@ -72,8 +72,8 @@ pub fn is_semver_newer(latest: &str, current: &str) -> bool {
 
 /// 读取本地持久化更新状态（损坏或缺失时优雅返回 `None`）
 pub fn load_persisted_update_state(path: &Path) -> Option<PersistedUpdateState> {
-    let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<PersistedUpdateState>(raw.trim_start_matches('\u{feff}')).ok()
+    let raw = fs::read_to_string(path).ok()?; // 首次运行文件不存在属正常
+    serde_json::from_str::<PersistedUpdateState>(raw.trim_start_matches('\u{feff}')).map_err(|e| crate::cmd_obs::note("updater", "load_persisted_state", "parse_error", &format!("更新状态文件解析失败，按缺失处理: line {} column {}", e.line(), e.column()))).ok()
 }
 
 /// 原子保存持久化更新状态（仅在成功完成线上检查后调用，断网/超时失败绝不刷新 4h 冷却）
@@ -83,7 +83,7 @@ pub fn save_persisted_update_state(
     checked_at_ms: i64,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建更新状态目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| crate::cmd_obs::errm("updater", "save_persisted_update_state", format!("创建更新状态目录失败: {e}")))?;
     }
     let state = PersistedUpdateState {
         version: 1,
@@ -97,7 +97,7 @@ pub fn save_persisted_update_state(
         message: info.message.clone(),
     };
     let body = serde_json::to_string_pretty(&state)
-        .map_err(|e| format!("序列化更新状态失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("updater", "save_persisted_update_state", format!("序列化更新状态失败: {e}")))?;
     crate::config::atomic_write_text_safe(path, &body, "保存更新状态文件失败")
 }
 
@@ -200,7 +200,7 @@ pub struct AppUpdateProgressEvent {
 }
 
 /// 自动更新检测结果 DTO
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppUpdateInfo {
     pub current_version: String,
@@ -301,7 +301,7 @@ pub async fn check_for_app_update(
         let in_backoff = LAST_UPDATE_FAILURE_AT
             .get_or_init(|| Mutex::new(None))
             .lock()
-            .ok()
+            .ok() // 锁中毒按未处于退避处理，最多多发一次检查请求
             .and_then(|g| *g)
             .map(|ts| is_in_failure_backoff(Some(ts), now_inst))
             .unwrap_or(false);
@@ -346,7 +346,7 @@ pub async fn check_for_app_update(
                         .updater_builder()
                         .timeout(std::time::Duration::from_secs(12))
                         .build()
-                        .map_err(|e| format!("初始化直连更新器失败：{e}"))?;
+                        .map_err(|e| crate::cmd_obs::errm("updater", "check_for_app_update", format!("初始化直连更新器失败：{e}")))?;
                     (direct_updater.check().await.map_err(|e| e.to_string()), false)
                 }
             },
@@ -365,7 +365,7 @@ pub async fn check_for_app_update(
             .updater_builder()
             .timeout(std::time::Duration::from_secs(12))
             .build()
-            .map_err(|e| format!("初始化更新器失败：{e}"))?;
+            .map_err(|e| crate::cmd_obs::errm("updater", "check_for_app_update", format!("初始化更新器失败：{e}")))?;
         (direct_updater.check().await.map_err(|e| e.to_string()), false)
     };
 
@@ -380,6 +380,7 @@ pub async fn check_for_app_update(
             if let Ok(mut g) = LAST_UPDATE_FAILURE_AT.get_or_init(|| Mutex::new(None)).lock() {
                 *g = Some(Instant::now());
             }
+            crate::logger::log_failure("updater", "check_update", crate::cmd_obs::classify(&e), Some(now_inst.elapsed().as_millis() as u64), format!("检查 GitHub Releases 更新失败: {e}"), Some(serde_json::json!({ "via_proxy": used_proxy, "force": force })));
             return Err(format!("检查 GitHub Releases 更新失败：{e}"));
         }
     };
@@ -421,142 +422,227 @@ pub async fn check_for_app_update(
         }
     };
     *cache_guard = Some((Instant::now(), info.clone()));
-    let _ = save_persisted_update_state(&state_path, &info, Utc::now().timestamp_millis());
-    let _ = app.emit("guard://update-available", info.clone());
+    crate::cmd_obs::swallow("updater", "check_for_app_update", "save_persisted_update_state", save_persisted_update_state(&state_path, &info, Utc::now().timestamp_millis()));
+    crate::cmd_obs::swallow("updater", "check_for_app_update", "guard://update-available", app.emit("guard://update-available", info.clone()));
     Ok(info)
 }
 
-/// 下载校验签名并安装更新（优先本机 Clash 代理，拉取或下载失败自动回退直连；含并发重入保护与 300s 下载超时）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateInstallResult {
+    /// "up_to_date" | "handed_off" | "target_changed"
+    pub status: String,
+    pub message: String,
+    pub version: Option<String>,
+    #[serde(default)]
+    pub refreshed_update: Option<AppUpdateInfo>,
+}
+
+/// 规范化版本号标签：剥离首尾空白与前导 `v` / `V`
+pub fn normalize_version_tag(ver: &str) -> &str {
+    ver.trim().trim_start_matches(['v', 'V'])
+}
+
+/// D1：校验远端最新版本是否偏离界面展示的目标版本；若非空且不一致则返回规范化后的原目标版本号
+pub fn check_expected_version_mismatch<'a>(
+    expected_version: Option<&'a str>,
+    remote_version: &str,
+) -> Option<&'a str> {
+    let exp_clean = normalize_version_tag(expected_version?);
+    if exp_clean.is_empty() {
+        return None;
+    }
+    let rem_clean = normalize_version_tag(remote_version);
+    (exp_clean != rem_clean).then_some(exp_clean)
+}
+
+fn build_up_to_date_info(current_version: &str, via_proxy: bool) -> AppUpdateInfo {
+    AppUpdateInfo {
+        current_version: current_version.to_string(),
+        available: false,
+        latest_version: Some(current_version.to_string()),
+        published_at: None,
+        notes: None,
+        via_proxy,
+        message: format!("当前已是最新版本 v{current_version}。"),
+    }
+}
+
+fn build_available_update_info(
+    current_version: &str,
+    latest: &str,
+    published_at: Option<String>,
+    raw_notes: Option<&str>,
+    via_proxy: bool,
+) -> AppUpdateInfo {
+    AppUpdateInfo {
+        current_version: current_version.to_string(),
+        available: true,
+        latest_version: Some(latest.to_string()),
+        published_at,
+        notes: sanitize_release_notes(raw_notes),
+        via_proxy,
+        message: format!("发现新版本 v{latest}（已启用 Ed25519 签名校验）。"),
+    }
+}
+
+async fn sync_cached_and_persisted_update_info(
+    app: &AppHandle,
+    action: &'static str,
+    info: &AppUpdateInfo,
+) {
+    let lock = UPDATE_CHECK_SINGLEFLIGHT.get_or_init(|| tokio::sync::Mutex::new(None));
+    {
+        let mut cache_guard = lock.lock().await;
+        *cache_guard = Some((Instant::now(), info.clone()));
+    }
+    let state_path = default_update_state_path();
+    crate::cmd_obs::swallow("updater", action, "save_persisted_update_state", save_persisted_update_state(&state_path, info, Utc::now().timestamp_millis()));
+    crate::cmd_obs::swallow("updater", action, "guard://update-available", app.emit("guard://update-available", info.clone()));
+}
+
+fn build_up_to_date_install_result(refreshed_update: Option<AppUpdateInfo>) -> AppUpdateInstallResult {
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    AppUpdateInstallResult {
+        status: "up_to_date".into(),
+        message: format!("当前已是最新版本 v{cur_ver}，无需更新。"),
+        version: Some(cur_ver.into()),
+        refreshed_update,
+    }
+}
+
+fn build_target_changed_install_result(
+    new_ver: String,
+    exp_clean: &str,
+    refreshed_update: AppUpdateInfo,
+) -> AppUpdateInstallResult {
+    AppUpdateInstallResult {
+        status: "target_changed".into(),
+        message: format!("检测到远端最新版本已变更为 v{new_ver}（原界面为 v{exp_clean}），已刷新更新说明，请确认后再次点击安装。"),
+        version: Some(new_ver),
+        refreshed_update: Some(refreshed_update),
+    }
+}
+
+fn build_handed_off_install_result(target_ver: String) -> AppUpdateInstallResult {
+    AppUpdateInstallResult {
+        status: "handed_off".into(),
+        message: format!("已下载并校验 v{target_ver} 更新包，安装程序正在覆盖升级..."),
+        version: Some(target_ver),
+        refreshed_update: None,
+    }
+}
+
+fn make_download_progress_cb(app_clone: AppHandle) -> impl Fn(usize, Option<u64>) + Send + Sync + 'static {
+    let downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_emitted_pct = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(255));
+    let last_emitted_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    move |chunk_len: usize, content_len: Option<u64>| {
+        let cur = downloaded.fetch_add(chunk_len as u64, std::sync::atomic::Ordering::Relaxed) + chunk_len as u64;
+        let pct = content_len.filter(|&t| t > 0).map(|t| ((cur.saturating_mul(100)) / t).min(100) as u8);
+        let prev_pct = last_emitted_pct.load(std::sync::atomic::Ordering::Relaxed);
+        let prev_bytes = last_emitted_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let should_emit = match pct {
+            Some(p) => prev_pct == 255 || p >= 100 || p.saturating_sub(prev_pct) >= 3,
+            None => cur.saturating_sub(prev_bytes) >= 128 * 1024,
+        };
+        if should_emit {
+            if let Some(p) = pct {
+                last_emitted_pct.store(p, std::sync::atomic::Ordering::Relaxed);
+            }
+            last_emitted_bytes.store(cur, std::sync::atomic::Ordering::Relaxed);
+            crate::cmd_obs::swallow("updater", "download_and_install_app_update", "guard://update-progress", app_clone.emit(
+                "guard://update-progress",
+                AppUpdateProgressEvent { stage: "downloading".into(), downloaded_bytes: cur, total_bytes: content_len, percent: pct },
+            ));
+        }
+    }
+}
+
+fn make_verifying_finish_cb(app_for_finish: AppHandle, log_msg: &'static str) -> impl Fn() + Send + Sync + 'static {
+    move || {
+        crate::cmd_obs::swallow("updater", "download_and_install_app_update", "guard://update-progress", app_for_finish.emit(
+            "guard://update-progress",
+            AppUpdateProgressEvent { stage: "verifying".into(), downloaded_bytes: 0, total_bytes: None, percent: Some(100) },
+        ));
+        logger::log_info("updater", log_msg);
+    }
+}
+
+/// 下载校验签名并安装更新（优先本机 Clash 代理，拉取或下载失败自动回退直连；含目标版本绑定、并发重入保护与 300s 下载超时）
 pub async fn download_and_install_app_update(
     app: &AppHandle,
     clash_port: Option<u16>,
-) -> Result<String, String> {
+    expected_version: Option<&str>,
+) -> Result<AppUpdateInstallResult, String> {
     if UPDATE_INSTALL_IN_FLIGHT
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return Err("正在下载或安装更新包，请勿重复点击".into());
+        return Err(crate::cmd_obs::errm("updater", "download_and_install_app_update", "正在下载或安装更新包，请勿重复点击"));
     }
     let _in_flight_guard = UpdateInstallGuard;
+    let cur_ver = env!("CARGO_PKG_VERSION");
 
     let proxy_url = build_local_proxy_url(clash_port);
     let build_direct = || {
         app.updater_builder()
             .timeout(std::time::Duration::from_secs(300))
             .build()
-            .map_err(|e| format!("初始化直连更新器失败：{e}"))
+            .map_err(|e| crate::cmd_obs::errm("updater", "download_and_install_app_update", format!("初始化直连更新器失败：{e}")))
     };
 
     let (update_opt, used_proxy) = if let Some(url) = proxy_url {
-        match app
-            .updater_builder()
-            .proxy(url)
-            .timeout(std::time::Duration::from_secs(300))
-            .build()
-        {
+        match app.updater_builder().proxy(url).timeout(std::time::Duration::from_secs(300)).build() {
             Ok(proxy_updater) => match proxy_updater.check().await {
                 Ok(opt) => (opt, true),
                 Err(proxy_err) => {
-                    logger::log_warn(
-                        "updater",
-                        format!("经本机代理拉取更新包元数据失败（{proxy_err}），自动回退直连重试"),
-                    );
+                    logger::log_warn("updater", format!("经本机代理拉取更新包元数据失败（{proxy_err}），自动回退直连重试"));
                     let direct_updater = build_direct()?;
-                    let opt = direct_updater
-                        .check()
-                        .await
-                        .map_err(|e| format!("获取更新包元数据失败：{e}"))?;
+                    let opt = direct_updater.check().await.map_err(|e| crate::cmd_obs::errm("updater", "download_and_install_app_update", format!("获取更新包元数据失败：{e}")))?;
                     (opt, false)
                 }
             },
             Err(e) => {
                 logger::log_warn("updater", format!("构建代理更新器失败：{e}，回退直连"));
                 let direct_updater = build_direct()?;
-                let opt = direct_updater
-                    .check()
-                    .await
-                    .map_err(|err| format!("获取更新包元数据失败：{err}"))?;
+                let opt = direct_updater.check().await.map_err(|err| crate::cmd_obs::errm("updater", "download_and_install_app_update", format!("获取更新包元数据失败：{err}")))?;
                 (opt, false)
             }
         }
     } else {
         let direct_updater = build_direct()?;
-        let opt = direct_updater
-            .check()
-            .await
-            .map_err(|e| format!("获取更新包元数据失败：{e}"))?;
+        let opt = direct_updater.check().await.map_err(|e| crate::cmd_obs::errm("updater", "download_and_install_app_update", format!("获取更新包元数据失败：{e}")))?;
         (opt, false)
     };
 
     let Some(update) = update_opt else {
-        return Ok(format!(
-            "当前已是最新版本 v{}，无需更新。",
-            env!("CARGO_PKG_VERSION")
-        ));
+        let info = build_up_to_date_info(cur_ver, used_proxy);
+        sync_cached_and_persisted_update_info(app, "download_and_install_app_update", &info).await;
+        return Ok(build_up_to_date_install_result(Some(info)));
     };
 
+    if let Some(exp_clean) = check_expected_version_mismatch(expected_version, &update.version) {
+        logger::log_warn("updater", format!("检测到远端最新版本已变更为 v{}（原界面为 v{}），拦截盲装并刷新更新说明", update.version, exp_clean));
+        let info = build_available_update_info(cur_ver, &update.version, update.date.map(|d| d.to_string()), update.body.as_deref(), used_proxy);
+        sync_cached_and_persisted_update_info(app, "download_and_install_app_update", &info).await;
+        return Ok(build_target_changed_install_result(update.version, exp_clean, info));
+    }
+
     if !is_allowed_update_download_url(update.download_url.as_str()) {
-        logger::log_warn(
-            "updater",
-            format!("安全拦截：更新包下载地址不在 GitHub 官方白名单内 ({})", update.download_url),
-        );
-        return Err("安全拦截：更新包下载地址不属于官方 GitHub 域名，已中止下载安装。".into());
+        logger::log_warn("updater", format!("安全拦截：更新包下载地址不在 GitHub 官方白名单内 ({})", update.download_url));
+        return Err(crate::cmd_obs::errm("updater", "download_and_install_app_update", "安全拦截：更新包下载地址不属于官方 GitHub 域名，已中止下载安装。"));
     }
 
     let target_ver = update.version.clone();
-    logger::log_info(
-        "updater",
-        format!("开始下载并校验签名更新包 v{target_ver}（via_proxy={used_proxy}）"),
-    );
+    logger::log_info("updater", format!("开始下载并校验签名更新包 v{target_ver}（via_proxy={used_proxy}）"));
 
-    let emit_progress_cb = |app_clone: AppHandle| {
-        let downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let last_emitted_pct = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(255));
-        let last_emitted_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        move |chunk_len: usize, content_len: Option<u64>| {
-            let cur = downloaded.fetch_add(chunk_len as u64, std::sync::atomic::Ordering::Relaxed)
-                + chunk_len as u64;
-            let pct = content_len.filter(|&t| t > 0).map(|t| {
-                ((cur.saturating_mul(100)) / t).min(100) as u8
-            });
-            let prev_pct = last_emitted_pct.load(std::sync::atomic::Ordering::Relaxed);
-            let prev_bytes = last_emitted_bytes.load(std::sync::atomic::Ordering::Relaxed);
-            let should_emit = match pct {
-                Some(p) => prev_pct == 255 || p >= 100 || p.saturating_sub(prev_pct) >= 3,
-                None => cur.saturating_sub(prev_bytes) >= 128 * 1024,
-            };
-            if should_emit {
-                if let Some(p) = pct {
-                    last_emitted_pct.store(p, std::sync::atomic::Ordering::Relaxed);
-                }
-                last_emitted_bytes.store(cur, std::sync::atomic::Ordering::Relaxed);
-                let _ = app_clone.emit(
-                    "guard://update-progress",
-                    AppUpdateProgressEvent {
-                        stage: "downloading".into(),
-                        downloaded_bytes: cur,
-                        total_bytes: content_len,
-                        percent: pct,
-                    },
-                );
-            }
-        }
-    };
-
-    let app_for_finish = app.clone();
+    let dl_started = Instant::now();
     let install_res = update
-        .download_and_install(emit_progress_cb(app.clone()), move || {
-            let _ = app_for_finish.emit(
-                "guard://update-progress",
-                AppUpdateProgressEvent {
-                    stage: "verifying".into(),
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    percent: Some(100),
-                },
-            );
-            logger::log_info("updater", "更新包 Ed25519 签名校验通过，正在准备安装");
-        })
+        .download_and_install(
+            make_download_progress_cb(app.clone()),
+            make_verifying_finish_cb(app.clone(), "更新包 Ed25519 签名校验通过，正在准备安装"),
+        )
         .await;
 
     if let Err(first_err) = install_res {
@@ -565,77 +651,45 @@ pub async fn download_and_install_app_update(
             || err_lower.contains("pubkey")
             || err_lower.contains("verify")
             || err_lower.contains("minisign");
+        crate::logger::log_failure("updater", "download_install", if is_signature_or_verify_err { "signature_invalid" } else { crate::cmd_obs::classify(&err_lower) }, Some(dl_started.elapsed().as_millis() as u64), format!("更新包下载/校验/安装失败（阶段=download_and_verify, via_proxy={used_proxy}）: {first_err}"), Some(serde_json::json!({ "target": target_ver })));
         if used_proxy && !is_signature_or_verify_err {
-            logger::log_warn(
-                "updater",
-                format!("经本机代理下载更新包失败（{first_err}），自动回退直连重试"),
-            );
+            logger::log_warn("updater", format!("经本机代理下载更新包失败（{first_err}），自动回退直连重试"));
             let direct_updater = build_direct()?;
             let Some(direct_update) = direct_updater
                 .check()
                 .await
-                .map_err(|e| format!("直连重试获取更新元数据失败：{e}"))?
+                .map_err(|e| crate::cmd_obs::errm("updater", "download_and_install_app_update", format!("直连重试获取更新元数据失败：{e}")))?
             else {
-                return Err(format!(
+                return Err(crate::cmd_obs::errm("updater", "download_install_fallback", format!(
                     "经本机代理下载更新包失败（{first_err}），直连回退暂未拉取到新版元数据（可能是 CDN 缓存同步延迟），请稍后重试。"
-                ));
+                )));
             };
-            if direct_update.version != target_ver {
-                logger::log_warn(
-                    "updater",
-                    format!(
-                        "直连回退检测到线上最新版本已变更为 v{}（与已确认版本 v{} 不一致），已中止自动下载",
-                        direct_update.version, target_ver
-                    ),
-                );
-                return Err(format!(
-                    "直连回退检测到线上已发布更新版本 v{}（与此前确认的 v{} 不一致），为安全起见已取消本次下载，请重新点击「检查更新」查看新版说明后再更新。",
-                    direct_update.version, target_ver
-                ));
+            if normalize_version_tag(&direct_update.version) != normalize_version_tag(&target_ver) {
+                let prev_clean = normalize_version_tag(&target_ver);
+                logger::log_warn("updater", format!("直连回退检测到线上最新版本已变更为 v{}（与已确认版本 v{} 不一致），已拦截自动下载并刷新说明", direct_update.version, prev_clean));
+                let info = build_available_update_info(cur_ver, &direct_update.version, direct_update.date.map(|d| d.to_string()), direct_update.body.as_deref(), false);
+                sync_cached_and_persisted_update_info(app, "download_install_fallback", &info).await;
+                return Ok(build_target_changed_install_result(direct_update.version, prev_clean, info));
             }
             if !is_allowed_update_download_url(direct_update.download_url.as_str()) {
-                logger::log_warn(
-                    "updater",
-                    format!(
-                        "安全拦截：直连回退更新包下载地址不在 GitHub 官方白名单内 ({})",
-                        direct_update.download_url
-                    ),
-                );
-                return Err(
-                    "安全拦截：直连回退更新包下载地址不属于官方 GitHub 域名，已中止下载安装。"
-                        .into(),
-                );
+                logger::log_warn("updater", format!("安全拦截：直连回退更新包下载地址不在 GitHub 官方白名单内 ({})", direct_update.download_url));
+                return Err(crate::cmd_obs::errm("updater", "download_install_fallback", "安全拦截：直连回退更新包下载地址不属于官方 GitHub 域名，已中止下载安装。"));
             }
-            let app_for_direct_finish = app.clone();
             direct_update
-                .download_and_install(emit_progress_cb(app.clone()), move || {
-                    let _ = app_for_direct_finish.emit(
-                        "guard://update-progress",
-                        AppUpdateProgressEvent {
-                            stage: "verifying".into(),
-                            downloaded_bytes: 0,
-                            total_bytes: None,
-                            percent: Some(100),
-                        },
-                    );
-                    logger::log_info(
-                        "updater",
-                        "直连回退更新包 Ed25519 签名校验通过，正在准备安装",
-                    );
-                })
+                .download_and_install(
+                    make_download_progress_cb(app.clone()),
+                    make_verifying_finish_cb(app.clone(), "直连回退更新包 Ed25519 签名校验通过，正在准备安装"),
+                )
                 .await
-                .map_err(|e| format!("下载或安装更新包失败（请检查网络与签名）：{e}"))?;
+                .map_err(|e| crate::cmd_obs::errm("updater", "download_and_install_app_update", format!("下载或安装更新包失败（请检查网络与签名）：{e}")))?;
         } else {
-            return Err(format!(
+            return Err(crate::cmd_obs::errm("updater", "download_install", format!(
                 "下载或安装更新包失败（请检查网络与签名）：{first_err}"
-            ));
+            )));
         }
     }
 
-    logger::log_info(
-        "updater",
-        format!("更新包 v{target_ver} 签名校验通过并已交由安装器执行覆盖升级"),
-    );
+    logger::log_info("updater", format!("更新包 v{target_ver} 签名校验通过并已交由安装器执行覆盖升级"));
     // Windows NSIS 目标由 tauri-plugin-updater 拉起新安装器覆盖安装并重启，绝不可在 400ms 后抢拉旧版 handle.restart() 导致文件锁冲突
     #[cfg(not(windows))]
     {
@@ -646,7 +700,7 @@ pub async fn download_and_install_app_update(
         });
     }
 
-    Ok(format!("已下载并校验 v{target_ver} 更新包，安装程序正在覆盖升级..."))
+    Ok(build_handed_off_install_result(target_ver))
 }
 
 #[cfg(test)]
@@ -655,6 +709,14 @@ mod tests {
 
     #[test]
     fn sanitize_release_notes_trims_and_truncates_safely() {
+        let up_info = build_up_to_date_info("0.5.8", false);
+        let up = build_up_to_date_install_result(Some(up_info.clone()));
+        assert_eq!(up.status, "up_to_date");
+        assert_eq!(up.refreshed_update, Some(up_info));
+        let handed = build_handed_off_install_result("0.5.6".into());
+        assert_eq!(handed.status, "handed_off");
+        assert_eq!(handed.version.as_deref(), Some("0.5.6"));
+        assert_eq!(handed.refreshed_update, None);
         assert_eq!(sanitize_release_notes(None), None);
         assert_eq!(sanitize_release_notes(Some("   \r\n  ")), None);
         assert_eq!(
@@ -792,5 +854,23 @@ mod tests {
         assert!(!is_allowed_update_download_url(
             "https://github.com@evil.example.com/setup.exe"
         ));
+    }
+
+    #[test]
+    fn d1_d2_expected_version_binding_and_target_changed_result() {
+        assert_eq!(check_expected_version_mismatch(None, "0.5.10"), None);
+        assert_eq!(check_expected_version_mismatch(Some("  "), "0.5.10"), None);
+        assert_eq!(check_expected_version_mismatch(Some("v"), "0.5.10"), None);
+        assert_eq!(check_expected_version_mismatch(Some("0.5.9"), "0.5.9"), None);
+        assert_eq!(check_expected_version_mismatch(Some(" v0.5.9 "), "V0.5.9"), None);
+        assert_eq!(check_expected_version_mismatch(Some("v0.5.9"), "0.5.10"), Some("0.5.9"));
+
+        let refreshed = build_available_update_info("0.5.8", "0.5.10", None, Some("  新版修复说明  "), true);
+        let changed = build_target_changed_install_result("0.5.10".into(), "0.5.9", refreshed.clone());
+        assert_eq!(changed.status, "target_changed");
+        assert_eq!(changed.version.as_deref(), Some("0.5.10"));
+        assert!(changed.message.contains("v0.5.10") && changed.message.contains("v0.5.9"));
+        assert_eq!(changed.refreshed_update.as_ref().and_then(|u| u.notes.as_deref()), Some("新版修复说明"));
+        assert_eq!(changed.refreshed_update, Some(refreshed));
     }
 }

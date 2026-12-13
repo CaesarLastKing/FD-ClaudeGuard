@@ -80,15 +80,26 @@ describe("UI v3.1 系统设置弹窗、联系作者 (X)、AI 工具箱与 5 项�
     fireEvent.click(screen.getByTestId("sidebar-settings-trigger"));
     expect(await screen.findByTestId("settings-modal")).toBeInTheDocument();
 
-    // 1. 常规开关：脱敏诊断日志自动上传开关可用、主动上传可获取排障单号
+    // 1. 常规开关：脱敏诊断日志自动上传开关可用（关闭时标为「强烈建议开启」）、心跳独立常驻不可关、主动上传可获取排障单号
     const autoUploadRow = screen.getByTestId("row-auto-upload-diag");
     expect(autoUploadRow).toBeInTheDocument();
+    expect(autoUploadRow.textContent).not.toContain("长期留存");
     const autoUploadSwitch = screen.getByRole("switch", { name: "允许自动上传脱敏诊断日志" });
     expect(autoUploadSwitch).not.toBeDisabled();
     fireEvent.click(autoUploadSwitch);
     await waitFor(() => {
       expect(autoUploadSwitch).toHaveAttribute("aria-checked", "false");
     });
+    expect(autoUploadRow).toHaveTextContent("强烈建议开启");
+
+    const heartbeatTitle = screen.getByText("匿名版本与在线心跳");
+    const heartbeatRow = heartbeatTitle.closest(".s-row") as HTMLElement;
+    expect(heartbeatRow).toBeTruthy();
+    expect(heartbeatRow.textContent).toContain("常驻开启");
+    const heartbeatSwitch = heartbeatRow.querySelector(".s-switch.is-locked") as HTMLButtonElement;
+    expect(heartbeatSwitch).toBeTruthy();
+    expect(heartbeatSwitch).toHaveAttribute("aria-checked", "true");
+    expect(heartbeatSwitch).toBeDisabled();
 
     const manualUploadBtn = screen.getByTestId("btn-settings-manual-upload");
     expect(manualUploadBtn).not.toBeDisabled();
@@ -104,12 +115,16 @@ describe("UI v3.1 系统设置弹窗、联系作者 (X)、AI 工具箱与 5 项�
     fireEvent.click(screen.getByTestId("btn-settings-open-log-dir"));
     await waitFor(() => expect(openLogsSpy).toHaveBeenCalledTimes(1));
 
-    // 2. 安全策略：含 4 步闭环、独立紧急熔断按钮、灰蓝锁定常驻开关与 Kill-Hold 分段
+    // 2. 安全策略：含 4 步闭环、独立紧急熔断按钮、4 层 14 项常驻锁定开关与 Kill-Hold 分段
     fireEvent.click(screen.getByTestId("settings-tab-policy"));
-    expect(await screen.findByText("核心特色 · 4 层纵深防护与 2 秒热熔断闭环")).toBeInTheDocument();
+    expect(await screen.findByText("核心特色 · 4 层纵深防护与毫秒级热熔断闭环")).toBeInTheDocument();
+    expect(screen.getByText("协议层防旁路与进程级遥测拦截")).toBeInTheDocument();
+    expect(screen.getByText("锁定节点权威真源与自动防漂移切回")).toBeInTheDocument();
+    expect(screen.getByText("异常自动紧急断流（4 层毫秒级热熔断）")).toBeInTheDocument();
+    expect(screen.getByText("本工具外发零直连保护")).toBeInTheDocument();
     expect(screen.getByTestId("btn-settings-killswitch")).toHaveTextContent("手动触发熔断");
     const lockedSwitches = document.querySelectorAll(".s-switch.is-locked");
-    expect(lockedSwitches.length).toBe(12);
+    expect(lockedSwitches.length).toBe(14);
 
     // 3. 清理恢复：4 锚点快捷跳转与网络急救按钮（恒定蓝色主 CTA）
     fireEvent.click(screen.getByTestId("settings-tab-recovery"));

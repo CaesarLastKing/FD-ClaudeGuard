@@ -9,9 +9,20 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
+use crate::killswitch::obs;
 use crate::mihomo::is_blocked_node_name;
+
+/// 节点锁定子系统失败留痕（节流：同 event|reason|scope 60 秒一次）；`err` 为 mihomo/preflight 返回的 String 错误
+fn lock_fail(event: &str, scope: &str, err: &str) {
+    obs::failure("node_lock", event, obs::classify(err), scope, None, err);
+}
+
+/// 对账早退（非错误）的状态留痕：记录「为何本轮没有动作」，同 scope 60 秒节流
+fn lock_skip(scope: &str, message: &str) {
+    obs::note("INFO", "node_lock", "reconcile_skipped", scope, None, message, None);
+}
 
 /// 本工具内显式主动切换的目标节点与时间戳（15 秒内视为合法切换，豁免 ND-02 偷换告警并允许锁定值跟随）
 static LAST_INTENTIONAL_NODE_SWITCH: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
@@ -299,16 +310,18 @@ pub async fn restore_node_after_dns_reload(
 ) {
     let allowed = crate::mihomo::fetch_proxies_raw(ep)
         .await
+        .inspect_err(|e| lock_fail("restore_after_dns_reload_failed", "fetch_proxies", e))
         .ok()
         .and_then(|p| crate::mihomo::extract_proxy_group(&p, "Claude-Fixed"))
         .map(|g| g.all);
     if let Some(target) = pick_locked_or_fallback_node(prev_selected, allowed.as_deref()) {
-        if crate::preflight::sync_clash_selection_everywhere(ep, &target)
-            .await
-            .is_err()
-        {
+        if let Err(e) = crate::preflight::sync_clash_selection_everywhere(ep, &target).await {
+            lock_fail("restore_after_dns_reload_failed", "switch_target", &e);
             if let Some(prev) = prev_selected.filter(|p| *p != target) {
-                let _ = crate::preflight::sync_clash_selection_everywhere(ep, prev).await;
+                // 回退 prev 失败只能留痕：此时 Claude-Fixed 保持 Clash 当前选择，由后台对账继续兜底
+                if let Err(e2) = crate::preflight::sync_clash_selection_everywhere(ep, prev).await {
+                    lock_fail("restore_after_dns_reload_failed", "switch_prev", &e2);
+                }
             }
         }
     }
@@ -321,23 +334,20 @@ pub async fn restore_node_after_deep_audit(
 ) {
     let allowed = crate::mihomo::fetch_proxies_raw(ep)
         .await
+        .inspect_err(|e| lock_fail("restore_after_deep_audit_failed", "fetch_proxies", e))
         .ok()
         .and_then(|p| crate::mihomo::extract_proxy_group(&p, "Claude-Fixed"))
         .map(|g| g.all);
     let target = pick_locked_or_fallback_node(Some(original_node), allowed.as_deref())
         .unwrap_or_else(|| original_node.to_string());
     record_intentional_node_switch(&target);
-    if crate::mihomo::select_proxy_in_group(ep, "Claude-Fixed", &target)
-        .await
-        .is_err()
-    {
+    if let Err(e) = crate::mihomo::select_proxy_in_group(ep, "Claude-Fixed", &target).await {
+        lock_fail("restore_after_deep_audit_failed", "select_target", &e);
         clear_intentional_node_switch_if(&target);
         if target != original_node {
             record_intentional_node_switch(original_node);
-            if crate::mihomo::select_proxy_in_group(ep, "Claude-Fixed", original_node)
-                .await
-                .is_err()
-            {
+            if let Err(e) = crate::mihomo::select_proxy_in_group(ep, "Claude-Fixed", original_node).await {
+                lock_fail("restore_after_deep_audit_failed", "select_original", &e);
                 clear_intentional_node_switch_if(original_node);
             }
         }
@@ -361,17 +371,25 @@ fn guard_blocks_reconcile(st: &crate::state::AppState) -> bool {
         .read()
         .map(|h| h.is_active_at(Instant::now()))
         .unwrap_or(true);
-    is_reconcile_blocked_by_guard_state(
-        crate::mihomo::is_deep_audit_running(),
-        ks_active,
-        tx_locked,
-        crate::killswitch::is_wake_recovery_active(),
-    )
+    let (deep, wake) = (crate::mihomo::is_deep_audit_running(), crate::killswitch::is_wake_recovery_active());
+    let blocked = is_reconcile_blocked_by_guard_state(deep, ks_active, tx_locked, wake);
+    if blocked {
+        obs::note(
+            "INFO", "node_lock", "reconcile_blocked", &format!("{deep}|{ks_active}|{tx_locked}|{wake}"), None,
+            "节点对账被守卫态屏蔽",
+            Some(serde_json::json!({ "deepAudit": deep, "killswitchActive": ks_active, "killHoldTx": tx_locked, "wakeRecovery": wake })),
+        );
+    }
+    blocked
 }
 
 /// 当修复事务（单项修复或一键处理）内发生过本工具主动切换合规节点时，在仍持有 `preflight_gate` 期间无条件同步落盘锁定值，
 /// 完全不依赖 15s 墙钟 TTL，彻底消除弱网/多步修复耗时超 15 秒后被后台对账抢回旧故障节点的竞态。
-pub fn commit_intentional_lock_if_recent(st: &crate::state::AppState, current_node: &str) {
+pub fn commit_intentional_lock_if_recent(
+    app: Option<&AppHandle>,
+    st: &crate::state::AppState,
+    current_node: &str,
+) {
     let tx_switched = current_fix_tx_switched_node();
     let cur = current_node.trim();
     let target = tx_switched
@@ -396,7 +414,7 @@ pub fn commit_intentional_lock_if_recent(st: &crate::state::AppState, current_no
         .as_deref()
         == Some(target);
     if !already_same {
-        adopt_current_as_lock(st, target);
+        adopt_current_as_lock(app, st, target);
     }
 }
 
@@ -457,12 +475,18 @@ async fn reconcile_locked_node(app: &AppHandle) {
             return;
         }
         let Some(ep) = crate::mihomo::discover_endpoint().await else {
+            lock_skip("no_endpoint", "未发现 Mihomo 端点，本轮节点对账跳过");
             return;
         };
-        let Ok(proxies) = crate::mihomo::fetch_proxies_raw(&ep).await else {
-            return;
+        let proxies = match crate::mihomo::fetch_proxies_raw(&ep).await {
+            Ok(p) => p,
+            Err(e) => {
+                lock_fail("reconcile_failed", "fetch_proxies_phase1", &e);
+                return;
+            }
         };
         let Some(group) = crate::mihomo::extract_proxy_group(&proxies, "Claude-Fixed") else {
+            lock_skip("no_group", "代理列表中无 Claude-Fixed 组，本轮节点对账跳过");
             return;
         };
         let locked = st
@@ -480,7 +504,7 @@ async fn reconcile_locked_node(app: &AppHandle) {
         match initial_decision {
             NodeLockDecision::Keep => return,
             NodeLockDecision::AdoptCurrent => {
-                adopt_current_as_lock(&st, &group.now);
+                adopt_current_as_lock(Some(app), &st, &group.now);
                 return;
             }
             NodeLockDecision::LockedUnavailable(target) => {
@@ -496,6 +520,7 @@ async fn reconcile_locked_node(app: &AppHandle) {
                     })
                     .unwrap_or(false);
                 if in_cooldown {
+                    lock_skip("probe_cooldown", "同一 (锁定节点, 当前节点) 60s 内已测速失败，跳过重复探测");
                     return;
                 }
                 (ep, candidate)
@@ -513,6 +538,9 @@ async fn reconcile_locked_node(app: &AppHandle) {
     )
     .await
     .is_some();
+    if !probe_ok {
+        obs::failure("node_lock", "locked_node_probe_failed", "probe_unreachable", "", None, "锁定节点连通性测速失败/超时（3s 204 探测无响应）");
+    }
 
     // 阶段 3：重新获取 preflight_gate，二次复核熔断/唤醒态并重读最新配置与组状态，杜绝 3s 窗口 TOCTOU 竞态
     let Ok(_gate) = st.preflight_gate.try_lock() else {
@@ -521,10 +549,15 @@ async fn reconcile_locked_node(app: &AppHandle) {
     if guard_blocks_reconcile(&st) {
         return;
     }
-    let Ok(proxies) = crate::mihomo::fetch_proxies_raw(&ep).await else {
-        return;
+    let proxies = match crate::mihomo::fetch_proxies_raw(&ep).await {
+        Ok(p) => p,
+        Err(e) => {
+            lock_fail("reconcile_failed", "fetch_proxies_phase3", &e);
+            return;
+        }
     };
     let Some(group) = crate::mihomo::extract_proxy_group(&proxies, "Claude-Fixed") else {
+        lock_skip("no_group_phase3", "复核阶段代理列表中无 Claude-Fixed 组，探测结论作废");
         return;
     };
     let locked = st
@@ -534,6 +567,7 @@ async fn reconcile_locked_node(app: &AppHandle) {
         .and_then(|c| c.locked_node_for_ip.clone());
     // 若 3s 探测期间锁定值已变更为其他节点，本次探测结论作废，等待下轮重新评估
     if locked.as_deref().map(str::trim) != Some(probe_candidate.as_str()) {
+        lock_skip("lock_changed", "探测期间锁定值已变更，本次探测结论作废");
         return;
     }
     let final_decision = decide_node_lock_with_health(
@@ -560,21 +594,56 @@ async fn reconcile_locked_node(app: &AppHandle) {
             notify_locked_unavailable(app, &st, &group.now, &target, !probe_ok);
         }
         NodeLockDecision::Keep => {}
-        NodeLockDecision::AdoptCurrent => adopt_current_as_lock(&st, &group.now),
+        NodeLockDecision::AdoptCurrent => adopt_current_as_lock(Some(app), &st, &group.now),
     }
 }
 
-fn adopt_current_as_lock(st: &crate::state::AppState, current: &str) {
-    crate::mihomo::reset_node_drift_history(current);
-    if let Ok(mut guard) = st.config.write() {
-        guard.locked_node_for_ip = Some(current.to_string());
-        guard.locked_landing_ip = None;
-        let _ = crate::config::save_config(&st.config_path, &guard);
+fn adopt_current_as_lock(
+    app: Option<&AppHandle>,
+    st: &crate::state::AppState,
+    current: &str,
+) {
+    match crate::config::tx::mutate_config_and_save(
+        &st.config,
+        &st.config_path,
+        "adopt_current_as_lock",
+        |cfg| {
+            let next_node = Some(current.to_string());
+            if cfg.locked_node_for_ip == next_node && cfg.locked_landing_ip.is_none() {
+                return (false, ());
+            }
+            cfg.locked_node_for_ip = next_node;
+            cfg.locked_landing_ip = None;
+            (true, ())
+        },
+    ) {
+        Ok((Some(updated_cfg), ())) => {
+            crate::mihomo::reset_node_drift_history(current);
+            if let Some(ah) = app {
+                crate::cmd_obs::swallow(
+                    "node_lock",
+                    "adopt_current_as_lock",
+                    "guard://config-changed",
+                    ah.emit("guard://config-changed", updated_cfg),
+                );
+            }
+            crate::logger::log_info(
+                "node_lock",
+                format!("本工具主动切换节点，锁定值已跟随更新为「{current}」"),
+            );
+        }
+        Ok((None, ())) => {}
+        Err(e) => {
+            obs::failure(
+                "node_lock",
+                "adopt_lock_save_failed",
+                obs::classify(&e),
+                "",
+                None,
+                format!("锁定值写盘失败，已保持内存原值: {e}"),
+            );
+        }
     }
-    crate::logger::log_info(
-        "node_lock",
-        format!("本工具主动切换节点，锁定值已跟随更新为「{current}」"),
-    );
 }
 
 async fn restore_locked_node(
@@ -586,11 +655,69 @@ async fn restore_locked_node(
 ) {
     // sync_clash_selection_everywhere 内部先切 Claude-Fixed，失败即直接返回 Err（绝不误写 profiles.yaml、不掐连接、不弹假恢复通知）
     if let Err(err) = crate::preflight::sync_clash_selection_everywhere(ep, target).await {
+        lock_fail("restore_locked_failed", "sync_selection", &err);
         crate::logger::log_warn(
             "node_lock",
             format!("尝试将 Claude-Fixed 从「{drifted}」切回锁定节点「{target}」失败，已保留现场等待下次重试: {err}"),
         );
+        if let Ok(cfg) = st.config.read().map(|c| c.clone()) {
+            if cfg.telemetry_tool_diag_enabled {
+                let snap = st.snapshot.snapshot_clone();
+                let tev = crate::telemetry::diag_trail::build_node_lock_restore_failed_event(
+                    drifted,
+                    target,
+                    &err,
+                    &snap.region_code,
+                    chrono::Utc::now(),
+                );
+                let api_ep = crate::telemetry::telemetry_api_endpoint();
+                let inst = crate::telemetry::anonymous_install_short_id();
+                tauri::async_runtime::spawn(async move {
+                    crate::telemetry::flush_telemetry_events_if_enabled(
+                        &cfg,
+                        api_ep.as_deref(),
+                        &inst,
+                        &snap,
+                        &[],
+                        vec![tev],
+                    )
+                    .await;
+                });
+            }
+        }
         return;
+    }
+    if let Ok(cfg) = st.config.read().map(|c| c.clone()) {
+        if cfg.telemetry_tool_diag_enabled {
+            let snap = st.snapshot.snapshot_clone();
+            let api_ep = crate::telemetry::telemetry_api_endpoint();
+            let inst = crate::telemetry::anonymous_install_short_id();
+            tauri::async_runtime::spawn(async move {
+                let now_unix = chrono::Utc::now().timestamp();
+                let cfg_for_ledger = cfg.clone();
+                let evs = tokio::task::spawn_blocking(move || {
+                    crate::telemetry::incidents::collect_resolved_incident_for_single_tag(
+                        &cfg_for_ledger,
+                        "node_lock",
+                        crate::telemetry::incidents::ResolutionTriggerSource::AutoFix,
+                        now_unix,
+                    )
+                })
+                .await
+                .unwrap_or_default(); // swallow-ok: spawn_blocking 线程取消/异常时回退空列表
+                if !evs.is_empty() {
+                    crate::telemetry::flush_telemetry_events_if_enabled(
+                        &cfg,
+                        api_ep.as_deref(),
+                        &inst,
+                        &snap,
+                        &[],
+                        evs,
+                    )
+                    .await;
+                }
+            });
+        }
     }
     let closed =
         crate::killswitch::close_all_live_claude_connections_except_node_on(ep, Some(target)).await;
@@ -657,193 +784,5 @@ fn notify_locked_unavailable(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn group(names: &[&str]) -> Vec<String> {
-        names.iter().map(|s| s.to_string()).collect()
-    }
-
-    const US1: &str = "🇺🇸 UnitedStates 01";
-    const US2: &str = "🇺🇸 UnitedStates 02";
-
-    #[test]
-    fn external_drift_restores_locked_node_instead_of_adopting() {
-        // 实测复现：锁定 02，开机后 Clash 回落到 01，必须切回 02 而不是把锁定值改成 01
-        let all = group(&[US1, US2]);
-        assert_eq!(
-            decide_node_lock(Some(US2), US1, &all, false, false),
-            NodeLockDecision::RestoreLocked(US2.to_string())
-        );
-    }
-
-    #[test]
-    fn intentional_switch_inside_fd_updates_lock() {
-        let all = group(&[US1, US2]);
-        assert_eq!(
-            decide_node_lock(Some(US2), US1, &all, true, false),
-            NodeLockDecision::AdoptCurrent
-        );
-    }
-
-    #[test]
-    fn consistent_or_deep_audit_is_noop() {
-        let all = group(&[US1, US2]);
-        assert_eq!(decide_node_lock(Some(US2), US2, &all, false, false), NodeLockDecision::Keep);
-        assert_eq!(decide_node_lock(Some(US2), US1, &all, false, true), NodeLockDecision::Keep);
-        assert_eq!(decide_node_lock(Some(US2), "", &all, false, false), NodeLockDecision::Keep);
-    }
-
-    #[test]
-    fn missing_or_blocked_lock_is_never_silently_overwritten() {
-        let all = group(&[US1]);
-        assert_eq!(
-            decide_node_lock(Some(US2), US1, &all, false, false),
-            NodeLockDecision::LockedUnavailable(US2.to_string())
-        );
-        let all_hk = group(&[US1, "🇭🇰香港1|流媒体AI"]);
-        assert_eq!(
-            decide_node_lock(Some("🇭🇰香港1|流媒体AI"), US1, &all_hk, false, false),
-            NodeLockDecision::LockedUnavailable("🇭🇰香港1|流媒体AI".to_string())
-        );
-    }
-
-    #[test]
-    fn first_baseline_adopts_only_valid_nodes() {
-        let all = group(&[US1, "DIRECT", "🇭🇰香港1|流媒体AI"]);
-        assert_eq!(decide_node_lock(None, US1, &all, false, false), NodeLockDecision::AdoptCurrent);
-        assert_eq!(decide_node_lock(None, "DIRECT", &all, false, false), NodeLockDecision::Keep);
-        assert_eq!(
-            decide_node_lock(None, "🇭🇰香港1|流媒体AI", &all, false, false),
-            NodeLockDecision::Keep
-        );
-        // 主动切到禁区（强制忽略风险）也只保持现状，不会回切旧锁定值与用户抢节点
-        assert_eq!(
-            decide_node_lock(Some(US2), "🇭🇰香港1|流媒体AI", &all, true, false),
-            NodeLockDecision::Keep
-        );
-    }
-
-    #[test]
-    fn drift_to_blocked_or_direct_restores_lock() {
-        let all = group(&[US1, US2, "DIRECT"]);
-        assert_eq!(
-            decide_node_lock(Some(US2), "DIRECT", &all, false, false),
-            NodeLockDecision::RestoreLocked(US2.to_string())
-        );
-    }
-
-    #[test]
-    fn intentional_slot_matches_only_target_node() {
-        record_intentional_node_switch("node-lock-test-A");
-        assert!(is_recent_intentional_node_switch("node-lock-test-A"));
-        assert!(!is_recent_intentional_node_switch("node-lock-test-B"));
-        assert!(is_any_recent_intentional_node_switch());
-    }
-
-    #[test]
-    fn select_locked_or_fallback_prefers_valid_lock_and_rejects_direct_or_blocked() {
-        let all = group(&[US1, US2, "DIRECT"]);
-        assert_eq!(
-            select_locked_or_fallback(Some(US2), Some(US1), Some(&all)).as_deref(),
-            Some(US2)
-        );
-        assert_eq!(
-            select_locked_or_fallback(Some("🇺🇸 Missing"), Some(US1), Some(&all)).as_deref(),
-            Some(US1)
-        );
-        assert_eq!(
-            select_locked_or_fallback(Some("DIRECT"), Some("🇭🇰香港1|流媒体AI"), Some(&all)),
-            None
-        );
-    }
-
-    #[test]
-    fn guard_state_blocks_reconcile_during_freeze_or_recovery() {
-        assert!(!is_reconcile_blocked_by_guard_state(false, false, false, false));
-        assert!(is_reconcile_blocked_by_guard_state(true, false, false, false));
-        assert!(is_reconcile_blocked_by_guard_state(false, true, false, false));
-        assert!(is_reconcile_blocked_by_guard_state(false, false, true, false));
-        assert!(is_reconcile_blocked_by_guard_state(false, false, false, true));
-    }
-
-    #[test]
-    fn fix_tx_tracks_switched_node_independently_of_ttl_and_clears_on_failure_or_drop() {
-        {
-            let _tx = begin_fix_node_switch_tx();
-            assert_eq!(current_fix_tx_switched_node(), None);
-            record_intentional_node_switch(US2);
-            assert_eq!(current_fix_tx_switched_node().as_deref(), Some(US2));
-            clear_intentional_node_switch_if(US2);
-            assert_eq!(current_fix_tx_switched_node(), None);
-            assert!(!is_recent_intentional_node_switch(US2));
-            record_intentional_node_switch(US1);
-            assert_eq!(current_fix_tx_switched_node().as_deref(), Some(US1));
-        }
-        // Drop 自动清理事务状态
-        assert_eq!(current_fix_tx_switched_node(), None);
-    }
-
-    #[test]
-    fn f8_unreachable_locked_node_does_not_restore_and_healthy_node_restores_normally() {
-        let all = group(&[US1, US2]);
-        // 锁定节点仍在 group.all 中但测速失效：不得切回，转为 LockedUnavailable 提醒
-        assert_eq!(
-            decide_node_lock_with_health(Some(US2), US1, &all, false, false, Some(false)),
-            NodeLockDecision::LockedUnavailable(US2.to_string())
-        );
-        // 锁定节点测速正常：照常切回
-        assert_eq!(
-            decide_node_lock_with_health(Some(US2), US1, &all, false, false, Some(true)),
-            NodeLockDecision::RestoreLocked(US2.to_string())
-        );
-    }
-
-    #[test]
-    fn f8_restored_notice_deduplicates_same_pair_for_ten_minutes() {
-        let mut history = HashMap::new();
-        let t0 = Instant::now();
-        assert!(should_emit_restored_notice(&mut history, US1, US2, t0));
-        // 同一组 (drifted, target) 在 10 分钟内静默
-        assert!(!should_emit_restored_notice(
-            &mut history,
-            US1,
-            US2,
-            t0 + Duration::from_secs(599)
-        ));
-        // 不同漂移节点或不同锁定节点不受影响
-        assert!(should_emit_restored_notice(
-            &mut history,
-            "🇯🇵 Japan 01",
-            US2,
-            t0 + Duration::from_secs(10)
-        ));
-        // 满 10 分钟后允许再次弹出
-        assert!(should_emit_restored_notice(
-            &mut history,
-            US1,
-            US2,
-            t0 + Duration::from_secs(600)
-        ));
-    }
-
-    #[test]
-    fn f8_failed_probe_cooldown_prevents_repeated_dead_node_probing() {
-        let mut history = HashMap::new();
-        let t0 = Instant::now();
-        assert!(!is_probe_in_failure_cooldown(&mut history, US2, US1, t0));
-        record_probe_failure(&mut history, US2, US1, t0);
-        assert!(is_probe_in_failure_cooldown(
-            &mut history,
-            US2,
-            US1,
-            t0 + Duration::from_secs(59)
-        ));
-        assert!(!is_probe_in_failure_cooldown(
-            &mut history,
-            US2,
-            US1,
-            t0 + Duration::from_secs(60)
-        ));
-    }
-}
+#[path = "node_lock_tests.rs"]
+mod tests;

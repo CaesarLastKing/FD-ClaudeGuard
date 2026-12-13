@@ -54,8 +54,8 @@ describe("v0.3.5 Clash 分流深度加固与守卫配置开关回归", () => {
     });
     render(<SettingsModal />);
 
-    // v0.4.5 起「同步锁定人机盾与 Stripe 支付至 Claude-Fixed」已升级为系统常驻开启（不可关闭）
-    const titleEl = screen.getByText("同步锁定人机盾与 Stripe 支付至 Claude-Fixed");
+    // 业务域、人机盾、Stripe 支付、OAuth/SSO 与全套进程统一收口为系统常驻锁定（不可关闭）
+    const titleEl = screen.getByText("业务域、人机盾支付与全套进程锁入 Claude-Fixed");
     const rowEl = titleEl.closest(".s-row") as HTMLElement;
     expect(rowEl).toBeTruthy();
     expect(rowEl.textContent).toContain("常驻开启");
@@ -63,6 +63,8 @@ describe("v0.3.5 Clash 分流深度加固与守卫配置开关回归", () => {
     expect(lockedSwitch).toBeTruthy();
     expect(lockedSwitch).toHaveAttribute("aria-checked", "true");
     expect(lockedSwitch).toBeDisabled();
+    expect(screen.getByText("协议层防旁路与进程级遥测拦截")).toBeInTheDocument();
+    expect(screen.getByText("锁定节点权威真源与自动防漂移切回")).toBeInTheDocument();
     expect(updateSpy).not.toHaveBeenCalled();
     expect(syncSpy).not.toHaveBeenCalled();
     expect(preflightSpy).not.toHaveBeenCalled();

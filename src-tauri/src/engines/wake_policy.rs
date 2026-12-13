@@ -1,5 +1,9 @@
+use crate::killswitch::obs;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use serde_json::json;
 
 /// 唤醒/切网预阻断恢复探测的精确阶段（消除黑箱日志并支持分级防误杀）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +95,10 @@ fn resolve_host_bypass_cache_blocking(host: &str) -> Vec<IpAddr> {
     let status = unsafe {
         DnsQuery_W(wide.as_ptr(), DNS_TYPE_A, opts, null_mut(), &mut head, null_mut())
     };
+    if status != 0 {
+        // 非 0 为 Win32 DNS 错误码（如 9003 NXDOMAIN / 9002 SERVFAIL / 1460 超时），与外层 timeout 区分
+        obs::failure("wake", "dns_query_failed", "dns_status", host, None, format!("DnsQuery_W host={host} status={status}"));
+    }
     if status == 0 && !head.is_null() {
         let mut cur = head;
         while !cur.is_null() {
@@ -110,28 +118,58 @@ fn resolve_host_bypass_cache_blocking(host: &str) -> Vec<IpAddr> {
     ips
 }
 
+/// 探针结果落盘：超时 / 解析失败 / join 失败分别给原因码，成功记解析条数与耗时（逐目标 outcome）
+fn log_dns_probe(host: &str, outcome: Result<usize, &'static str>, t0: Instant, detail: &str) {
+    let ms = Some(t0.elapsed().as_millis() as u64);
+    match outcome {
+        Ok(n) => obs::note("INFO", "wake", "dns_probe", host, ms, format!("host={host} answers={n}"), Some(json!({ "host": host, "answers": n }))),
+        Err(reason) => obs::failure("wake", "dns_probe_failed", reason, host, ms, format!("host={host} {detail}")),
+    }
+}
+
 async fn resolve_host_fresh_with_timeout(host: &str, timeout: Duration) -> Vec<IpAddr> {
+    let t0 = Instant::now();
     #[cfg(windows)]
     {
         let host_owned = host.to_string();
-        tokio::time::timeout(
+        match tokio::time::timeout(
             timeout,
             tokio::task::spawn_blocking(move || resolve_host_bypass_cache_blocking(&host_owned)),
         )
         .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default()
+        {
+            Err(_) => {
+                log_dns_probe(host, Err("timeout"), t0, &format!("timeout_ms={}", timeout.as_millis()));
+                Vec::new()
+            }
+            Ok(Err(e)) => {
+                log_dns_probe(host, Err("join_error"), t0, &e.to_string());
+                Vec::new()
+            }
+            Ok(Ok(ips)) => {
+                log_dns_probe(host, Ok(ips.len()), t0, "");
+                ips
+            }
+        }
     }
     #[cfg(not(windows))]
     {
         let target = format!("{host}:443");
-        tokio::time::timeout(timeout, tokio::net::lookup_host(&target))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>())
-            .unwrap_or_default()
+        match tokio::time::timeout(timeout, tokio::net::lookup_host(&target)).await {
+            Err(_) => {
+                log_dns_probe(host, Err("timeout"), t0, &format!("timeout_ms={}", timeout.as_millis()));
+                Vec::new()
+            }
+            Ok(Err(e)) => {
+                log_dns_probe(host, Err("io_error"), t0, &e.to_string());
+                Vec::new()
+            }
+            Ok(Ok(it)) => {
+                let ips = it.map(|sa| sa.ip()).collect::<Vec<_>>();
+                log_dns_probe(host, Ok(ips.len()), t0, "");
+                ips
+            }
+        }
     }
 }
 
@@ -163,6 +201,11 @@ pub(crate) async fn verify_runtime_fake_ip_ready(
     if is_fake_ip_dns_ips(&web_ips) && is_fake_ip_dns_ips(&api_ips) {
         return (true, "fake-ip(live-probe)".to_string());
     }
+    obs::note(
+        "WARN", "wake", "fake_ip_probe_rejected", "live_probe", None,
+        format!("实时 Fake-IP 探针未通过: claude.ai answers={} api answers={}", web_ips.len(), api_ips.len()),
+        Some(json!({ "webAnswers": web_ips.len(), "apiAnswers": api_ips.len() })),
+    );
 
     let fmt_ips = |ips: &[IpAddr]| -> String {
         if ips.is_empty() {
@@ -189,7 +232,13 @@ pub(crate) async fn verify_runtime_fake_ip_ready(
 pub(crate) async fn verify_wake_config_ready(
     m_cfg: &crate::mihomo::MihomoConfigs,
 ) -> Result<(), String> {
+    let t0 = Instant::now();
     if !m_cfg.tun_enable || !m_cfg.mode.eq_ignore_ascii_case("rule") {
+        obs::note(
+            "WARN", "wake", "wake_config_blocked", "tun_or_mode", Some(t0.elapsed().as_millis() as u64),
+            format!("唤醒校验拦截: TUN/规则模式未就绪 tun={} mode={}", m_cfg.tun_enable, m_cfg.mode),
+            Some(json!({ "step": "tun_mode", "tun": m_cfg.tun_enable, "mode": m_cfg.mode })),
+        );
         return Err(format!(
             "代理配置未就绪 (tun={}, mode={}, dns={})",
             m_cfg.tun_enable, m_cfg.mode, m_cfg.dns_enhanced_mode
@@ -197,13 +246,266 @@ pub(crate) async fn verify_wake_config_ready(
     }
     let (fake_ip_ok, dns_label) =
         verify_runtime_fake_ip_ready(&m_cfg.dns_enhanced_mode, Duration::from_millis(1500)).await;
+    let total_ms = Some(t0.elapsed().as_millis() as u64);
+    let meta = Some(json!({ "step": "fake_ip", "tun": m_cfg.tun_enable, "mode": m_cfg.mode, "dns": dns_label, "fakeIpOk": fake_ip_ok }));
     if !fake_ip_ok {
+        obs::note("WARN", "wake", "wake_config_blocked", "fake_ip", total_ms, format!("唤醒校验拦截: Fake-IP 未通过 dns={dns_label}"), meta);
         return Err(format!(
             "代理配置未就绪 (tun={}, mode={}, dns={dns_label})",
             m_cfg.tun_enable, m_cfg.mode
         ));
     }
+    obs::note("INFO", "wake", "wake_config_passed", "ok", total_ms, format!("唤醒校验放行: TUN+rule+Fake-IP 均通过 dns={dns_label}"), meta);
     Ok(())
+}
+
+/// 唤醒数据面 trace 探测结果分类（FIX-06 S2）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WakeTraceOutcome {
+    /// 成功拿到非禁区出口国家码（如 `"US"` / `"JP"` / `"TW"`）
+    SafeCountry(String),
+    /// 明确返回禁区国家码（如 `"HK"` / `"CN"` / `"RU"`），必须立即判 `UnsafeNode` 转熔断绝不拆墙
+    BlockedCountry(String),
+    /// trace 超时、网络瞬断或响应不含有效两字母 `loc=`，允许回退 Mihomo 204 延迟探测保持兼容性
+    Inconclusive(String),
+}
+
+/// 纯函数：解析 Cloudflare `/cdn-cgi/trace` 文本中的 `loc=` 字段并判定是否为禁区出口
+pub(crate) fn evaluate_wake_trace_body(body: &str) -> WakeTraceOutcome {
+    let mut loc_val: Option<String> = None;
+    for line in body.lines() {
+        if let Some(rest) = line.trim().strip_prefix("loc=") {
+            let code = rest.trim().to_ascii_uppercase();
+            if code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()) {
+                loc_val = Some(code);
+                break;
+            }
+        }
+    }
+    let Some(loc) = loc_val else {
+        return WakeTraceOutcome::Inconclusive("trace_loc_missing".into());
+    };
+    if matches!(loc.as_str(), "XX" | "T1") {
+        return WakeTraceOutcome::Inconclusive(format!("trace_loc_special:{loc}"));
+    }
+    if crate::mihomo::is_blocked_country(&loc) {
+        WakeTraceOutcome::BlockedCountry(loc)
+    } else {
+        WakeTraceOutcome::SafeCountry(loc)
+    }
+}
+
+/// 经本地 `mixed_port` 请求已置顶锁入 `Claude-Fixed` 的 `https://claude.ai/cdn-cgi/trace` 快检真实落地 `loc=`
+async fn probe_wake_trace_via_mixed_port(mixed_port: u16, budget: Duration) -> WakeTraceOutcome {
+    if mixed_port == 0 {
+        return WakeTraceOutcome::Inconclusive("mixed_port_zero".into());
+    }
+    let t0 = Instant::now();
+    let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+    let Ok(proxy) = reqwest::Proxy::all(&proxy_url) else {
+        return WakeTraceOutcome::Inconclusive("invalid_proxy_url".into());
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(budget)
+        .pool_max_idle_per_host(0)
+        .build()
+    else {
+        return WakeTraceOutcome::Inconclusive("client_build_failed".into());
+    };
+    match client
+        .get("https://claude.ai/cdn-cgi/trace")
+        .header("Connection", "close")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(text) => evaluate_wake_trace_body(&text),
+            Err(e) => {
+                obs::failure(
+                    "wake",
+                    "wake_trace_body_failed",
+                    "io_error",
+                    "",
+                    Some(t0.elapsed().as_millis() as u64),
+                    e.to_string(),
+                );
+                WakeTraceOutcome::Inconclusive(format!("body_err:{e}"))
+            }
+        },
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            obs::note(
+                "WARN",
+                "wake",
+                "wake_trace_non_200",
+                "http_status",
+                Some(t0.elapsed().as_millis() as u64),
+                format!("唤醒 trace 返回 HTTP {code}，回退 204 探活"),
+                Some(json!({ "status": code })),
+            );
+            WakeTraceOutcome::Inconclusive(format!("http_{code}"))
+        }
+        Err(e) => {
+            let reason = if e.is_timeout() { "timeout" } else { "io_error" };
+            obs::failure(
+                "wake",
+                "wake_trace_request_failed",
+                reason,
+                "",
+                Some(t0.elapsed().as_millis() as u64),
+                e.to_string(),
+            );
+            WakeTraceOutcome::Inconclusive(reason.into())
+        }
+    }
+}
+
+/// FIX-06 S2：执行单轮唤醒/切网安全窗控制面 + 数据面联合探测（从 `lib.rs` 抽离减重）：
+/// 1. 控制面：Mihomo 在线 + TUN + Rule + Fake-IP + **核心分流规则仍在位** + `Claude-Fixed` 终端节点名称合规；
+/// 2. 数据面：优先经 `mixed_port` 请求轻量 `cdn-cgi/trace` 校验真实落地 `loc=` 非禁区（命中禁区立即判 `UnsafeNode` 转熔断绝不拆墙；超时/瞬断则回退 `probe_node_delay_via_mihomo` 204 探测保持兼容性）。
+pub(crate) async fn run_single_wake_probe_round(
+    probe_window_start: Instant,
+    safe_window: Duration,
+    max_204_ms: u64,
+    round_cp_flag: Arc<AtomicBool>,
+) -> (WakeProbeStage, String) {
+    let Some(ep) = crate::mihomo::discover_endpoint().await else {
+        return (
+            WakeProbeStage::MihomoOffline,
+            "Mihomo 控制面离线或命名管道不可达".to_string(),
+        );
+    };
+    let Ok(m_cfg) = crate::mihomo::fetch_configs(&ep).await else {
+        return (
+            WakeProbeStage::MihomoOffline,
+            "读取 Mihomo /configs 超时或失败".to_string(),
+        );
+    };
+    if let Err(detail) = verify_wake_config_ready(&m_cfg).await {
+        return (WakeProbeStage::ConfigIncomplete, detail);
+    }
+    // FIX-06 S2 控制面增强：校验 Claude 核心分流规则仍在位，防止休眠唤醒后配置丢失退回无规则直连
+    let Ok(rules) = crate::mihomo::fetch_rules_raw(&ep).await else {
+        return (
+            WakeProbeStage::MihomoOffline,
+            "读取 Mihomo /rules 超时或失败".to_string(),
+        );
+    };
+    if let Err((_, rule_err)) =
+        crate::engines::current_node_probe::validate_core_routing_rules_intact(&rules)
+    {
+        obs::note(
+            "WARN",
+            "wake",
+            "wake_rules_incomplete",
+            "rules_missing",
+            None,
+            &rule_err,
+            Some(json!({ "ruleCount": rules.len() })),
+        );
+        return (WakeProbeStage::ConfigIncomplete, rule_err);
+    }
+
+    let Ok(proxies) = crate::mihomo::fetch_proxies_raw(&ep).await else {
+        return (
+            WakeProbeStage::MihomoOffline,
+            "读取 Mihomo /proxies 超时或失败".to_string(),
+        );
+    };
+    let Some(terminal_node) =
+        crate::mihomo::resolve_terminal_proxy_node(&proxies, "Claude-Fixed")
+    else {
+        return (
+            WakeProbeStage::UnsafeNode,
+            "未找到 Claude-Fixed 策略组终端节点".to_string(),
+        );
+    };
+    if crate::mihomo::is_unsafe_mihomo_terminal_node(&terminal_node) {
+        return (
+            WakeProbeStage::UnsafeNode,
+            format!("Claude-Fixed 终端节点不合规: {terminal_node}"),
+        );
+    }
+
+    // 控制面全部校验通过后置位（含核心规则在位）
+    round_cp_flag.store(true, Ordering::Release);
+    let probe_rem = safe_window.saturating_sub(probe_window_start.elapsed());
+    if probe_rem.is_zero() {
+        return (
+            WakeProbeStage::Probe204Timeout,
+            format!("控制面已就绪 (node={terminal_node})，剩余窗口不足完成数据面探活"),
+        );
+    }
+
+    // 数据面第 1 步：优先经 mixed_port 请求轻量 cdn-cgi/trace 核验真实出口 loc= 非禁区
+    let mixed_port = if m_cfg.mixed_port > 0 {
+        m_cfg.mixed_port
+    } else {
+        crate::preflight::resolve_active_mixed_port().await
+    };
+    let trace_budget = (probe_rem / 2)
+        .max(Duration::from_millis(500))
+        .min(Duration::from_millis(1800))
+        .min(probe_rem);
+    let trace_t0 = Instant::now();
+    match probe_wake_trace_via_mixed_port(mixed_port, trace_budget).await {
+        WakeTraceOutcome::SafeCountry(loc) => {
+            let ms = trace_t0.elapsed().as_millis();
+            return (
+                WakeProbeStage::Recovered,
+                format!("node={terminal_node}, loc={loc}, trace_ms={ms}ms"),
+            );
+        }
+        WakeTraceOutcome::BlockedCountry(loc) => {
+            let msg = format!(
+                "唤醒数据面 cdn-cgi/trace 检出真实落地落入禁区 ({loc}, node={terminal_node})，已拒绝拆墙并转熔断"
+            );
+            obs::note(
+                "WARN",
+                "wake",
+                "wake_trace_blocked_country",
+                "unsafe_exit_loc",
+                Some(trace_t0.elapsed().as_millis() as u64),
+                &msg,
+                Some(json!({ "node": terminal_node, "loc": loc })),
+            );
+            return (WakeProbeStage::UnsafeNode, msg);
+        }
+        WakeTraceOutcome::Inconclusive(_) => {
+            // trace 超时或不可达时回退原 Mihomo 204 延迟探测保持兼容性
+        }
+    }
+
+    let fallback_rem = safe_window.saturating_sub(probe_window_start.elapsed());
+    if fallback_rem.is_zero() {
+        return (
+            WakeProbeStage::Probe204Timeout,
+            format!("控制面已就绪 (node={terminal_node})，trace 超时且剩余窗口不足完成 204 探活"),
+        );
+    }
+    let probe_budget = fallback_rem.min(Duration::from_millis(max_204_ms));
+    let timeout_ms = probe_budget.as_millis().clamp(400, max_204_ms as u128) as u32;
+    match crate::mihomo::probe_node_delay_via_mihomo(
+        &ep,
+        &terminal_node,
+        "http://cp.cloudflare.com/generate_204",
+        timeout_ms,
+        "204",
+    )
+    .await
+    {
+        Some(ms) => (
+            WakeProbeStage::Recovered,
+            format!("node={terminal_node}, delay={ms}ms (204-fallback)"),
+        ),
+        None => (
+            WakeProbeStage::Probe204Timeout,
+            format!(
+                "控制面健康 (TUN/Rule/Fake-IP/Rules/node={terminal_node})，但 trace 与 204 数据面测速均超时 (>{timeout_ms}ms)"
+            ),
+        ),
+    }
 }
 
 /// 纯函数：判定网卡/路由抖动事件是否允许启动纯网卡预阻断窗（P1-2 加固：若已有休眠或切网恢复安全窗运行中，严禁顶替、降级或无限续命）
@@ -284,6 +586,33 @@ mod tests {
             verify_runtime_fake_ip_ready("normal", Duration::from_millis(50)).await;
         assert!(!ok_norm);
         assert_eq!(label_norm, "normal");
+    }
+
+    #[test]
+    fn fix06_s2_evaluate_wake_trace_body_blocks_prohibited_loc_and_allows_safe_or_fallback() {
+        assert_eq!(
+            evaluate_wake_trace_body("fl=12f3\nip=198.51.100.8\nloc=US\ntls=TLSv1.3\n"),
+            WakeTraceOutcome::SafeCountry("US".into())
+        );
+        assert_eq!(
+            evaluate_wake_trace_body("ip=203.0.113.9\nloc=tw\n"),
+            WakeTraceOutcome::SafeCountry("TW".into())
+        );
+        for bad_cc in ["HK", "CN", "MO", "RU", "BY", "CU", "IR", "KP", "SY"] {
+            assert_eq!(
+                evaluate_wake_trace_body(&format!("ip=203.0.113.1\nloc={bad_cc}\n")),
+                WakeTraceOutcome::BlockedCountry(bad_cc.into()),
+                "禁区国家码 {bad_cc} 必须触发 BlockedCountry 拦截拆墙"
+            );
+        }
+        assert!(matches!(
+            evaluate_wake_trace_body("ip=198.51.100.8\n"),
+            WakeTraceOutcome::Inconclusive(_)
+        ));
+        assert!(matches!(
+            evaluate_wake_trace_body("ip=198.51.100.8\nloc=XX\n"),
+            WakeTraceOutcome::Inconclusive(_)
+        ));
     }
 
     /// 零干涉真机实测：在真实 Mihomo TUN + Fake-IP (dns.ipv6=false) 宿主上验证 `unreported` 模式必须实测放行，

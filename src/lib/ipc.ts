@@ -1,12 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import {
-  buildMockArchivedSummaryList,
-  buildMockHistoryReport,
-  buildMockVerifiedCloudSnapshot,
-} from "@/lib/mockAccountAudit";
+import { buildMockArchivedSummaryList, buildMockHistoryReport, buildMockVerifiedCloudSnapshot } from "@/lib/mockAccountAudit";
 import { DIAG_MANIFEST_MAGIC, FULL_AUDIT_INTERVAL_MS } from "@/lib/protocol";
+import type { InstallUpdateOutcome } from "@/stores/guardHelpers";
 import type {
   AccountAuditActionResult,
   AccountAuditReport,
@@ -93,6 +90,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
   latencyLabel: "待测",
   bgClaudeProcs: 0,
   killSwitchActive: false,
+  killSwitchFirewallApplied: null,
   killHoldActive: false,
   killHoldRemainingSecs: 0,
   killHoldBlockedCount: 0,
@@ -128,7 +126,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
 };
 export const FALLBACK_PREFLIGHT: PreflightReport = {
   checkedAt: "",
-  stage: "v0.5.4",
+  stage: "v0.5.8",
   items: [
     // 1. 代理与节点（改 Clash 配置 · 5 项）
     {
@@ -1161,17 +1159,13 @@ export const ipc = {
     return invoke<GuardSnapshot>("ack_log_events", { ids });
   },
 
-  async ackAllLogEvents(): Promise<GuardSnapshot> {
+  async ackAllLogEvents(excludeCritical?: boolean): Promise<GuardSnapshot> {
     if (!isTauriRuntime()) {
-      MOCK_ACKED_LOG_IDS.add("__ALL__");
-      return {
-        ...FALLBACK_SNAPSHOT,
-        unreadLogAnomalies: 0,
-        unreadLogCritical: 0,
-        unreadLogWarnings: 0,
-      };
+      if (!excludeCritical) MOCK_ACKED_LOG_IDS.add("__ALL__");
+      const crit = excludeCritical ? FALLBACK_SNAPSHOT.unreadLogCritical ?? 0 : 0;
+      return { ...FALLBACK_SNAPSHOT, unreadLogAnomalies: crit, unreadLogCritical: crit, unreadLogWarnings: 0 };
     }
-    return invoke<GuardSnapshot>("ack_all_log_events");
+    return invoke<GuardSnapshot>("ack_all_log_events", { excludeCritical });
   },
 
   async previewAnonymousFeedbackPayload(): Promise<string> {
@@ -1187,6 +1181,7 @@ export const ipc = {
             clashOnline: true,
             regionCode: "AU",
             killSwitchActive: false,
+  killSwitchFirewallApplied: null,
             mustPassed: 12,
             mustTotal: 12,
             failedChecks: [],
@@ -1720,6 +1715,13 @@ export const ipc = {
     });
   },
 
+  async retestCurrentLockedNode(): Promise<NodeReport> {
+    if (!isTauriRuntime()) {
+      return this.getNodesAndQuality(true);
+    }
+    return invoke<NodeReport>("retest_current_locked_node");
+  },
+
   async cancelDeepNodeAudit(): Promise<DeepAuditProgress> {
     if (!isTauriRuntime()) {
       return {
@@ -2031,11 +2033,9 @@ export const ipc = {
     return invoke<AppUpdateInfo>("check_app_update", { force });
   },
 
-  async installAppUpdate(): Promise<string> {
-    if (!isTauriRuntime()) {
-      return "浏览器预览模式不执行安装包下载。";
-    }
-    return invoke<string>("install_app_update");
+  async installAppUpdate(expectedVersion?: string | null): Promise<InstallUpdateOutcome> {
+    if (!isTauriRuntime()) return { status: "up_to_date", message: "浏览器预览模式不执行安装包下载。" };
+    return invoke<InstallUpdateOutcome>("install_app_update", { expectedVersion: expectedVersion ?? null });
   },
 
   async openExternalUrl(url: string): Promise<void> {

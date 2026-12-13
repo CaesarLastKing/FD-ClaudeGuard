@@ -7,7 +7,7 @@
 //! - 下次扣款日语义（`next_charge`）：`next_charge_at`、`next_charge_date`
 //! - 周期到期/结束语义（`plan_ending`）：`plan_ending_at`、`plan_ending_before`、
 //!   `current_period_end`、`ends_at`、`renewal_date`
-//! - 订阅起点语义：`current_period_start`、`start_date`、`created_at`
+//! - 当期周期起点语义：`current_period_start`（严禁混用首次订阅日 `created_at` / `start_date`）
 
 use super::cloud_probe::CloudProbeSnapshot;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -17,22 +17,111 @@ use serde_json::Value;
 pub const SUBSCRIPTION_DATE_KIND_NEXT_CHARGE: &str = "next_charge";
 /// 日期语义来源：周期到期/终止日（可用于“已过期”判定）
 pub const SUBSCRIPTION_DATE_KIND_PLAN_ENDING: &str = "plan_ending";
+/// P2-01：`CloudProbeSnapshot.subscription_created_at` 明确源自官方当期周期起点 `current_period_start` 的标记常量
+pub const SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD: &str = "current_period_start";
 
-/// 从 `/subscription_details` 中提取订阅起点时间。
-/// 仅读取订阅对象自身字段（跳过 `null` 与空白串），**绝不**回落到组织的 `created_at`。
+/// P2-01：清洗历史版本（`<= v0.5.4`）无来源标记或 `Free` 套餐的云端核验快照订阅周期字段。
+/// 当套餐为 `Free` 或 `subscription_created_at_source != Some("current_period_start")` 时，
+/// 清空可能源自历史首次订阅日（`start_date` / `created_at`）的 `subscription_created_at` 及派生时长，
+/// 完整保留套餐、渠道、邮箱掩码、注册时长、KYC、额度与 `subscription_ends_at` 等全部其余有效字段。
+pub fn sanitize_legacy_cloud_snapshot_subscription_cycle(snap: &mut CloudProbeSnapshot) {
+    if snap.plan.eq_ignore_ascii_case("Free")
+        || snap.subscription_created_at_source.as_deref()
+            != Some(SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD)
+    {
+        snap.subscription_created_at = None;
+        snap.subscription_created_at_source = None;
+        snap.subscription_age_days = None;
+        snap.subscription_age_hours = None;
+    }
+}
+
+/// P2-01 + P2-B：清洗历史归档报告（`AuditCacheStore.account_history`）中的订阅周期字段（双向零误伤）：
+/// 1. 先对 `rep.cloud_snapshot`（若有）执行 `sanitize_legacy_cloud_snapshot_subscription_cycle`；
+/// 2. 对顶层 `rep.subscription_age_days / subscription_age_hours`：
+///    - `Free` 套餐一律清零；
+///    - 清洗后云端快照仍含可信当期起点 `subscription_created_at`（即 `source == "current_period_start"`）→ 保留；
+///    - `rep.local` 含同号有效本机桌面升级跃迁时间戳（排除跨端异号 CLI 主号冲突，正时间戳且 `<= rep.audited_at_ms`）→ 对齐保留真实本机升级时长；
+///    - 其余情况（含 `cloud_snapshot == None` 的旧 CLI 首次订阅日归档、无 `current_period_start` 且无有效同号本机升级跃迁的归档）→ 清零。
+pub fn sanitize_historical_audit_report_subscription_cycle(rep: &mut super::AccountAuditReport) {
+    if let Some(ref mut snap) = rep.cloud_snapshot {
+        sanitize_legacy_cloud_snapshot_subscription_cycle(snap);
+    }
+    if rep.plan.eq_ignore_ascii_case("Free") {
+        rep.subscription_age_days = None;
+        rep.subscription_age_hours = None;
+        return;
+    }
+    if rep
+        .cloud_snapshot
+        .as_ref()
+        .and_then(|s| s.subscription_created_at.as_ref())
+        .is_some()
+    {
+        return;
+    }
+    let upgrade_org_matches = match (
+        rep.org_id_prefix8.as_deref(),
+        rep.local.desktop.inferred_upgrade_org_prefix8.as_deref(),
+    ) {
+        (Some(p), Some(u)) if !p.is_empty() && !u.is_empty() => p.eq_ignore_ascii_case(u),
+        (Some(_), None) if rep.local.cross_client_org_mismatch && rep.primary_source == "cli" => {
+            false
+        }
+        _ => true,
+    };
+    let desktop_org_matches = match (
+        rep.org_id_prefix8.as_deref(),
+        rep.local.desktop.latest_active_org_prefix.as_deref(),
+    ) {
+        (Some(p), Some(d)) if !p.is_empty() && !d.is_empty() => p.eq_ignore_ascii_case(d),
+        (Some(_), None) if rep.local.cross_client_org_mismatch && rep.primary_source == "cli" => {
+            false
+        }
+        _ => !(rep.local.cross_client_org_mismatch && rep.primary_source == "cli"),
+    };
+    let desktop_has_paid_plan = rep
+        .local
+        .desktop
+        .detected_plan
+        .as_deref()
+        .is_some_and(|p| {
+            let t = p.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("Free") && t != "未知"
+        });
+    let valid_ts = |opt_ts: Option<i64>| -> Option<i64> {
+        opt_ts.filter(|&ts| ts > 0 && rep.audited_at_ms > 0 && ts <= rep.audited_at_ms)
+    };
+    let local_upgrade_ts = (upgrade_org_matches
+        .then(|| valid_ts(rep.local.desktop.inferred_paid_upgrade_at_ms))
+        .flatten())
+    .or_else(|| {
+        (desktop_org_matches && desktop_has_paid_plan)
+            .then(|| valid_ts(rep.local.desktop.detected_plan_at_ms))
+            .flatten()
+    });
+    if let Some(hours) = local_upgrade_ts
+        .and_then(|ts| crate::config::elapsed_ms_checked(ts, rep.audited_at_ms))
+        .map(|elapsed| elapsed / 3_600_000)
+    {
+        rep.subscription_age_hours = Some(hours);
+        rep.subscription_age_days = Some(hours / 24);
+        return;
+    }
+    rep.subscription_age_days = None;
+    rep.subscription_age_hours = None;
+}
+
+/// 从 `/subscription_details` 中提取官方**当期计费周期起点**时间。
+/// R2-UX-1：仅采信 `current_period_start`（跳过 `null` 与空白串）；
+/// **严禁**回落到历史首次订阅日（`created_at` / `start_date`）或组织的 `created_at`，防止断订重订账号算出错误天数。
 pub fn extract_subscription_created_at(sub_data: Option<&Value>) -> Option<String> {
     let sub = sub_data?;
-    for key in ["current_period_start", "start_date", "created_at"] {
-        if let Some(val) = sub
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(val.to_string());
-        }
-    }
-    None
+    sub.get("current_period_start")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// 严格解析 RFC3339 / ISO 时间串或 `YYYY-MM-DD` / `YYYY/MM/DD` 为友好日期 `YYYY-MM-DD`。
@@ -59,7 +148,11 @@ pub fn parse_friendly_subscription_date(raw: &str) -> Option<String> {
 
 /// 将任意日期串规整为友好日期 `YYYY-MM-DD`；用于已有可信日期字符串的展示兜底，绝不保留原始 ISO `T...Z` 尾巴。
 pub fn format_friendly_subscription_date(raw: &str) -> String {
-    parse_friendly_subscription_date(raw).unwrap_or_else(|| raw.trim().to_string())
+    parse_friendly_subscription_date(raw).unwrap_or_else(|| {
+        // 降级：日期串无法规整，按原文展示（原文可能含时间戳，故不入日志，只记原因码）
+        super::obs::degrade("subscription_date_degraded", "unparsable_date_shown_raw", serde_json::json!({}));
+        raw.trim().to_string()
+    })
 }
 
 /// 按严格优先级提取 `/subscription_details` 的到期/下次扣款日期及其语义来源。
@@ -231,13 +324,12 @@ pub fn pick_trusted_cloud_subscription_date(
 }
 
 /// 统一组装 `AccountAuditReport` 的 `subscription_renew_label` 与 `subscription_renew_is_estimated`。
+/// R2-UX-1：仅采信官方当期到期/扣款日（`trusted_cloud_date`）；拿不到时绝不用首次订阅日推算 `预计续费 ~MM-DD`，
+/// Apple/Google 渠道展示商店托管文案，其余（如 Stripe）诚实展示「续费日未知」。
 pub fn resolve_subscription_renew_label(
     primary_is_free: bool,
     trusted_cloud_date: Option<(&str, Option<&str>)>,
-    effective_sub_anchor_iso: Option<&str>,
-    is_iap_without_cloud_dates: bool,
     merchant_channel: &str,
-    now_ms: i64,
 ) -> (String, bool) {
     if primary_is_free {
         return ("Free 无订阅".into(), false);
@@ -245,425 +337,14 @@ pub fn resolve_subscription_renew_label(
     if let Some((ends, kind)) = trusted_cloud_date {
         return (format_cloud_subscription_date_label(ends, kind), false);
     }
-    if let Some(est) = estimate_next_renew_mmdd(effective_sub_anchor_iso, now_ms) {
-        return (est, true);
+    if let Some(store_label) = store_managed_renew_label(merchant_channel) {
+        return (store_label.into(), true);
     }
-    if is_iap_without_cloud_dates {
-        if let Some(store_label) = store_managed_renew_label(merchant_channel) {
-            return (store_label.into(), true);
-        }
-    }
-    ("预计续费 未知".into(), true)
+    // 降级：拿不到官方当期到期日且非商店托管渠道，如实展示「续费日未知」（Fail-Closed：绝不用首次订阅日推算）
+    super::obs::degrade("subscription_renew_degraded", "renew_date_unknown", serde_json::json!({}));
+    ("续费日未知".into(), true)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::account_audit::{
-        build_account_audit_report_with_known, ProfileCloudCache, RuntimeGuardContext,
-    };
-    use crate::account_audit::cloud_probe::{assemble_cloud_snapshot, RawHttpResponse};
-    use crate::account_audit::local_scan::{
-        ClaudeJsonSummary, DesktopLogsSummary, LocalAccountAudit,
-    };
-    use serde_json::json;
-    use std::collections::HashMap;
-
-    fn ok_json(val: Value) -> RawHttpResponse {
-        RawHttpResponse {
-            ok: true,
-            status_code: 200,
-            cf_blocked: false,
-            network_error: false,
-            cf_ray: Some("8a1234567890-SJC".into()),
-            data: Some(val),
-            error_message: None,
-        }
-    }
-
-    fn assemble_with_sub(sub_json: Value) -> CloudProbeSnapshot {
-        let orgs = ok_json(json!([
-            {
-                "uuid": "bce33885-1111-4222-8333-444455556666",
-                "capabilities": ["chat", "claude_pro"],
-                "rate_limit_tier": "default_claude_pro",
-                "billing_type": "stripe_subscription",
-                "created_at": "2025-01-15T00:00:00Z"
-            }
-        ]));
-        let acct = ok_json(json!({
-            "email_address": "tester@example.com",
-            "created_at": "2025-01-10T00:00:00Z",
-            "memberships": []
-        }));
-        let sub = ok_json(sub_json);
-        let usage = ok_json(json!({}));
-        let chat = ok_json(json!([]));
-        let kyc = ok_json(json!({ "status": "not_required" }));
-        let now_ms = DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z")
-            .unwrap()
-            .timestamp_millis();
-
-        assemble_cloud_snapshot(
-            &orgs,
-            Some(&acct),
-            Some(&kyc),
-            Some(&usage),
-            Some(&chat),
-            Some(&sub),
-            None,
-            None,
-            true,
-            now_ms,
-        )
-        .expect("assemble_cloud_snapshot 应成功")
-    }
-
-    #[test]
-    fn assemble_cloud_snapshot_respects_end_date_priority_and_kind() {
-        // 完整优先级链：next_charge_at > next_charge_date > plan_ending_at > plan_ending_before > current_period_end > ends_at > renewal_date
-        let s1 = assemble_with_sub(json!({
-            "next_charge_at": "2027-01-01T10:00:00Z",
-            "next_charge_date": "2027-01-02T10:00:00Z",
-            "plan_ending_at": "2027-01-03T10:00:00Z",
-            "plan_ending_before": "2027-01-04T10:00:00Z",
-            "current_period_end": "2027-01-05T10:00:00Z",
-            "ends_at": "2027-01-06T10:00:00Z",
-            "renewal_date": "2027-01-07T10:00:00Z"
-        }));
-        assert_eq!(s1.subscription_ends_at.as_deref(), Some("2027-01-01"));
-        assert_eq!(
-            s1.subscription_ends_at_kind.as_deref(),
-            Some(SUBSCRIPTION_DATE_KIND_NEXT_CHARGE)
-        );
-
-        let s2 = assemble_with_sub(json!({
-            "next_charge_at": null,
-            "next_charge_date": "2027-01-02T10:00:00Z",
-            "plan_ending_at": "2027-01-03T10:00:00Z"
-        }));
-        assert_eq!(s2.subscription_ends_at.as_deref(), Some("2027-01-02"));
-        assert_eq!(
-            s2.subscription_ends_at_kind.as_deref(),
-            Some(SUBSCRIPTION_DATE_KIND_NEXT_CHARGE)
-        );
-
-        let s3 = assemble_with_sub(json!({
-            "next_charge_at": null,
-            "next_charge_date": "",
-            "plan_ending_at": "2027-01-03T10:00:00Z",
-            "plan_ending_before": "2027-01-04T10:00:00Z"
-        }));
-        assert_eq!(s3.subscription_ends_at.as_deref(), Some("2027-01-03"));
-        assert_eq!(
-            s3.subscription_ends_at_kind.as_deref(),
-            Some(SUBSCRIPTION_DATE_KIND_PLAN_ENDING)
-        );
-
-        let s4 = assemble_with_sub(json!({
-            "plan_ending_at": null,
-            "plan_ending_before": "2027-01-04T10:00:00Z",
-            "current_period_end": "2027-01-05T10:00:00Z"
-        }));
-        assert_eq!(s4.subscription_ends_at.as_deref(), Some("2027-01-04"));
-        assert_eq!(
-            s4.subscription_ends_at_kind.as_deref(),
-            Some(SUBSCRIPTION_DATE_KIND_PLAN_ENDING)
-        );
-
-        let s5 = assemble_with_sub(json!({
-            "current_period_end": "2027-01-05T10:00:00Z",
-            "ends_at": "2027-01-06T10:00:00Z"
-        }));
-        assert_eq!(s5.subscription_ends_at.as_deref(), Some("2027-01-05"));
-        assert_eq!(
-            s5.subscription_ends_at_kind.as_deref(),
-            Some(SUBSCRIPTION_DATE_KIND_PLAN_ENDING)
-        );
-
-        let s6 = assemble_with_sub(json!({
-            "ends_at": "2027-01-06T10:00:00Z",
-            "renewal_date": "2027-01-07T10:00:00Z"
-        }));
-        assert_eq!(s6.subscription_ends_at.as_deref(), Some("2027-01-06"));
-        assert_eq!(
-            s6.subscription_ends_at_kind.as_deref(),
-            Some(SUBSCRIPTION_DATE_KIND_PLAN_ENDING)
-        );
-
-        let s7 = assemble_with_sub(json!({
-            "renewal_date": "2027-01-07T10:00:00Z"
-        }));
-        assert_eq!(s7.subscription_ends_at.as_deref(), Some("2027-01-07"));
-        assert_eq!(
-            s7.subscription_ends_at_kind.as_deref(),
-            Some(SUBSCRIPTION_DATE_KIND_PLAN_ENDING)
-        );
-
-        // 脏占位串（如 "N/A" / "pending"）不得短路吞掉低优先级合法日期
-        let s_dirty = assemble_with_sub(json!({
-            "next_charge_at": "N/A",
-            "next_charge_date": "pending",
-            "current_period_end": "2027-02-18T00:00:00Z"
-        }));
-        assert_eq!(s_dirty.subscription_ends_at.as_deref(), Some("2027-02-18"));
-        assert_eq!(
-            s_dirty.subscription_ends_at_kind.as_deref(),
-            Some(SUBSCRIPTION_DATE_KIND_PLAN_ENDING)
-        );
-    }
-
-    #[test]
-    fn assemble_cloud_snapshot_clears_end_date_for_free_plan() {
-        let orgs = ok_json(json!([
-            {
-                "uuid": "bce33885-1111-4222-8333-444455556666",
-                "capabilities": ["chat"],
-                "billing_type": "none",
-                "created_at": "2025-01-15T00:00:00Z"
-            }
-        ]));
-        let acct = ok_json(json!({
-            "email_address": "free@example.com",
-            "created_at": "2025-01-10T00:00:00Z",
-            "memberships": []
-        }));
-        let sub = ok_json(json!({
-            "current_period_end": "2026-10-01T00:00:00Z"
-        }));
-        let now_ms = DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z")
-            .unwrap()
-            .timestamp_millis();
-        let snap = assemble_cloud_snapshot(
-            &orgs,
-            Some(&acct),
-            Some(&ok_json(json!({ "status": "not_required" }))),
-            Some(&ok_json(json!({}))),
-            Some(&ok_json(json!([]))),
-            Some(&sub),
-            None,
-            None,
-            true,
-            now_ms,
-        )
-        .expect("Free 账号组装应成功");
-        assert_eq!(snap.plan, "Free");
-        assert_eq!(snap.subscription_ends_at, None);
-        assert_eq!(snap.subscription_ends_at_kind, None);
-    }
-
-    #[test]
-    fn assemble_cloud_snapshot_returns_none_when_all_dates_null_and_never_falls_back_to_org_created_at()
-    {
-        // 反例：组织明确有 created_at ("2025-01-15T00:00:00Z")，但 subscription_details 日期全为 null
-        let snap = assemble_with_sub(json!({
-            "current_period_start": null,
-            "start_date": null,
-            "created_at": null,
-            "next_charge_at": null,
-            "next_charge_date": null,
-            "plan_ending_at": null,
-            "plan_ending_before": null,
-            "current_period_end": null,
-            "ends_at": null,
-            "renewal_date": null
-        }));
-        assert_eq!(
-            snap.subscription_ends_at, None,
-            "所有到期/扣款字段均为 null 时 subscription_ends_at 必须为 None"
-        );
-        assert_eq!(snap.subscription_ends_at_kind, None);
-        assert_eq!(
-            snap.subscription_created_at, None,
-            "subscription_details 缺 created_at 时绝不可回落到组织的 created_at"
-        );
-        assert_eq!(snap.subscription_age_hours, None);
-        assert_eq!(snap.subscription_age_days, None);
-        // 账号创建时间仍应正常读取
-        assert_eq!(snap.account_created_at.as_deref(), Some("2025-01-10T00:00:00Z"));
-    }
-
-    fn make_cloud_snap(
-        merchant_channel: &str,
-        sub_created_at: Option<&str>,
-        sub_ends_at: Option<&str>,
-        sub_ends_at_kind: Option<&str>,
-        now_ms: i64,
-    ) -> CloudProbeSnapshot {
-        CloudProbeSnapshot {
-            verified_at_ms: now_ms - 60_000,
-            checked_at_iso: "2026-12-10T00:00:00Z".into(),
-            email_masked: Some("test***@example.com".into()),
-            org_id_prefix8: Some("bce33885".into()),
-            plan: "Pro".into(),
-            merchant_channel: Some(merchant_channel.into()),
-            workspace_geo: Some("US".into()),
-            edge_country: Some("US".into()),
-            edge_colo: Some("SJC".into()),
-            account_age_days: Some(120),
-            account_age_hours: Some(120 * 24),
-            account_created_at: Some("2026-08-12T00:00:00Z".into()),
-            subscription_age_days: sub_created_at.map(|_| 15),
-            subscription_age_hours: sub_created_at.map(|_| 15 * 24),
-            subscription_created_at: sub_created_at.map(str::to_string),
-            subscription_ends_at: sub_ends_at.map(str::to_string),
-            subscription_ends_at_kind: sub_ends_at_kind.map(str::to_string),
-            chat_available: true,
-            chat_probe_state: "ok".into(),
-            is_banned: false,
-            appeals_redirect_enabled: false,
-            has_monitoring_notice: false,
-            active_flag_types: Vec::new(),
-            warning_summary_zh: None,
-            persona_kyc_status: Some("not_required".into()),
-            kyc_probe_ok: true,
-            persona_kyc_completed_at: None,
-            persona_kyc_age_hours: None,
-            portal_hold: false,
-            portal_state: "clear".into(),
-            five_hour_pct: Some(10.0),
-            five_hour_resets_at: None,
-            seven_day_pct: Some(20.0),
-            seven_day_resets_at: None,
-            warnings: Vec::new(),
-        }
-    }
-
-    fn make_local_with_cli_old_sub(now_ms: i64) -> LocalAccountAudit {
-        LocalAccountAudit {
-            scanned_at_ms: now_ms,
-            claude_json: ClaudeJsonSummary {
-                exists: true,
-                org_uuid_prefix8: Some("bce33885".into()),
-                email_masked: Some("test***@example.com".into()),
-                plan_label: Some("Pro".into()),
-                subscription_created_at: Some("2026-06-01T00:00:00Z".into()),
-                subscription_age_days: Some(192),
-                subscription_age_hours: Some(192 * 24),
-                account_created_at: Some("2026-01-01T00:00:00Z".into()),
-                account_age_days: Some(343),
-                account_age_hours: Some(343 * 24),
-                ..Default::default()
-            },
-            desktop: DesktopLogsSummary {
-                org_id_prefixes: vec!["bce33885".into()],
-                latest_active_org_prefix: Some("bce33885".into()),
-                detected_plan: Some("Pro".into()),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    fn make_cache(snap: CloudProbeSnapshot) -> ProfileCloudCache {
-        ProfileCloudCache {
-            profile_id: "default".into(),
-            verify_count: 1,
-            bound_workspace_geo: snap.workspace_geo.clone(),
-            bound_org_prefix8: snap.org_id_prefix8.clone(),
-            last_verified_at_ms: Some(snap.verified_at_ms),
-            last_snapshot: Some(snap),
-        }
-    }
-
-    fn make_runtime() -> RuntimeGuardContext {
-        RuntimeGuardContext {
-            exit_country: Some("US".into()),
-            exit_colo: Some("SJC".into()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn store_managed_iap_labels_and_cli_sub_isolation() {
-        let now_ms = DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
-            .unwrap()
-            .timestamp_millis();
-        let known = HashMap::new();
-        let rt = make_runtime();
-
-        // 1. Apple 且云端日期全空 → "周期见 App Store"，且绝不采用本地 ~/.claude.json 的旧订阅时长（allow_cli_sub=false）
-        let cache_apple = make_cache(make_cloud_snap("Apple 内购", None, None, None, now_ms));
-        let rep_apple = build_account_audit_report_with_known(
-            make_local_with_cli_old_sub(now_ms),
-            Some(&cache_apple),
-            &rt,
-            &known,
-        );
-        assert_eq!(rep_apple.subscription_renew_label, "周期见 App Store");
-        assert_eq!(
-            rep_apple.subscription_age_days, None,
-            "Apple 内购云端日期全空时不得借用本地 .claude.json 旧订阅天数"
-        );
-        assert_eq!(rep_apple.subscription_age_hours, None);
-
-        // 2. Google 且云端日期全空 → "周期见 Google Play"，同样禁用 CLI 旧订阅时长
-        let cache_google = make_cache(make_cloud_snap("Google Play", None, None, None, now_ms));
-        let rep_google = build_account_audit_report_with_known(
-            make_local_with_cli_old_sub(now_ms),
-            Some(&cache_google),
-            &rt,
-            &known,
-        );
-        assert_eq!(rep_google.subscription_renew_label, "周期见 Google Play");
-        assert_eq!(rep_google.subscription_age_days, None);
-
-        // 3. Stripe 且日期全空（且无本地旧订阅起点） → 仍为 "预计续费 未知"
-        let cache_stripe = make_cache(make_cloud_snap("Stripe 直付", None, None, None, now_ms));
-        let mut local_no_sub = LocalAccountAudit {
-            scanned_at_ms: now_ms,
-            ..Default::default()
-        };
-        local_no_sub.desktop.org_id_prefixes = vec!["bce33885".into()];
-        local_no_sub.desktop.latest_active_org_prefix = Some("bce33885".into());
-        local_no_sub.desktop.detected_plan = Some("Pro".into());
-        let rep_stripe = build_account_audit_report_with_known(
-            local_no_sub,
-            Some(&cache_stripe),
-            &rt,
-            &known,
-        );
-        assert_eq!(rep_stripe.subscription_renew_label, "预计续费 未知");
-
-        // 4. 内购但云端有到期日期（甚至传原始 ISO 串）→ 走 "到期 YYYY-MM-DD"（友好日期，不含 T..Z）
-        let cache_apple_end = make_cache(make_cloud_snap(
-            "Apple 内购",
-            None,
-            Some("2027-01-15T08:30:00Z"),
-            Some(SUBSCRIPTION_DATE_KIND_PLAN_ENDING),
-            now_ms,
-        ));
-        let rep_apple_end = build_account_audit_report_with_known(
-            make_local_with_cli_old_sub(now_ms),
-            Some(&cache_apple_end),
-            &rt,
-            &known,
-        );
-        assert_eq!(rep_apple_end.subscription_renew_label, "到期 2027-01-15");
-        assert!(!rep_apple_end.subscription_renew_is_estimated);
-        assert_eq!(
-            rep_apple_end.subscription_age_days, None,
-            "Apple 内购即使云端返回到期日但缺 subscription_created_at，仍不得借用本地 .claude.json 旧订阅天数"
-        );
-
-        // 5. 来源为 next_charge_* → 显示 "下次扣款 YYYY-MM-DD"，不显示 "到期"
-        let cache_next_charge = make_cache(make_cloud_snap(
-            "Stripe 直付",
-            Some("2026-11-25T00:00:00Z"),
-            Some("2027-01-25T15:45:00Z"),
-            Some(SUBSCRIPTION_DATE_KIND_NEXT_CHARGE),
-            now_ms,
-        ));
-        let rep_next_charge = build_account_audit_report_with_known(
-            make_local_with_cli_old_sub(now_ms),
-            Some(&cache_next_charge),
-            &rt,
-            &known,
-        );
-        assert_eq!(
-            rep_next_charge.subscription_renew_label,
-            "下次扣款 2027-01-25"
-        );
-        assert!(!rep_next_charge.subscription_renew_is_estimated);
-    }
-}
+#[path = "subscription_label_tests.rs"]
+mod tests;

@@ -7,7 +7,7 @@
 //! 4. 单日志最多读取尾部 `2 MB`；`.jsonl` 带 `(path, mtime_ms, size)` 内存缓存，严禁阻塞主线程；
 //! 5. `org_level_disabled` 严格不视为风控异常。
 
-use super::mask_email_readable;
+use super::{mask_email_readable, obs, obs::read_text_shared};
 use chrono::{DateTime, Timelike, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -103,39 +103,44 @@ pub fn discover_desktop_data_dirs(
             });
         }
         let pkgs = local.join("Packages");
-        if let Ok(entries) = fs::read_dir(pkgs) {
+        if let Ok(entries) = obs::tap_io("local_read_dir_failed", &pkgs, fs::read_dir(&pkgs)) {
             for ent in entries.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
                 let lower = name.to_ascii_lowercase();
                 if lower.starts_with("claude_") || lower.contains("anthropic") {
-                    let roaming = ent
-                        .path()
-                        .join("LocalCache")
-                        .join("Roaming")
-                        .join("Claude");
-                    let local_msix = ent
-                        .path()
-                        .join("LocalCache")
-                        .join("Local")
-                        .join("Claude");
-                    if roaming.exists() {
-                        out.push(DesktopDataRoot {
-                            kind: format!("MSIX-Roaming({name})"),
-                            dir: roaming,
-                        });
-                    }
-                    if local_msix.exists() {
-                        out.push(DesktopDataRoot {
-                            kind: format!("MSIX-Local({name})"),
-                            dir: local_msix,
-                        });
+                    let roaming = ent.path().join("LocalCache").join("Roaming").join("Claude");
+                    let local_msix = ent.path().join("LocalCache").join("Local").join("Claude");
+                    let local_state = ent.path().join("LocalState");
+                    let local_state_claude = local_state.join("Claude");
+                    let roaming_state = ent.path().join("RoamingState");
+                    let roaming_state_claude = roaming_state.join("Claude");
+                    for (kind_tag, candidate) in [
+                        ("MSIX-Roaming", roaming),
+                        ("MSIX-Local", local_msix),
+                        ("MSIX-LocalState-Claude", local_state_claude),
+                        ("MSIX-LocalState", local_state),
+                        ("MSIX-RoamingState-Claude", roaming_state_claude),
+                        ("MSIX-RoamingState", roaming_state),
+                    ] {
+                        if candidate.exists() {
+                            out.push(DesktopDataRoot {
+                                kind: format!("{kind_tag}({name})"),
+                                dir: candidate,
+                            });
+                        }
                     }
                 }
             }
         }
-        // 同时扫描 Windows 桌面端共享数据目录 %LOCALAPPDATA%\Claude-Data\<pkg>（含 config.json 与 scheduled-tasks.json）
+        // FIX-06 S6：同时扫描 %LOCALAPPDATA%\Claude-Data 根目录本身及其下 <pkg> 子目录（覆盖根级 config.json / plan-usage-history.json）
         let cdata = local.join("Claude-Data");
-        if let Ok(entries) = fs::read_dir(cdata) {
+        if cdata.is_dir() {
+            out.push(DesktopDataRoot {
+                kind: "Claude-Data-Root".into(),
+                dir: cdata.clone(),
+            });
+        }
+        if let Ok(entries) = obs::tap_io("local_read_dir_failed", &cdata, fs::read_dir(&cdata)) {
             for ent in entries.flatten() {
                 let name = ent.file_name().to_string_lossy().to_string();
                 let lower = name.to_ascii_lowercase();
@@ -174,7 +179,7 @@ pub fn open_shared_readonly(path: &Path) -> std::io::Result<File> {
 }
 
 /// 共享只读读取小文本文件（上限 16 MiB，使用 `.take()` 消除先查 metadata 再读的 TOCTOU OOM，同时拦截重解析点）
-pub fn read_text_shared(path: &Path) -> std::io::Result<String> {
+pub(super) fn read_text_shared_raw(path: &Path) -> std::io::Result<String> {
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
     if crate::config::ensure_no_reparse_point_in_path(path, "读取文本安全校验").is_err() {
         return Err(std::io::Error::new(
@@ -391,6 +396,9 @@ pub struct DesktopLogsSummary {
     pub discovered_dirs: Vec<String>,
     pub scanned_log_files: usize,
     pub org_id_prefixes: Vec<String>,
+    /// 桌面端日志与本地配置中观测到的账号标识（`accountId` / `accountUuid`）8 位小写前缀集合（供同账号多组织双端同源消歧）
+    #[serde(default)]
+    pub account_id_prefixes: Vec<String>,
     /// 按最新活跃时间/桌面端 lastActiveOrg 识别出的当前最近登录组织 8 位前缀（避免 BTreeSet 字母序把新号排在老号后面）
     #[serde(default)]
     pub latest_active_org_prefix: Option<String>,
@@ -398,6 +406,15 @@ pub struct DesktopLogsSummary {
     #[serde(default)]
     pub session_dir_org_prefixes: Vec<String>,
     pub account_banned_hits: usize,
+    /// FIX-03：行内明确带 `orgId` 的实锤封禁组织 -> 首次观测到的日志真实毫秒时间戳（无时间戳时为 0）
+    #[serde(default)]
+    pub banned_org_hits: BTreeMap<String, i64>,
+    /// FIX-03：行内未携带任何 `orgId` 的实锤封禁日志命中数（严禁张冠李戴锁死后登录的新健康组织）
+    #[serde(default)]
+    pub unattributed_ban_hits: usize,
+    /// FIX-03：明确命中 `organization_disabled`（组织级停用）的日志条数
+    #[serde(default)]
+    pub organization_disabled_hits: usize,
     pub portal_verify_hits: usize,
     /// 明确在 `portal.anthropic.com/verify?org=...` 等行中解析出的受限组织 8 位前缀（用于精准按 orgId 联动，绝不张冠李戴）
     #[serde(default)]
@@ -611,7 +628,7 @@ pub fn scan_claude_json(path: Option<&Path>, now_ms: i64) -> ClaudeJsonSummary {
             };
         }
     };
-    let val: Value = match serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
+    let val: Value = match obs::tap_json("claude_json_parse_failed", serde_json::from_str(raw.trim_start_matches('\u{feff}'))) {
         Ok(v) => v,
         Err(e) => {
             return ClaudeJsonSummary {
@@ -784,7 +801,7 @@ pub fn scan_credentials_meta(cli_dir: Option<&Path>, now_ms: i64) -> Credentials
             ..Default::default()
         };
     };
-    let parsed_res = serde_json::from_str::<CredentialsMetaRaw>(raw.trim_start_matches('\u{feff}'));
+    let parsed_res = obs::tap_json("credentials_meta_parse_failed", serde_json::from_str::<CredentialsMetaRaw>(raw.trim_start_matches('\u{feff}')));
     // ACC-P1-5：.credentials.json 含明文 accessToken/refreshToken，解析完白名单字段后立即覆写清零堆内存
     crate::account_audit::cloud_probe::zeroize_string(&mut raw);
     let Ok(parsed) = parsed_res else {
@@ -962,7 +979,7 @@ fn scan_extra_endpoint_surfaces(conflicts: &mut Vec<String>) {
         let managed = PathBuf::from(r"C:\ProgramData\ClaudeCode\managed-settings.json");
         if managed.is_file() {
             if let Ok(raw) = read_text_shared(&managed) {
-                if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                if let Ok(val) = obs::parse_value("managed_settings_parse_failed", raw.trim_start_matches('\u{feff}')) {
                     inspect_claude_settings_json_relay_risks(
                         "ProgramData\\ClaudeCode\\managed-settings.json",
                         &val,
@@ -1008,7 +1025,7 @@ fn scan_extra_endpoint_surfaces(conflicts: &mut Vec<String>) {
         let claude_json = crate::config::resolve_claude_json_path();
         if let Some(cj_path) = claude_json.filter(|p| p.is_file()) {
             if let Ok(raw) = read_text_shared(&cj_path) {
-                if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                if let Ok(val) = obs::parse_value("claude_json_aux_parse_failed", raw.trim_start_matches('\u{feff}')) {
                     if let Some(projs) = val.get("projects").and_then(|v| v.as_object()) {
                         for proj_dir_str in projs.keys().take(16) {
                             let pdir = PathBuf::from(proj_dir_str);
@@ -1044,7 +1061,7 @@ fn scan_extra_endpoint_surfaces(conflicts: &mut Vec<String>) {
                                     && sp.is_file()
                                 {
                                     if let Ok(sraw) = read_text_shared(&sp) {
-                                        if let Ok(sval) = serde_json::from_str::<Value>(
+                                        if let Ok(sval) = obs::parse_value("project_settings_parse_failed",
                                             sraw.trim_start_matches('\u{feff}'),
                                         ) {
                                             let proj_name = pdir
@@ -1073,7 +1090,7 @@ fn scan_extra_endpoint_surfaces(conflicts: &mut Vec<String>) {
             let ide_settings = roaming.join(ide).join("User").join("settings.json");
             if ide_settings.is_file() {
                 if let Ok(raw) = read_text_shared(&ide_settings) {
-                    if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                    if let Ok(val) = obs::parse_value("ide_settings_parse_failed", raw.trim_start_matches('\u{feff}')) {
                         for prop in [
                             "claude-code.environmentVariables",
                             "claudeCode.environmentVariables",
@@ -1112,7 +1129,7 @@ fn dir_file_stats_bounded(dir: &Path, depth: usize) -> (usize, u64) {
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return (0, 0);
     }
-    let Ok(rd) = fs::read_dir(dir) else {
+    let Ok(rd) = obs::tap_io("local_read_dir_failed", dir, fs::read_dir(dir)) else {
         return (0, 0);
     };
     let mut files = 0usize;
@@ -1142,7 +1159,7 @@ fn scan_scheduled_tasks_dir_split(dir: &Path, now_ms: i64, depth: usize) -> (usi
     if depth > 4 || !dir.exists() {
         return (0, 0);
     }
-    let Ok(rd) = fs::read_dir(dir) else {
+    let Ok(rd) = obs::tap_io("local_read_dir_failed", dir, fs::read_dir(dir)) else {
         return (0, 0);
     };
     let mut active = 0usize;
@@ -1190,7 +1207,7 @@ fn count_desktop_active_scheduled_tasks(roots: &[DesktopDataRoot]) -> usize {
             if depth > 3 {
                 continue;
             }
-            let Ok(rd) = fs::read_dir(&dir) else {
+            let Ok(rd) = obs::tap_io("local_read_dir_failed", &dir, fs::read_dir(&dir)) else {
                 continue;
             };
             for ent in rd.flatten() {
@@ -1211,7 +1228,7 @@ fn count_desktop_active_scheduled_tasks(roots: &[DesktopDataRoot]) -> usize {
                     }
                 } else if fname == "scheduled-tasks.json" && seen_paths.insert(p.clone()) {
                     if let Ok(raw) = read_text_shared(&p) {
-                        if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                        if let Ok(val) = obs::parse_value("scan_json_parse_failed", raw.trim_start_matches('\u{feff}')) {
                             if let Some(arr) = val.get("scheduledTasks").and_then(|v| v.as_array()) {
                                 let enabled_cnt = arr
                                     .iter()
@@ -1330,7 +1347,7 @@ pub fn scan_settings_and_hygiene_at(
                 super::statusline_bridge::inspect_statusline_bridge_state(Some(&raw), cur_exe.as_deref());
             summary.statusline_bridge_enabled = sl_enabled;
             summary.statusline_bridge_path_stale = sl_stale;
-            if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+            if let Ok(val) = obs::parse_value("cli_settings_parse_failed", raw.trim_start_matches('\u{feff}')) {
                 if let Some(env_map) = val.get("env").and_then(|e| e.as_object()) {
                     for k in PRIVACY_ENV_KEYS {
                         let enabled = env_map
@@ -1392,7 +1409,7 @@ pub fn scan_settings_and_hygiene_at(
     // backups/.claude.json.backup.* 反查脱敏账号信息
     let backups_dir = dir.join("backups");
     let mut backup_map: BTreeMap<String, BackupAccountRecord> = BTreeMap::new();
-    if let Ok(rd) = fs::read_dir(&backups_dir) {
+    if let Ok(rd) = obs::tap_io("local_read_dir_failed", &backups_dir, fs::read_dir(&backups_dir)) {
         for ent in rd.flatten() {
             let fname = ent.file_name().to_string_lossy().to_string();
             if !fname.contains(".claude.json.backup") {
@@ -1400,7 +1417,7 @@ pub fn scan_settings_and_hygiene_at(
             }
             summary.backup_file_count += 1;
             if let Ok(raw) = read_text_shared(&ent.path()) {
-                if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
+                if let Ok(val) = obs::parse_value("backup_settings_parse_failed", raw.trim_start_matches('\u{feff}')) {
                     let oa = val.get("oauthAccount");
                     if let Some(org_prefix) = prefix8(
                         oa.and_then(|o| o.get("organizationUuid"))
@@ -1489,7 +1506,7 @@ fn parse_jsonl_turns_cached(path: &Path, mtime_ms: i64, size: u64) -> Vec<JsonlT
             if !line.contains("\"usage\"") {
                 continue;
             }
-            let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            let Ok(obj) = obs::tap_json("jsonl_line_parse_failed", serde_json::from_str::<Value>(line)) else {
                 continue;
             };
             let usage = obj
@@ -1590,7 +1607,7 @@ pub fn scan_offline_jsonl_behavior_with_desktop(
             if depth > max_depth {
                 continue;
             }
-            let Ok(rd) = fs::read_dir(&cur) else {
+            let Ok(rd) = obs::tap_io("local_read_dir_failed", &cur, fs::read_dir(&cur)) else {
                 continue;
             };
             for ent in rd.flatten() {
@@ -1730,7 +1747,7 @@ pub fn scan_desktop_plan_usage_detail_for_org(
         let Ok(raw) = read_text_shared(&p) else {
             continue;
         };
-        let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        let Ok(val) = obs::parse_value("scan_json_parse_failed", raw.trim_start_matches('\u{feff}')) else {
             continue;
         };
         let Some(samples) = val.get("samples").and_then(|v| v.as_array()) else {
@@ -1892,7 +1909,7 @@ pub fn scan_statusline_quota_from(path: &Path) -> Option<CachedUsageSummary> {
     }
     let raw = read_text_shared(path).ok()?;
     let parsed: super::statusline_bridge::StatusLineQuotaFile =
-        serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+        obs::tap_json("statusline_quota_parse_failed", serde_json::from_str(raw.trim_start_matches('\u{feff}'))).ok()?;
     if parsed.five_hour_pct.is_none() && parsed.seven_day_pct.is_none() {
         return None;
     }
@@ -1980,89 +1997,127 @@ pub fn quota_watch_dirs(ctx: &ProfileContext) -> Vec<PathBuf> {
     dirs_out
 }
 
-/// R2-P0-4：解析日志行首时间戳为 epoch 毫秒。
-/// 优先按完整 RFC3339（含 UTC `Z` 或 `±HH:MM` 时区偏移）精确转换，彻底根治 UTC+8 用户把 UTC 日志当本地时间解析倒退 8 小时的问题；
-/// 仅当原始时间戳不含时区后缀时才回退按本机 `Local` 解析。
+/// R2-P0-4：解析日志行首时间戳为 epoch 毫秒（委托 `log_line_classifier::parse_claude_log_timestamp`）
 pub fn parse_local_log_ts_ms(ts: &str) -> Option<i64> {
-    use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
-    let trimmed = ts
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches([':', '-', '+', '.']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.timestamp_millis());
-    }
-    // 兼容空格分隔但带时区的日志格式（如 "2026-04-06 14:22:10Z" / "2026-04-06 14:22:10.123+00:00"）
-    if trimmed.len() >= 20 && trimmed.as_bytes().get(10) == Some(&b' ') {
-        let mut rfc_cand = trimmed.to_string();
-        rfc_cand.replace_range(10..11, "T");
-        if let Ok(dt) = DateTime::parse_from_rfc3339(&rfc_cand) {
-            return Some(dt.timestamp_millis());
-        }
-    }
-    // P0-8：兼容无冒号时区偏移格式（如 `2026-04-06T22:22:10+0800` / `2026-04-06 22:22:10.123+0800`）
-    for tz_fmt in [
-        "%Y-%m-%dT%H:%M:%S%.f%z",
-        "%Y-%m-%d %H:%M:%S%.f%z",
-        "%Y-%m-%dT%H:%M:%S%z",
-        "%Y-%m-%d %H:%M:%S%z",
-    ] {
-        if let Ok(dt) = DateTime::parse_from_str(trimmed, tz_fmt) {
-            return Some(dt.timestamp_millis());
-        }
-    }
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
-    ] {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Local
-                .from_local_datetime(&naive)
-                .earliest()
-                .map(|dt| dt.timestamp_millis());
-        }
-    }
-    None
+    super::log_line_classifier::parse_claude_log_timestamp(ts).and_then(|(_, ms)| ms)
 }
 
-/// R2-P0-4 / P0-8：从日志行首提取完整时间戳（支持前导 `[`、小数毫秒、`Z`、`±HH:MM` 与 `±HHMM` 时区后缀，遇 `Z` 立即终止防吞尾随 `:`），返回 `(展示用文本, epoch_ms)`
+/// R2-P0-4 / FIX-03：统一复用 `log_line_classifier::parse_claude_log_timestamp`，根除 UTC 日志 8h 偏移
 pub fn extract_log_line_timestamp(trimmed: &str) -> Option<(String, Option<i64>)> {
-    let s = trimmed.strip_prefix('[').unwrap_or(trimmed);
-    let b = s.as_bytes();
-    if b.len() < 19
-        || !s.is_char_boundary(19)
-        || !b[..19].iter().all(|c| c.is_ascii())
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || !matches!(b[10], b'T' | b't' | b' ')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    let mut end = 19usize;
-    while end < b.len() {
-        let ch = b[end];
-        if matches!(ch, b'Z' | b'z') {
-            end += 1;
-            break;
+    super::log_line_classifier::parse_claude_log_timestamp(trimmed)
+}
+
+fn collect_root_session_dirs_and_config_orgs(
+    root_dir: &Path,
+    session_dir_set: &mut BTreeSet<String>,
+    org_set: &mut BTreeSet<String>,
+    account_set: &mut BTreeSet<String>,
+    config_active_org: &mut Option<String>,
+) {
+    let is_uuid_like = |s: &str| -> bool {
+        s.len() >= 32
+            && s.contains('-')
+            && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    };
+    for sub_rel in [
+        &["local-agent-mode-sessions", "skills-plugin"][..],
+        &["local-agent-mode-sessions"][..],
+        &["claude-code-sessions"][..],
+    ] {
+        let mut dir_p = root_dir.to_path_buf();
+        for seg in sub_rel {
+            dir_p.push(seg);
         }
-        if ch.is_ascii_digit() || matches!(ch, b'.' | b'+' | b'-' | b':') {
-            end += 1;
-        } else {
-            break;
+        if let Ok(rd) = obs::tap_io("local_read_dir_failed", &dir_p, fs::read_dir(&dir_p)) {
+            for ent in rd.flatten() {
+                if ent.path().is_dir() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if is_uuid_like(&name) {
+                        if let Some(p8) = prefix8(Some(&name)) {
+                            session_dir_set.insert(p8);
+                        }
+                    }
+                }
+            }
         }
     }
-    let raw_token = s[..end].trim_end_matches([':', '-', '+', '.']);
-    let ts_ms = parse_local_log_ts_ms(raw_token);
-    let display = s[..19].replace(['T', 't'], " ");
-    Some((display, ts_ms))
+
+    let desktop_cfg = root_dir.join("config.json");
+    if desktop_cfg.is_file() {
+        if let Ok(raw) = read_text_shared(&desktop_cfg) {
+            if let Ok(val) = obs::parse_value("desktop_config_parse_failed", raw.trim_start_matches('\u{feff}')) {
+                if let Some(obj) = val.as_object() {
+                    for (k, v) in obj {
+                        if let Some(rest) = k.strip_prefix("dxt:allowlistEnabled:") {
+                            if let Some(p8) = prefix8(Some(rest)) {
+                                org_set.insert(p8);
+                            }
+                        }
+                        if k == "accountUuid" || k == "account_uuid" {
+                            if let Some(p8) = prefix8(v.as_str()) {
+                                account_set.insert(p8);
+                            }
+                        }
+                        if k == "orgUuid" || k == "lastActiveOrg" {
+                            if let Some(p8) = prefix8(v.as_str()) {
+                                org_set.insert(p8.clone());
+                                if k == "lastActiveOrg" || config_active_org.is_none() {
+                                    *config_active_org = Some(p8);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(tc) = obj.get("oauth:tokenCache").and_then(|v| v.as_object()) {
+                        for sub in tc.values() {
+                            if let Some(p8) = prefix8(
+                                sub.get("orgUuid")
+                                    .or_else(|| sub.get("organizationUuid"))
+                                    .and_then(|x| x.as_str()),
+                            ) {
+                                org_set.insert(p8);
+                            }
+                            if let Some(a8) = prefix8(
+                                sub.get("accountUuid")
+                                    .or_else(|| sub.get("account_uuid"))
+                                    .and_then(|x| x.as_str()),
+                            ) {
+                                account_set.insert(a8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_non_mcp_log_orgs_and_accounts(
+    text: &str,
+    re_org: &Regex,
+    org_set: &mut BTreeSet<String>,
+    account_set: &mut BTreeSet<String>,
+) {
+    static RE_ACCT: OnceLock<Regex> = OnceLock::new();
+    let re_acct = RE_ACCT.get_or_init(|| {
+        Regex::new(r#"(?i)(?:accountId|account_uuid|accountUuid)["'=:\s]+([a-z0-9_-]{8,64})"#)
+            .unwrap()
+    });
+    for caps in re_org.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            let p8: String = m.as_str().chars().take(8).collect();
+            if p8.len() == 8 {
+                org_set.insert(p8.to_ascii_lowercase());
+            }
+        }
+    }
+    for caps in re_acct.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            let p8: String = m.as_str().chars().take(8).collect();
+            if p8.len() >= 4 {
+                account_set.insert(p8.to_ascii_lowercase());
+            }
+        }
+    }
 }
 
 /// 扫描桌面端日志（单文件尾读 <= 2MB，共享只读）
@@ -2074,7 +2129,7 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
 
     let re_org = RE_ORG.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:orgId|organization_uuid|organizationId|[?&]org)["'=:\s]+([a-f0-9-]{8,36})"#,
+            r#"(?i)(?:(?:orgId|organization_uuid|organizationId|[?&]org)["'=:\s]+|/organizations/)([a-f0-9-]{8,36})"#,
         )
         .unwrap()
     });
@@ -2087,6 +2142,7 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
 
     let mut summary = DesktopLogsSummary::default();
     let mut org_set: BTreeSet<String> = BTreeSet::new();
+    let mut account_set: BTreeSet<String> = BTreeSet::new();
     let mut config_active_org: Option<String> = None;
     // P1-C1：严格使用 epoch_ms (i64) 比较时序，彻底禁止截断去时区的字符串比较导致 UTC+8 倒退 8 小时
     let mut latest_log_org: Option<(i64, String)> = None; // (epoch_ms, org_prefix8)
@@ -2094,82 +2150,21 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
     let mut session_dir_set: BTreeSet<String> = BTreeSet::new();
     let mut sample_map: BTreeMap<String, LocalLogSample> = BTreeMap::new();
 
-    let is_uuid_like = |s: &str| -> bool {
-        s.len() >= 32
-            && s.contains('-')
-            && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-    };
-
     for root in roots {
         if !root.dir.exists() {
             continue;
         }
         summary.discovered_dirs.push(root.kind.clone());
-
-        // 仅扫描 Claude-Data 会话目录的子文件夹名（如 local-agent-mode-sessions/skills-plugin/<orgUuid> 或 claude-code-sessions/<acctUuid>），
-        // 绝不读取聊天正文，仅用于如实提示残留的旧号工作目录（需用户勾选「个人 MCP 配置与本地工作会话」才清理）
-        for sub_rel in [
-            &["local-agent-mode-sessions", "skills-plugin"][..],
-            &["local-agent-mode-sessions"][..],
-            &["claude-code-sessions"][..],
-        ] {
-            let mut dir_p = root.dir.clone();
-            for seg in sub_rel {
-                dir_p.push(seg);
-            }
-            if let Ok(rd) = fs::read_dir(&dir_p) {
-                for ent in rd.flatten() {
-                    if ent.path().is_dir() {
-                        let name = ent.file_name().to_string_lossy().to_string();
-                        if is_uuid_like(&name) {
-                            if let Some(p8) = prefix8(Some(&name)) {
-                                session_dir_set.insert(p8);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 同步只读提取桌面端 config.json 中的 orgUuid / dxt:allowlistEnabled:<uuid>（不触碰 OAuth token）
-        let desktop_cfg = root.dir.join("config.json");
-        if desktop_cfg.is_file() {
-            if let Ok(raw) = read_text_shared(&desktop_cfg) {
-                if let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) {
-                    if let Some(obj) = val.as_object() {
-                        for (k, v) in obj {
-                            if let Some(rest) = k.strip_prefix("dxt:allowlistEnabled:") {
-                                if let Some(p8) = prefix8(Some(rest)) {
-                                    org_set.insert(p8);
-                                }
-                            }
-                            if k == "orgUuid" || k == "lastActiveOrg" {
-                                if let Some(p8) = prefix8(v.as_str()) {
-                                    org_set.insert(p8.clone());
-                                    if k == "lastActiveOrg" || config_active_org.is_none() {
-                                        config_active_org = Some(p8);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(tc) = obj.get("oauth:tokenCache").and_then(|v| v.as_object()) {
-                            for sub in tc.values() {
-                                if let Some(p8) = prefix8(
-                                    sub.get("orgUuid")
-                                        .or_else(|| sub.get("organizationUuid"))
-                                        .and_then(|x| x.as_str()),
-                                ) {
-                                    org_set.insert(p8);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        collect_root_session_dirs_and_config_orgs(
+            &root.dir,
+            &mut session_dir_set,
+            &mut org_set,
+            &mut account_set,
+            &mut config_active_org,
+        );
 
         let logs_dir = root.dir.join("logs");
-        let Ok(rd) = fs::read_dir(&logs_dir) else {
+        let Ok(rd) = obs::tap_io("local_read_dir_failed", &logs_dir, fs::read_dir(&logs_dir)) else {
             continue;
         };
         for ent in rd.flatten() {
@@ -2195,21 +2190,16 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                     }
                 }
             }
-            let Ok(text) = read_tail_shared(&p, MAX_LOG_TAIL_BYTES) else {
+            let is_mcp_log = super::log_line_classifier::is_mcp_log_filename(&fname);
+            let Ok(text) = obs::read_tail(&p, MAX_LOG_TAIL_BYTES) else {
                 continue;
             };
             summary.scanned_log_files += 1;
 
-            for caps in re_org.captures_iter(&text) {
-                if let Some(m) = caps.get(1) {
-                    let p8: String = m.as_str().chars().take(8).collect();
-                    if p8.len() == 8 {
-                        org_set.insert(p8.to_ascii_lowercase());
-                    }
-                }
+            // FIX-03 + P1-1：必须在 !is_mcp_log 守卫下才提取 orgId 与 accountId，防止 mcp-server.log 中的第三方标识污染本机账号集合
+            if !is_mcp_log {
+                collect_non_mcp_log_orgs_and_accounts(&text, re_org, &mut org_set, &mut account_set);
             }
-
-            let is_mcp_log = fname.to_ascii_lowercase().contains("mcp");
             let mut last_ts = String::new();
             let mut last_ts_ms: Option<i64> = None;
             let mut lines_since_ts: usize = 0;
@@ -2291,15 +2281,35 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                     entry.file_ref = format!("{fname}:{line_no}");
                 };
 
-                // ACC-P1-1：复用 disambiguate 统一封号真源（与 watchdog/preflight 三方 100% 一致）
-                if crate::account_audit::disambiguate::is_confirmed_ban_log_line(&lower) {
+                // ACC-P1-1 + FIX-03：统一调用单行词法分类器（排除布尔 false、成功续期、len=1300 与单独 400 invalid_grant），并精确按行内 orgId 归属封号主体
+                let line_cls = super::log_line_classifier::classify_claude_log_line(trimmed);
+                if line_cls.is_confirmed_account_ban {
                     summary.account_banned_hits += 1;
+                    if line_cls.is_organization_disabled {
+                        summary.organization_disabled_hits += 1;
+                    }
+                    let line_orgs = super::log_line_classifier::extract_line_org_prefixes8(trimmed);
+                    if line_orgs.is_empty() {
+                        summary.unattributed_ban_hits += 1;
+                    } else {
+                        let hit_ts = last_ts_ms.unwrap_or(0);
+                        for org_p8 in line_orgs {
+                            summary
+                                .banned_org_hits
+                                .entry(org_p8)
+                                .and_modify(|prev| {
+                                    if (*prev <= 0 && hit_ts > 0)
+                                        || (hit_ts > 0 && hit_ts < *prev)
+                                    {
+                                        *prev = hit_ts;
+                                    }
+                                })
+                                .or_insert(hit_ts);
+                        }
+                    }
                     push_sample("account_banned", trimmed);
                 }
-                if lower.contains("portal.anthropic.com/verify")
-                    || lower.contains("can't receive replies from claude")
-                    || lower.contains("withpersona.com")
-                {
+                if !line_cls.verify_confirmed_tags.is_empty() {
                     summary.portal_verify_hits += 1;
                     let hit_ts_ms = last_ts_ms;
                     if let Some(ts_ms) = hit_ts_ms {
@@ -2345,9 +2355,10 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                     push_sample("cross_org_404", trimmed);
                 }
                 if ((lower.contains("authorize returned 403") || lower.contains("oauth failed"))
-                    && lower.contains("permission_error"))
-                    || (lower.contains("permission_error")
-                        && (lower.contains("len=164") || lower.contains("len=156")))
+                    && super::log_line_classifier::has_affirmative_keyword(&lower, "permission_error"))
+                    || (super::log_line_classifier::has_affirmative_keyword(&lower, "permission_error")
+                        && (super::log_line_classifier::has_exact_len_token(&lower, 164)
+                            || super::log_line_classifier::has_exact_len_token(&lower, 156)))
                 {
                     summary.oauth_403_hits += 1;
                     push_sample("oauth_403", trimmed);
@@ -2487,6 +2498,7 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
     }
 
     summary.org_id_prefixes = org_set.into_iter().collect();
+    summary.account_id_prefixes = account_set.into_iter().collect();
     summary.latest_active_org_prefix = latest_log_org
         .map(|(_, o)| o)
         .or(config_active_org)
@@ -2699,127 +2711,8 @@ mod tests {
         assert!(!serialized.contains("SUPER-SECRET"));
         assert!(!serialized.contains("steven.chen88@gmail.com"));
     }
-
-    #[test]
-    fn graceful_degradation_on_missing_and_corrupted_files() {
-        let dir = tempdir().unwrap();
-        let bad_json = dir.path().join(".claude.json");
-        fs::write(&bad_json, "{not-valid-json").unwrap();
-
-        let ctx = ProfileContext {
-            profile_id: "broken".into(),
-            cli_config_dir: Some(dir.path().join("nonexistent-cli")),
-            claude_json_path: Some(bad_json),
-            desktop_data_dirs: Vec::new(),
-            expected_geo: None,
-            bound_proxy_port: None,
-            scan_system_env: false,
-        };
-
-        let report = scan_local_profile(&ctx);
-        assert!(report.claude_json.exists);
-        assert!(report.claude_json.parse_error.is_some());
-        assert!(!report.cross_client_org_mismatch);
-        assert_eq!(report.hygiene.privacy_enabled_count, 0);
-    }
-
-    #[test]
-    fn r2_p0_4_rfc3339_utc_z_portal_timestamp_not_shifted_by_local_tz() {
-        let (disp_z, ms_z) = extract_log_line_timestamp(
-            "[2026-04-06T14:22:10.123Z] WARN portal.anthropic.com/verify?org=abcd1234",
-        )
-        .expect("should extract bracketed RFC3339 Z timestamp");
-        assert_eq!(disp_z, "2026-04-06 14:22:10");
-        let expected_ms = chrono::DateTime::parse_from_rfc3339("2026-04-06T14:22:10.123Z")
-            .unwrap()
-            .timestamp_millis();
-        assert_eq!(
-            ms_z,
-            Some(expected_ms),
-            "UTC Z 时间戳必须严格按 UTC 解析，绝不能被本机 UTC+8 偏移倒退 8 小时"
-        );
-
-        let (_, ms_offset) =
-            extract_log_line_timestamp("2026-04-06T22:22:10.123+08:00 INFO portal")
-                .expect("should extract +08:00 timestamp");
-        assert_eq!(ms_offset, Some(expected_ms));
-
-        // P0-8：遇 Z 立即截停防吞尾随冒号，且支持无冒号 +0800 偏移
-        let (_, ms_z_colon) =
-            extract_log_line_timestamp("2026-04-06T14:22:10.123Z: WARN portal.anthropic.com/verify")
-                .expect("should extract Z with trailing colon");
-        assert_eq!(ms_z_colon, Some(expected_ms));
-
-        let (_, ms_no_colon_tz) =
-            extract_log_line_timestamp("2026-04-06T22:22:10.123+0800 WARN portal.anthropic.com/verify")
-                .expect("should extract +0800 without colon");
-        assert_eq!(ms_no_colon_tz, Some(expected_ms));
-
-        // P1-C4：mcp-*.log 中的第三方 OAuth invalid_grant 绝不可污染主账号 account_banned_hits
-        let tmp = tempfile::tempdir().unwrap();
-        let logs = tmp.path().join("logs");
-        fs::create_dir_all(&logs).unwrap();
-        fs::write(
-            logs.join("mcp-server-github.log"),
-            "2026-04-06T14:22:10.123Z: [error] HTTP 400 invalid_grant oauth token revoked\n",
-        )
-        .unwrap();
-        let summary = scan_desktop_logs(&[DesktopDataRoot {
-            kind: "Test".into(),
-            dir: tmp.path().to_path_buf(),
-        }]);
-        assert_eq!(summary.account_banned_hits, 0, "MCP 插件日志绝不误杀主号永封");
-        assert_eq!(summary.mcp_error_hits, 1);
-
-        // v0.4.35 + 红队负例：PreviewContext 本地重置不计入 disconnect_hits，但真实 1006 与 127.0.0.1:7897 本地代理重置必须保留
-        fs::write(
-            logs.join("main.log"),
-            "\
-2026-12-07 06:02:56 [warn] [PreviewContext] Load failed, retry {
-  serverId: 'preview-local_0af26fca-3c96-4ed8-8b49-ed76c1988df7',
-  tabId: 'tab-7',
-  errorCode: -101,
-  errorDescription: 'ERR_CONNECTION_RESET',
-  attempt: 1,
-  maxRetries: 5,
-  heldRetries: 0
 }
-2026-12-07 06:03:00 [info] [PreviewContext] Server stopped
-  Error: net::ERR_CONNECTION_RESET
-2026-12-07 06:03:05 [error] request via http://127.0.0.1:7897 failed: ERR_CONNECTION_RESET
-2026-12-07 04:13:47 [info] [remote-tools-device] socket closed: 1006
-",
-        )
-        .unwrap();
-        let summary2 = scan_desktop_logs(&[DesktopDataRoot {
-            kind: "Test".into(),
-            dir: tmp.path().to_path_buf(),
-        }]);
-        assert_eq!(
-            summary2.disconnect_hits, 3,
-            "应保留 1006、127.0.0.1:7897 代理重置与单行 PreviewContext 后的无时间戳 ERR_CONNECTION_RESET 共 3 条，仅降噪多行 PreviewContext 块内的 1 条"
-        );
 
-        // v0.4.33：30s 内 authenticated 自愈且无 403 的 1006 自动降级不计入 disconnect_hits；伴随 403 的 1006 必须保留
-        fs::write(
-            logs.join("main.log"),
-            "\
-2026-12-07 08:19:28 [info] [remote-tools-device] socket closed: 1006
-2026-12-07 08:19:32 [info] [remote-tools-device] authenticated
-2026-12-07 08:25:00 [info] [remote-tools-device] socket closed: 1006
-2026-12-07 08:25:02 [error] POST /api/event returned 403 credential: cookie withheld (182 chars)
-2026-12-07 08:25:05 [info] [remote-tools-device] authenticated
-",
-        )
-        .unwrap();
-        let summary3 = scan_desktop_logs(&[DesktopDataRoot {
-            kind: "Test".into(),
-            dir: tmp.path().to_path_buf(),
-        }]);
-        assert_eq!(
-            summary3.disconnect_hits, 1,
-            "08:19:28 自愈无 403 的 1006 应自动降级，仅保留 08:25:00 伴随 403 的 1 条"
-        );
-        assert_eq!(summary3.cookie_403_hits, 1);
-    }
-}
+#[cfg(test)]
+#[path = "local_scan_tail_tests.rs"]
+mod local_scan_tail_tests;

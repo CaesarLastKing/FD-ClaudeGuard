@@ -133,6 +133,12 @@
   font-weight: 500;
   box-shadow: var(--seg-thumb-shadow);
 }
+.audit-seg-btn.has-warn-hint:not(.active) {
+  color: var(--warning-fg);
+}
+.audit-seg-btn.has-danger-hint:not(.active) {
+  color: var(--bad-fg);
+}
 
 /* Master-Detail 双栏骨架（宽屏自适应放宽，避免左两栏偏小） */
 .audit-workspace {
@@ -421,6 +427,14 @@
 .audit-live-pulse:hover {
   border-color: var(--border-card-hover);
   box-shadow: var(--shadow-card-hover);
+}
+.audit-live-pulse.is-warn-card,
+.audit-live-pulse.is-warn-card:hover {
+  border-color: var(--warning-border);
+}
+.audit-live-pulse.is-danger-card,
+.audit-live-pulse.is-danger-card:hover {
+  border-color: var(--bad-border);
 }
 
 .audit-foot-hint {

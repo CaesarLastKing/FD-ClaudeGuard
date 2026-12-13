@@ -5,10 +5,7 @@ export type AuditSubTab = "audit" | "logs";
 export type CheckStatus = "ok" | "fail" | "warn";
 export type CheckPart = "must" | "opt";
 
-export interface WindowPos {
-  x: number;
-  y: number;
-}
+export interface WindowPos { x: number; y: number; }
 
 export interface AppConfig {
   configSchemaVersion?: number;
@@ -140,6 +137,7 @@ export interface GuardSnapshot {
   latencyLabel: string;
   bgClaudeProcs: number;
   killSwitchActive: boolean;
+  killSwitchFirewallApplied?: boolean | null;
   killHoldActive?: boolean;
   killHoldRemainingSecs?: number;
   killHoldBlockedCount?: number;
@@ -241,6 +239,7 @@ export interface FixResult {
   itemId: string;
   success: boolean;
   requiresManualStep: boolean;
+  actionOk?: boolean | null;
   message: string;
   report: PreflightReport;
   snapshot: GuardSnapshot;
@@ -367,6 +366,7 @@ export interface KillSwitchState {
   ruleName: string;
   targetExe: string | null;
   firewallApplied: boolean;
+  firewallEvidenceKnown?: boolean;
   claudeConnectionsClosed: number;
   killedProcesses: number;
   telemetryClearedBytes: number;
@@ -647,6 +647,7 @@ export interface ClaudeJsonSummary {
   accountAgeDays?: number | null;
   accountAgeHours?: number | null;
   subscriptionCreatedAt?: string | null;
+  subscriptionCreatedAtSource?: string | null;
   subscriptionAgeDays?: number | null;
   subscriptionAgeHours?: number | null;
   firstStartTime?: string | null;
@@ -844,7 +845,6 @@ export interface AccountAuditReport {
   localDeviceAgeHours?: number | null;
   subscriptionRenewLabel: string;
   subscriptionRenewIsEstimated: boolean;
-
   workspaceGeo?: string | null;
   exitCountry?: string | null;
   exitColo?: string | null;

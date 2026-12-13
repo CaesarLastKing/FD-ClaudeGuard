@@ -1,11 +1,19 @@
 mod conn_parse;
+mod conn_close;
+mod live_conns;
+pub use live_conns::*;
+mod snap_sync;
+pub use snap_sync::*;
+pub(crate) mod obs;
+mod rule_match;
+pub(crate) use rule_match::{decode_reg_sz_utf16le, matches_guard_firewall_rule_record};
 pub(crate) mod safety;
 pub use conn_parse::{
     mihomo_connections_need_local_port_lookup, mihomo_connections_value_need_local_port_lookup,
     parse_claude_connections_value_with_options, parse_claude_connections_with_options,
 };
 
-use crate::mihomo::{discover_endpoint, mihomo_request, MihomoEndpoint};
+use crate::mihomo::{mihomo_request, MihomoEndpoint};
 use crate::process::{
     kill_claude_process_tree, resolve_all_claude_firewall_targets, resolve_claude_exe_path,
 };
@@ -13,7 +21,6 @@ pub use crate::process::surface::classify_connection_client_surface;
 use crate::process::surface::is_browser_process_name;
 use crate::protocol::FD_ERR_KILL_SWITCH;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 全进程热熔断并发抢占锁，防止 2s 哨兵、500ms 雷达与预检三条路径同时重复落锁
@@ -30,10 +37,19 @@ impl Drop for KillSwitchTriggerGuard {
 
 /// 尝试以原子 CAS 抢占全进程熔断执行权；若已有路径正在执行熔断，返回 None
 pub fn try_acquire_killswitch_trigger_lock() -> Option<KillSwitchTriggerGuard> {
-    KILLSWITCH_TRIGGERING
+    let guard = KILLSWITCH_TRIGGERING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .ok()
-        .map(|_| KillSwitchTriggerGuard)
+        .map(|_| KillSwitchTriggerGuard);
+    if guard.is_none() {
+        obs::note("INFO", "killswitch", "killswitch_trigger_skipped", "busy", None, "已有路径正在执行熔断，本次触发被并发锁挡下", None);
+    }
+    guard
+}
+
+/// M-01：查询全进程热熔断锁是否正处于执行中（供手动触发命令有界轮询等待终态）
+pub fn is_killswitch_triggering() -> bool {
+    KILLSWITCH_TRIGGERING.load(Ordering::SeqCst)
 }
 
 /// 增量 15 + ND-04：本工具写入的全部 Windows Defender 防火墙规则统一固定前缀
@@ -387,7 +403,6 @@ pub fn classify_claude_domain_purpose(
         )
     }
 }
-
 /// 4 层紧急防回传 / 防火墙熔断状态
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -401,6 +416,9 @@ pub struct KillSwitchState {
     pub telemetry_cleared_bytes: u64,
     pub reason: String,
     pub updated_at: String,
+    /// M-01：标记本次熔断态是否携带明确的防火墙写入实测结论（残留恢复路径为 false -> GuardSnapshot 透传 None）
+    #[serde(default)]
+    pub firewall_evidence_known: bool,
 }
 
 impl Default for KillSwitchState {
@@ -415,6 +433,7 @@ impl Default for KillSwitchState {
             telemetry_cleared_bytes: 0,
             reason: String::new(),
             updated_at: String::new(),
+            firewall_evidence_known: false,
         }
     }
 }
@@ -775,69 +794,6 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-type LiveConnCfgCache = (std::time::Instant, Vec<String>, Vec<String>, bool);
-static LIVE_CONN_CFG_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<LiveConnCfgCache>>> =
-    std::sync::OnceLock::new();
-
-fn load_live_conn_domain_rules_cached() -> (Vec<String>, Vec<String>, bool) {
-    let lock = LIVE_CONN_CFG_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some((ts, ref claude, ref reject, lock_cf)) = *guard {
-            if ts.elapsed() < std::time::Duration::from_secs(5) {
-                return (claude.clone(), reject.clone(), lock_cf);
-            }
-        }
-    }
-    let cfg = crate::config::load_config(&crate::config::default_config_path());
-    let val = (
-        cfg.custom_claude_domains,
-        cfg.custom_reject_domains,
-        cfg.lock_cf_and_stripe_to_claude,
-    );
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((std::time::Instant::now(), val.0.clone(), val.1.clone(), val.2));
-    }
-    val
-}
-
-/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接，区分「拉取成功（含空列表）」与「请求/解析失败（None）」；
-/// 供防泄漏雷达与网页端流量追踪器在瞬态拉取失败时保留基线，防止误清连接表导致恢复首拍集体误判活跃。
-pub async fn try_get_live_claude_connections_on(ep: &MihomoEndpoint) -> Option<Vec<ClaudeConn>> {
-    let Ok((200, body)) = mihomo_request(ep, "GET", "/connections", None).await else {
-        return None;
-    };
-    tokio::task::spawn_blocking(move || {
-        let val = serde_json::from_str::<Value>(&body).ok()?;
-        let (tcp_map, udp_map) = if mihomo_connections_value_need_local_port_lookup(&val) {
-            build_local_port_process_map()
-        } else {
-            (
-                std::collections::HashMap::new(),
-                std::collections::HashMap::new(),
-            )
-        };
-        let (custom_claude, custom_reject, lock_cf) = load_live_conn_domain_rules_cached();
-        Some(parse_claude_connections_value_with_options(
-            &val,
-            &tcp_map,
-            &udp_map,
-            &custom_claude,
-            &custom_reject,
-            lock_cf,
-        ))
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// 在已发现的 Mihomo 端点上实时拉取 Claude 相关连接（失败回退空表，供列表展示接口使用）
-pub async fn get_live_claude_connections_on(ep: &MihomoEndpoint) -> Vec<ClaudeConn> {
-    try_get_live_claude_connections_on(ep)
-        .await
-        .unwrap_or_default()
-}
-
 /// 毫秒级自动掐断明确直连（DIRECT）或命中禁区节点（HK/MO/CN/RU 等）的高危泄漏连接，先止血再预警。
 /// 安全防误伤原则：Claude 进程自身及 Claude 核心/KYC 专属域始终自动掐断；
 /// 浏览器访问的共享基础设施域（Apple ID / Google / CF / Stripe）仅在检测到存在活跃 Claude 会话或进程时才自动掐断，
@@ -937,28 +893,6 @@ pub async fn close_all_live_claude_connections_except_node_on(
 /// R2-P1-12：切节点后主动掐断所有已建立的 Claude 活跃 TCP/HTTP2/WebSocket/SSE 长连接，根治同会话双 IP 并发
 pub async fn close_all_live_claude_connections_on(ep: &MihomoEndpoint) -> usize {
     close_all_live_claude_connections_except_node_on(ep, None).await
-}
-
-/// 实时拉取 Mihomo 中的 Claude 相关连接
-pub async fn get_live_claude_connections() -> Vec<ClaudeConn> {
-    let Some(ep) = discover_endpoint().await else {
-        return Vec::new();
-    };
-    get_live_claude_connections_on(&ep).await
-}
-
-/// 毫秒级掐断指定连接 ID (`DELETE /connections/{id}`)
-pub async fn close_mihomo_connection(id: &str) -> Result<(), String> {
-    let ep = discover_endpoint()
-        .await
-        .ok_or_else(|| "未检测到在线的 Clash Verge Mihomo 实例".to_string())?;
-    let path = format!("/connections/{}", urlencoding::encode(id));
-    let (status, body) = mihomo_request(&ep, "DELETE", &path, None).await?;
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(format!("掐断连接失败 (HTTP {status}): {body}"))
-    }
 }
 
 /// 计算稳定 8 位 hex 哈希（用于同槽位多路径防火墙规则命名，防止经典+MSIX/多 CLI 互相覆盖）
@@ -1068,6 +1002,7 @@ pub async fn trigger_four_layer_killswitch(
     anti_upload_flush: bool,
 ) -> KillSwitchState {
     let started = std::time::Instant::now();
+    obs::trigger_begin(reason, anti_upload_flush, crate::rollback::is_current_process_elevated());
 
     // 第 1 层（<2ms 瞬间断源）：先用 Win32 TerminateProcess 急杀完整 Claude 进程树，避免慢速 netsh 期间存活进程疯狂重连；
     // 提权态同步停止 CoworkVMService 系统服务（拍板 3）
@@ -1075,44 +1010,23 @@ pub async fn trigger_four_layer_killswitch(
     if anti_upload_flush {
         let (before_fast, after_fast) = tokio::task::spawn_blocking(|| {
             let res = crate::process::terminate_claude_processes_fast();
-            let _ = crate::process::stop_cowork_vm_service_if_elevated();
-            res
+            let cowork = crate::process::stop_cowork_vm_service_if_elevated();
+            (res, cowork)
         })
         .await
-        .unwrap_or((0, 0));
+        .map(|(res, cowork)| {
+            obs::layer1_done(res.0, res.1, cowork, started.elapsed().as_millis() as u64);
+            res
+        })
+        .unwrap_or_else(|e| {
+            obs::join_failed("killswitch", "layer1_join", &e);
+            (0, 0)
+        });
         fast_killed = before_fast.saturating_sub(after_fast);
     }
 
     // 第 2 层（并发并行）：同时执行「Mihomo 并发掐断全部 Claude 活跃连接」与「全量多路径 Windows Defender 出站封锁」
-    let close_conns_fut = async {
-        let mut closed = 0usize;
-        if let Some(ep) = discover_endpoint().await {
-            let conns = get_live_claude_connections_on(&ep).await;
-            let mut set = tokio::task::JoinSet::new();
-            for c in conns {
-                // P1-9：跳过空 id 与已被 REJECT 拦截的连接，并用 JoinSet 并发关闭缩短止血延迟
-                let chain_up = c.chain.to_ascii_uppercase();
-                if c.id.trim().is_empty() || chain_up.contains("REJECT") {
-                    continue;
-                }
-                let ep_c = ep.clone();
-                let id_c = c.id;
-                set.spawn(async move {
-                    let path = format!("/connections/{}", urlencoding::encode(&id_c));
-                    matches!(
-                        mihomo_request(&ep_c, "DELETE", &path, None).await,
-                        Ok((status, _)) if (200..300).contains(&status)
-                    )
-                });
-            }
-            while let Some(res) = set.join_next().await {
-                if matches!(res, Ok(true)) {
-                    closed += 1;
-                }
-            }
-        }
-        closed
-    };
+    let close_conns_fut = conn_close::close_all_claude_conns();
 
     let apply_fw_fut = tokio::task::spawn_blocking(|| {
         // FW-01 第一顺位：先立 Anthropic 官方直属 IP CIDR 出站兜底阻断（覆盖 node.exe CLI / 浏览器 / Cowork Hyper-V NAT 直连逃逸）
@@ -1164,8 +1078,11 @@ pub async fn trigger_four_layer_killswitch(
     });
 
     let (closed, fw_res) = tokio::join!(close_conns_fut, apply_fw_fut);
-    let (target_exe, firewall_applied, applied_rule_count) =
-        fw_res.unwrap_or((None, false, 0));
+    let (target_exe, firewall_applied, applied_rule_count) = fw_res.unwrap_or_else(|e| {
+        obs::join_failed("killswitch", "layer2_fw_join", &e);
+        (None, false, 0)
+    });
+    obs::layer2_done(closed, firewall_applied, applied_rule_count, started.elapsed().as_millis() as u64);
 
     if firewall_applied {
         crate::rollback::mark_firewall_touched(false, true);
@@ -1178,13 +1095,16 @@ pub async fn trigger_four_layer_killswitch(
         for attempt in 0..5 {
             let rep = tokio::task::spawn_blocking(move || kill_claude_process_tree(attempt == 0))
                 .await
-                .unwrap_or_else(|_| crate::KillReport {
+                .unwrap_or_else(|e| {
+                    obs::join_failed("killswitch", "layer3_join", &e);
+                    crate::KillReport {
                     before_count: 0,
                     after_count: 0,
                     telemetry_cleared_bytes: 0,
                     kill_hold_active: false,
                     kill_hold_remaining_secs: 0,
                     message: String::new(),
+                    }
                 });
             total_killed = total_killed.saturating_add(rep.before_count.saturating_sub(rep.after_count));
             total_cleared = total_cleared.saturating_add(rep.telemetry_cleared_bytes);
@@ -1195,6 +1115,7 @@ pub async fn trigger_four_layer_killswitch(
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         }
+        obs::layer3_done(total_killed, total_cleared, started.elapsed().as_millis() as u64);
         (total_killed, total_cleared)
     } else {
         (0, 0)
@@ -1203,6 +1124,7 @@ pub async fn trigger_four_layer_killswitch(
     let final_reason = if firewall_applied {
         reason.to_string()
     } else {
+        obs::fw_not_applied(crate::rollback::is_current_process_elevated());
         format!("{reason}（提示：当前未获取到防火墙写入权限 fw=false，请以管理员身份运行；已先执行毫秒级强杀与掐流）")
     };
 
@@ -1234,6 +1156,7 @@ pub async fn trigger_four_layer_killswitch(
         telemetry_cleared_bytes,
         reason: final_reason,
         updated_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+        firewall_evidence_known: true,
     }
 }
 
@@ -1310,7 +1233,22 @@ pub fn ensure_wake_preblock_rules_all_targets() -> bool {
     ensure_wake_preblock_rules_all_targets_for_gen(current_wake_rule_generation())
 }
 
+/// 唤醒预阻断写入的可观测包装：记录世代 / 目标数 / 结果 / 耗时（行为全部委托 inner）
 fn apply_wake_preblock_rules_for_targets(
+    targets: &[(String, std::path::PathBuf)],
+    expected_gen: u64,
+    skip_existing: bool,
+    fast_no_ps_window: bool,
+    mark_all_applied_on_success: bool,
+) -> (bool, bool) {
+    let t0 = std::time::Instant::now();
+    let res = apply_wake_preblock_rules_inner(targets, expected_gen, skip_existing, fast_no_ps_window, mark_all_applied_on_success);
+    let superseded = current_wake_rule_generation() != expected_gen;
+    obs::wake_preblock_applied(expected_gen, targets.len(), res, superseded, fast_no_ps_window, t0.elapsed().as_millis() as u64);
+    res
+}
+
+fn apply_wake_preblock_rules_inner(
     targets: &[(String, std::path::PathBuf)],
     expected_gen: u64,
     skip_existing: bool,
@@ -1406,24 +1344,15 @@ fn apply_wake_preblock_rules_for_targets(
 
 #[cfg(windows)]
 fn list_existing_wake_rule_names() -> std::collections::HashSet<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut set = std::collections::HashSet::new();
-    if let Ok(o) = crate::config::system_command("netsh")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["advfirewall", "firewall", "show", "rule", "name=all"])
-        .output()
-    {
-        if o.status.success() {
-            let text = crate::startup_audit::decode_windows_cmd_output(&o.stdout);
-            for line in text.lines() {
-                if let Some((_, val)) = line.split_once(':') {
-                    let name = val.trim();
-                    if name.starts_with("FDClaudeGuard_KillSwitch_WakeWindow")
-                        || name.starts_with("FDClaudeGuard_KillSwitch_WakePreBlock")
-                    {
-                        set.insert(name.to_string());
-                    }
+    if let Some(text) = obs::netsh_show_all_rules("wake_rule_list_failed") {
+        for line in text.lines() {
+            if let Some((_, val)) = line.split_once(':') {
+                let name = val.trim();
+                if name.starts_with("FDClaudeGuard_KillSwitch_WakeWindow")
+                    || name.starts_with("FDClaudeGuard_KillSwitch_WakePreBlock")
+                {
+                    set.insert(name.to_string());
                 }
             }
         }
@@ -1457,6 +1386,7 @@ pub fn set_wake_preblock_rule_release_if_gen(expected_gen: u64) -> Result<bool, 
     if current_wake_rule_generation() != expected_gen {
         return Ok(false);
     }
+    obs::fw_failure("wake_release_failed", "WakeWindow*", "residual_rules", format!("唤醒预阻断规则释放 2 次后仍有残留 gen={expected_gen}"));
     Err("唤醒预阻断防火墙规则释放失败（可能因非管理员权限不足），请前往「系统设置 → 清理恢复 → 一键网络急救」清理。".into())
 }
 
@@ -1565,6 +1495,7 @@ fn set_wake_preblock_rule_inner_release(policy: safety::WakeReleasePolicy) -> bo
                 "Get-NetFirewallRule -DisplayName '{FIREWALL_RULE_PREFIX}Wake*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"
             ),
         ]);
+        // 返回 false = 被新世代打断或失败（spawn 失败已在 safety 记录）；随后由 has_active_wake_rules() 复核真实残留
         let _ = safety::run_interruptible_command(
             &mut ps_cmd,
             still_valid,
@@ -1597,48 +1528,6 @@ pub fn set_wake_preblock_rule(enable: bool) -> bool {
     }
 }
 
-/// 纯函数：判断单条 Windows 防火墙注册表规则值（`v2.31|Action=...|Name=...|`）是否命中本工具活跃阻断规则
-pub(crate) fn matches_guard_firewall_rule_record(rule_record: &str, wake_only: bool) -> bool {
-    let mut active_is_false = false;
-    let mut rule_name: Option<&str> = None;
-    for part in rule_record.split('|') {
-        if let Some(val) = part.strip_prefix("Active=") {
-            if val.eq_ignore_ascii_case("FALSE") {
-                active_is_false = true;
-            }
-        } else if let Some(val) = part.strip_prefix("Name=") {
-            rule_name = Some(val);
-        }
-    }
-    if active_is_false {
-        return false;
-    }
-    let target = rule_name.unwrap_or(rule_record);
-    if wake_only {
-        target.contains("FDClaudeGuard_KillSwitch_WakeWindow")
-            || target.contains("FDClaudeGuard_KillSwitch_WakePreBlock")
-    } else {
-        (target.contains(FIREWALL_RULE_PREFIX) && !target.contains(FIREWALL_PROBE_RULE_NAME))
-            || target.contains(LEGACY_FIREWALL_RULE_NAME)
-    }
-}
-
-/// 纯函数：将注册表 `REG_SZ` / `REG_EXPAND_SZ` 原始字节按 UTF-16LE 解码（`RegEnumValueW` 返回的就是 UTF-16LE，
-/// 绝不能用 `from_utf8_lossy`，否则每个 ASCII 字符后夹 `\0`，规则名永远匹配不上）。尾部 `\0` 终止符会被去掉。
-pub(crate) fn decode_reg_sz_utf16le(bytes: &[u8]) -> String {
-    let words: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .collect();
-    let mut s = String::from_utf16_lossy(&words);
-    while s.ends_with('\u{0}') {
-        s.pop();
-    }
-    s
-}
-
 /// R2-P0-1 & PERF-02：优先毫秒级直读 Windows 防火墙注册表规则库（<5ms，与 netsh 同源，覆盖全部动态 `_<hash8>` 与跨重启残留）；
 /// 注册表键不可读、或一条规则都没解出来（系统默认就有数百条规则，0 条必属异常）时，回退至
 /// `netsh advfirewall firewall show rule name=all`，绝不降低检测严格度。
@@ -1649,6 +1538,7 @@ fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
 
     if let Ok(fw_key) = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules")
+        .inspect_err(|e| obs::swallow("killswitch", "firewall_registry_open_failed", "io_error", e))
     {
         let mut decoded_rules = 0usize;
         for (_val_name, val) in fw_key.enum_values().flatten() {
@@ -1679,29 +1569,22 @@ fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
 
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    if let Ok(o) = crate::config::system_command("netsh")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["advfirewall", "firewall", "show", "rule", "name=all"])
-        .output()
-    {
-        if o.status.success() {
-            let text = crate::startup_audit::decode_windows_cmd_output(&o.stdout);
-            for line in text.lines() {
-                if wake_only {
-                    if line.contains("FDClaudeGuard_KillSwitch_WakeWindow")
-                        || line.contains("FDClaudeGuard_KillSwitch_WakePreBlock")
-                    {
-                        return true;
-                    }
-                } else if (line.contains(FIREWALL_RULE_PREFIX)
-                    && !line.contains(FIREWALL_PROBE_RULE_NAME))
-                    || line.contains(LEGACY_FIREWALL_RULE_NAME)
+    if let Some(text) = obs::netsh_show_all_rules("firewall_scan_netsh_failed") {
+        for line in text.lines() {
+            if wake_only {
+                if line.contains("FDClaudeGuard_KillSwitch_WakeWindow")
+                    || line.contains("FDClaudeGuard_KillSwitch_WakePreBlock")
                 {
                     return true;
                 }
+            } else if (line.contains(FIREWALL_RULE_PREFIX)
+                && !line.contains(FIREWALL_PROBE_RULE_NAME))
+                || line.contains(LEGACY_FIREWALL_RULE_NAME)
+            {
+                return true;
             }
-            return false;
         }
+        return false;
     }
     // 极少数异常回退到逐条静态+动态名检查
     let mut candidates: Vec<String> = if wake_only {
@@ -1755,22 +1638,13 @@ fn scan_guard_firewall_rules_by_prefix(wake_only: bool) -> bool {
 
 #[cfg(windows)]
 fn list_existing_guard_firewall_rule_names_by_netsh() -> std::collections::HashSet<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut set = std::collections::HashSet::new();
-    if let Ok(o) = crate::config::system_command("netsh")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["advfirewall", "firewall", "show", "rule", "name=all"])
-        .output()
-    {
-        if o.status.success() {
-            let text = crate::startup_audit::decode_windows_cmd_output(&o.stdout);
-            for line in text.lines() {
-                if let Some((_, val)) = line.split_once(':') {
-                    let name = val.trim();
-                    if name.starts_with(FIREWALL_RULE_PREFIX) || name == LEGACY_FIREWALL_RULE_NAME {
-                        set.insert(name.to_string());
-                    }
+    if let Some(text) = obs::netsh_show_all_rules("guard_rule_list_failed") {
+        for line in text.lines() {
+            if let Some((_, val)) = line.split_once(':') {
+                let name = val.trim();
+                if name.starts_with(FIREWALL_RULE_PREFIX) || name == LEGACY_FIREWALL_RULE_NAME {
+                    set.insert(name.to_string());
                 }
             }
         }
@@ -1811,6 +1685,7 @@ pub fn release_killswitch(confirmed: bool, bg_procs: u32) -> Result<KillSwitchSt
         return Err("必须先二次确认风险才允许解除防火墙熔断。".into());
     }
     cleanup_all_guard_firewall_rules()?;
+    // 返回 false = 本次熔断未停过服务（无需恢复）或非提权，均为正常分支；真正拉起失败无从区分，仅在 process 内留痕
     let _ = crate::process::start_cowork_vm_service_if_elevated();
     let note = if bg_procs > 0 {
         format!("已强制解除熔断（注意：当前仍有 {bg_procs} 个 Claude 进程运行，请勿在禁区节点继续操作）")
@@ -1838,6 +1713,7 @@ pub fn release_killswitch(confirmed: bool, bg_procs: u32) -> Result<KillSwitchSt
         telemetry_cleared_bytes: 0,
         reason: note,
         updated_at: chrono::Local::now().format("%H:%M:%S").to_string(),
+        firewall_evidence_known: false,
     })
 }
 
@@ -1846,6 +1722,7 @@ pub fn release_killswitch(confirmed: bool, bg_procs: u32) -> Result<KillSwitchSt
 pub fn cleanup_all_guard_firewall_rules() -> Result<String, String> {
     #[cfg(windows)]
     {
+        // 以下 remove_defender_rule_by_name 返回 bool（false 多为规则本就不存在），结果由后面 has_active_guard_firewall_rules() 真实复查，故忽略
         for rule in ALL_ACTIVE_BLOCK_RULE_NAMES {
             let _ = remove_defender_rule_by_name(rule);
         }
@@ -1866,7 +1743,7 @@ pub fn cleanup_all_guard_firewall_rules() -> Result<String, String> {
         if crate::rollback::is_current_process_elevated() {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = crate::config::system_command("powershell")
+            if let Err(e) = crate::config::system_command("powershell")
                 .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "-NoProfile",
@@ -1875,7 +1752,10 @@ pub fn cleanup_all_guard_firewall_rules() -> Result<String, String> {
                         "Get-NetFirewallRule -DisplayName '{FIREWALL_RULE_PREFIX}*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"
                     ),
                 ])
-                .output();
+                .output()
+            {
+                obs::fw_failure("fw_cleanup_ps_failed", "*", "spawn_failed", format!("PowerShell 兜底清理拉起失败: {e}"));
+            }
         }
         if has_active_guard_firewall_rules() {
             let msg = format!(
@@ -1911,7 +1791,10 @@ pub fn cleanup_all_guard_firewall_rules_elevated() -> Result<String, String> {
                         "Get-NetFirewallRule -DisplayName '{FIREWALL_RULE_PREFIX}*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; \
                          Get-NetFirewallRule -DisplayName '{LEGACY_FIREWALL_RULE_NAME}' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"
                     );
-                    crate::rollback::run_ps_elevated_checked(&ps, "提权清除本工具残留防火墙规则")?;
+                    let t0 = std::time::Instant::now();
+                    crate::rollback::run_ps_elevated_checked(&ps, "提权清除本工具残留防火墙规则").inspect_err(|e| {
+                        obs::cleanup_failed("fw_cleanup_elevated_failed", e, t0.elapsed().as_millis() as u64);
+                    })?;
                     if let Some(lock) = DYNAMIC_GUARD_RULES.get() {
                         safety::lock_mutex_recover(lock, "killswitch", "DYNAMIC_GUARD_RULES").clear();
                     }
@@ -1981,6 +1864,7 @@ fn check_firewall_helper_ready_uncached() -> (bool, bool, String) {
             .creation_flags(CREATE_NO_WINDOW)
             .args(["/Query", "/TN", FIREWALL_HELPER_TASK_NAME])
             .output()
+            .inspect_err(|e| obs::swallow("killswitch", "helper_task_query_failed", "spawn_failed", e))
             .map(|o| o.status.success())
             .unwrap_or(false);
 
@@ -1998,6 +1882,7 @@ fn check_firewall_helper_ready_uncached() -> (bool, bool, String) {
                 "enable=no",
             ])
             .output()
+            .inspect_err(|e| obs::swallow("killswitch", "helper_probe_add_failed", "spawn_failed", e))
             .map(|o| o.status.success())
             .unwrap_or(false);
         if probe_add {
@@ -2166,17 +2051,11 @@ fn apply_defender_block_rule(rule_name: &str, exe_path: Option<&str>) -> bool {
             let err = crate::startup_audit::decode_windows_cmd_output(&o.stderr)
                 .trim()
                 .to_string();
-            crate::logger::log_warn(
-                "killswitch",
-                format!("netsh 写入防火墙规则失败 (rule={rule_name}, program={program}): stdout={msg} stderr={err}"),
-            );
+            obs::fw_failure("fw_rule_add_failed", rule_name, "nonzero_exit", format!("netsh 写入防火墙规则失败 (rule={rule_name}, program={program}): stdout={msg} stderr={err}"));
             false
         }
         Err(e) => {
-            crate::logger::log_warn(
-                "killswitch",
-                format!("调用 netsh 失败 (rule={rule_name}): {e}"),
-            );
+            obs::fw_failure("fw_rule_add_failed", rule_name, "spawn_failed", format!("调用 netsh 失败 (rule={rule_name}): {e}"));
             false
         }
     }
@@ -2211,7 +2090,17 @@ fn apply_defender_remote_ip_block_rule(rule_name: &str, remote_cidrs: &str) -> b
             "enable=yes",
         ])
         .output();
-    matches!(out, Ok(o) if o.status.success())
+    match out {
+        Ok(o) if o.status.success() => true,
+        Ok(o) => {
+            obs::fw_failure("fw_rule_add_failed", rule_name, "nonzero_exit", format!("netsh 写入 CIDR 阻断规则失败: exit={:?}", o.status.code()));
+            false
+        }
+        Err(e) => {
+            obs::fw_failure("fw_rule_add_failed", rule_name, "spawn_failed", format!("调用 netsh 失败: {e}"));
+            false
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -2233,8 +2122,12 @@ fn remove_defender_rule_by_name(rule_name: &str) -> bool {
             &format!("name={rule_name}"),
         ])
         .output()
+        // 非零退出多为「规则本就不存在」属正常（清理会批量删静态名），只记进程拉起失败
         .map(|o| o.status.success())
-        .unwrap_or(false)
+        .unwrap_or_else(|e| {
+            obs::fw_failure("fw_rule_delete_failed", rule_name, "spawn_failed", format!("调用 netsh 失败: {e}"));
+            false
+        })
 }
 
 #[cfg(not(windows))]
@@ -2244,8 +2137,7 @@ fn remove_defender_rule_by_name(_rule_name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
+    use super::*; use crate::mihomo::discover_endpoint; use serde_json::Value;
     #[test]
     fn firewall_rule_names_use_unified_prefix() {
         assert!(FIREWALL_RULE_NAME.starts_with(FIREWALL_RULE_PREFIX));
@@ -2253,7 +2145,6 @@ mod tests {
         assert!(FIREWALL_PROBE_RULE_NAME.starts_with(FIREWALL_RULE_PREFIX));
         assert_eq!(FIREWALL_RULE_PREFIX, "FDClaudeGuard_KillSwitch_");
     }
-
     #[tokio::test]
     #[ignore = "真机管理员权限实测 Defender 防火墙熔断规则真实写入与防自锁彻底清除"]
     async fn live_firewall_killswitch_write_and_cleanup_audit() {

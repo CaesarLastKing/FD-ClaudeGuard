@@ -105,11 +105,12 @@ fn location_header(resp: &reqwest::Response) -> &str {
 
 fn build_no_redir_proxy_client(proxy_url: &str, timeout_secs: u64) -> Option<reqwest::Client> {
     reqwest::Client::builder()
-        .proxy(reqwest::Proxy::all(proxy_url).ok()?)
+        .proxy(reqwest::Proxy::all(proxy_url).inspect_err(|e| super::log_throttle::swallow("agy_proxy_url_invalid", "parse_error", e)).ok()?)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent(AGY_PROBE_UA)
         .build()
+        .inspect_err(|e| super::log_throttle::swallow("agy_client_build_failed", "io_error", e))
         .ok()
 }
 
@@ -129,7 +130,10 @@ async fn run_single_agy_probe_attempt(
                 .and_then(|v| v.to_str().ok())
                 .map(is_google_cn_or_hk_redirect)
                 .unwrap_or(false),
-            Err(_) => false,
+            Err(e) => {
+                super::log_throttle::swallow_classified("agy_google_geo_probe_failed", &e);
+                false
+            }
         }
     };
 
@@ -143,18 +147,27 @@ async fn run_single_agy_probe_attempt(
                         .map(|target| (status, target, String::new()));
                 }
                 let final_url = resp.url().to_string();
-                let body = resp.text().await.unwrap_or_default();
+                let body = resp
+                    .text()
+                    .await
+                    .unwrap_or_else(|e| super::log_throttle::body_read_failed("agy_api_probe_body", &e));
                 let snippet: String = body.chars().take(1200).collect();
                 Some((status, final_url, snippet))
             }
-            Err(_) => None,
+            Err(e) => {
+                super::log_throttle::swallow_classified("agy_api_probe_failed", &e);
+                None
+            }
         }
     };
 
     let cloudcode_fut = async {
         match client.get(AGY_CLOUDCODE_URL).send().await {
             Ok(r) => classify_cloudcode_status(r.status().as_u16(), location_header(&r)),
-            Err(_) => None,
+            Err(e) => {
+                super::log_throttle::swallow_classified("agy_cloudcode_probe_failed", &e);
+                None
+            }
         }
     };
 

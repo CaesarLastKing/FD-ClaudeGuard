@@ -7,6 +7,10 @@
 //!    `<10ms` 原子落盘到 `%LOCALAPPDATA%\FDClaudeGuard\statusline-quota.json`；
 //! 3. **链式无损透传 + First-Write-Wins 可撤回**：若用户原本配置了自定义 `statusLine`，原样转发 `stdin`/`stdout`
 //!    不破坏原有状态栏，且开启前锁定首次基线，关闭或撤回时 100% 干净还原 `~/.claude/settings.json`。
+//!
+//! 可观测性（AGENTS.md 第 5 节）说明：`run_statusline_bridge_cli` 及其调用链（stdin 解析、配额落盘、链式透传）运行在
+//! 每次状态栏重绘都新起的短命子进程里，`stdout` 即状态栏通道，且异步日志写线程随进程退出不可靠、进程内节流也无法跨进程，
+//! 故该热路径**刻意不记日志**（吞错点均以行尾注释写明理由）；GUI 侧的开关/还原/状态检测失败则经 `obs` 留痕。
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -119,7 +123,7 @@ pub fn record_statusline_same_value_skip_at(path: &Path) {
         }
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(b"1");
+        let _ = f.write_all(b"1"); // 热路径独立进程：不记日志（见模块级说明），丢一次计数仅影响统计
     }
 }
 
@@ -338,15 +342,15 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = out.take(64 * 1024).read_to_end(&mut buf);
-            let _ = tx.send(buf);
+            let _ = out.take(64 * 1024).read_to_end(&mut buf); // 热路径：链式子进程读失败按空输出透传，不记日志
+            let _ = tx.send(buf); // 接收端已超时放弃时发送必然失败，属预期
         });
         rx
     });
     if let Some(mut child_in) = child.stdin.take() {
         let payload = raw_stdin.as_bytes().to_vec();
         std::thread::spawn(move || {
-            let _ = child_in.write_all(&payload);
+            let _ = child_in.write_all(&payload); // 子进程提前退出导致管道关闭，属预期
         });
     }
     // ANTI-IOC-01：放宽用户原自定义 statusLine 脚本等待上限至 8 秒，超时仅放弃等待立即返回，绝不暴力 taskkill /F /T 强杀用户大仓库慢速 git 脚本
@@ -361,8 +365,8 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
                     .and_then(|rx| rx.recv_timeout(wait_rem).ok())
                     .unwrap_or_default();
                 if !bytes.is_empty() {
-                    let _ = std::io::stdout().write_all(&bytes);
-                    let _ = std::io::stdout().flush();
+                    let _ = std::io::stdout().write_all(&bytes); // stdout 即状态栏通道，写失败无处可报
+                    let _ = std::io::stdout().flush(); // 同上
                 }
                 break;
             }
@@ -418,7 +422,7 @@ fn load_existing_statusline_quota(path: &Path) -> Option<StatusLineQuotaFile> {
 pub fn run_statusline_bridge_cli() {
     let mut buf = String::new();
     let stdin = std::io::stdin();
-    let _ = stdin.take(MAX_STDIN_BYTES).read_to_string(&mut buf);
+    let _ = stdin.take(MAX_STDIN_BYTES).read_to_string(&mut buf); // 热路径：读失败/非 UTF-8 时 buf 为空即整体跳过
 
     if !buf.trim().is_empty() {
         let now_ms = now_epoch_ms_i64();
@@ -428,7 +432,7 @@ pub fn run_statusline_bridge_cli() {
             let existing = load_existing_statusline_quota(&target);
             if should_persist_statusline_quota(existing.as_ref(), &parsed) {
                 if let Ok(text) = serde_json::to_string_pretty(&parsed) {
-                    let _ = atomic_write_text(&target, &text, "写入 statusline-quota.json 失败");
+                    let _ = atomic_write_text(&target, &text, "写入 statusline-quota.json 失败"); // 热路径独立进程：日志写线程随进程退出不可靠，失败表现为额度快照缺失（GUI 侧 scan 已有读取失败留痕）
                 }
             } else {
                 record_statusline_same_value_skip_at(&default_statusline_skip_counter_path());
@@ -480,7 +484,7 @@ pub fn inspect_statusline_bridge_state(
     let Some(raw) = settings_raw else {
         return (false, false);
     };
-    let Ok(val) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+    let Ok(val) = super::obs::tap_json("statusline_settings_parse_failed", serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))) else {
         return (false, false);
     };
     let Some(sl) = val.get("statusLine") else {
@@ -506,7 +510,7 @@ pub fn inspect_statusline_bridge_state(
 /// 用于区分“未配置”与“已被第三方接管（可一键以链式透传方式共存挂载）”
 pub fn detect_external_statusline_command(settings_raw: Option<&str>) -> Option<String> {
     let raw = settings_raw?;
-    let val = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok()?;
+    let val = super::obs::tap_json("statusline_settings_parse_failed", serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))).ok()?;
     let sl = val.get("statusLine")?;
     let cmd = extract_statusline_command(sl)?;
     if cmd.contains(STATUSLINE_BRIDGE_ARG) || cmd.to_ascii_lowercase().contains("fd-quota-bridge") {
@@ -657,11 +661,11 @@ pub fn set_claude_statusline_quota_bridge(
                         original_command: Some(orig_cmd),
                     };
                     if let Ok(chain_text) = serde_json::to_string_pretty(&chain) {
-                        let _ = atomic_write_text(
+                        super::obs::swallow("statusline_chain_write_failed", atomic_write_text(
                             &chain_path,
                             &chain_text,
                             "写入 statusline-chain.json 失败",
-                        );
+                        ));
                     }
                 }
             }
@@ -701,8 +705,9 @@ pub fn set_claude_statusline_quota_bridge(
             atomic_write_text(&settings_path, &restored, "写回 settings.json 失败")?;
         }
 
-        let _ = fs::remove_file(&chain_path);
-        let _ = fs::remove_file(default_statusline_quota_path());
+        let quota_path = default_statusline_quota_path();
+        let _ = super::obs::tap_io("statusline_cleanup_failed", &chain_path, fs::remove_file(&chain_path));
+        let _ = super::obs::tap_io("statusline_cleanup_failed", &quota_path, fs::remove_file(&quota_path));
         crate::rollback::clear_claude_statusline_baseline();
         Ok("已关闭 Claude Code 实时额度桥接，并精准还原 ~/.claude/settings.json 原配置。".into())
     }
@@ -745,17 +750,17 @@ pub fn run_uninstall_cleanup_cli() {
                 })
                 .unwrap_or(false);
             if is_ours {
-                let _ = set_claude_statusline_quota_bridge(&cli_dir, false);
+                let _ = set_claude_statusline_quota_bridge(&cli_dir, false); // 卸载清理进程无日志通道，失败则由 NSIS 后续步骤兜底
             }
         }
     }
-    let _ = fs::remove_file(default_statusline_chain_path());
-    let _ = fs::remove_file(default_statusline_quota_path());
+    let _ = fs::remove_file(default_statusline_chain_path()); // 卸载清理：文件不存在属正常，其余失败无日志通道
+    let _ = fs::remove_file(default_statusline_quota_path()); // 同上
     let skip_path = default_statusline_skip_counter_path();
     if crate::config::ensure_no_reparse_point_in_path(&skip_path, "卸载清理 statusLine 计数路径异常")
         .is_ok()
     {
-        let _ = fs::remove_file(&skip_path);
+        let _ = fs::remove_file(&skip_path); // 同上
     }
 }
 

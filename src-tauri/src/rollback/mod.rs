@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod obs;
+
 const BASELINE_VERSION: u32 = 1;
 const ROLLBACK_INSPECT_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -293,12 +295,12 @@ pub fn baseline_file_path() -> PathBuf {
 
 /// 从指定路径加载基线快照（文件不存在返回默认基线；若存在但 JSON 损坏则自动备份为 `.corrupt-{ts}` 保留取证）
 pub fn load_baseline_from(path: &Path) -> SystemBaseline {
-    match fs::read_to_string(path) {
+    match obs::tap_io("baseline_read_failed", &obs::file_label(path), fs::read_to_string(path)) {
         Ok(raw) => match serde_json::from_str::<SystemBaseline>(raw.trim_start_matches('\u{feff}')) {
             Ok(bl) => bl,
             Err(err) => {
                 let backup = path.with_extension(format!("json.corrupt-{}", now_ms()));
-                let _ = fs::copy(path, &backup);
+                obs::swallow("baseline_corrupt_backup_failed", &obs::file_label(path), fs::copy(path, &backup));
                 crate::logger::log_warn(
                     "rollback",
                     format!(
@@ -342,7 +344,7 @@ where
     let path = baseline_file_path();
     let mut bl = load_baseline_from(&path);
     if updater(&mut bl) {
-        let _ = save_baseline_to(&path, &bl);
+        obs::swallow("baseline_save_failed", &obs::file_label(&path), save_baseline_to(&path, &bl));
         invalidate_rollback_overview_cache();
     }
 }
@@ -413,8 +415,8 @@ pub fn notify_windows_env_and_inet_refresh() {
                 1500,
                 &mut result,
             );
-            let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null_mut(), 0);
-            let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null_mut(), 0);
+            let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_SETTINGS_CHANGED, null_mut(), 0); // WinINET 广播刷新为尽力而为，返回 BOOL 无错误码可记
+            let _ = InternetSetOptionW(null_mut(), INTERNET_OPTION_REFRESH, null_mut(), 0); // 同上，尽力而为
         }
     }
 }
@@ -758,6 +760,7 @@ pub fn capture_ipv6_baseline_if_needed() {
                     "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { $a = $_; $b = ($a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Select-Object -First 1); if ($b) { \"$($a.ifIndex)|$($a.Name)|$($b.Enabled)\" } }",
                 ])
                 .output();
+            let out = obs::tap("baseline_capture_failed", "sys_ipv6_adapters", out);
             let mut adapters = Vec::new();
             if let Ok(o) = out {
                 let stdout = crate::startup_audit::decode_windows_cmd_output(&o.stdout);
@@ -780,8 +783,8 @@ pub fn capture_ipv6_baseline_if_needed() {
             }
             let disabled_components: Option<u32> = RegKey::predef(HKEY_LOCAL_MACHINE)
                 .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
-                .ok()
-                .and_then(|k| k.get_value::<u32, _>("DisabledComponents").ok());
+                .ok() // 键不存在即原本无此配置，按 None 记入基线（并非失败）
+                .and_then(|k| k.get_value::<u32, _>("DisabledComponents").ok()); // 值不存在同理
 
             bl.sys_ipv6 = Some(Ipv6Baseline {
                 captured_at_ms: now_ms(),
@@ -1070,13 +1073,11 @@ pub fn capture_clash_wininet_proxy_enable_if_needed(orig_enable: u32) {
 /// 首次写入 Clash Verge 策略组/覆写脚本/`verge.yaml`/`config.yaml` 前捕获原始状态
 pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
     update_baseline(|bl| {
-        let current_config_ipv6 = fs::read_to_string(dir.join("config.yaml"))
-            .ok()
+        let current_config_ipv6 = obs::read_opt("baseline_capture_failed", "config.yaml", fs::read_to_string(dir.join("config.yaml")))
             .and_then(|raw| read_top_level_yaml_bool(&raw, "ipv6"));
-        let runtime_doc = fs::read_to_string(dir.join("clash-verge.yaml"))
-            .ok()
+        let runtime_doc = obs::read_opt("baseline_capture_failed", "clash-verge.yaml", fs::read_to_string(dir.join("clash-verge.yaml")))
             .and_then(|raw| {
-                serde_yaml::from_str::<serde_yaml::Value>(raw.trim_start_matches('\u{feff}')).ok()
+                obs::tap("baseline_capture_failed", "clash-verge.yaml(parse)", serde_yaml::from_str::<serde_yaml::Value>(raw.trim_start_matches('\u{feff}'))).ok()
             });
         let current_dns_fallback: Option<Vec<String>> = runtime_doc
             .as_ref()
@@ -1116,7 +1117,7 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
                         .is_some_and(|n| n.eq_ignore_ascii_case("google-fixed"))
                 })
             })
-            .and_then(|g| serde_yaml::to_string(g).ok());
+            .and_then(|g| obs::tap("baseline_capture_failed", "google-fixed-group(serialize)", serde_yaml::to_string(g)).ok());
         let current_google_fixed_rules: Vec<String> = runtime_doc
             .as_ref()
             .and_then(|doc| doc.get("rules"))
@@ -1233,13 +1234,12 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
         let script_path = dir.join("profiles").join("Script.js");
         let script_existed = script_path.exists();
         let original_script = if script_existed {
-            fs::read_to_string(&script_path).ok()
+            obs::read_opt("baseline_capture_failed", "Script.js", fs::read_to_string(&script_path))
         } else {
             None
         };
-        let profiles_had_script_uid = fs::read_to_string(dir.join("profiles.yaml"))
-            .ok()
-            .and_then(|raw| serde_yaml::from_str::<serde_yaml::Value>(&raw).ok())
+        let profiles_had_script_uid = obs::read_opt("baseline_capture_failed", "profiles.yaml", fs::read_to_string(dir.join("profiles.yaml")))
+            .and_then(|raw| obs::tap("baseline_capture_failed", "profiles.yaml(parse)", serde_yaml::from_str::<serde_yaml::Value>(&raw)).ok())
             .and_then(|doc| {
                 doc.get("items").and_then(|v| v.as_sequence()).map(|seq| {
                     seq.iter().any(|it| {
@@ -1258,8 +1258,7 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
             .map(|s| s.trim().to_string())
             .filter(|s| matches!(s.to_ascii_lowercase().as_str(), "rule" | "global" | "direct" | "script"));
 
-        let (original_verge_tun, original_verge_sysproxy) = fs::read_to_string(dir.join("verge.yaml"))
-            .ok()
+        let (original_verge_tun, original_verge_sysproxy) = obs::read_opt("baseline_capture_failed", "verge.yaml", fs::read_to_string(dir.join("verge.yaml")))
             .map(|raw| {
                 let mut tun = None;
                 let mut sysp = None;
@@ -1842,8 +1841,8 @@ pub async fn inspect_rollback_status() -> RollbackOverview {
         let (helper_ready, _, _) = crate::killswitch::check_firewall_helper_ready();
         let (has_script_or_group, dns_deadlock) = clash_verge_config_dir()
             .map(|d| {
-                let runtime_raw = fs::read_to_string(d.join("clash-verge.yaml")).ok();
-                let script_raw = fs::read_to_string(d.join("profiles").join("Script.js")).ok();
+                let runtime_raw = obs::read_opt("inspect_read_failed", "clash-verge.yaml", fs::read_to_string(d.join("clash-verge.yaml")));
+                let script_raw = obs::read_opt("inspect_read_failed", "Script.js", fs::read_to_string(d.join("profiles").join("Script.js")));
                 let has_group = runtime_raw
                     .as_deref()
                     .map(|s| s.contains("Claude-Fixed"))
@@ -2112,7 +2111,7 @@ pub(crate) fn safe_rollback_script_js_file(
     script_path: &Path,
     cfg: Option<&ClashRulesBaseline>,
 ) -> Result<Option<String>, String> {
-    let current_raw_opt = fs::read_to_string(script_path).ok();
+    let current_raw_opt = obs::read_opt("script_js_read_failed", "Script.js", fs::read_to_string(script_path));
     let save_pre_rollback_bak = |raw_content: &str| -> Result<(), String> {
         let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
         let bak_path = script_path.with_file_name(format!("Script.js.pre-rollback-{ts}.bak"));
@@ -2246,11 +2245,8 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
                     }
                     Err(reload_err) => {
                         // P0-2：热重载被 Mihomo 拒绝时立即回滚原磁盘文件并显式报错，绝不静默吞错清空基线！
-                        let _ = crate::config::atomic_write_text_safe(
-                            &runtime_yaml,
-                            &raw,
-                            "回滚 clash-verge.yaml 原文件失败",
-                        );
+                        obs::swallow("clash_rollback_restore_failed", "clash-verge.yaml", crate::config::atomic_write_text_safe(&runtime_yaml, &raw, "回滚 clash-verge.yaml 原文件失败"));
+                        obs::fail("clash_reload_rejected", "clash-verge.yaml", &reload_err.to_string());
                         return Err(format!(
                             "撤回后 Mihomo 热重载拒绝了配置文件（已自动还原磁盘原配置并保留基线）：{reload_err}"
                         ));
@@ -2279,7 +2275,7 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
         }
         if !reloaded {
             if let Some(ep) = discover_endpoint().await {
-                let _ = crate::mihomo::patch_ipv6_enabled(&ep, orig_v6).await;
+                obs::swallow("clash_ipv6_patch_failed", "mihomo_ipv6", crate::mihomo::patch_ipv6_enabled(&ep, orig_v6).await);
             }
         }
     }
@@ -2314,7 +2310,7 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
             if let Some(ep) = discover_endpoint().await {
                 if let Ok(m_cfg) = fetch_configs(&ep).await {
                     if m_cfg.tun_enable != orig_tun {
-                        let _ = patch_tun_enabled(&ep, orig_tun).await;
+                        obs::swallow("clash_tun_patch_failed", "mihomo_tun", patch_tun_enabled(&ep, orig_tun).await);
                     }
                 }
             }
@@ -2330,7 +2326,7 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
             r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
             KEY_SET_VALUE,
         ) {
-            if inet.set_value("ProxyEnable", &1u32).is_ok() {
+            if obs::tap("registry_write_failed", "ProxyEnable", inet.set_value("ProxyEnable", &1u32)).is_ok() {
                 notify_windows_env_and_inet_refresh();
                 actions.push("已还原 Windows 系统代理开关 (ProxyEnable=1)".into());
             }
@@ -2341,8 +2337,8 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
     if let Some(ep) = discover_endpoint().await {
         if let Some(orig_mode) = cfg.and_then(|c| c.original_mode.as_deref()) {
             let body = serde_json::json!({ "mode": orig_mode });
-            let _ = crate::mihomo::patch_configs_json(&ep, &body).await;
-            let _ = crate::preflight::sync_clash_mode_to_disk_without_baseline(orig_mode);
+            obs::swallow("clash_mode_patch_failed", "mihomo_mode", crate::mihomo::patch_configs_json(&ep, &body).await);
+            obs::swallow("clash_mode_disk_sync_failed", "config.yaml(mode)", crate::preflight::sync_clash_mode_to_disk_without_baseline(orig_mode));
             actions.push(format!("已还原 Clash 代理模式为 {orig_mode}"));
         }
         // 复核当前运行态：若处于 global 模式且 GLOBAL 跌落到 DIRECT，自动切回用户原主 Selector 组或安全切到 rule
@@ -2361,7 +2357,7 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
                                 ));
                             }
                         } else if patch_clash_mode_rule(&ep).await.is_ok() {
-                            let _ = crate::preflight::sync_clash_mode_to_disk_without_baseline("rule");
+                            obs::swallow("clash_mode_disk_sync_failed", "config.yaml(mode)", crate::preflight::sync_clash_mode_to_disk_without_baseline("rule"));
                             actions.push("检测到 GLOBAL 跌落为 DIRECT 且无主策略组，已安全切回 rule 模式防全直连".into());
                         }
                     }
@@ -2456,13 +2452,13 @@ fn rollback_location_inner(bl: &SystemBaseline) -> Result<String, String> {
 
         // 1. 恢复 HKCU 两处
         for (subkey, orig) in [(CONSENT, &loc.hkcu_value), (NON_PACKAGED, &loc.non_packaged_value)] {
-            if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(subkey, KEY_SET_VALUE) {
+            if let Ok(key) = obs::tap_io("registry_open_failed", "location_consent", RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(subkey, KEY_SET_VALUE)) {
                 match orig {
                     Some(v) => {
-                        let _ = key.set_value("Value", v);
+                        obs::swallow("registry_write_failed", "location_consent.Value", key.set_value("Value", v));
                     }
                     None => {
-                        let _ = key.delete_value("Value");
+                        obs::swallow("registry_write_failed", "location_consent.Value(delete)", key.delete_value("Value"));
                     }
                 }
             }
@@ -2613,15 +2609,15 @@ fn rollback_webrtc_inner(bl: &SystemBaseline) -> Result<String, String> {
             let canonical_subkey =
                 validate_webrtc_rollback_entry(&e.subkey, e.original_value.as_deref())?;
             if e.hive == "HKCU" {
-                if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
-                    .open_subkey_with_flags(canonical_subkey, KEY_SET_VALUE)
+                if let Ok(key) = obs::tap_io("registry_open_failed", "WebRtcIPHandling", RegKey::predef(HKEY_CURRENT_USER)
+                    .open_subkey_with_flags(canonical_subkey, KEY_SET_VALUE))
                 {
                     match &e.original_value {
                         Some(v) => {
-                            let _ = key.set_value("WebRtcIPHandling", &v.trim());
+                            obs::swallow("registry_write_failed", "WebRtcIPHandling", key.set_value("WebRtcIPHandling", &v.trim()));
                         }
                         None => {
-                            let _ = key.delete_value("WebRtcIPHandling");
+                            obs::swallow("registry_write_failed", "WebRtcIPHandling(delete)", key.delete_value("WebRtcIPHandling"));
                         }
                     }
                 }
@@ -2697,11 +2693,11 @@ fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
                     continue;
                 }
                 if let Some(val) = v {
-                    let cur_live: Option<String> = key.get_value(k).ok();
+                    let cur_live: Option<String> = key.get_value(k).ok(); // 变量当前不存在即无「用户新配置」，按 None 参与判定
                     if is_safe_env_var_value(val)
                         && should_restore_env_var_value(k, val, cur_live.as_deref())
                     {
-                        let _ = key.set_value(k, val);
+                        obs::swallow("registry_write_failed", k, key.set_value(k, val));
                     }
                 }
             }
@@ -2713,6 +2709,7 @@ fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
                     r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
                     KEY_READ,
                 )
+                .map_err(|e| obs::fail("registry_open_failed", "HKLM_Environment(read)", &e.to_string()))
                 .ok();
             let mut hklm_pairs: Vec<(String, String)> = Vec::new();
             for (k, v) in &env_bl.hklm_env {
@@ -2767,16 +2764,16 @@ fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
             KEY_READ | KEY_WRITE,
         ) {
             if let Some(en) = env_bl.wininet_proxy_enable {
-                let _ = inet.set_value("ProxyEnable", &en);
+                obs::swallow("registry_write_failed", "ProxyEnable", inet.set_value("ProxyEnable", &en));
             }
             if let Some(ref srv) = env_bl.wininet_proxy_server {
-                let _ = inet.set_value("ProxyServer", srv);
+                obs::swallow("registry_write_failed", "ProxyServer", inet.set_value("ProxyServer", srv));
             }
             if let Some(ref auto_cfg) = env_bl.wininet_auto_config_url {
-                let _ = inet.set_value("AutoConfigURL", auto_cfg);
+                obs::swallow("registry_write_failed", "AutoConfigURL", inet.set_value("AutoConfigURL", auto_cfg));
             }
             if let Some(ref proxy_ovr) = env_bl.wininet_proxy_override {
-                let _ = inet.set_value("ProxyOverride", proxy_ovr);
+                obs::swallow("registry_write_failed", "ProxyOverride", inet.set_value("ProxyOverride", proxy_ovr));
             }
         }
         notify_windows_env_and_inet_refresh();
@@ -2877,7 +2874,7 @@ fn rollback_claude_settings_inner(bl: &SystemBaseline) -> Result<String, String>
                 })
                 .unwrap_or(false);
             if is_empty_env_only {
-                let _ = fs::remove_file(&settings_path);
+                obs::swallow("file_remove_failed", "settings.json", fs::remove_file(&settings_path));
             } else {
                 crate::config::atomic_write_text_safe(
                     &settings_path,
@@ -2895,12 +2892,12 @@ fn rollback_claude_settings_inner(bl: &SystemBaseline) -> Result<String, String>
     }
 
     if bl.original_claude_statusline.is_some() {
-        let _ = fs::remove_file(
+        obs::swallow("file_remove_failed", "statusline_chain", fs::remove_file(
             crate::account_audit::statusline_bridge::default_statusline_chain_path(),
-        );
-        let _ = fs::remove_file(
+        ));
+        obs::swallow("file_remove_failed", "statusline_quota", fs::remove_file(
             crate::account_audit::statusline_bridge::default_statusline_quota_path(),
-        );
+        ));
     }
 
     let env_cnt = bl
@@ -2980,6 +2977,7 @@ fn rollback_firewall_inner() -> Result<String, String> {
 
 /// 单项精准撤回入口
 pub async fn rollback_single_item(item_id: &str) -> RollbackActionReport {
+    let t0 = obs::begin("rollback_item", item_id);
     let bl = load_baseline();
     let res = match item_id {
         "clash_rules" => rollback_clash_rules_inner(&bl).await,
@@ -3017,8 +3015,9 @@ pub async fn rollback_single_item(item_id: &str) -> RollbackActionReport {
         "rollback_single",
         None,
         format!("单项撤回 item={item_id} ok={ok} msg={message}"),
-        Some(serde_json::json!({ "itemId": item_id, "ok": ok })),
+        Some(serde_json::json!({ "itemId": item_id, "ok": ok, "reason": if ok { "ok" } else { obs::classify_reason(&message) } })),
     );
+    obs::end("rollback_item", t0, usize::from(ok), usize::from(!ok), item_id);
 
     invalidate_rollback_overview_cache();
     let overview = inspect_rollback_status_cached(true).await;
@@ -3032,6 +3031,7 @@ pub async fn rollback_single_item(item_id: &str) -> RollbackActionReport {
 
 /// 按安全逆序一键撤回本工具全部系统与 Clash 改动（每项独立容错，不因某一项失败中断后续恢复）
 pub async fn rollback_all_changes() -> RollbackBatchReport {
+    let t0 = obs::begin("rollback_all", "batch");
     let before = inspect_rollback_status().await;
     let order = [
         "firewall",
@@ -3068,6 +3068,7 @@ pub async fn rollback_all_changes() -> RollbackBatchReport {
     invalidate_rollback_overview_cache();
     let overview = inspect_rollback_status_cached(true).await;
     let all_ok = failed.is_empty();
+    obs::end("rollback_all", t0, reverted_ids.len(), failed.len(), "batch");
     let summary = if reverted_ids.is_empty() && failed.is_empty() {
         "当前未检测到需要撤回的系统或 Clash 改动，你的电脑已处于干净状态。".into()
     } else if all_ok {
@@ -3119,6 +3120,7 @@ async fn is_mihomo_global_direct_trap(ep: &crate::mihomo::MihomoEndpoint) -> boo
 
 /// 5 步网络急救：专治“关 TUN / 卸载 Clash 后国内外全部断网、订阅无法导入”
 pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
+    let t0 = obs::begin("network_rescue", "all_steps");
     invalidate_rollback_overview_cache();
     let is_elevated = tokio::task::spawn_blocking(is_current_process_elevated)
         .await
@@ -3171,7 +3173,7 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
         ok: false,
         detail: format!("DNS 修复任务异常: {e}"),
     });
-    steps.push(step1);
+    obs::rescue_step(&mut steps, step1);
 
     // 步骤 2：检测并关闭指向不可达本地端口的失效 WinINET 系统代理
     let step2 = tokio::task::spawn_blocking(|| {
@@ -3205,7 +3207,7 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
                         .is_err()
                     });
                 if dead_local {
-                    let _ = inet.set_value("ProxyEnable", &0u32);
+                    obs::swallow("registry_write_failed", "ProxyEnable(rescue)", inet.set_value("ProxyEnable", &0u32));
                     notify_windows_env_and_inet_refresh();
                     return RescueStepResult {
                         step: "清理失效系统代理".into(),
@@ -3235,7 +3237,7 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
         ok: false,
         detail: format!("系统代理清理任务异常: {e}"),
     });
-    steps.push(step2);
+    obs::rescue_step(&mut steps, step2);
 
     // 步骤 3（R2-P0-1 / P1-B3）：无条件清空全部本工具防火墙出站阻断规则，非管理员态自动走提权通道彻底打破自锁死循环
     let step3 = tokio::task::spawn_blocking(
@@ -3257,7 +3259,7 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
         ok: false,
         detail: format!("防火墙清理异常: {e}"),
     });
-    steps.push(step3);
+    obs::rescue_step(&mut steps, step3);
 
     // 步骤 4：排查并自愈 Clash DNS 死锁（旧版强注海外 DoH fallback）与 GLOBAL 跌落 DIRECT 陷阱（绝不删改用户订阅）
     let step4 = {
@@ -3319,11 +3321,11 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
                                                     "已清理 clash-verge.yaml 残留海外 DoH fallback 死锁并热重载 Mihomo".into(),
                                                 ),
                                                 Err(e) => {
-                                                    let _ = crate::config::atomic_write_text_safe(
+                                                    obs::swallow("clash_rollback_restore_failed", "clash-verge.yaml", crate::config::atomic_write_text_safe(
                                                         &runtime_yaml,
                                                         &raw_yaml,
                                                         "回滚 clash-verge.yaml 原文件失败",
-                                                    );
+                                                    ));
                                                     step_ok = false;
                                                     fixed_notes.push(format!(
                                                         "清理 clash-verge.yaml 死锁 DNS 后热重载失败（已自动回滚原文件）: {e}"
@@ -3357,7 +3359,7 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
             let still_global_direct = is_mihomo_global_direct_trap(&ep).await;
             if still_global_direct {
                 if patch_clash_mode_rule(&ep).await.is_ok() {
-                    let _ = crate::preflight::sync_clash_mode_to_disk_without_baseline("rule");
+                    obs::swallow("clash_mode_disk_sync_failed", "config.yaml(mode)", crate::preflight::sync_clash_mode_to_disk_without_baseline("rule"));
                     fixed_notes.push(
                         "检测到 Clash 处于 GLOBAL→DIRECT 跌落陷阱，已自动切回规则模式 (rule) 恢复代理".into(),
                     );
@@ -3367,7 +3369,7 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
                 }
             } else if pre_reload_global_direct_trap {
                 // 4b 热重载已将运行态覆回 rule，仍需同步磁盘 config.yaml 防 Clash 重启回弹 global
-                let _ = crate::preflight::sync_clash_mode_to_disk_without_baseline("rule");
+                obs::swallow("clash_mode_disk_sync_failed", "config.yaml(mode)", crate::preflight::sync_clash_mode_to_disk_without_baseline("rule"));
                 fixed_notes.push(
                     "检测到 Clash 处于 GLOBAL→DIRECT 跌落陷阱，已随热重载切回并同步规则模式 (rule) 恢复代理".into(),
                 );
@@ -3384,23 +3386,24 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
             },
         }
     };
-    steps.push(step4);
+    obs::rescue_step(&mut steps, step4);
 
     // 步骤 5：刷新 DNS 缓存 + 实测国内直连连通性（绕过代理）
+    // JoinError 仅在 flushdns 任务 panic/取消时出现，急救主流程不依赖其结果（后续直连实测会如实反映）
     let _ = tokio::task::spawn_blocking(|| {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            let _ = crate::config::system_command("ipconfig")
+            obs::swallow("flushdns_failed", "ipconfig", crate::config::system_command("ipconfig")
                 .creation_flags(CREATE_NO_WINDOW)
                 .arg("/flushdns")
-                .status();
+                .status());
         }
     })
     .await;
 
     let direct_connectivity_ok = probe_domestic_direct_connectivity().await;
-    steps.push(RescueStepResult {
+    obs::rescue_step(&mut steps, RescueStepResult {
         step: "刷新 DNS 并实测国内直连".into(),
         ok: direct_connectivity_ok,
         detail: if direct_connectivity_ok {
@@ -3419,18 +3422,7 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
         "网络急救部分步骤未通过，请确认以管理员身份运行本工具后重试，并检查下方明细。".into()
     };
 
-    crate::logger::log_event(
-        if all_steps_ok { "INFO" } else { "WARN" },
-        "rollback",
-        "network_rescue",
-        None,
-        format!("网络急救 ok={all_steps_ok} direct={direct_connectivity_ok} elevated={is_elevated}"),
-        Some(serde_json::json!({
-            "ok": all_steps_ok,
-            "directOk": direct_connectivity_ok,
-            "isElevated": is_elevated,
-        })),
-    );
+    obs::rescue_end(t0, &steps, direct_connectivity_ok, is_elevated);
 
     NetworkRescueReport {
         ok: all_steps_ok,
@@ -3470,7 +3462,6 @@ pub async fn query_clash_tun_enabled() -> Option<bool> {
     let ep = discover_endpoint().await?;
     fetch_configs(&ep).await.ok().map(|c| c.tun_enable)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

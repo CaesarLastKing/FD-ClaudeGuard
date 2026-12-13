@@ -50,10 +50,10 @@ impl ProcessCountChurnAggregator {
         self.flush_if_due(now)
     }
 
-    pub fn flush_if_due(&mut self, now: Instant) -> Option<ProcessCountChurnSummary> {
-        let started = self.window_started_at?;
-        if self.changes == 0 || now.saturating_duration_since(started) < PROCESS_COUNT_SUMMARY_WINDOW
-        {
+    /// 立即冲刷当前未满 60s 窗口的挂起波动汇总（用于进程数 `N -> 0` 归零前不丢最后一段抖动统计）
+    pub fn flush_now(&mut self) -> Option<ProcessCountChurnSummary> {
+        if self.changes == 0 || self.window_started_at.is_none() {
+            self.reset();
             return None;
         }
         let summary = ProcessCountChurnSummary {
@@ -65,6 +65,15 @@ impl ProcessCountChurnAggregator {
         };
         self.reset();
         Some(summary)
+    }
+
+    pub fn flush_if_due(&mut self, now: Instant) -> Option<ProcessCountChurnSummary> {
+        let started = self.window_started_at?;
+        if self.changes == 0 || now.saturating_duration_since(started) < PROCESS_COUNT_SUMMARY_WINDOW
+        {
+            return None;
+        }
+        self.flush_now()
     }
 }
 
@@ -102,7 +111,14 @@ pub(crate) fn record_and_log_process_count_change(
     now_ts: Instant,
 ) {
     if last_count == 0 || count == 0 {
-        churn_agg.reset();
+        // R-P2-4：N -> 0 归零前先冲刷未满 60s 的挂起抖动汇总，避免丢失最后一段子进程波动统计
+        if count == 0 {
+            if let Some(summary) = churn_agg.flush_now() {
+                log_process_count_churn_summary(summary);
+            }
+        } else {
+            churn_agg.reset();
+        }
         crate::logger::log_event(
             "INFO",
             "radar",
@@ -140,5 +156,23 @@ mod tests {
         assert_eq!(summary.max_count, 13);
         assert_eq!(summary.changes, 2);
         assert!(agg.flush_if_due(base + Duration::from_secs(120)).is_none());
+    }
+
+    #[test]
+    fn process_count_churn_flushes_pending_summary_before_zero_reset() {
+        let base = Instant::now();
+        let mut agg = ProcessCountChurnAggregator::default();
+        assert!(agg.record_nonzero_change(4, 6, base).is_none());
+        assert!(agg
+            .record_nonzero_change(6, 5, base + Duration::from_secs(10))
+            .is_none());
+        // 未满 60s 但即将 N -> 0 归零：flush_now 必须吐出汇总并重置
+        let flushed = agg.flush_now().expect("归零前应先冲刷挂起抖动汇总");
+        assert_eq!(flushed.start_count, 4);
+        assert_eq!(flushed.end_count, 5);
+        assert_eq!(flushed.min_count, 4);
+        assert_eq!(flushed.max_count, 6);
+        assert_eq!(flushed.changes, 2);
+        assert!(agg.flush_now().is_none(), "冲刷后应已重置，不重复输出");
     }
 }

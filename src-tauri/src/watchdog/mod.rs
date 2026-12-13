@@ -1,4 +1,11 @@
+mod ack_filter;
+pub use ack_filter::{
+    collect_ack_target_log_ids, is_critical_unread_log_event, is_warning_unread_log_event,
+};
 mod log_dirs;
+mod obs;
+mod time_util;
+use time_util::{format_bytes_short, parse_log_ts_epoch_ms, parse_naive_secs};
 pub use log_dirs::discover_existing_claude_log_dirs;
 use log_dirs::discover_claude_log_dirs_cached;
 
@@ -219,7 +226,7 @@ fn is_real_rate_limit_or_high_concurrency(lower: &str) -> bool {
     let re_side = RE_SIDE_SESSIONS
         .get_or_init(|| Regex::new(r"sidesessions?\s*[:=]\s*(\d+)").expect("valid sidesession regex"));
     if let Some(caps) = re_side.captures(lower) {
-        if let Some(n) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
+        if let Some(n) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) { // 非数字捕获视为无计数，属可忽略的格式不匹配
             return n >= 3;
         }
     }
@@ -245,6 +252,112 @@ pub fn parse_log_line(file_name: &str, line_no: usize, raw_line: &str) -> Option
 
 /// 带上下文回退时间戳的单行日志解析器：
 /// - 优先使用行首显式时间戳；
+fn classify_high_risk_or_session_event(
+    line_cls: &crate::account_audit::log_line_classifier::SingleLineClassification,
+    id: &str,
+    time: &str,
+    file_ref: &str,
+    line_no: usize,
+    trimmed: &str,
+) -> Option<LogEvent> {
+    if line_cls.verify_confirmed_tags.contains(&"portal_verification") {
+        return Some(LogEvent {
+            id: id.to_string(),
+            rule_id: Some("pb_pay".into()),
+            anomaly: true,
+            simulated: false,
+            acked: false,
+            repeat_count: 1,
+            collapsed_ids: Vec::new(),
+            attribution_clue: None,
+            level: "fail".into(),
+            tag: "验证受限".into(),
+            time: time.to_string(),
+            file: file_ref.to_string(),
+            line: line_no,
+            title: "触发官方验证门户限制（portal.anthropic.com/verify · 高危待核验）".into(),
+            cause: "触发归因：属于高危风控升级（待核验），并非确认永久封号，核验/申诉后仍可能恢复。处理建议：请先通过纯净合规节点访问官方 Verification Portal 核实，严禁在未清理目录前直接同机切备用号以免连坐抬权。".into(),
+            context: sanitize_sensitive_text(trimmed),
+        });
+    }
+    if line_cls.ban_contamination_tags.contains(&"region_unavailable") {
+        return Some(LogEvent {
+            id: id.to_string(),
+            rule_id: Some("pb_exit".into()),
+            anomaly: true,
+            simulated: false,
+            acked: false,
+            repeat_count: 1,
+            collapsed_ids: Vec::new(),
+            attribution_clue: None,
+            level: "fail".into(),
+            tag: "地区封锁".into(),
+            time: time.to_string(),
+            file: file_ref.to_string(),
+            line: line_no,
+            title: "触发 region_unavailable（服务端判定非支持地区）".into(),
+            cause: "触发归因：出口 IP 漂移至禁区，或退出 Claude 时 onQuitCleanup 在代理断开后泄露真实 IP。处理建议：立即检查代理规则/TUN/IPv6，更换合规节点并清理本地污染记录。".into(),
+            context: sanitize_sensitive_text(trimmed),
+        });
+    }
+    if line_cls.is_confirmed_account_ban {
+        let (tag, title, cause) = if line_cls.is_organization_disabled {
+            (
+                "组织停用".into(),
+                "捕获当前工作空间/组织已停用（organization_disabled · 组织级限制）".into(),
+                "触发归因：服务端返回当前组织已停用（未必代表个人主账号全局封禁）。处理建议：若需核实原组织请前往官方支持渠道；若准备换登其他健康账号，请先清零进程并点击「退出登录并清理（备份）本地污染目录」。".into(),
+            )
+        } else {
+            (
+                "账号封禁".into(),
+                "确认捕获账号封禁或 OAuth 强制吊销（高危红线）".into(),
+                "触发归因：服务端已明确返回封禁或强制吊销活跃 Token。若需继续使用原号请前往官方申诉渠道核实（清理本机记录不会解除云端限制）；若停用受限号换登新号，请先清零进程并点击「退出登录并清理（备份）本地污染目录」。".into(),
+            )
+        };
+        return Some(LogEvent {
+            id: id.to_string(),
+            rule_id: Some("pb_pay".into()),
+            anomaly: true,
+            simulated: false,
+            acked: false,
+            repeat_count: 1,
+            collapsed_ids: Vec::new(),
+            attribution_clue: None,
+            level: "fail".into(),
+            tag,
+            time: time.to_string(),
+            file: file_ref.to_string(),
+            line: line_no,
+            title,
+            cause,
+            context: sanitize_sensitive_text(trimmed),
+        });
+    }
+    if line_cls.is_plain_invalid_grant_warn {
+        return Some(LogEvent {
+            id: id.to_string(),
+            rule_id: Some("pb_pay".into()),
+            anomaly: true,
+            simulated: false,
+            acked: false,
+            repeat_count: 1,
+            collapsed_ids: Vec::new(),
+            attribution_clue: None,
+            level: "warn".into(),
+            tag: "会话失效".into(),
+            time: time.to_string(),
+            file: file_ref.to_string(),
+            line: line_no,
+            title: "OAuth 刷新令牌已失效，需重新登录（400 invalid_grant · 非确认封号）".into(),
+            cause: "风险原因：单独的 400 invalid_grant（未伴随 revoked/banned/disabled）通常由登录令牌过期、修改密码或跨端登出引发，不等同于账号封禁。处理建议：在客户端重新登录即可恢复。".into(),
+            context: sanitize_sensitive_text(trimmed),
+        });
+    }
+    None
+}
+
+/// 带跨行回退时间戳的单行解析：
+/// - 若当前行自带行首时间戳则直接采用；
 /// - 多行堆栈/属性子行（无行首时间戳，如 `[message]: 'net::ERR_CONNECTION_CLOSED'`）继承最近一条日志行的时间戳；
 /// - 绝不回退为 `Local::now()` 参与稳定事件 ID 哈希，彻底根除跨秒重扫导致 ID 漂移与已读游标失效。
 pub fn parse_log_line_with_fallback_ts(
@@ -254,13 +367,14 @@ pub fn parse_log_line_with_fallback_ts(
     fallback_ts: Option<&str>,
 ) -> Option<LogEvent> {
     let trimmed = raw_line.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || crate::account_audit::log_line_classifier::is_mcp_log_filename(file_name) {
         return None;
     }
     let lower = trimmed.to_lowercase();
     if is_ignored_log_noise(file_name, &lower) {
         return None;
     }
+    let line_cls = crate::account_audit::log_line_classifier::classify_claude_log_line(trimmed);
     let extracted_ts = extract_timestamp(trimmed);
     let stable_ts = extracted_ts
         .as_deref()
@@ -274,82 +388,15 @@ pub fn parse_log_line_with_fallback_ts(
     let file_ref = format!("{file_name}:{line_no}");
     let id = stable_log_event_id(file_name, stable_ts, trimmed);
 
-    // 0. 官方验证拦截门户（Verification Portal：高危风控待核验，与永久封号严格区分）
-    if lower.contains("portal.anthropic.com/verify")
-        || lower.contains("can't receive replies from claude")
-    {
-        return Some(LogEvent {
-            id,
-            rule_id: Some("pb_pay".into()),
-            anomaly: true,
-            simulated: false,
-            acked: false,
-            repeat_count: 1,
-            collapsed_ids: Vec::new(),
-            attribution_clue: None,
-            level: "fail".into(),
-            tag: "验证受限".into(),
-            time,
-            file: file_ref,
-            line: line_no,
-            title: "触发官方验证门户限制（portal.anthropic.com/verify · 高危待核验）".into(),
-            cause: "触发归因：属于高危风控升级（待核验），并非确认永久封号，核验/申诉后仍可能恢复。处理建议：请先通过纯净合规节点访问官方 Verification Portal 核实，严禁在未清理目录前直接同机切备用号以免连坐抬权。".into(),
-            context: sanitize_sensitive_text(trimmed),
-        });
-    }
-
-    if lower.contains("region_unavailable") || lower.contains("claude isn't available in your region") {
-        return Some(LogEvent {
-            id,
-            rule_id: Some("pb_exit".into()),
-            anomaly: true,
-            simulated: false,
-            acked: false,
-            repeat_count: 1,
-            collapsed_ids: Vec::new(),
-            attribution_clue: None,
-            level: "fail".into(),
-            tag: "地区封锁".into(),
-            time,
-            file: file_ref,
-            line: line_no,
-            title: "触发 region_unavailable（服务端判定非支持地区）".into(),
-            cause: "触发归因：出口 IP 漂移至禁区，或退出 Claude 时 onQuitCleanup 在代理断开后泄露真实 IP。处理建议：立即检查代理规则/TUN/IPv6，更换合规节点并清理本地污染记录。".into(),
-            context: sanitize_sensitive_text(trimmed),
-        });
-    }
-
-    // 1. 确认封号 / 服务端强制吊销 Token（实锤红线：含 account_banned、forced_renewal、invalid_grant、OAuth token revoked 及 len=130/len=123 强吊响应）
-    let is_confirmed_ban = lower.contains("account_banned")
-        || lower.contains("account_suspended")
-        || lower.contains("organization_disabled")
-        || lower.contains("ban_evasion")
-        || lower.contains("signups_disabled")
-        || lower.contains("oauth token revoked")
-        || (lower.contains("a live token was expired early") && lower.contains("forced_renewal"))
-        || lower.contains("400 invalid_grant")
-        || (lower.contains("permission_error")
-            && (lower.contains("len=130") || lower.contains("len=123")));
-
-    if is_confirmed_ban {
-        return Some(LogEvent {
-            id,
-            rule_id: Some("pb_pay".into()),
-            anomaly: true,
-            simulated: false,
-            acked: false,
-            repeat_count: 1,
-            collapsed_ids: Vec::new(),
-            attribution_clue: None,
-            level: "fail".into(),
-            tag: "账号封禁".into(),
-            time,
-            file: file_ref,
-            line: line_no,
-            title: "确认捕获账号封禁或 OAuth 强制吊销（高危红线）".into(),
-            cause: "触发归因：服务端已明确返回封禁或强制吊销活跃 Token（非普通身份验证）。严禁立即在同一客户端直接切备用号，请先清零进程并点击「退出登录并清理（备份）本地污染目录」。".into(),
-            context: sanitize_sensitive_text(trimmed),
-        });
+    if let Some(ev) = classify_high_risk_or_session_event(
+        &line_cls,
+        &id,
+        &time,
+        &file_ref,
+        line_no,
+        trimmed,
+    ) {
+        return Some(ev);
     }
 
     // 2. 真正的跨账号混登 / 跨 Org 异步竞态（仅限多号交叉证据，不把单号 auth_error 误判为连坐）
@@ -378,9 +425,14 @@ pub fn parse_log_line_with_fallback_ts(
 
     // 3A. 需身份验证（Persona KYC）或暂无有效订阅权限（仅匹配真实 403 + permission_error len=164 / len=156）
     //     绝不误判为永久封号，也不触发控制台红灯或单号卫生锁！
-    if (lower.contains("authorize returned 403") && lower.contains("permission_error"))
-        || (lower.contains("oauth failed") && lower.contains("status=403") && lower.contains("permission_error"))
-        || (lower.contains("permission_error") && (lower.contains("len=164") || lower.contains("len=156")))
+    if (lower.contains("authorize returned 403")
+        && crate::account_audit::log_line_classifier::has_affirmative_keyword(&lower, "permission_error"))
+        || (lower.contains("oauth failed")
+            && lower.contains("status=403")
+            && crate::account_audit::log_line_classifier::has_affirmative_keyword(&lower, "permission_error"))
+        || (crate::account_audit::log_line_classifier::has_affirmative_keyword(&lower, "permission_error")
+            && (crate::account_audit::log_line_classifier::has_exact_len_token(&lower, 164)
+                || crate::account_audit::log_line_classifier::has_exact_len_token(&lower, 156)))
     {
         return Some(LogEvent {
             id,
@@ -781,35 +833,9 @@ pub fn parse_log_line_with_fallback_ts(
     None
 }
 
-/// P0-2 + R2-P1-3 修复：严格校验 UTF-8 字符边界与 ASCII 字节，并感知 RFC3339 `Z` / `±HH:MM` 时区偏移，
-/// 将带时区日志行统一换算为本机时区 `"%Y-%m-%d %H:%M:%S"`，彻底消除东/西半球 UTC 日志的 24h 窗口与重登消歧漂移。
+/// FIX-03：统一委托 `log_line_classifier::parse_claude_log_timestamp`，兼容 `[2026-...Z]`、`2026-...Z:` 与 `+0800`，根除 8h 偏移
 fn extract_timestamp(line: &str) -> Option<String> {
-    if line.len() >= 19 && line.is_char_boundary(19) {
-        let bytes = line.as_bytes();
-        if bytes[..19].iter().all(|b| b.is_ascii())
-            && bytes[4] == b'-'
-            && bytes[7] == b'-'
-            && (bytes[10] == b' ' || bytes[10] == b'T')
-            && bytes[13] == b':'
-            && bytes[16] == b':'
-        {
-            // 若行首为带 Z 或 ±HH:MM 偏移的 RFC3339（如 2026-12-07T10:00:00.123Z），先精确解析为绝对瞬时再转本地时间
-            let token = line.split_ascii_whitespace().next().unwrap_or("");
-            if token.len() >= 20
-                && (token.ends_with('Z')
-                    || token.ends_with('z')
-                    || token.contains('+')
-                    || token.len() > 19 && token[19..].contains('-'))
-            {
-                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(token) {
-                    let local_dt: chrono::DateTime<chrono::Local> = dt.into();
-                    return Some(local_dt.format("%Y-%m-%d %H:%M:%S").to_string());
-                }
-            }
-            return Some(line[..19].replace('T', " "));
-        }
-    }
-    None
+    crate::account_audit::log_line_classifier::extract_claude_log_raw_timestamp(line)
 }
 
 /// 发现本机所有存在的 Claude 日志文件（兼容 Electron 与 MSIX LocalCache）
@@ -818,10 +844,10 @@ pub fn discover_claude_log_files() -> Vec<PathBuf> {
 
     let mut files = Vec::new();
     for dir in dirs_to_check {
-        if crate::config::ensure_no_reparse_point_in_path(&dir, "扫描日志文件").is_err() {
+        if obs::note_err("log_dir_rejected", "reparse_point", &dir, crate::config::ensure_no_reparse_point_in_path(&dir, "扫描日志文件")).is_err() {
             continue;
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
+        let Ok(entries) = obs::note_io("log_dir_read_failed", &dir, fs::read_dir(&dir)) else {
             continue;
         };
         for entry in entries.flatten().take(512) {
@@ -840,6 +866,7 @@ pub fn discover_claude_log_files() -> Vec<PathBuf> {
     }
     files.sort();
     files.dedup();
+    obs::report_state("log_sources", !files.is_empty(), "no_log_files", "Claude 日志源状态变化", serde_json::json!({ "files": files.len() }));
     files
 }
 
@@ -848,7 +875,7 @@ pub fn claude_logs_fingerprint() -> (u64, u64) {
     let mut total_bytes = 0u64;
     let mut latest_mtime = 0u64;
     for path in discover_claude_log_files() {
-        if let Ok(meta) = fs::metadata(&path) {
+        if let Ok(meta) = obs::note_io("fingerprint_stat_failed", &path, fs::metadata(&path)) {
             total_bytes = total_bytes.saturating_add(meta.len());
             if let Ok(mod_t) = meta.modified() {
                 if let Ok(dur) = mod_t.duration_since(std::time::UNIX_EPOCH) {
@@ -896,17 +923,11 @@ pub fn audit_log_text_for_accounts(text: &str, audit: &mut AccountLogAudit) {
             }
         }
 
-        // 与 account_audit::disambiguate 100% 同源对齐：
-        // len=156 / len=164 是 Free/普通号背景 OAuth 套餐权限边界 403（PlanBoundaryOAuth403），绝不视为受限或封号！
-        // 仅明确封禁 / 门户核验 / len=130 / len=123 强吊才计入高危受限号。
-        let is_restricted_hit = lower.contains("portal.anthropic.com/verify")
-            || lower.contains("can't receive replies from claude")
-            || lower.contains("account_banned")
-            || lower.contains("account_suspended")
-            || lower.contains("organization_disabled")
-            || lower.contains("ban_evasion")
-            || (lower.contains("permission_error")
-                && (lower.contains("len=130") || lower.contains("len=123")));
+        // FIX-03：复用单行词法分类器（排除布尔 false / 成功续期 / len=1300 / 单独 400 invalid_grant），
+        // 且仅在行内带明确 orgId 或当前整段仅单一 org 时才归属受限号，防止旧号封禁嫁祸新登录组织
+        let line_cls = crate::account_audit::log_line_classifier::classify_claude_log_line(line);
+        let is_restricted_hit = line_cls.is_confirmed_account_ban
+            || line_cls.verify_confirmed_tags.contains(&"portal_verification");
         if is_restricted_hit {
             if !line_orgs.is_empty() {
                 for o in &line_orgs {
@@ -914,9 +935,11 @@ pub fn audit_log_text_for_accounts(text: &str, audit: &mut AccountLogAudit) {
                         audit.restricted_org_ids.push(o.clone());
                     }
                 }
-            } else if let Some(ref last) = last_seen_org {
-                if !audit.restricted_org_ids.contains(last) {
-                    audit.restricted_org_ids.push(last.clone());
+            } else if audit.unique_org_ids.len() == 1 {
+                if let Some(ref last) = last_seen_org {
+                    if !audit.restricted_org_ids.contains(last) {
+                        audit.restricted_org_ids.push(last.clone());
+                    }
                 }
             }
         }
@@ -945,25 +968,33 @@ pub fn audit_claude_logs_for_accounts() -> AccountLogAudit {
     let mut audit = AccountLogAudit::default();
     const MAX_AUDIT_TAIL_BYTES: u64 = 2 * 1024 * 1024;
     for path in discover_claude_log_files() {
-        audit.scanned_files += 1;
-        let Ok(mut file) = File::open(&path) else {
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if crate::account_audit::log_line_classifier::is_mcp_log_filename(fname) {
+            continue;
+        }
+        let Ok(mut file) = obs::note_io(
+            "audit_open_failed",
+            &path,
+            crate::account_audit::local_scan::open_shared_readonly(&path),
+        ) else {
             continue;
         };
-        let Ok(meta) = file.metadata() else {
+        let Ok(meta) = obs::note_io("audit_stat_failed", &path, file.metadata()) else {
             continue;
         };
         let start_offset = meta.len().saturating_sub(MAX_AUDIT_TAIL_BYTES);
-        if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        if start_offset > 0 && obs::note_io("audit_seek_failed", &path, file.seek(SeekFrom::Start(start_offset))).is_err() {
             continue;
         }
         let mut bytes = Vec::new();
-        if file
+        if obs::note_io("audit_read_failed", &path, file
             .take(MAX_AUDIT_TAIL_BYTES)
-            .read_to_end(&mut bytes)
+            .read_to_end(&mut bytes))
             .is_err()
         {
             continue;
         }
+        audit.scanned_files += 1;
         let text = String::from_utf8_lossy(&bytes);
         audit_log_text_for_accounts(&text, &mut audit);
     }
@@ -980,11 +1011,11 @@ pub fn inspect_local_telemetry() -> TelemetryInspection {
     let mut files = Vec::new();
     let mut total_bytes = 0u64;
 
-    if crate::config::ensure_no_reparse_point_in_path(&dir, "扫描遥测目录").is_ok() {
-        if let Ok(entries) = fs::read_dir(&dir) {
+    if crate::config::ensure_no_reparse_point_in_path(&dir, "扫描遥测目录").is_ok() { // 遥测目录不存在/被拒时按空列表展示，属常态
+        if let Ok(entries) = obs::note_io("telemetry_dir_read_failed", &dir, fs::read_dir(&dir)) {
             for entry in entries.flatten().take(2048) {
                 let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
+                let Ok(meta) = obs::note_io("telemetry_stat_failed", &path, fs::symlink_metadata(&path)) else {
                     continue;
                 };
                 if !meta.is_file() || crate::config::is_reparse_or_symlink_meta(&meta) {
@@ -1008,7 +1039,10 @@ pub fn inspect_local_telemetry() -> TelemetryInspection {
                         Ok(buf)
                     })
                     .map(|b| sanitize_sensitive_text(&String::from_utf8_lossy(&b)))
-                    .unwrap_or_else(|_| "(无法读取文件内容)".into());
+                    .unwrap_or_else(|e| {
+                        obs::warn_throttled("telemetry_preview_failed", obs::io_reason(e.kind()), &e.to_string(), &obs::label(&path));
+                        "(无法读取文件内容)".into()
+                    });
                 files.push(TelemetryFilePreview {
                     file_name: entry.file_name().to_string_lossy().to_string(),
                     size_bytes: size,
@@ -1029,36 +1063,6 @@ pub fn inspect_local_telemetry() -> TelemetryInspection {
         explanation: "Claude 遥测与设备记录主要包含两类数据：① 运行与退出前的 EventLogging 事件队列（如操作耗时、错误堆栈、会话生命周期，落盘于 ~/.claude/telemetry/ 的失败重试缓存）；② 桌面端/扩展触发的 get_device_info（操作系统版本、硬件与桥接环境元数据）。开启「官方隐私降噪开关」后已大幅降低非必要上报，且所有预览内容均已自动脱敏。".into(),
         files,
     }
-}
-
-fn format_bytes_short(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn parse_naive_secs(ts: &str) -> Option<i64> {
-    chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .map(|dt| dt.and_utc().timestamp())
-}
-
-/// 将统一本地格式 `"%Y-%m-%d %H:%M:%S"`（或 RFC3339）解析为真实 UTC epoch 毫秒，与 `Utc::now()` 同坐标系零时区漂移
-fn parse_log_ts_epoch_ms(ts: &str) -> Option<i64> {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts.trim()) {
-        return Some(dt.timestamp_millis());
-    }
-    let naive = chrono::NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
-    use chrono::TimeZone;
-    chrono::Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .or_else(|| chrono::Local.from_local_datetime(&naive).latest())
-        .map(|dt| dt.timestamp_millis())
 }
 
 /// 从日志文本中交叉比对行首本地时间与 process_start_epoch_ms / quit_epoch_ms，检测剧烈系统时区跳变（>= 4h）
@@ -1436,20 +1440,20 @@ fn scan_log_file_tail_with_meta(
     path: &Path,
     max_events: usize,
 ) -> (Vec<LogEvent>, usize, std::collections::BTreeMap<&'static str, usize>, Option<String>) {
-    let Ok(mut file) = File::open(path) else {
+    let Ok(mut file) = obs::note_io("scan_tail_open_failed", path, File::open(path)) else {
         return (Vec::new(), 0, std::collections::BTreeMap::new(), None);
     };
-    let Ok(meta) = file.metadata() else {
+    let Ok(meta) = obs::note_io("scan_tail_stat_failed", path, file.metadata()) else {
         return (Vec::new(), 0, std::collections::BTreeMap::new(), None);
     };
     let len = meta.len();
     let max_bytes = 512 * 1024u64;
     let start_offset = len.saturating_sub(max_bytes);
-    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+    if start_offset > 0 && obs::note_io("scan_tail_seek_failed", path, file.seek(SeekFrom::Start(start_offset))).is_err() {
         return (Vec::new(), 0, std::collections::BTreeMap::new(), None);
     }
     let mut buf = Vec::new();
-    if file.take(max_bytes).read_to_end(&mut buf).is_err() {
+    if obs::note_io("scan_tail_read_failed", path, file.take(max_bytes).read_to_end(&mut buf)).is_err() {
         return (Vec::new(), 0, std::collections::BTreeMap::new(), None);
     }
     let raw_text = String::from_utf8_lossy(&buf);
@@ -2017,15 +2021,9 @@ pub fn collect_log_analysis_with_acked(
         }
     }
 
-    // T-202：严格按未读状态分开统计高危异常（fail）与风险提醒（warn）
-    let critical_count = all
-        .iter()
-        .filter(|e| e.anomaly && !e.acked && e.level == "fail")
-        .count();
-    let warning_count = all
-        .iter()
-        .filter(|e| e.anomaly && !e.acked && e.level == "warn")
-        .count();
+    // T-202 + M-02：严格按未读状态分开统计高危异常（fail）与风险提醒（warn），与 ack_all_log_events 共用同源判定
+    let critical_count = all.iter().filter(|e| is_critical_unread_log_event(e)).count();
+    let warning_count = all.iter().filter(|e| is_warning_unread_log_event(e)).count();
     let total_anomalies = critical_count + warning_count;
 
     let region_or_rate_count = all
@@ -2077,14 +2075,13 @@ pub fn collect_log_analysis_with_acked(
         timezone_jump_warning,
     };
 
-    (all, stats)
+    obs::observe_analysis(all, stats)
 }
 
 /// 兼容旧签名的日志分析汇总入口（不含已读过滤）
 pub fn collect_log_analysis(extra_events: &[LogEvent]) -> (Vec<LogEvent>, LogStats) {
     collect_log_analysis_with_acked(extra_events, &[])
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2710,115 +2707,8 @@ mod tests {
             "5 分钟前 UTC 日志换算后误差应仅在秒级，实际 elapsed={elapsed}ms"
         );
     }
+}
 
-    #[test]
-    fn v0435_preview_context_local_reset_ignored_while_real_proxy_disconnect_kept() {
-        // 复现真实 main.log 多行 [PreviewContext] 本地预览重置（应降噪）+ 真实远端代理断连（必须保留）
-        let sample = "\
-2026-12-07 06:02:56 [warn] [PreviewContext] Load failed, retry {
-  serverId: 'preview-local_0af26fca-3c96-4ed8-8b49-ed76c1988df7',
-  tabId: 'tab-7',
-  errorCode: -101,
-  errorDescription: 'ERR_CONNECTION_RESET',
-  attempt: 1,
-  maxRetries: 5,
-  heldRetries: 0
-}
-2026-12-07 06:02:57 [warn] [PreviewContext] Load failed, retry {
-  serverId: 'preview-local_0af26fca-3c96-4ed8-8b49-ed76c1988df7',
-  tabId: 'tab-7',
-  errorCode: -102,
-  errorDescription: 'ERR_CONNECTION_REFUSED',
-  attempt: 2,
-  maxRetries: 5,
-  heldRetries: 0
-}
-2026-12-07 06:03:10 [info] [remote-tools-device] socket closed: 1006
-2026-12-07 06:03:12 [warn] net::ERR_CONNECTION_RESET while calling https://api.anthropic.com/v1/messages
-";
-        let (events, ignored_noise, noise_map, _) =
-            scan_log_text_with_context_detailed("main.log", sample, 40);
-        let disconnect_evs: Vec<_> = events.iter().filter(|e| e.tag == "网络断连").collect();
-        assert_eq!(
-            disconnect_evs.len(),
-            2,
-            "仅应保留 2 条真实远端断连（1006 与 api.anthropic.com ERR_CONNECTION_RESET），实际={disconnect_evs:?}"
-        );
-        assert!(
-            !disconnect_evs.iter().any(|e| e.line == 5),
-            "PreviewContext 第 5 行的本地 ERR_CONNECTION_RESET 绝不可误报为代理断连"
-        );
-        assert!(ignored_noise >= 2, "本地预览连接失败应计入噪音计数");
-        assert_eq!(
-            noise_map.get("本地预览服务连接重置 (PreviewContext)").copied(),
-            Some(2),
-            "PreviewContext 两条本地连接错误应精确归类为本地预览噪音"
-        );
-
-        // 红队负例 P0-2：本地 Clash 代理端口 127.0.0.1:7897 / localhost:7890 断连绝不可被 PreviewContext 降噪吞掉
-        // 红队负例 P1-6：单行无 `{` 的 [PreviewContext] 绝不可开启跨行吞错黑洞，嵌套 `{ ... }` 后仍正确维持块深
-        let redteam_sample = "\
-2026-12-07 06:05:00 [info] [PreviewContext] Server stopped
-  Error: net::ERR_CONNECTION_RESET
-2026-12-07 06:05:10 [error] Error: connect ECONNREFUSED 127.0.0.1:7897
-2026-12-07 06:05:11 [warn] FetchError: read ECONNRESET 127.0.0.1:7890
-2026-12-07 06:05:12 [error] request via http://localhost:7897 failed: ERR_CONNECTION_RESET
-2026-12-07 06:05:14 [warn] [PreviewContext] Load failed {
-  meta: { nested: true },
-  serverId: 'preview-local_nested',
-  errorDescription: 'ERR_CONNECTION_RESET'
-}
-";
-        let (rt_events, _, rt_noise_map, _) =
-            scan_log_text_with_context_detailed("main.log", redteam_sample, 40);
-        let rt_disconnects: Vec<_> = rt_events.iter().filter(|e| e.tag == "网络断连").collect();
-        assert_eq!(
-            rt_disconnects.len(),
-            4,
-            "单行 PreviewContext 后的无时间戳 ERR_CONNECTION_RESET 与 3 条 127.0.0.1/localhost 本地代理端口断连必须全部保留，实际={rt_disconnects:?}"
-        );
-        assert_eq!(
-            rt_noise_map.get("本地预览服务连接重置 (PreviewContext)").copied(),
-            Some(1),
-            "含嵌套对象的多行 PreviewContext 块内 ERR_CONNECTION_RESET 仍应准确降噪 1 次"
-        );
-
-        // v0.4.34：1006 自动重连自愈降级（30s 内 authenticated 且无 403 -> 自动降级；伴随 cookie 403 / 网页 403 盾 / unauthenticated / 超时未恢复 -> 严格保留异常）
-        let ws_1006_sample = "\
-2026-12-07 08:19:28 [info] [remote-tools-device] socket closed: 1006
-2026-12-07 08:19:30 [info] [remote-tools-device] socket open
-2026-12-07 08:19:32 [info] [remote-tools-device] authenticated
-2026-12-07 08:25:00 [info] [remote-tools-device] socket closed: 1006
-2026-12-07 08:25:02 [error] POST /api/event returned 403 credential: cookie withheld (182 chars)
-2026-12-07 08:25:05 [info] [remote-tools-device] authenticated
-2026-12-07 08:26:00 [info] [remote-tools-device] socket closed: 1006
-2026-12-07 08:26:02 [warn] navigation to https://claude.ai/ failed with status code 403
-2026-12-07 08:26:05 [info] [remote-tools-device] authenticated
-2026-12-07 08:28:00 [info] [remote-tools-device] socket closed: 1006
-2026-12-07 08:28:03 [warn] [remote-tools-device] unauthenticated
-2026-12-07 08:30:00 [info] [remote-tools-device] socket closed: 1006
-2026-12-07 08:31:00 [info] [remote-tools-device] authenticated
-";
-        let (ws_evs, _, ws_noise_map, _) =
-            scan_log_text_with_context_detailed("main.log", ws_1006_sample, 40);
-        let active_ws_disconnects: Vec<_> = ws_evs
-            .iter()
-            .filter(|e| e.anomaly && e.tag == "网络断连")
-            .collect();
-        assert_eq!(
-            active_ws_disconnects.len(),
-            4,
-            "仅 08:19:28 自愈无 403 的 1006 应自动降级；伴随 cookie 403(08:25)、伴随网页 403 盾(08:26)、unauthenticated(08:28) 与 60s 超窗(08:30) 共 4 条必须保持异常，实际={active_ws_disconnects:?}"
-        );
-        assert!(
-            ws_evs
-                .iter()
-                .any(|e| !e.anomaly && e.acked && e.level == "ok" && e.time.contains("08:19:28")),
-            "08:19:28 已自愈 1006 应自动降级为 ok+acked 留档"
-        );
-        assert_eq!(
-            ws_noise_map.get("已自动重连恢复的长连接断开 (1006)").copied(),
-            Some(1)
-        );
-    }
-}
+#[cfg(test)]
+#[path = "fix03_tests.rs"]
+mod fix03_tests;

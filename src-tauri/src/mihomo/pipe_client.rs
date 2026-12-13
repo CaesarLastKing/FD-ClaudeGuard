@@ -448,8 +448,12 @@ async fn open_named_pipe_client_async(
             }
         }
     }
-    crate::logger::log_warn(
-        "mihomo",
+    // 管道不可用时哨兵/轮询会高频重试：节流为同原因 60s 一条，并带 io_error 原因码
+    super::log_throttle::failure(
+        "pipe_open_failed",
+        "io_error",
+        "",
+        None,
         format!("命名管道连接失败 ({method} {path}): {last_err}"),
     );
     Err(last_err)
@@ -530,7 +534,7 @@ pub(super) fn parse_configs_body_cached(
         }
     }
 
-    let val: Value = serde_json::from_str(body).map_err(|e| format!("解析 /configs 失败: {e}"))?;
+    let val: Value = serde_json::from_str(body).map_err(|e| super::log_throttle::parse_err("configs_parse_failed", "/configs", e))?;
 
     let mixed_port = val
         .get("mixed-port")
@@ -646,7 +650,7 @@ pub(super) fn parse_proxies_raw_cached(
             }
         }
     }
-    let val: Value = serde_json::from_str(body).map_err(|e| format!("解析 /proxies 失败: {e}"))?;
+    let val: Value = serde_json::from_str(body).map_err(|e| super::log_throttle::parse_err("proxies_parse_failed", "/proxies", e))?;
     let map = val
         .get("proxies")
         .and_then(|p| p.as_object())

@@ -546,13 +546,13 @@ pub(crate) fn validate_safe_backup_zip_name(file_name: &str) -> Result<(), Strin
         || file_name.contains(':')
         || file_name.contains('\0')
     {
-        return Err(format!("[{FD_ERR_BACKUP_TX}] 非法的备份文件名: {file_name}"));
+        return Err(crate::cmd_obs::errm("maintenance", "validate_safe_backup_zip_name", format!("[{FD_ERR_BACKUP_TX}] 非法的备份文件名: {file_name}")));
     }
     let comps: Vec<_> = Path::new(file_name).components().collect();
     if comps.len() != 1
         || !matches!(comps[0], std::path::Component::Normal(s) if s == std::ffi::OsStr::new(file_name))
     {
-        return Err(format!("[{FD_ERR_BACKUP_TX}] 非法的备份文件名: {file_name}"));
+        return Err(crate::cmd_obs::errm("maintenance", "validate_safe_backup_zip_name", format!("[{FD_ERR_BACKUP_TX}] 非法的备份文件名: {file_name}")));
     }
     Ok(())
 }
@@ -563,9 +563,9 @@ pub fn delete_backup_file_in(dir: &Path, file_name: &str) -> Result<String, Stri
     let path = dir.join(file_name);
     crate::config::ensure_no_reparse_point_in_path(&path, "删除备份文件安全校验")?;
     if !path.exists() {
-        return Err(format!("[{FD_ERR_BACKUP_TX}] 备份文件不存在: {file_name}"));
+        return Err(crate::cmd_obs::errm("maintenance", "delete_backup_file_in", format!("[{FD_ERR_BACKUP_TX}] 备份文件不存在: {file_name}")));
     }
-    fs::remove_file(&path).map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 删除备份文件失败: {e}"))?;
+    fs::remove_file(&path).map_err(|e| crate::cmd_obs::errm("maintenance", "delete_backup_file_in", format!("[{FD_ERR_BACKUP_TX}] 删除备份文件失败: {e}")))?;
     crate::logger::log_event(
         "INFO",
         "maintenance",
@@ -603,7 +603,7 @@ fn prune_old_backups(dir: &Path, keep: usize) {
         return;
     }
     for old in list.iter().skip(keep) {
-        let _ = fs::remove_file(&old.full_path);
+        crate::cmd_obs::swallow_io("maintenance", "prune_old_backups", "remove_file", fs::remove_file(&old.full_path));
     }
 }
 
@@ -653,7 +653,7 @@ fn is_protected_dir_name(name_lower: &str, is_classic_local: bool) -> Option<&'s
     None
 }
 
-/// 判断目录名是否为可再生浏览器内核大缓存（仅清理不入 ZIP，彻底根治大目录压缩卡死）
+/// 判断目录名是否为纯可再生渲染/着色器大缓存（FIX-06 S6：移除 service worker / blob_storage / webstorage，交由 CLEAN_CAT_AUTH 彻底清除防残留账号站点数据连坐）
 fn is_regenerable_cache_dir(name_lower: &str) -> bool {
     matches!(
         name_lower,
@@ -665,9 +665,6 @@ fn is_regenerable_cache_dir(name_lower: &str) -> bool {
             | "dawnwebgpucache"
             | "grshadercache"
             | "shadercache"
-            | "service worker"
-            | "blob_storage"
-            | "webstorage"
             | "shared_proto_db"
             | "dictionaries"
             | "hyphen-data"
@@ -753,14 +750,11 @@ fn classify_claude_file(
     if file_name.ends_with(".log") {
         return FileDisposition::Category(CLEAN_CAT_LOGS, true);
     }
-    if matches!(
-        file_name,
-        "visited links" | "videodecodestats" | "network persistent state" | "transportsecurity"
-    ) {
+    if matches!(file_name, "visited links" | "videodecodestats") {
         return FileDisposition::Category(CLEAN_CAT_CACHE, false);
     }
 
-    // 4. 核心鉴权/指纹/数据库路径豁免 50MB 保护阈值（ACC-P0-1：绝不因老号 IndexedDB/Cookies/LevelDB 超过 50MB 而漏洗连坐）
+    // 4. 核心鉴权/指纹/数据库路径豁免 50MB 保护阈值（ACC-P0-1 + FIX-06 S6：transportsecurity / network persistent state / service worker / blob_storage / webstorage 一律归入 CLEAN_CAT_AUTH 防 HSTS/Alt-Svc/SW 连坐）
     let is_known_auth_or_fingerprint_storage = is_claude_data_root
         && matches!(
             file_name,
@@ -770,6 +764,8 @@ fn classify_claude_file(
             file_name,
             "cookies"
                 | "cookies-journal"
+                | "transportsecurity"
+                | "network persistent state"
                 | "plan-usage-history.json"
                 | "ant-did"
                 | "ant-device-registry.json"
@@ -787,6 +783,8 @@ fn classify_claude_file(
                     | "local storage"
                     | "session storage"
                     | "leveldb"
+                    | "service worker"
+                    | "blob_storage"
                     | "webstorage"
                     | "shared dictionary"
             )
@@ -963,9 +961,9 @@ fn write_file_stream_to_zip(
             .large_file(true)
     };
     zip.start_file(zip_name, options)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 写入 ZIP 条目失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "write_file_stream_to_zip", format!("[{FD_ERR_BACKUP_TX}] 写入 ZIP 条目失败: {e}")))?;
     std::io::copy(&mut f, zip)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 流式写入 ZIP 数据失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "write_file_stream_to_zip", format!("[{FD_ERR_BACKUP_TX}] 流式写入 ZIP 数据失败: {e}")))?;
     Ok(true)
 }
 
@@ -989,7 +987,7 @@ fn prune_empty_subdirs(root: &Path) {
             continue;
         }
         prune_empty_subdirs(&p);
-        let _ = fs::remove_dir(&p);
+        crate::cmd_obs::swallow_io("maintenance", "prune_empty_subdirs", "remove_dir", fs::remove_dir(&p));
     }
 }
 
@@ -1760,7 +1758,7 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
+            crate::cmd_obs::swallow_io("maintenance", "tempdir_guard_drop", "remove_file", fs::remove_file(p));
         }
     }
 }
@@ -1774,8 +1772,8 @@ impl Drop for TempDirGuard {
                 return;
             }
         }
-        let _ = crate::config::remove_dir_contents_safe(&self.0);
-        let _ = fs::remove_dir(&self.0);
+        crate::cmd_obs::swallow("maintenance", "tempdir_guard_drop", "remove_dir_contents_safe", crate::config::remove_dir_contents_safe(&self.0));
+        crate::cmd_obs::swallow_io("maintenance", "tempdir_guard_drop", "remove_dir", fs::remove_dir(&self.0));
     }
 }
 
@@ -1824,7 +1822,7 @@ fn create_snapshot_zip_for_categories_inner(
 ) -> Result<(BackupInfo, std::collections::HashSet<PathBuf>), String> {
     let started = std::time::Instant::now();
     fs::create_dir_all(bdir)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 创建备份目录失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "create_snapshot_zip_for_categories_inner", format!("[{FD_ERR_BACKUP_TX}] 创建备份目录失败: {e}")))?;
 
     let (entries, protected_reasons) = scan_all_claude_roots(roots);
     let scan_ms = started.elapsed().as_millis() as u64;
@@ -1983,11 +1981,11 @@ fn create_snapshot_zip_for_categories_inner(
     });
     let manifest_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     zip.start_file("backup-manifest.json", manifest_opts)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 写入备份清单失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "create_snapshot_zip_for_categories_inner", format!("[{FD_ERR_BACKUP_TX}] 写入备份清单失败: {e}")))?;
     zip.write_all(manifest.to_string().as_bytes())
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 写入备份清单内容失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "create_snapshot_zip_for_categories_inner", format!("[{FD_ERR_BACKUP_TX}] 写入备份清单内容失败: {e}")))?;
     zip.finish()
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 封存 ZIP 快照失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "create_snapshot_zip_for_categories_inner", format!("[{FD_ERR_BACKUP_TX}] 封存 ZIP 快照失败: {e}")))?;
 
     crate::config::atomic_replace_file_safe(
         &tmp_path,
@@ -2197,7 +2195,7 @@ pub fn backup_and_clean_claude_dirs_selected_with_options(
             );
         }
         if let Some(local_dir) = dirs::data_local_dir() {
-            let _ = fs::remove_file(local_dir.join("FDClaudeGuard").join("statusline-quota.json"));
+            crate::cmd_obs::swallow_io("maintenance", "backup_and_clean_claude_dirs_selected_with_options", "FDClaudeGuard", fs::remove_file(local_dir.join("FDClaudeGuard").join("statusline-quota.json")));
         }
         // 仅当桌面端登录态（或全选）真正被清洗时，才清除本地封号组织锁存；仅清 CLI 凭据时只失效 default 槽位，保留桌面端封号闩锁
         if touches_desktop_auth {
@@ -2254,7 +2252,7 @@ pub fn backup_and_clean_with_roots_selected_with_options(
     let selected_set: std::collections::HashSet<String> = match selected_categories {
         Some(list) if !list.is_empty() => list.iter().cloned().collect(),
         Some(_) => {
-            return Err(format!("[{FD_ERR_BACKUP_TX}] 请至少勾选 1 个清理项目再执行。"));
+            return Err(crate::cmd_obs::errm("maintenance", "backup_and_clean_with_roots_selected_with_options", format!("[{FD_ERR_BACKUP_TX}] 请至少勾选 1 个清理项目再执行。")));
         }
         None => DEFAULT_CLEAN_CATEGORIES
             .iter()
@@ -2405,9 +2403,9 @@ pub fn strip_oauth_account_from_claude_json_ext(
     if !path.exists() {
         return Ok(false);
     }
-    let raw = fs::read_to_string(path).map_err(|e| format!("读取 .claude.json 失败: {e}"))?;
+    let raw = fs::read_to_string(path).map_err(|e| crate::cmd_obs::errm("maintenance", "strip_oauth_account_from_claude_json_ext", format!("读取 .claude.json 失败: {e}")))?;
     let mut val: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("解析 .claude.json 失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "strip_oauth_account_from_claude_json_ext", format!("解析 .claude.json 失败: {e}")))?;
     let Some(obj) = val.as_object_mut() else {
         return Ok(false);
     };
@@ -2448,7 +2446,7 @@ pub fn strip_oauth_account_from_claude_json_ext(
         return Ok(false);
     }
     let out =
-        serde_json::to_string_pretty(&val).map_err(|e| format!("序列化 .claude.json 失败: {e}"))?;
+        serde_json::to_string_pretty(&val).map_err(|e| crate::cmd_obs::errm("maintenance", "strip_oauth_account_from_claude_json_ext", format!("序列化 .claude.json 失败: {e}")))?;
     crate::config::atomic_write_text_safe(path, &out, "写回 .claude.json 失败")?;
     Ok(true)
 }
@@ -2513,9 +2511,9 @@ pub fn clean_claude_cli_credentials_with_backup() -> Result<BackupInfo, String> 
         cli_dir.as_deref(),
     )?;
     let _ = purge_claude_win32_generic_credentials();
-    let _ = fs::remove_file(
+    crate::cmd_obs::swallow_io("maintenance", "clean_claude_cli_credentials_with_backup", "remove_file", fs::remove_file(
         crate::account_audit::statusline_bridge::default_statusline_quota_path(),
-    );
+    ));
     crate::account_audit::invalidate_profile_cloud_cache_preserve_ban_latch(
         &crate::account_audit::default_audit_cache_path(),
         "default",
@@ -2567,9 +2565,9 @@ const ZIP_BUDGET_SAFETY_HEADROOM_BYTES: u64 = 32 * 1024 * 1024;
 /// 校验 ZIP 完整性并计算总解压体积（流式分块校验 + 条目/单文件/总量硬预算，防 ZIP Bomb 与大快照 OOM）
 pub fn verify_zip_integrity(zip_path: &Path) -> Result<(usize, u64), String> {
     let file = File::open(zip_path)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 打开备份 ZIP 失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "verify_zip_integrity", format!("[{FD_ERR_BACKUP_TX}] 打开备份 ZIP 失败: {e}")))?;
     let mut archive = ZipArchive::new(file)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 备份 ZIP 格式损坏: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "verify_zip_integrity", format!("[{FD_ERR_BACKUP_TX}] 备份 ZIP 格式损坏: {e}")))?;
     if archive.len() > MAX_ZIP_ENTRIES {
         return Err(format!(
             "[{FD_ERR_BACKUP_TX}] 备份 ZIP 条目数超过安全上限 ({} > {MAX_ZIP_ENTRIES})，已拒绝校验",
@@ -2582,17 +2580,17 @@ pub fn verify_zip_integrity(zip_path: &Path) -> Result<(usize, u64), String> {
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
-            .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 校验 ZIP 条目失败: {e}"))?;
+            .map_err(|e| crate::cmd_obs::errm("maintenance", "verify_zip_integrity", format!("[{FD_ERR_BACKUP_TX}] 校验 ZIP 条目失败: {e}")))?;
         let name = entry.name().to_string();
         if !is_safe_zip_entry_name(&name) {
-            return Err(format!("[{FD_ERR_BACKUP_TX}] 检测到非法路径穿越条目: {name}"));
+            return Err(crate::cmd_obs::errm("maintenance", "verify_zip_integrity", format!("[{FD_ERR_BACKUP_TX}] 检测到非法路径穿越条目: {name}")));
         }
         if !entry.is_dir() {
             let remaining_total = MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
             let single_cap = MAX_ZIP_SINGLE_FILE_BYTES.min(remaining_total);
             let mut limited = (&mut entry).take(single_cap.saturating_add(1));
             let copied = std::io::copy(&mut limited, &mut std::io::sink())
-                .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] ZIP 条目 CRC/解压校验失败 ({name}): {e}"))?;
+                .map_err(|e| crate::cmd_obs::errm("maintenance", "verify_zip_integrity", format!("[{FD_ERR_BACKUP_TX}] ZIP 条目 CRC/解压校验失败 ({name}): {e}")))?;
             if copied > MAX_ZIP_SINGLE_FILE_BYTES {
                 return Err(format!(
                     "[{FD_ERR_BACKUP_TX}] ZIP 单文件解压体积超过安全上限 ({name} > {} 字节)，已拦截",
@@ -2705,7 +2703,7 @@ pub fn restore_backup_file(file_name: &str) -> Result<String, String> {
     let zip_path = bdir.join(file_name);
     crate::config::ensure_no_reparse_point_in_path(&zip_path, "原子还原备份安全校验")?;
     if !zip_path.exists() {
-        return Err(format!("[{FD_ERR_BACKUP_TX}] 找不到备份文件: {file_name}"));
+        return Err(crate::cmd_obs::errm("maintenance", "restore_backup_file", format!("[{FD_ERR_BACKUP_TX}] 找不到备份文件: {file_name}")));
     }
     if is_backup_zip_contaminated(&zip_path) {
         return Err(format!(
@@ -2772,13 +2770,13 @@ pub fn atomic_extract_and_swap_with_roots(
     )?;
     // 独占创建（若已存在同名目录或预置 Junction 直接报错拒绝）
     fs::create_dir(&staging_root)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 独占创建临时还原目录失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 独占创建临时还原目录失败: {e}")))?;
     let _staging_guard = TempDirGuard(staging_root.clone());
 
     let file = File::open(zip_path)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 打开备份 ZIP 失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 打开备份 ZIP 失败: {e}")))?;
     let mut archive = ZipArchive::new(file)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 解析备份 ZIP 失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 解析备份 ZIP 失败: {e}")))?;
     if archive.len() > MAX_ZIP_ENTRIES {
         return Err(format!(
             "[{FD_ERR_BACKUP_TX}] 备份 ZIP 条目数超过安全上限 ({} > {MAX_ZIP_ENTRIES})，已拒绝还原",
@@ -2801,7 +2799,7 @@ pub fn atomic_extract_and_swap_with_roots(
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
-            .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 读取 ZIP 条目失败: {e}"))?;
+            .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 读取 ZIP 条目失败: {e}")))?;
         let name = entry.name().to_string();
         if entry.is_dir()
             || name == "backup-manifest.txt"
@@ -2878,15 +2876,15 @@ pub fn atomic_extract_and_swap_with_roots(
         if let Some(dest) = target_dest {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)
-                    .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 创建临时子目录失败: {e}"))?;
+                    .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 创建临时子目录失败: {e}")))?;
             }
             let mut out_f = File::create(&dest)
-                .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 创建临时还原文件失败: {e}"))?;
+                .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 创建临时还原文件失败: {e}")))?;
             let remaining_total = MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(extracted_total_bytes);
             let single_cap = MAX_ZIP_SINGLE_FILE_BYTES.min(remaining_total);
             let mut limited = (&mut entry).take(single_cap.saturating_add(1));
             let copied = std::io::copy(&mut limited, &mut out_f)
-                .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 流式解压文件失败: {e}"))?;
+                .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 流式解压文件失败: {e}")))?;
             if copied > MAX_ZIP_SINGLE_FILE_BYTES {
                 return Err(format!(
                     "[{FD_ERR_BACKUP_TX}] 单文件解压超限 ({name} > {MAX_ZIP_SINGLE_FILE_BYTES} 字节)，已中止还原"
@@ -2936,7 +2934,7 @@ pub fn atomic_extract_and_swap_with_roots(
                     ensure_not_symlink_target(dest)?;
                     fs::copy(&src, dest)
                         .map(|_| ())
-                        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 还原 .claude.json 失败: {e}"))
+                        .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 还原 .claude.json 失败: {e}")))
                 });
             }
         }
@@ -2946,12 +2944,12 @@ pub fn atomic_extract_and_swap_with_roots(
                 res = res.and_then(|_| {
                     if let Some(parent) = dest.parent() {
                         fs::create_dir_all(parent)
-                            .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 创建 .claude 目录失败: {e}"))?;
+                            .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 创建 .claude 目录失败: {e}")))?;
                     }
                     ensure_not_symlink_target(dest)?;
                     fs::copy(&src, dest)
                         .map(|_| ())
-                        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 还原 .credentials.json 失败: {e}"))
+                        .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 还原 .credentials.json 失败: {e}")))
                 });
             }
         }
@@ -2973,7 +2971,7 @@ pub fn atomic_extract_and_swap_with_roots(
                             ensure_not_symlink_target(&dst)?;
                             fs::copy(&src, &dst)
                                 .map(|_| ())
-                                .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 还原 {fname} 失败: {e}"))
+                                .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 还原 {fname} 失败: {e}")))
                         });
                     }
                 }
@@ -3004,7 +3002,7 @@ pub fn atomic_extract_and_swap_with_roots(
                     ensure_not_symlink_target(&hist_dst)?;
                     fs::copy(&hist_src, &hist_dst)
                         .map(|_| ())
-                        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 还原 history.jsonl 失败: {e}"))
+                        .map_err(|e| crate::cmd_obs::errm("maintenance", "atomic_extract_and_swap_with_roots", format!("[{FD_ERR_BACKUP_TX}] 还原 history.jsonl 失败: {e}")))
                 });
             }
         }
@@ -3142,10 +3140,10 @@ fn purge_restorable_stale_files(src: &Path, dst: &Path, is_classic_local: bool) 
                                         continue;
                                     }
                                     if cm.is_dir() {
-                                        let _ = crate::config::remove_dir_contents_safe(&cp);
-                                        let _ = fs::remove_dir(&cp);
+                                        crate::cmd_obs::swallow("maintenance", "purge_restorable_stale_files", "remove_dir_contents_safe", crate::config::remove_dir_contents_safe(&cp));
+                                        crate::cmd_obs::swallow_io("maintenance", "purge_restorable_stale_files", "remove_dir", fs::remove_dir(&cp));
                                     } else {
-                                        let _ = fs::remove_file(&cp);
+                                        crate::cmd_obs::swallow_io("maintenance", "purge_restorable_stale_files", "remove_file", fs::remove_file(&cp));
                                     }
                                 }
                             }
@@ -3161,7 +3159,7 @@ fn purge_restorable_stale_files(src: &Path, dst: &Path, is_classic_local: bool) 
                 let sidecar = dst.join(format!("{name_str}{suffix}"));
                 if let Ok(sm) = fs::symlink_metadata(&sidecar) {
                     if !sm.file_type().is_symlink() && sm.is_file() {
-                        let _ = fs::remove_file(&sidecar);
+                        crate::cmd_obs::swallow_io("maintenance", "purge_restorable_stale_files", "remove_file", fs::remove_file(&sidecar));
                     }
                 }
             }
@@ -3172,9 +3170,9 @@ fn purge_restorable_stale_files(src: &Path, dst: &Path, is_classic_local: bool) 
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     ensure_not_symlink_target(dst)?;
-    fs::create_dir_all(dst).map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 创建还原目标目录失败: {e}"))?;
+    fs::create_dir_all(dst).map_err(|e| crate::cmd_obs::errm("maintenance", "copy_dir_recursive", format!("[{FD_ERR_BACKUP_TX}] 创建还原目标目录失败: {e}")))?;
     for entry in fs::read_dir(src)
-        .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 读取临时目录失败: {e}"))?
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "copy_dir_recursive", format!("[{FD_ERR_BACKUP_TX}] 读取临时目录失败: {e}")))?
         .flatten()
     {
         let sp = entry.path();
@@ -3184,7 +3182,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             copy_dir_recursive(&sp, &dp)?;
         } else {
             fs::copy(&sp, &dp)
-                .map_err(|e| format!("[{FD_ERR_BACKUP_TX}] 拷贝还原文件失败: {e}"))?;
+                .map_err(|e| crate::cmd_obs::errm("maintenance", "copy_dir_recursive", format!("[{FD_ERR_BACKUP_TX}] 拷贝还原文件失败: {e}")))?;
         }
     }
     Ok(())
@@ -3442,46 +3440,46 @@ pub fn export_ai_diagnostic_bundle(
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     zip.start_file("manifest.json", options)
-        .map_err(|e| format!("写入 manifest.json 失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("写入 manifest.json 失败: {e}")))?;
     zip.write_all(manifest_json.as_bytes())
-        .map_err(|e| format!("写入 manifest.json 内容失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("写入 manifest.json 内容失败: {e}")))?;
 
     zip.start_file("ban-attribution.json", options)
-        .map_err(|e| format!("写入 ban-attribution.json 失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("写入 ban-attribution.json 失败: {e}")))?;
     zip.write_all(ban_attr_json.as_bytes())
-        .map_err(|e| format!("写入 ban-attribution.json 内容失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("写入 ban-attribution.json 内容失败: {e}")))?;
 
     zip.start_file("ai-diagnostic-prompt.md", options)
-        .map_err(|e| format!("写入诊断 Markdown 失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("写入诊断 Markdown 失败: {e}")))?;
     zip.write_all(sanitized_md.as_bytes())
-        .map_err(|e| format!("写入诊断 Markdown 内容失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("写入诊断 Markdown 内容失败: {e}")))?;
 
     zip.start_file("ai-review-prompt.md", options)
-        .map_err(|e| format!("写入 AI 复盘模板失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("写入 AI 复盘模板失败: {e}")))?;
     zip.write_all(sanitized_review.as_bytes())
-        .map_err(|e| format!("写入 AI 复盘模板内容失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("写入 AI 复盘模板内容失败: {e}")))?;
 
     zip.start_file("sanitized-report.json", options)
-        .map_err(|e| format!("写入诊断 JSON 失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("写入诊断 JSON 失败: {e}")))?;
     zip.write_all(sanitized_json.as_bytes())
-        .map_err(|e| format!("写入诊断 JSON 内容失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("写入诊断 JSON 内容失败: {e}")))?;
 
     // 自动打包最近 7 天的脱敏 guard-runtime-YYYYMMDD.jsonl
     for (file_name, content) in recent_7d_jsonl {
         let entry_name = format!("logs/{file_name}");
         if zip.start_file(entry_name, options).is_ok() {
-            let _ = zip.write_all(content.as_bytes());
+            crate::cmd_obs::swallow("maintenance", "export_ai_diagnostic_bundle", "write_all", zip.write_all(content.as_bytes()));
         }
     }
 
     for (zip_entry, content) in official_diag {
         if zip.start_file(zip_entry, options).is_ok() {
-            let _ = zip.write_all(content.as_bytes());
+            crate::cmd_obs::swallow("maintenance", "export_ai_diagnostic_bundle", "write_all", zip.write_all(content.as_bytes()));
         }
     }
 
     zip.finish()
-        .map_err(|e| format!("封存诊断包 ZIP 失败: {e}"))?;
+        .map_err(|e| crate::cmd_obs::errm("maintenance", "export_ai_diagnostic_bundle", format!("封存诊断包 ZIP 失败: {e}")))?;
     crate::config::atomic_replace_file_safe(&tmp_path, &zip_path, "原子提交诊断包 ZIP 失败")?;
     tmp_guard.disarm();
 
@@ -3623,7 +3621,7 @@ pub fn open_folder_and_select(path: &str) -> Result<(), String> {
     let p = Path::new(trimmed);
     let allowed = default_allowed_explorer_roots();
     if !is_allowed_explorer_target_in(p, &allowed) {
-        return Err("仅允许定位本工具受控目录（备份、日志、诊断包、Claude 与 Clash 配置目录）内的路径".into());
+        return Err(crate::cmd_obs::errm("maintenance", "open_folder_and_select", "仅允许定位本工具受控目录（备份、日志、诊断包、Claude 与 Clash 配置目录）内的路径"));
     }
     #[cfg(windows)]
     {
@@ -3631,7 +3629,7 @@ pub fn open_folder_and_select(path: &str) -> Result<(), String> {
             crate::config::system_command("explorer")
                 .arg(p)
                 .spawn()
-                .map_err(|e| format!("打开文件夹失败: {e}"))?;
+                .map_err(|e| crate::cmd_obs::errm("maintenance", "open_folder_and_select", format!("打开文件夹失败: {e}")))?;
         } else if p.is_file() {
             let display = p.to_string_lossy();
             if display.contains(',') {
@@ -3639,19 +3637,19 @@ pub fn open_folder_and_select(path: &str) -> Result<(), String> {
                     crate::config::system_command("explorer")
                         .arg(parent)
                         .spawn()
-                        .map_err(|e| format!("打开文件夹失败: {e}"))?;
+                        .map_err(|e| crate::cmd_obs::errm("maintenance", "open_folder_and_select", format!("打开文件夹失败: {e}")))?;
                 }
             } else {
                 crate::config::system_command("explorer")
                     .arg(format!("/select,{}", p.display()))
                     .spawn()
-                    .map_err(|e| format!("打开文件夹失败: {e}"))?;
+                    .map_err(|e| crate::cmd_obs::errm("maintenance", "open_folder_and_select", format!("打开文件夹失败: {e}")))?;
             }
         } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
             crate::config::system_command("explorer")
                 .arg(parent)
                 .spawn()
-                .map_err(|e| format!("打开文件夹失败: {e}"))?;
+                .map_err(|e| crate::cmd_obs::errm("maintenance", "open_folder_and_select", format!("打开文件夹失败: {e}")))?;
         }
     }
     Ok(())
@@ -4456,52 +4454,8 @@ mod tests {
         assert!(!edge_clean.contains("demo***88"), "%40 半脱敏邮箱未脱敏: {edge_clean}");
         assert!(!edge_clean.contains("2408:8207"), "句尾省略号 IPv6 未脱敏: {edge_clean}");
     }
-
-    #[test]
-    fn oversize_session_jsonl_never_breaks_zip_restore_and_cli_project_empty_dirs_are_pruned() {
-        let dir = tempdir().unwrap();
-        let backups = dir.path().join("backups");
-        let cfg_base = dir.path().join("Roaming");
-        let local_base = dir.path().join("Local");
-        let home_base = dir.path().join("Home");
-
-        let roaming_claude = cfg_base.join("Claude");
-        fs::create_dir_all(roaming_claude.join("Network")).unwrap();
-        fs::write(roaming_claude.join("Network").join("Cookies"), "healthy-auth-cookie").unwrap();
-
-        let dot_claude = home_base.join(".claude");
-        let proj_dir = dot_claude.join("projects").join("C--Users-demo-secret-project");
-        fs::create_dir_all(&proj_dir).unwrap();
-        fs::write(dot_claude.join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"tok"}}"#).unwrap();
-        fs::write(proj_dir.join("normal-session.jsonl"), r#"{"type":"user"}"#).unwrap();
-        // 模拟单文件超过 512MB 单条目硬预算的超大会话流水（稀疏文件秒级创建不占物理磁盘）
-        let huge_jsonl = proj_dir.join("huge-600mb-session.jsonl");
-        {
-            let f = File::create(&huge_jsonl).unwrap();
-            f.set_len(MAX_ZIP_SINGLE_FILE_BYTES + 1024 * 1024).unwrap();
-        }
-
-        let roots =
-            discover_claude_data_roots_from(Some(&cfg_base), Some(&local_base), Some(&home_base));
-        let snap = backup_and_clean_with_roots_selected(&backups, &roots, None).unwrap();
-
-        // 1) 超大会话文件与带项目路径指纹的空目录壳均必须被彻底清除
-        assert!(!huge_jsonl.exists(), "超大会话流水必须照常清理不残留");
-        assert!(
-            !proj_dir.exists(),
-            "~/.claude/projects 下的项目路径空子目录壳必须被 prune_empty_subdirs 清除"
-        );
-
-        // 2) 生成的备份 ZIP 必须 100% 通过 verify_zip_integrity 并可正常还原出核心 auth 凭证（绝不造出超限死包）
-        let zip_path = Path::new(&snap.full_path);
-        let (cnt, _) = verify_zip_integrity(zip_path).expect("生成的备份包必须通过完整性与预算校验");
-        assert!(cnt >= 3);
-        let restored_cnt = atomic_extract_and_swap_with_roots(zip_path, &roots, Some(&local_base))
-            .expect("含超大会话跳过的健康备份必须可 100% 正常还原核心凭证");
-        assert!(restored_cnt >= 2);
-        assert_eq!(
-            fs::read_to_string(roaming_claude.join("Network").join("Cookies")).unwrap(),
-            "healthy-auth-cookie"
-        );
-    }
 }
+
+#[cfg(test)]
+#[path = "s6_classify_tests.rs"]
+mod s6_classify_tests;

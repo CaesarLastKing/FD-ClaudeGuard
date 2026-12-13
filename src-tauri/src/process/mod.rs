@@ -1001,10 +1001,10 @@ pub fn kill_claude_process_tree(clean_telemetry: bool) -> KillReport {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 for p in &remaining {
                     // remaining 已由 list_claude_kill_targets_win32 精确展开安全后代树，移去 /T 防止绕过保护白名单连杀宿主终端/代理
-                    let _ = crate::config::system_command("taskkill")
+                    crate::cmd_obs::swallow("process", "kill_claude_process_tree", "taskkill", crate::config::system_command("taskkill")
                         .creation_flags(CREATE_NO_WINDOW)
                         .args(["/F", "/PID", &p.pid.to_string()])
-                        .output();
+                        .output());
                 }
             }
         }
@@ -1339,7 +1339,7 @@ pub fn prewarm_claude_firewall_targets_cache_async() {
         return;
     }
     std::thread::spawn(|| {
-        let _ = resolve_all_claude_firewall_targets();
+        let _ = resolve_all_claude_firewall_targets(); // 预热防火墙目标缓存，返回值无需使用
         FIREWALL_CACHE_REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
     });
 }
@@ -1727,7 +1727,7 @@ pub fn start_clash_process_exit_watcher() {
     }
 
     let notify = clash_process_exit_notifier();
-    let _ = std::thread::Builder::new()
+    crate::cmd_obs::swallow("process", "start_clash_exit_watcher", "fd-clash-exit-watcher", std::thread::Builder::new()
         .name("fd-clash-exit-watcher".into())
         .spawn(move || {
             let mut prev_kernel_pids: HashSet<u32> = HashSet::new();
@@ -1897,7 +1897,7 @@ pub fn start_clash_process_exit_watcher() {
                     std::thread::sleep(Duration::from_millis(300));
                 }
             }
-        });
+        }));
 }
 
 #[cfg(not(windows))]
@@ -2471,7 +2471,7 @@ pub fn launch_claude_desktop_unelevated(target: &ClaudeLaunchTarget) -> Result<S
         Command::new(&explorer_exe)
             .arg(&arg)
             .spawn()
-            .map_err(|e| format!("通过系统桌面外壳降权拉起 Claude Desktop 失败: {e}"))?;
+            .map_err(|e| crate::cmd_obs::errm("process", "launch_claude_desktop_unelevated", format!("通过系统桌面外壳降权拉起 Claude Desktop 失败: {e}")))?;
 
         // 异步委派后做短暂进程确认（最多 2.5s），确认 claude.exe 已实际拉起；P2-2：0 进程绝不假报成功
         let mut observed_procs = 0usize;

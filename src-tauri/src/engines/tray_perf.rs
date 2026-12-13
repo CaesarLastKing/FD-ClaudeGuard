@@ -60,6 +60,8 @@ pub(crate) fn sample_self_cpu_and_memory_raw() -> (u64, u64) {
                 let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
                 k.saturating_add(u)
             } else {
+                // 采样失败回 0（调用方按 0 视为无数据，不会误报高占用），留痕供复盘
+                crate::killswitch::obs::failure("tray_perf", "sample_cpu_failed", "win32_error", "", None, format!("GetProcessTimes 失败 win32_err={}", std::io::Error::last_os_error()));
                 0
             };
 
@@ -68,6 +70,7 @@ pub(crate) fn sample_self_cpu_and_memory_raw() -> (u64, u64) {
             let mem_bytes = if K32GetProcessMemoryInfo(proc, &mut pmc, pmc.cb) != 0 {
                 pmc.working_set_size as u64
             } else {
+                crate::killswitch::obs::failure("tray_perf", "sample_mem_failed", "win32_error", "", None, format!("K32GetProcessMemoryInfo 失败 win32_err={}", std::io::Error::last_os_error()));
                 0
             };
             (cpu_100ns, mem_bytes)

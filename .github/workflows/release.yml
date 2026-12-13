@@ -29,7 +29,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: "npm"
 
       - name: Setup Rust stable
@@ -51,11 +51,17 @@ jobs:
       - name: Run docs guard
         run: npm run check:docs
 
+      - name: Run swallow guard
+        run: npm run check:swallow
+
       - name: Build frontend and typecheck
         run: npm run build
 
       - name: Run frontend Vitest suite
         run: npm test
+
+      - name: Run website, release-source, diag-worker, and swallow-guard Node tests
+        run: node --test tests/website-worker.test.mjs tests/website-release-source.test.mjs tests/diag-worker.test.mjs tests/swallow-guard.test.mjs
 
       - name: Run quota-bridge Clippy zero-warning gate
         run: cargo clippy --manifest-path src-tauri/quota-bridge/Cargo.toml --all-targets -- -D warnings

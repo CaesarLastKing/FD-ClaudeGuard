@@ -33,8 +33,15 @@ const DEDUP_MAX_ENTRIES: usize = 500;
 const DAILY_MAX_EVENTS: u32 = 10;
 /// 单机每日 L2 主动遥测最大请求批次数硬上限
 const DAILY_MAX_BATCHES: u32 = 3;
+/// DIAG-02：单机每日故障恢复回执（`fix_incident_resolved`）独立事件数上限（不受失败配额耗尽影响）
+const DAILY_MAX_RESOLVE_EVENTS: u32 = 10;
+/// DIAG-02：单机每日故障恢复回执独立批次数上限
+const DAILY_MAX_RESOLVE_BATCHES: u32 = 5;
 /// 主动一键排障工单最小间隔（秒），防止短时间连点产生重复工单
 pub const FEEDBACK_SUBMIT_COOLDOWN_SECS: i64 = 60;
+
+pub mod diag_trail;
+pub mod incidents;
 
 static FEEDBACK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static LAST_FEEDBACK_SUCCESS: OnceLock<Mutex<Option<(i64, String)>>> = OnceLock::new();
@@ -59,7 +66,7 @@ impl FeedbackInFlightGuard {
     fn try_acquire() -> Option<Self> {
         FEEDBACK_IN_FLIGHT
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()
+            .ok() // CAS 失败即已有上报在途，属正常互斥，调用方返回友好提示
             .map(|_| Self)
     }
 }
@@ -146,14 +153,14 @@ pub fn anonymous_install_short_id() -> String {
                 .join("FDClaudeGuard");
             let id_path = base.join("inst.id");
             let seed = fs::read_to_string(&id_path)
-                .ok()
+                .ok() // 首次运行文件不存在属正常，随后生成并落盘
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
                     let now = chrono::Local::now().timestamp_nanos_opt().unwrap_or(0);
                     let pid = std::process::id();
                     let generated = format!("oss-{now:x}-{pid:x}");
-                    let _ = crate::config::atomic_write_text_safe(&id_path, &generated, "写入匿名安装 ID 失败");
+                    crate::cmd_obs::swallow("telemetry", "anonymous_install_short_id", "写入匿名安装 ID 失败", crate::config::atomic_write_text_safe(&id_path, &generated, "写入匿名安装 ID 失败"));
                     generated
                 });
             let mut hash: u64 = 0xcbf29ce484222325;
@@ -220,6 +227,10 @@ struct TelemetryDedupStore {
     day_key: String,
     daily_events: u32,
     daily_batches: u32,
+    #[serde(default)]
+    daily_resolve_events: u32,
+    #[serde(default)]
+    daily_resolve_batches: u32,
     /// client_event_id -> 首次成功上报的 Unix 秒时间戳
     reported: HashMap<String, i64>,
 }
@@ -333,12 +344,12 @@ fn load_dedup_store_from(path: &Path) -> TelemetryDedupStore {
     let Ok(raw) = fs::read_to_string(path) else {
         return TelemetryDedupStore::default();
     };
-    serde_json::from_str::<TelemetryDedupStore>(&raw).unwrap_or_default()
+    serde_json::from_str::<TelemetryDedupStore>(&raw).unwrap_or_else(|e| { crate::cmd_obs::note("telemetry", "load_dedup_store", "parse_error", &format!("遥测去重表解析失败，已重置: line {} column {}", e.line(), e.column())); Default::default() })
 }
 
 fn persist_dedup_store_to(path: &Path, store: &TelemetryDedupStore) {
     if let Ok(json_str) = serde_json::to_string_pretty(store) {
-        let _ = crate::config::atomic_write_text_safe(path, &json_str, "保存遥测去重表失败");
+        crate::cmd_obs::swallow("telemetry", "persist_dedup_store_to", "保存遥测去重表失败", crate::config::atomic_write_text_safe(path, &json_str, "保存遥测去重表失败"));
     }
 }
 
@@ -356,6 +367,8 @@ fn prune_and_roll_day(store: &mut TelemetryDedupStore, today: &str, now_unix: i6
         store.day_key = today.to_string();
         store.daily_events = 0;
         store.daily_batches = 0;
+        store.daily_resolve_events = 0;
+        store.daily_resolve_batches = 0;
     }
     store
         .reported
@@ -369,7 +382,7 @@ fn prune_and_roll_day(store: &mut TelemetryDedupStore, today: &str, now_unix: i6
     }
 }
 
-/// 纯函数：从候选事件列表中按已去重集合 + 单机当日剩余配额筛选出允许发网的事件列表
+/// 纯函数：从候选事件列表中按已去重集合 + 失败/恢复双隔离单机日配额筛选出允许发网的事件列表
 fn filter_events_with_quota(
     store: &mut TelemetryDedupStore,
     candidates: Vec<Value>,
@@ -377,16 +390,34 @@ fn filter_events_with_quota(
     now_unix: i64,
 ) -> Vec<Value> {
     prune_and_roll_day(store, today, now_unix);
-    if store.daily_batches >= DAILY_MAX_BATCHES || store.daily_events >= DAILY_MAX_EVENTS {
+    let mut rem_fail = if store.daily_batches >= DAILY_MAX_BATCHES
+        || store.daily_events >= DAILY_MAX_EVENTS
+    {
+        0usize
+    } else {
+        (DAILY_MAX_EVENTS - store.daily_events) as usize
+    };
+    let mut rem_resolve = if store.daily_resolve_batches >= DAILY_MAX_RESOLVE_BATCHES
+        || store.daily_resolve_events >= DAILY_MAX_RESOLVE_EVENTS
+    {
+        0usize
+    } else {
+        (DAILY_MAX_RESOLVE_EVENTS - store.daily_resolve_events) as usize
+    };
+    if rem_fail == 0 && rem_resolve == 0 {
         return Vec::new();
     }
-    let remaining_quota = (DAILY_MAX_EVENTS - store.daily_events) as usize;
     let mut selected = Vec::new();
     let mut batch_seen = std::collections::HashSet::new();
 
     for ev in candidates {
-        if selected.len() >= remaining_quota {
-            break;
+        let is_resolve = incidents::is_resolution_telemetry_event(&ev);
+        if is_resolve {
+            if rem_resolve == 0 {
+                continue;
+            }
+        } else if rem_fail == 0 {
+            continue;
         }
         let cid = ev
             .get("client_event_id")
@@ -394,16 +425,20 @@ fn filter_events_with_quota(
             .unwrap_or("")
             .trim()
             .to_string();
-        if !cid.is_empty()
-            && (store.reported.contains_key(&cid) || !batch_seen.insert(cid)) {
-                continue;
-            }
+        if !cid.is_empty() && (store.reported.contains_key(&cid) || !batch_seen.insert(cid)) {
+            continue;
+        }
+        if is_resolve {
+            rem_resolve -= 1;
+        } else {
+            rem_fail -= 1;
+        }
         selected.push(ev);
     }
     selected
 }
 
-/// 仅在 HTTP 2xx 确认服务端落库成功后，才提交去重指纹与单机日配额
+/// 仅在 HTTP 2xx 确认服务端落库成功后，才提交去重指纹与失败/恢复各自独立的单机日配额
 fn commit_reported_events(
     store: &mut TelemetryDedupStore,
     sent_events: &[Value],
@@ -411,11 +446,14 @@ fn commit_reported_events(
     now_unix: i64,
 ) {
     prune_and_roll_day(store, today, now_unix);
-    store.daily_batches = store.daily_batches.saturating_add(1);
-    store.daily_events = store
-        .daily_events
-        .saturating_add(sent_events.len().min(u32::MAX as usize) as u32);
+    let mut fail_cnt = 0u32;
+    let mut resolve_cnt = 0u32;
     for ev in sent_events {
+        if incidents::is_resolution_telemetry_event(ev) {
+            resolve_cnt = resolve_cnt.saturating_add(1);
+        } else {
+            fail_cnt = fail_cnt.saturating_add(1);
+        }
         if let Some(cid) = ev.get("client_event_id").and_then(|v| v.as_str()) {
             let trimmed = cid.trim();
             if !trimmed.is_empty() {
@@ -423,7 +461,70 @@ fn commit_reported_events(
             }
         }
     }
+    if fail_cnt > 0 {
+        store.daily_batches = store.daily_batches.saturating_add(1);
+        store.daily_events = store.daily_events.saturating_add(fail_cnt);
+    }
+    if resolve_cnt > 0 {
+        store.daily_resolve_batches = store.daily_resolve_batches.saturating_add(1);
+        store.daily_resolve_events = store.daily_resolve_events.saturating_add(resolve_cnt);
+    }
     prune_and_roll_day(store, today, now_unix);
+}
+
+/// DIAG-01 & DIAG-02 统一异步收口钩子：在预检或修复完成后评估持续失败事件与故障恢复配对回执
+pub fn spawn_post_preflight_diag_and_resolution_telemetry(
+    cfg: &AppConfig,
+    report: &PreflightReport,
+    snapshot: &GuardSnapshot,
+    source: incidents::ResolutionTriggerSource,
+    mut extra_tool_events: Vec<Value>,
+) {
+    if !cfg.telemetry_tool_diag_enabled {
+        return;
+    }
+    let now_utc = chrono::Utc::now();
+    if source.is_preflight() {
+        if let Some(persist_ev) =
+            diag_trail::observe_preflight_for_persistent_fail(report, snapshot, now_utc)
+        {
+            extra_tool_events.push(persist_ev);
+        }
+    }
+    let cfg_owned = cfg.clone();
+    let rep_owned = report.clone();
+    let snap_owned = snapshot.clone();
+    let api_ep = telemetry_api_endpoint();
+    let inst = anonymous_install_short_id();
+    tauri::async_runtime::spawn(async move {
+        let now_unix = now_utc.timestamp();
+        let cfg_for_ledger = cfg_owned.clone();
+        let rep_for_ledger = rep_owned;
+        let cur_node_for_ledger = snap_owned.current_node.clone();
+        let resolved_evs = tokio::task::spawn_blocking(move || {
+            incidents::collect_resolved_incident_events_on_report(
+                &cfg_for_ledger,
+                &rep_for_ledger,
+                &cur_node_for_ledger,
+                source,
+                now_unix,
+            )
+        })
+        .await
+        .unwrap_or_default(); // swallow-ok: spawn_blocking 线程取消/异常时回退空列表
+        extra_tool_events.extend(resolved_evs);
+        if !extra_tool_events.is_empty() {
+            flush_telemetry_events_if_enabled(
+                &cfg_owned,
+                api_ep.as_deref(),
+                &inst,
+                &snap_owned,
+                &[],
+                extra_tool_events,
+            )
+            .await;
+        }
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -610,10 +711,10 @@ pub async fn submit_anonymous_feedback_report(
         )
     })
     .await
-    .map_err(|e| format!("构造脱敏载荷任务异常: {e}"))?;
+    .map_err(|e| crate::cmd_obs::err("submit_anonymous_feedback_report", format!("构造脱敏载荷任务异常: {e}")))?;
 
     let body_str =
-        serde_json::to_string(&payload).map_err(|e| format!("序列化脱敏载荷失败: {e}"))?;
+        serde_json::to_string(&payload).map_err(|e| crate::cmd_obs::err("submit_anonymous_feedback_report", format!("序列化脱敏载荷失败: {e}")))?;
     let uploaded_bytes = body_str.len();
 
     // TELEM-01：Clash 在线时仅经本机代理上报（隐藏住宅真 IP），代理失败不回退直连；仅 Clash 不在线才直连
@@ -628,14 +729,14 @@ pub async fn submit_anonymous_feedback_report(
             .body(body_str.clone())
             .send()
             .await
-            .ok()
+            .map_err(|e| crate::cmd_obs::note("telemetry", "submit_feedback_report", "proxy_send", &format!("经本机代理上报请求失败: {e}"))).ok()
     } else {
         None
     };
     let resp = match proxied_resp {
         Some(r) => r,
         None if !direct_fallback::allow_direct_fallback(snapshot.clash_online) => {
-            return Err("经本机代理上报失败，可稍后重试或改用本地导出脱敏诊断包".into());
+            return Err(crate::cmd_obs::err("submit_anonymous_feedback_report", "经本机代理上报失败，可稍后重试或改用本地导出脱敏诊断包"));
         }
         None => feedback_http_client()
             .post(&url)
@@ -643,21 +744,21 @@ pub async fn submit_anonymous_feedback_report(
             .body(body_str)
             .send()
             .await
-            .map_err(|e| format!("连接匿名排障上报服务失败（可改用本地导出脱敏诊断包）：{e}"))?,
+            .map_err(|e| crate::cmd_obs::err("submit_anonymous_feedback_report", format!("连接匿名排障上报服务失败（可改用本地导出脱敏诊断包）：{e}")))?,
     };
 
     let status = resp.status();
     let resp_json: Value = resp
         .json()
         .await
-        .map_err(|e| format!("解析上报服务响应失败 (HTTP {status}): {e}"))?;
+        .map_err(|e| crate::cmd_obs::err("submit_anonymous_feedback_report", format!("解析上报服务响应失败 (HTTP {status}): {e}")))?;
 
     if !status.is_success() || resp_json.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         let msg = resp_json
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("服务端拒绝或尚未升级遥测表结构");
-        return Err(format!("匿名上报未完成 (HTTP {status})：{msg}"));
+        return Err(crate::cmd_obs::err("submit_anonymous_feedback_report", format!("匿名上报未完成 (HTTP {status})：{msg}")));
     }
 
     let ticket_id = resp_json
@@ -685,6 +786,54 @@ pub async fn submit_anonymous_feedback_report(
 }
 
 /// T-302：L2 严格低频高价值后台静默遥测
+async fn prepare_tool_diag_candidates(
+    locked_node: Option<&str>,
+    snapshot: &GuardSnapshot,
+    tool_events: Vec<Value>,
+) -> Vec<Value> {
+    let needs_trail = tool_events
+        .iter()
+        .any(diag_trail::is_tool_failure_event_needing_trail);
+    let (trail, rsnap) = if needs_trail {
+        let now_utc = chrono::Utc::now();
+        let cur_node = snapshot.current_node.clone();
+        let cur_reg = snapshot.region_code.clone();
+        let locked_owned = locked_node.map(ToString::to_string);
+        let tr = tokio::task::spawn_blocking(move || {
+            diag_trail::collect_recent_diag_trail_with_locked(
+                now_utc,
+                &cur_node,
+                locked_owned.as_deref(),
+                &cur_reg,
+            )
+        })
+        .await
+        .unwrap_or_default(); // swallow-ok: spawn_blocking 线程取消/异常时回退空尾迹
+        (tr, diag_trail::build_compact_runtime_snap(snapshot))
+    } else {
+        (Vec::new(), Value::Null)
+    };
+    let mut out = Vec::with_capacity(tool_events.len());
+    for tev in tool_events {
+        let mut masked =
+            redact_node_name_in_json_value(tev, &snapshot.current_node, &snapshot.region_code);
+        if let Some(ln) = locked_node.filter(|s| !s.trim().is_empty()) {
+            masked = redact_node_name_in_json_value(masked, ln, &snapshot.region_code);
+        }
+        let mut sanitized = sanitize_json_value_for_telemetry(masked);
+        if diag_trail::is_tool_failure_event_needing_trail(&sanitized) {
+            diag_trail::attach_diag_context_and_enforce_budget(
+                &mut sanitized,
+                trail.clone(),
+                rsnap.clone(),
+            );
+        }
+        out.push(sanitized);
+    }
+    out
+}
+
+/// 异步后台上报 L2 聚合诊断事件：
 /// - 严格受双开关控制
 /// - Claude 日志仅收 `level == "fail"`（严禁上报 Free/KYC 403 `warn`、`OAuth v2 鉴权`、529、普通断连）
 /// - 跨重启持久化去重 + 单机每日硬上限（10 条事件 / 3 批请求）
@@ -730,7 +879,7 @@ pub async fn flush_telemetry_events_if_enabled(
                 )
             })
             .await
-            .ok();
+            .map_err(|e| crate::cmd_obs::note("telemetry", "flush_telemetry_events", "attr_join", &format!("归因计算任务异常: {e}"))).ok();
 
             for ev in &eligible_claude {
                 let sig = sanitize_for_telemetry(ev.context.lines().next().unwrap_or(""));
@@ -758,16 +907,12 @@ pub async fn flush_telemetry_events_if_enabled(
         }
     }
 
-    // 2. 工具自身高价值诊断事件（仅修复真实失败 / 4 层熔断 / 防裸奔拦截等真实异常，先掩码节点原始名再脱敏）
-    if cfg.telemetry_tool_diag_enabled {
-        for tev in tool_events {
-            let masked = redact_node_name_in_json_value(
-                tev,
-                &snapshot.current_node,
-                &snapshot.region_code,
-            );
-            candidates.push(sanitize_json_value_for_telemetry(masked));
-        }
+    // 2. 工具自身高价值诊断事件（DIAG-01：自动挂载 60s 黑匣子尾迹 diagTrail + runtimeSnap 并强制执行 <= 3072B 硬门禁）
+    if cfg.telemetry_tool_diag_enabled && !tool_events.is_empty() {
+        candidates.extend(
+            prepare_tool_diag_candidates(cfg.locked_node_for_ip.as_deref(), snapshot, tool_events)
+                .await,
+        );
     }
 
     if candidates.is_empty() {
@@ -810,7 +955,7 @@ pub async fn flush_telemetry_events_if_enabled(
         snapshot.clash_port,
         Duration::from_secs(5),
     ) {
-        p_client.post(&url).json(&body).send().await.ok()
+        p_client.post(&url).json(&body).send().await.map_err(|e| crate::cmd_obs::note("telemetry", "flush_telemetry_events", "proxy_send", &format!("经本机代理批量上报失败: {e}"))).ok()
     } else {
         None
     };
@@ -820,20 +965,24 @@ pub async fn flush_telemetry_events_if_enabled(
         None if !direct_fallback::allow_direct_fallback(snapshot.clash_online) => return,
         None => telemetry_http_client().post(&url).json(&body).send().await,
     };
-    if let Ok(resp) = send_res {
-        if resp.status().is_success() {
+    if let Ok(resp) = crate::cmd_obs::tap("telemetry", "flush_telemetry_events", "send", send_res) {
+        if crate::cmd_obs::http_ok("telemetry", "flush_telemetry_events", "status", resp.status().as_u16()) {
             let store_snapshot = if let Ok(mut store) = dedup_store_mutex().lock() {
                 commit_reported_events(&mut store, &batch, &today, now_unix);
                 Some(store.clone())
             } else {
                 None
             };
-            if let (Some(snap_store), Some(path)) = (store_snapshot, dedup_store_path()) {
-                let _ = tokio::task::spawn_blocking(move || {
+            let tool_diag_on = cfg.telemetry_tool_diag_enabled;
+            let sent_for_ledger = batch.clone();
+            let path_opt = dedup_store_path();
+            crate::cmd_obs::swallow("telemetry", "flush_telemetry_events_if_enabled", "spawn_blocking", tokio::task::spawn_blocking(move || {
+                if let (Some(snap_store), Some(path)) = (store_snapshot, path_opt) {
                     persist_dedup_store_to(&path, &snap_store);
-                })
-                .await;
-            }
+                }
+                incidents::sync_ledger_after_batch_2xx(tool_diag_on, &sent_for_ledger, now_unix);
+            })
+            .await);
         }
     }
 }
@@ -1001,7 +1150,7 @@ fn load_activity_tracker_from(path: &Path, today_utc: &str) -> ActivityDurationT
             ..Default::default()
         };
     };
-    let mut loaded = serde_json::from_str::<ActivityDurationTracker>(&raw).unwrap_or_default();
+    let mut loaded = serde_json::from_str::<ActivityDurationTracker>(&raw).unwrap_or_else(|e| { crate::cmd_obs::note("telemetry", "load_activity_tracker", "parse_error", &format!("活跃时长文件解析失败，已重置: line {} column {}", e.line(), e.column())); Default::default() });
     if loaded.day_utc != today_utc {
         loaded = ActivityDurationTracker {
             day_utc: today_utc.to_string(),
@@ -1019,7 +1168,7 @@ fn load_activity_tracker_from(path: &Path, today_utc: &str) -> ActivityDurationT
 
 fn persist_activity_tracker_to(path: &Path, tracker: &ActivityDurationTracker) {
     if let Ok(json_str) = serde_json::to_string(tracker) {
-        let _ = crate::config::atomic_write_text_safe(path, &json_str, "保存当日活跃时长失败");
+        crate::cmd_obs::swallow("telemetry", "persist_activity_tracker_to", "保存当日活跃时长失败", crate::config::atomic_write_text_safe(path, &json_str, "保存当日活跃时长失败"));
     }
 }
 
@@ -1042,7 +1191,7 @@ fn activity_tracker_mutex() -> &'static Mutex<ActivityDurationTracker> {
 pub fn persist_activity_tracker() {
     let snapshot = activity_tracker_mutex()
         .lock()
-        .ok()
+        .ok() // 锁中毒时跳过本次落盘，下一周期重试
         .map(|g| g.clone());
     if let (Some(snap), Some(path)) = (snapshot, activity_store_path()) {
         persist_activity_tracker_to(&path, &snap);
@@ -1444,8 +1593,8 @@ pub async fn send_anonymous_heartbeat(
                 .timeout(proxy_timeout)
                 .build()
             {
-                if let Ok(resp) = client.post(&url).json(&payload).send().await {
-                    if resp.status().is_success() {
+                if let Ok(resp) = crate::cmd_obs::tap("telemetry", "heartbeat", "proxy_send", client.post(&url).json(&payload).send().await) {
+                    if crate::cmd_obs::http_ok("telemetry", "heartbeat", "proxy_status", resp.status().as_u16()) {
                         return true;
                     }
                 }
@@ -1459,8 +1608,8 @@ pub async fn send_anonymous_heartbeat(
 
     // 2) 仅当本机未开启代理时直连兜底一次
     if let Ok(client) = reqwest::Client::builder().timeout(timeout).build() {
-        if let Ok(resp) = client.post(&url).json(&payload).send().await {
-            if resp.status().is_success() {
+        if let Ok(resp) = crate::cmd_obs::tap("telemetry", "heartbeat", "direct_send", client.post(&url).json(&payload).send().await) {
+            if crate::cmd_obs::http_ok("telemetry", "heartbeat", "direct_status", resp.status().as_u16()) {
                 return true;
             }
         }
@@ -1804,210 +1953,8 @@ mod tests {
         assert!(!is_core_claude_activity_conn("cf_shield", "challenges.cloudflare.com", "PROXY"));
         assert!(!is_core_claude_activity_conn("unknown_new", "fakeclaude.ai", "PROXY"));
     }
-
-    #[test]
-    fn heartbeat_only_triggers_when_preflight_must_all_passed_and_not_sent() {
-        assert!(should_trigger_preflight_heartbeat(true, false, false, 12, 12));
-        assert!(!should_trigger_preflight_heartbeat(true, false, false, 11, 12));
-        assert!(!should_trigger_preflight_heartbeat(true, false, false, 0, 0));
-        assert!(!should_trigger_preflight_heartbeat(false, false, false, 12, 12));
-        assert!(!should_trigger_preflight_heartbeat(true, true, false, 12, 12));
-        assert!(!should_trigger_preflight_heartbeat(true, false, true, 12, 12));
-    }
-
-    #[test]
-    fn feedback_tool_errors_filter_excludes_node_probe_warn_but_keeps_real_warn_and_error() {
-        let probe_warn = r#"{"ts":"2026-12-01T08:04:49-07:00","level":"WARN","module":"node_probe","event":"log","message":"节点探测失败"}"#;
-        let probe_error = r#"{"ts":"2026-12-01T08:04:49-07:00","level":"ERROR","module":"node_probe","event":"log","message":"严重探测异常"}"#;
-        let updater_warn = r#"{"ts":"2026-12-01T08:04:49-07:00","level":"WARN","module":"updater","event":"log","message":"检查更新失败"}"#;
-        let ks_error = r#"{"ts":"2026-12-01T08:04:49-07:00","level":"ERROR","module":"killswitch","event":"log","message":"热熔断触发"}"#;
-        let info_line = r#"{"ts":"2026-12-01T08:04:49-07:00","level":"INFO","module":"preflight","event":"log","message":"19 项通过"}"#;
-
-        assert!(!is_actionable_tool_error_log(probe_warn));
-        assert!(is_actionable_tool_error_log(probe_error));
-        assert!(is_actionable_tool_error_log(updater_warn));
-        assert!(is_actionable_tool_error_log(ks_error));
-        assert!(!is_actionable_tool_error_log(info_line));
-    }
-
-    #[test]
-    fn feedback_submit_cooldown_blocks_within_window_and_allows_after_expiry() {
-        let base = 1_796_250_000i64;
-        assert_eq!(check_feedback_cooldown(None, base), None);
-        assert_eq!(check_feedback_cooldown(Some(base), base), Some(60));
-        assert_eq!(check_feedback_cooldown(Some(base), base + 18), Some(42));
-        assert_eq!(check_feedback_cooldown(Some(base), base + 59), Some(1));
-        assert_eq!(check_feedback_cooldown(Some(base), base + 60), None);
-        assert_eq!(check_feedback_cooldown(Some(base), base + 120), None);
-    }
-
-    #[test]
-    fn redact_proxy_node_name_masks_private_vps_label_with_region_hash() {
-        let log_line = "node_switch: 当前节点 MyPrivateVPS-LA-Dedicated-01 发生出口抖动";
-        let masked = redact_proxy_node_name_in_telemetry(
-            log_line,
-            "MyPrivateVPS-LA-Dedicated-01",
-            "US",
-        );
-        assert!(!masked.contains("MyPrivateVPS-LA-Dedicated-01"));
-        assert!(masked.contains("[NODE:US#"));
-        // 内置保留字绝不误替换
-        assert_eq!(
-            redact_proxy_node_name_in_telemetry("target DIRECT ok", "DIRECT", "US"),
-            "target DIRECT ok"
-        );
-    }
-
-    #[test]
-    fn fix_failed_telemetry_signature_prioritizes_recheck_summary_and_sanitizes() {
-        let action_msg = "已禁用 Windows 物理网卡 ms_tcpip6 绑定与 Teredo/6to4/ISATAP 隧道，并写入 DisabledComponents=0x21（可随时在「系统设置 → 清理恢复」一键撤回）。";
-        let failed_summary = "[FD_ERR_4649] 检测到 Windows Teredo IPv6 隧道仍处于活跃状态，可能绕过物理网卡禁用发生 IPv6 旁路泄漏";
-
-        let sig = build_fix_failed_telemetry_signature(Some(failed_summary), action_msg);
-        assert!(sig.starts_with("复测未通过: [FD_ERR_4649] 检测到 Windows Teredo IPv6 隧道仍处于活跃状态"));
-        assert!(sig.contains("| 动作: 已禁用 Windows 物理网卡"));
-        assert!(sig.chars().count() <= 180);
-
-        // 无复测摘要时回退到脱敏后的动作消息
-        let fallback = build_fix_failed_telemetry_signature(
-            None,
-            "执行失败: C:\\Users\\alice\\AppData\\Local\\test.log",
-        );
-        assert!(!fallback.contains("alice"));
-        assert!(fallback.contains("执行失败:"));
-
-        // 两者均为空时给出兜底描述
-        assert_eq!(
-            build_fix_failed_telemetry_signature(Some("   "), ""),
-            "复测未通过（无摘要）"
-        );
-    }
-
-    #[test]
-    fn preflight_latency_tracker_computes_p50_p95_clamps_and_resets_across_utc_day() {
-        assert_eq!(compute_percentile_ms(&[], 50), 0);
-        assert_eq!(compute_percentile_ms(&[1234], 50), 1234);
-        assert_eq!(compute_percentile_ms(&[1234], 95), 1234);
-
-        let mut tracker = PreflightLatencyTracker::default();
-        // 写入 100, 200, ..., 2000 共 20 个样本：p50 = 第 10 个 (1000)，p95 = 第 19 个 (1900)
-        for i in 1..=20u64 {
-            tracker.record_sample("2026-12-10", i * 100);
-        }
-        let snap = tracker.snapshot();
-        assert_eq!(snap.sample_count, 20);
-        assert_eq!(snap.p50_ms, 1000);
-        assert_eq!(snap.p95_ms, 1900);
-
-        // 写入心跳载荷必须带上 preflight_p50_ms / preflight_p95_ms 且不破坏现有字段
-        let payload = build_heartbeat_payload_with_metrics(
-            "750339fc",
-            "tick",
-            ActivityMinutesSnapshot {
-                guard_minutes: 60,
-                claude_minutes: 30,
-                web_minutes: 10,
-                desktop_minutes: 20,
-                cli_minutes: 5,
-            },
-            snap,
-        );
-        assert_eq!(payload["preflight_p50_ms"], 1000);
-        assert_eq!(payload["preflight_p95_ms"], 1900);
-        assert_eq!(payload["guard_minutes"], 60);
-
-        // 跨 UTC 日自动清空并夹紧超大异常值
-        tracker.record_sample("2026-12-11", 9_999_999);
-        let next_day = tracker.snapshot();
-        assert_eq!(next_day.sample_count, 1);
-        assert_eq!(next_day.p50_ms, PREFLIGHT_LATENCY_MAX_MS);
-        assert_eq!(next_day.p95_ms, PREFLIGHT_LATENCY_MAX_MS);
-    }
-
-    #[test]
-    fn wake_preflight_window_tracker_counts_10m_and_closes_previous_window_early() {
-        let mut tracker = WakePreflightWindowTracker::default();
-        let t0 = std::time::Instant::now();
-
-        // 未开启窗口时记录应安全忽略
-        tracker.record_preflight(t0);
-
-        // 开启第一个唤醒观测窗，10 分钟内计 2 次，超出 10 分钟不计入
-        let (w1, prev1) = tracker.start_window(t0, "power_resume");
-        assert!(prev1.is_none());
-        tracker.record_preflight(t0 + Duration::from_secs(5));
-        tracker.record_preflight(t0 + Duration::from_secs(599));
-        tracker.record_preflight(t0 + Duration::from_secs(601));
-
-        // 第 2 次唤醒在结算前到来：提前结算 w1 并开启 w2
-        let (w2, early) = tracker.start_window(t0 + Duration::from_secs(120), "wall_jump");
-        let early = early.expect("第二次唤醒应提前结算上一观测窗");
-        assert_eq!(early.window_id, w1);
-        assert_eq!(early.trigger, "power_resume");
-        assert_eq!(early.preflight_count, 2);
-        assert!(early.early_closed);
-
-        // 旧定时器晚到结算 w1 必须返回 None，绝不重复结算
-        assert!(tracker.finish_window(w1, t0 + Duration::from_secs(600)).is_none());
-
-        // w2 正常记录 1 次并在 10 分钟后结算
-        tracker.record_preflight(t0 + Duration::from_secs(180));
-        let done2 = tracker
-            .finish_window(w2, t0 + Duration::from_secs(720))
-            .expect("w2 应正常结算");
-        assert_eq!(done2.window_id, w2);
-        assert_eq!(done2.trigger, "wall_jump");
-        assert_eq!(done2.preflight_count, 1);
-        assert!(!done2.early_closed);
-    }
-
-    #[test]
-    fn wake_preblock_exit_telemetry_event_matches_l2_contract() {
-        let ev = build_wake_preblock_exit_telemetry_event(&WakePreblockExitTelemetryParams {
-            trigger_source: "net_shift",
-            stage: "probe_204_timeout",
-            window_ms: 15_012,
-            flow_total_ms: 20_120,
-            setup_firewall_ms: 5_049,
-            recovered: false,
-            released: true,
-            killswitch_triggered: false,
-            killed_processes: 0,
-            claude_procs: 20,
-            net_shift_only: true,
-            clash_port: 7897,
-            region_code: "US",
-            utc_hour_key: "2026120916",
-        });
-        assert_eq!(ev["category"], "tool_diag");
-        assert_eq!(ev["event_type"], "wake_preblock_exit");
-        assert_eq!(ev["level"], "warn");
-        assert_eq!(ev["tag"], "wake_guard");
-        assert_eq!(ev["client_event_id"], "wake_exit:net_shift:probe_204_timeout:warn:2026120916");
-        assert_eq!(ev["env"]["windowMs"], 15_012);
-        assert_eq!(ev["env"]["killswitchTriggered"], false);
-        assert_eq!(ev["env"]["killedProcesses"], 0);
-
-        // 熔断分支 level 必须升级为 error 并带 killedProcesses
-        let ev_ks = build_wake_preblock_exit_telemetry_event(&WakePreblockExitTelemetryParams {
-            trigger_source: "power_resume",
-            stage: "mihomo_offline",
-            window_ms: 15_003,
-            flow_total_ms: 22_000,
-            setup_firewall_ms: 4_100,
-            recovered: false,
-            released: true,
-            killswitch_triggered: true,
-            killed_processes: 20,
-            claude_procs: 20,
-            net_shift_only: false,
-            clash_port: 7897,
-            region_code: "US",
-            utc_hour_key: "2026120916",
-        });
-        assert_eq!(ev_ks["level"], "error");
-        assert_eq!(ev_ks["env"]["killswitchTriggered"], true);
-        assert_eq!(ev_ks["env"]["killedProcesses"], 20);
-        assert_eq!(ev_ks["client_event_id"], "wake_exit:power_resume:mihomo_offline:ks:2026120916");
-    }
 }
+
+#[cfg(test)]
+#[path = "quota_tests.rs"]
+mod quota_tests;

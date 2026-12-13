@@ -1,34 +1,29 @@
 # FD Claude Guard 文档速查索引（INDEX）
 
-> **原则**：开工优先读热区（`< 5 KB`）与对应领域真源；`docs/archive/` 为冻结冷归档，已被 `.rgignore` 默认屏蔽（需查历史时用 `rg --no-ignore`）。
+> 开工首读热区与对应真源；`docs/archive/` 为冷归档（`.rgignore` 屏蔽，查历史用 `rg --no-ignore`）。
 
-## 1. 规则与教训入口
-- **唯一工程规则真源**：[`AGENTS.md`](../AGENTS.md)（[`CLAUDE.md`](../CLAUDE.md) 仅作指针）
-- **项目专属教训库**：[`docs/LESSONS.md`](./LESSONS.md)（架构/UI/防封/第三方客户端解析踩坑汇总）
-- **完整目录职责说明**：[`docs/README.md`](./README.md)
+## 1. 核心入口
+- 规则真源：[`AGENTS.md`](../AGENTS.md)（[`CLAUDE.md`](../CLAUDE.md) 为指针）
+- 专属教训：[`docs/LESSONS.md`](./LESSONS.md) · 目录规范：[`docs/README.md`](./README.md)
 
-## 2. 活跃热区（`docs/active/` · 开工必读）
-| 文档 | 用途 |
+## 2. 活跃热区（`docs/active/`）
+- [`feature-backlog.md`](./active/feature-backlog.md) — 未完成需求与规划
+- [`bug-tracker.md`](./active/bug-tracker.md) — 待修/待验收缺陷
+- [`decisions-open.md`](./active/decisions-open.md) — 待拍板决策（Q 池）
+
+## 3. 长期真源（`docs/standards/` & `docs/architecture/`）
+| 领域 | 真源 |
 | :--- | :--- |
-| [`docs/active/feature-backlog.md`](./active/feature-backlog.md) | 未完成需求与远期生态规划 |
-| [`docs/active/bug-tracker.md`](./active/bug-tracker.md) | 活跃待修 Bug 与待验收缺陷 |
-| [`docs/active/decisions-open.md`](./active/decisions-open.md) | 待拍板开放决策（Q 池） |
+| 流程与协作 | [`engineering-lifecycle-sop.md`](./standards/engineering-lifecycle-sop.md) · [`engineering-workflow.md`](./standards/engineering-workflow.md) |
+| 开发/测试/验收 | [`development-standard.md`](./standards/development-standard.md) · [`testing-standard.md`](./standards/testing-standard.md) · [`acceptance-checklist.md`](./standards/acceptance-checklist.md) |
+| UI 与协议 | [`ui-design-system.md`](./standards/ui-design-system.md) · [`ui-page-specs.md`](./standards/ui-page-specs.md) · [`protocol-constants.md`](./standards/protocol-constants.md) |
+| 架构与防封 | [`architecture-and-design.md`](./architecture/architecture-and-design.md) · [`anti-ban-playbook.md`](./architecture/anti-ban-playbook.md) · [`reversible-safety-and-qa-plan.md`](./architecture/reversible-safety-and-qa-plan.md) |
+| 安全白皮书 | [`SECURITY-AUDIT.md`](../SECURITY-AUDIT.md) |
 
-## 3. 长期规范真源（`docs/standards/` & `docs/architecture/`）
-| 领域 | 活跃真源 |
-| :--- | :--- |
-| 生命周期与协作 | [`engineering-lifecycle-sop.md`](./standards/engineering-lifecycle-sop.md) · [`engineering-workflow.md`](./standards/engineering-workflow.md) |
-| 开发 / 测试 / 验收 | [`development-standard.md`](./standards/development-standard.md) · [`testing-standard.md`](./standards/testing-standard.md) · [`acceptance-checklist.md`](./standards/acceptance-checklist.md) |
-| UI 规范与协议常量 | [`ui-design-system.md`](./standards/ui-design-system.md) · [`protocol-constants.md`](./standards/protocol-constants.md) |
-| 系统架构与防封知识 | [`architecture-and-design.md`](./architecture/architecture-and-design.md) · [`anti-ban-playbook.md`](./architecture/anti-ban-playbook.md) · [`reversible-safety-and-qa-plan.md`](./architecture/reversible-safety-and-qa-plan.md) |
-| 开源安全白皮书 | [`SECURITY-AUDIT.md`](../SECURITY-AUDIT.md) |
+## 4. 自动化守卫
+- [`scripts/check-contracts.mjs`](../scripts/check-contracts.mjs)（`npm run check:contracts`）：17 维跨端契约、安全/解码、体积与吞错门禁
+- [`tests/docs-guard.test.mjs`](../tests/docs-guard.test.mjs)（`npm run check:docs`）：目录同步、体积预算、白名单与零断链
+- [`tests/dashboard-auto-sync/sync-and-delta.test.mjs`](../tests/dashboard-auto-sync/sync-and-delta.test.mjs)：看板同步与增量单测
 
-## 4. 代码守卫与自动化门禁入口
-| 守卫脚本 | 覆盖范围 |
-| :--- | :--- |
-| [`scripts/check-contracts.mjs`](../scripts/check-contracts.mjs) | `npm run check:contracts`：16 维跨端契约（IPC/事件/SQL/CSS 变量/版本与协议/安全红线/原子写盘/外连白名单/CSP/NSIS/Windows 解码守卫/文件与函数体积红线） |
-| [`tests/docs-guard.test.mjs`](../tests/docs-guard.test.mjs) | `node --test tests/docs-guard.test.mjs`：目录指南与源码同步、规则入口预算、活跃文档零断链、`.rgignore` 覆盖 |
-| [`tests/dashboard-auto-sync/`](../tests/dashboard-auto-sync/sync-and-delta.test.mjs) | 看板分源同步、4h 增量与启动器单测 |
-
-## 5. 冻结历史目录（日常禁止主动读取）
-- [`docs/archive/`](./archive/README.md)：已完成版本总账、里程碑终验主报告、已否方案与 `dev-issues-log.md`。
+## 5. 冷归档（日常禁主动读）
+- [`docs/archive/README.md`](./archive/README.md)：历史总账、里程碑主报告、已否方案与 `dev-issues-log.md`。

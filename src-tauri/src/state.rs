@@ -91,6 +91,8 @@ pub struct GuardSnapshot {
     pub latency_label: String,
     pub bg_claude_procs: u32,
     pub kill_switch_active: bool,
+    #[serde(default)]
+    pub kill_switch_firewall_applied: Option<bool>,
     pub kill_hold_active: bool,
     pub kill_hold_remaining_secs: u32,
     pub kill_hold_blocked_count: u32,
@@ -120,6 +122,9 @@ pub struct GuardSnapshot {
     pub active_flow_anomalies: usize,
     #[serde(default)]
     pub live_flow_anomalies: usize,
+    /// FIX-05：内部标记本快照是否已真实评估过实时流量异常（非序列化字段；默认 false 时由 commit_replaced 保留上一帧实时流量异常防闪烁归零）
+    #[serde(skip, default)]
+    pub flow_anomalies_evaluated: bool,
     pub next_full_audit_epoch_ms: u64,
     pub triggered_playbook_ids: Vec<String>,
     pub hud_events: Vec<HudEventLine>,
@@ -233,6 +238,7 @@ pub fn build_initial_snapshot(cfg: &AppConfig) -> GuardSnapshot {
         latency_label: "待测".to_string(),
         bg_claude_procs: 0,
         kill_switch_active: false,
+        kill_switch_firewall_applied: None,
         kill_hold_active: false,
         kill_hold_remaining_secs: 0,
         kill_hold_blocked_count: 0,
@@ -255,6 +261,7 @@ pub fn build_initial_snapshot(cfg: &AppConfig) -> GuardSnapshot {
         unread_log_warnings: 0,
         active_flow_anomalies: 0,
         live_flow_anomalies: 0,
+        flow_anomalies_evaluated: false,
         next_full_audit_epoch_ms: now_epoch_ms() + FULL_AUDIT_INTERVAL_MS,
         triggered_playbook_ids: triggered,
         hud_events: vec![HudEventLine {

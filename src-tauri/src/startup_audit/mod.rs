@@ -35,6 +35,63 @@ fn try_decode_utf16le_no_bom(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// R-P2-2 + P1-02：兜底识别无 BOM 的纯中文 UTF-16LE（例如 `"拒绝访问"` U+62D2/U+7EDD/U+8BBF/U+95EE 不含任何 `0x00` 字节），
+/// 严格仅在合法 UTF-8 与严格代码页（`MB_ERR_INVALID_CHARS` 且无非法 C0 控制字符）均失败后调用，绝不误伤 CP936 繁体/GBK 或带 ANSI CSI 颜色码的文本。
+fn try_decode_cjk_utf16le_no_bom(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut trimmed = bytes;
+    while trimmed.len() >= 2 && trimmed[trimmed.len() - 2] == 0 && trimmed[trimmed.len() - 1] == 0 {
+        trimmed = &trimmed[..trimmed.len() - 2];
+    }
+    if trimmed.len() < 4 {
+        return None;
+    }
+    let mut units = Vec::with_capacity(trimmed.len() / 2);
+    let mut cjk_count = 0usize;
+    for &[lo, hi] in trimmed.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes([lo, hi]);
+        let is_cjk = (0x4E00..=0x9FFF).contains(&u)
+            || (0x3400..=0x4DBF).contains(&u)
+            || (0x3000..=0x303F).contains(&u)
+            || (0xFF00..=0xFFEF).contains(&u);
+        let is_safe_ascii = u == 0x09 || u == 0x0A || u == 0x0D || (0x20..=0x7E).contains(&u);
+        if !is_cjk && !is_safe_ascii {
+            return None;
+        }
+        if is_cjk {
+            cjk_count += 1;
+        }
+        units.push(u);
+    }
+    if cjk_count >= 2 && cjk_count * 2 >= units.len() {
+        String::from_utf16(&units).ok()
+    } else {
+        None
+    }
+}
+
+/// 校验严格代码页解码结果是否不含除 `\t`、`\n`、`\r` 及合法 ANSI CSI 转义序列起始符 `\x1B[` 以外的非法 C0 控制字符
+/// （拦截 `\x00..=\x08`、`\x0B..=\x0C`、`\x0E..=\x1A`、孤立 `\x1B`、`\x1C..=\x1F`、`\x7F`，防无 BOM 中文 UTF-16LE 如 `"则"` U+5219 被 DBCS 凑字误吃）。
+#[cfg(windows)]
+fn has_no_illegal_c0_ctrl(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x1B if bytes.get(i + 1) == Some(&b'[') => {
+                i += 2;
+                continue;
+            }
+            0x00..=0x08 | 0x0B..=0x0C | 0x0E..=0x1F | 0x7F => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
 #[cfg(windows)]
 fn decode_windows_bytes_mbtowc(bytes: &[u8], code_page: u32, flags: u32) -> Option<String> {
     use windows_sys::Win32::Globalization::MultiByteToWideChar;
@@ -57,7 +114,8 @@ fn decode_windows_bytes_mbtowc(bytes: &[u8], code_page: u32, flags: u32) -> Opti
 }
 
 /// 按指定 Windows 代码页将原始字节安全解码为 UTF-8 字符串（例如 `CP_OEMCP` / `CP_ACP` / `936` GBK）。
-/// 优先识别 UTF-16LE BOM、无 BOM UTF-16LE 与合法 UTF-8，随后按严格模式→宽松模式安全解码。
+/// 严格优先级：空串 → UTF-16LE BOM → 含 0x00 特征无 BOM UTF-16LE → 合法 UTF-8 → 严格代码页（无非法 C0 控制字符）
+/// → 纯中文无 BOM UTF-16LE 兜底 → 宽松代码页 → `from_utf8_lossy`。
 pub(crate) fn decode_windows_bytes_with_code_page(bytes: &[u8], code_page: u32) -> String {
     if bytes.is_empty() {
         return String::new();
@@ -76,17 +134,26 @@ pub(crate) fn decode_windows_bytes_with_code_page(bytes: &[u8], code_page: u32) 
     {
         use windows_sys::Win32::Globalization::MB_ERR_INVALID_CHARS;
         if let Some(s) = decode_windows_bytes_mbtowc(bytes, code_page, MB_ERR_INVALID_CHARS)
-            .or_else(|| decode_windows_bytes_mbtowc(bytes, code_page, 0))
+            .filter(|s| has_no_illegal_c0_ctrl(s))
         {
             return s;
         }
+    }
+    if let Some(s) = try_decode_cjk_utf16le_no_bom(bytes) {
+        return s;
+    }
+    #[cfg(windows)]
+    if let Some(s) = decode_windows_bytes_mbtowc(bytes, code_page, 0) {
+        return s;
     }
     #[cfg(not(windows))]
     let _ = code_page;
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// 安全解码 Windows 原生控制台命令输出（UTF-16LE BOM → 无 BOM UTF-16LE → UTF-8 → 严格 CP_OEMCP → 严格 CP_ACP → 宽松 CP_OEMCP → lossy）
+/// 安全解码 Windows 原生控制台命令输出：
+/// 空串 → UTF-16LE BOM → 含 0x00 特征无 BOM UTF-16LE → 合法 UTF-8 → 严格 CP_OEMCP / CP_ACP（无非法 C0 控制字符）
+/// → 纯中文无 BOM UTF-16LE 兜底 → 宽松 CP_OEMCP / CP_ACP → `from_utf8_lossy`。
 pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
@@ -104,8 +171,23 @@ pub(crate) fn decode_windows_cmd_output(bytes: &[u8]) -> String {
     {
         use windows_sys::Win32::Globalization::{CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS};
         if let Some(s) = decode_windows_bytes_mbtowc(bytes, CP_OEMCP, MB_ERR_INVALID_CHARS)
-            .or_else(|| decode_windows_bytes_mbtowc(bytes, CP_ACP, MB_ERR_INVALID_CHARS))
-            .or_else(|| decode_windows_bytes_mbtowc(bytes, CP_OEMCP, 0))
+            .filter(|s| has_no_illegal_c0_ctrl(s))
+            .or_else(|| {
+                decode_windows_bytes_mbtowc(bytes, CP_ACP, MB_ERR_INVALID_CHARS)
+                    .filter(|s| has_no_illegal_c0_ctrl(s))
+            })
+        {
+            return s;
+        }
+    }
+    if let Some(s) = try_decode_cjk_utf16le_no_bom(bytes) {
+        return s;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{CP_ACP, CP_OEMCP};
+        if let Some(s) = decode_windows_bytes_mbtowc(bytes, CP_OEMCP, 0)
+            .or_else(|| decode_windows_bytes_mbtowc(bytes, CP_ACP, 0))
         {
             return s;
         }
@@ -184,12 +266,13 @@ pub fn extract_task_xml_command_path(xml: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
+    // R-P2-2：`&amp;` 必须在最后反转义，防止 "&amp;lt;" 被二次解成 "<"
     let unescaped = raw
         .replace("&quot;", "\"")
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
-        .replace("&apos;", "'");
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
     let cleaned = unescaped.trim().trim_matches('"').trim();
     if cleaned.is_empty() {
         None
@@ -253,7 +336,7 @@ pub fn repair_autostart_task_power_settings_if_needed() -> Result<bool, String> 
     }
     let xml = decode_windows_cmd_output(&out.stdout);
     let current_exe = std::env::current_exe()
-        .ok()
+        .ok() // 取不到当前 exe 路径时按 None 处理（仅影响是否判定需要修复）
         .map(|p| p.to_string_lossy().to_string());
     if !autostart_task_xml_needs_repair(&xml, current_exe.as_deref()) {
         return Ok(false);
@@ -280,7 +363,7 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
         .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Run", KEY_WRITE)
     {
         for old_name in ["FD Claude Guard", "fd-claude-guard", "FDClaudeGuard"] {
-            let _ = run_key.delete_value(old_name);
+            crate::cmd_obs::swallow_io("startup_audit", "autostart_cleanup_legacy_run", "delete_value", run_key.delete_value(old_name));
         }
     }
 
@@ -288,13 +371,13 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
         let exe_str = exe.to_string_lossy();
         if exe_str.trim().is_empty() || !exe.exists() {
-            return Err("无法定位当前程序可执行文件，取消注册开机自启计划任务。".to_string());
+            return Err(crate::cmd_obs::err("sync_windows_autostart_task", "无法定位当前程序可执行文件，取消注册开机自启计划任务。"));
         }
         // 安全铁律：仅允许受系统 ACL 保护的 Program Files 目录注册 /RL HIGHEST 管理员自启任务，彻底堵死可写路径 LPE
         if !crate::killswitch::is_protected_program_files_exe(&exe_str) {
-            return Err(
-                "安全拦截：为防止本地提权风险，仅允许安装于受系统保护的 Program Files 目录时注册管理员开机自启；请使用官方安装包安装至默认目录。".to_string(),
-            );
+            return Err(crate::cmd_obs::err("sync_windows_autostart_task",
+                "安全拦截：为防止本地提权风险，仅允许安装于受系统保护的 Program Files 目录时注册管理员开机自启；请使用官方安装包安装至默认目录。",
+            ));
         }
         let xml_body = build_autostart_task_xml(&exe_str);
         // UTF-16LE BOM 落盘临时 XML，确保中文路径与 Windows schtasks /XML 100% 兼容，用完即删零残留
@@ -318,7 +401,7 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
                 .map_err(|e| format!("创建开机自启临时 XML 失败: {e}"))?;
             f.write_all(&utf16_bytes)
                 .map_err(|e| format!("写入开机自启临时 XML 失败: {e}"))?;
-            let _ = f.sync_all();
+            crate::cmd_obs::swallow("startup_audit", "autostart_write_tmp_xml", "sync_all", f.sync_all());
         }
 
         let tmp_xml_str = tmp_xml.to_string_lossy().to_string();
@@ -333,27 +416,27 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
                 &tmp_xml_str,
             ])
             .output();
-        let _ = fs::remove_file(&tmp_xml);
+        crate::cmd_obs::swallow_io("startup_audit", "autostart_write_tmp_xml", "remove_tmp", fs::remove_file(&tmp_xml));
         let out = out.map_err(|e| format!("调用 schtasks 注册开机自启失败: {e}"))?;
         if !out.status.success() {
             let stderr = decode_windows_cmd_output(&out.stderr);
             let stdout = decode_windows_cmd_output(&out.stdout);
-            return Err(format!(
+            return Err(crate::cmd_obs::err("sync_windows_autostart_task", format!(
                 "注册 Windows 管理员开机自启计划任务失败（请确认以管理员权限运行）: {} {}",
                 stderr.trim(),
                 stdout.trim()
-            ));
+            )));
         }
         // 同步清除管理员侧「用户已主动关闭自启」意图标记（同时顺手清理旧版 32 位 WOW6432Node 残留，避免视图分裂）
         if let Ok((reg_key, _)) =
-            RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).create_subkey(r"Software\FD Claude Guard")
+            crate::cmd_obs::tap("startup_audit", "autostart_optout", "create_subkey", RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).create_subkey(r"Software\FD Claude Guard"))
         {
-            let _ = reg_key.set_value("AutoStartOptOut", &0u32);
+            crate::cmd_obs::swallow_io("startup_audit", "autostart_optout_clear", "set_value", reg_key.set_value("AutoStartOptOut", &0u32));
         }
         if let Ok(wow_key) = RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
             .open_subkey_with_flags(r"Software\WOW6432Node\FD Claude Guard", KEY_WRITE)
         {
-            let _ = wow_key.delete_value("AutoStartOptOut");
+            crate::cmd_obs::swallow_io("startup_audit", "autostart_optout_clear", "wow_delete_value", wow_key.delete_value("AutoStartOptOut"));
         }
         Ok(())
     } else {
@@ -372,14 +455,14 @@ pub fn sync_windows_autostart_task(enable: bool) -> Result<(), String> {
                 .unwrap_or(true);
             if still_exists {
                 let stderr = decode_windows_cmd_output(&out.stderr);
-                return Err(format!("删除开机自启计划任务失败: {}", stderr.trim()));
+                return Err(crate::cmd_obs::err("sync_windows_autostart_task", format!("删除开机自启计划任务失败: {}", stderr.trim())));
             }
         }
         // 写入受管理员 ACL 保护的持久意图标记，确保后续手工双击新版安装包选择「先卸载旧版」时绝不复活用户已禁用的自启任务
         if let Ok((reg_key, _)) =
-            RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).create_subkey(r"Software\FD Claude Guard")
+            crate::cmd_obs::tap("startup_audit", "autostart_optout", "create_subkey", RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).create_subkey(r"Software\FD Claude Guard"))
         {
-            let _ = reg_key.set_value("AutoStartOptOut", &1u32);
+            crate::cmd_obs::swallow_io("startup_audit", "autostart_optout_set", "set_value", reg_key.set_value("AutoStartOptOut", &1u32));
         }
         Ok(())
     }
@@ -427,8 +510,8 @@ pub fn audit_windows_startup_items(guard_boot_enabled: bool) -> StartupAuditRepo
     let (clash_source, claude_enabled) = std::thread::scope(|s| {
         let clash_fast = s.spawn(detect_clash_autostart_fast);
         let claude_fast = s.spawn(detect_claude_autostart_fast);
-        let clash_fast_res = clash_fast.join().unwrap_or(None);
-        let claude_fast_res = claude_fast.join().unwrap_or(false);
+        let clash_fast_res = clash_fast.join().unwrap_or_else(|_| { crate::cmd_obs::note("startup_audit", "detect_autostart", "clash_thread_panic", "Clash 自启探测线程 panic"); None });
+        let claude_fast_res = claude_fast.join().unwrap_or_else(|_| { crate::cmd_obs::note("startup_audit", "detect_autostart", "claude_thread_panic", "Claude 自启探测线程 panic"); false });
 
         if clash_fast_res.is_some() && claude_fast_res {
             return (clash_fast_res, true);
@@ -558,10 +641,10 @@ fn detect_exact_scheduled_task_names(exact_names: &[&str]) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     for task_name in exact_names {
-        if let Ok(out) = crate::config::system_command("schtasks")
+        if let Ok(out) = crate::cmd_obs::tap("startup_audit", "probe_scheduled_task", "schtasks_query", crate::config::system_command("schtasks")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["/Query", "/TN", task_name, "/XML"])
-            .output()
+            .output())
         {
             if out.status.success() {
                 let xml = decode_windows_cmd_output(&out.stdout);
@@ -593,10 +676,10 @@ fn enumerate_enabled_boot_scheduled_tasks() -> Vec<String> {
                 Write-Output (\"$($_.TaskName) | $acts\").ToLowerInvariant() \
             } \
         }";
-    if let Ok(out) = crate::config::system_command("powershell")
+    if let Ok(out) = crate::cmd_obs::tap("startup_audit", "probe_scheduled_task", "powershell_enum", crate::config::system_command("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-        .output()
+        .output())
     {
         if out.status.success() {
             return decode_windows_cmd_output(&out.stdout)
@@ -844,154 +927,4 @@ fn detect_msix_claude_startup_task() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn batch3_startup_audit_excludes_fd_claude_guard_display_and_product_names() {
-        assert!(is_self_guard_startup_entry("fd claude guard"));
-        assert!(is_self_guard_startup_entry("fd-claude-guard"));
-        assert!(is_self_guard_startup_entry(r"c:\program files\fd claude guard\fd-claude-guard.exe --autostart"));
-        assert!(!is_self_guard_startup_entry(r"c:\users\u\appdata\local\anthropicclaude\claude.exe"));
-    }
-
-    #[test]
-    fn v041_schtasks_xml_parser_detects_enabled_logon_task_and_rejects_disabled() {
-        let enabled_xml = r#"<?xml version="1.0" encoding="UTF-16"?>
-        <Task version="1.2">
-          <Triggers>
-            <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
-          </Triggers>
-          <Settings><Enabled>true</Enabled></Settings>
-          <Actions><Exec><Command>C:\Program Files\Clash Verge\clash-verge.exe</Command></Exec></Actions>
-        </Task>"#;
-        assert!(parse_schtasks_xml_autostart_enabled(enabled_xml));
-
-        let disabled_task_xml = r#"<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers><Settings><Enabled>false</Enabled></Settings></Task>"#;
-        assert!(!parse_schtasks_xml_autostart_enabled(disabled_task_xml));
-
-        let disabled_trig_xml = r#"<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers><Settings><Enabled>true</Enabled></Settings></Task>"#;
-        assert!(!parse_schtasks_xml_autostart_enabled(disabled_trig_xml));
-
-        let no_boot_trig_xml = r#"<Task><Triggers><TimeTrigger><Enabled>true</Enabled></TimeTrigger></Triggers><Settings><Enabled>true</Enabled></Settings></Task>"#;
-        assert!(!parse_schtasks_xml_autostart_enabled(no_boot_trig_xml));
-    }
-
-    #[test]
-    fn v0427_autostart_task_xml_disables_battery_kill_and_72h_timeout() {
-        let xml = build_autostart_task_xml(r"C:\Program Files\FD Claude Guard\fd-claude-guard.exe");
-        assert!(parse_schtasks_xml_autostart_enabled(&xml));
-        assert!(!autostart_task_xml_needs_power_repair(&xml));
-        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
-        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
-        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
-        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
-
-        let legacy_bad = r#"<Task><Settings><DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>true</StopIfGoingOnBatteries></Settings></Task>"#;
-        assert!(autostart_task_xml_needs_power_repair(legacy_bad));
-
-        let escaped = build_autostart_task_xml(r"C:\Program Files\A&B\app.exe");
-        assert!(escaped.contains("A&amp;B"));
-    }
-
-    #[test]
-    fn schtasks_xml_utf16le_bom_bytes_decode_and_parse_without_false_negative() {
-        let xml = build_autostart_task_xml(r"C:\用户\测试\Clash Verge\clash-verge.exe");
-        let mut raw_utf16le = Vec::with_capacity(2 + xml.len() * 2);
-        raw_utf16le.extend_from_slice(&[0xFF, 0xFE]);
-        for u in xml.encode_utf16() {
-            raw_utf16le.extend_from_slice(&u.to_le_bytes());
-        }
-
-        // 反向证伪：直接 from_utf8_lossy 解码 UTF-16LE BOM 字节会夹杂 \0，导致标签与路径解析彻底失败
-        let wrong = String::from_utf8_lossy(&raw_utf16le);
-        assert!(!parse_schtasks_xml_autostart_enabled(&wrong));
-        assert!(extract_task_xml_command_path(&wrong).is_none());
-
-        // 正确路径：统一经 decode_windows_cmd_output 解码后无损还原中文路径并检出登录触发器
-        let decoded = decode_windows_cmd_output(&raw_utf16le);
-        assert!(parse_schtasks_xml_autostart_enabled(&decoded));
-        assert_eq!(
-            extract_task_xml_command_path(&decoded).as_deref(),
-            Some(r"C:\用户\测试\Clash Verge\clash-verge.exe")
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_cmd_output_cp936_gbk_bytes_decode_without_mojibake() {
-        // 真实 CP936/GBK 字节："错误: 拒绝访问。\r\n以太网"
-        let gbk: Vec<u8> = [
-            &[0xB4u8, 0xED, 0xCE, 0xF3][..], // 错误
-            b": ",
-            &[0xBE, 0xDC, 0xBE, 0xF8, 0xB7, 0xC3, 0xCE, 0xCA], // 拒绝访问
-            &[0xA1, 0xA3],                                     // 。
-            b"\r\n",
-            &[0xD2, 0xD4, 0xCC, 0xAB, 0xCD, 0xF8], // 以太网
-        ]
-        .concat();
-
-        // 反向证伪：裸 from_utf8_lossy 必然产生 U+FFFD 乱码
-        let wrong = String::from_utf8_lossy(&gbk);
-        assert!(wrong.contains('\u{FFFD}'));
-        assert!(!wrong.contains("拒绝访问"));
-
-        let decoded = decode_windows_bytes_with_code_page(&gbk, 936);
-        assert_eq!(decoded, "错误: 拒绝访问。\r\n以太网");
-
-        let oem_cp = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
-        if oem_cp == 936 {
-            assert_eq!(decode_windows_cmd_output(&gbk), "错误: 拒绝访问。\r\n以太网");
-        }
-    }
-
-    #[test]
-    fn startup_run_reg_sz_utf16le_bytes_match_without_debug_or_utf8_bug() {
-        let cmdline = r#""C:\Users\张三\AppData\Local\Programs\Clash Verge\clash-verge.exe" --silent"#;
-        let raw_utf16le: Vec<u8> = cmdline
-            .encode_utf16()
-            .chain(std::iter::once(0u16))
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-
-        // 反向证伪 1：裸 from_utf8_lossy 会夹杂 \0，在值名不含关键字时彻底漏检
-        let wrong_utf8 = String::from_utf8_lossy(&raw_utf16le);
-        assert!(!matches_startup_run_entry("MyProxyLauncher", &wrong_utf8, &["clash"]));
-        // 反向证伪 2：旧实现 format!("{:?}", RegValue) 只输出字节数组表示，同样彻底漏检
-        let wrong_debug = format!("RegValue {{ bytes: {:?}, vtype: REG_SZ }}", raw_utf16le);
-        assert!(!matches_startup_run_entry("MyProxyLauncher", &wrong_debug, &["clash"]));
-
-        // 正确 UTF-16LE 解码：无损还原含中文路径并命中关键字，同时排除本工具自身
-        let decoded = crate::killswitch::decode_reg_sz_utf16le(&raw_utf16le);
-        assert_eq!(decoded, cmdline);
-        assert!(matches_startup_run_entry("MyProxyLauncher", &decoded, &["clash"]));
-
-        let self_cmd = r#""C:\Program Files\FD Claude Guard\fd-claude-guard.exe" --autostart"#;
-        let self_raw: Vec<u8> = self_cmd
-            .encode_utf16()
-            .chain(std::iter::once(0u16))
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        let self_decoded = crate::killswitch::decode_reg_sz_utf16le(&self_raw);
-        assert!(!matches_startup_run_entry("MyAutoStart", &self_decoded, &["claude"]));
-    }
-
-    #[test]
-    fn decode_windows_cmd_output_handles_utf16le_without_bom() {
-        let raw_no_bom: Vec<u8> = "Active=TRUE|Rule=FDClaudeGuard\0"
-            .encode_utf16()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        assert!(std::str::from_utf8(&raw_no_bom).unwrap().contains('\0'));
-        assert_eq!(decode_windows_cmd_output(&raw_no_bom), "Active=TRUE|Rule=FDClaudeGuard");
-        // 含低字节为 0x00 的高频汉字（一 U+4E00、最 U+6700）与末尾 NUL 同样无损还原
-        let cjk_no_bom: Vec<u8> = "一条最新规则: Active=TRUE|Rule=FDClaudeGuard\0"
-            .encode_utf16()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        assert_eq!(
-            decode_windows_cmd_output(&cjk_no_bom),
-            "一条最新规则: Active=TRUE|Rule=FDClaudeGuard"
-        );
-    }
-}
+mod tests;

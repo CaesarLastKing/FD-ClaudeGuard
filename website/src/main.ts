@@ -2,7 +2,15 @@ import "./styles/main.css";
 import { ICONS } from "./icons";
 import { SITE_CONFIG } from "./site.config";
 import staticDataRaw from "./generated/site-data.json";
-import type { ReleaseItem, ReleasesManifest, SiteStaticData } from "./types";
+import type { ReleaseItem, SiteStaticData } from "./types";
+import {
+  fetchVerifiedReleases,
+  formatReleaseDate,
+  formatReleaseSize,
+  resolveDownloadCta,
+  type DownloadCtaModel,
+  type ReleaseSourceMode,
+} from "./releaseSource";
 
 const staticData = staticDataRaw as SiteStaticData;
 
@@ -184,8 +192,8 @@ const BENTO_FEATURES = [
 
 interface AppState {
   theme: "dark" | "light";
-  sourceMode: "loading" | "live" | "fallback";
-  latest: ReleaseItem;
+  sourceMode: ReleaseSourceMode;
+  latest: ReleaseItem | null;
   history: ReleaseItem[];
   activeTab: number;
   lightboxIndex: number | null;
@@ -201,35 +209,8 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "约 10.6 MB";
-  const mb = bytes / (1024 * 1024);
-  return mb >= 1 ? `${mb.toFixed(2)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
-}
-
-function formatDate(isoOrDate: string): string {
-  if (!isoOrDate) return staticData.fallbackDate;
-  return isoOrDate.slice(0, 10);
-}
-
 function getShotSrc(shotKey: ShowcaseScreen["shotKey"], theme: "dark" | "light"): string {
   return `/screenshots/${shotKey}-${theme}.webp?v=0412`;
-}
-
-function buildFallbackRelease(): ReleaseItem {
-  const ver = staticData.fallbackVersion;
-  return {
-    version: ver,
-    publishedAt: staticData.fallbackDate,
-    filename: staticData.fallbackFilename,
-    url: `${SITE_CONFIG.githubReleasesUrl}/download/v${ver}/${staticData.fallbackFilename}`,
-    releasePageUrl: `${SITE_CONFIG.githubReleasesUrl}/tag/v${ver}`,
-    sizeBytes: 0,
-    sha256: "",
-    platform: "windows-x86_64",
-    installerType: "NSIS",
-    minOs: "Windows 10 / 11 (x64)",
-  };
 }
 
 function readInitialTheme(): "dark" | "light" {
@@ -240,7 +221,7 @@ function readInitialTheme(): "dark" | "light" {
 const state: AppState = {
   theme: readInitialTheme(),
   sourceMode: "loading",
-  latest: buildFallbackRelease(),
+  latest: null,
   history: [],
   activeTab: 0,
   lightboxIndex: null,
@@ -310,18 +291,27 @@ function closeLightbox(): void {
   render();
 }
 
+function renderPrimaryCtaLink(cta: DownloadCtaModel, className: string, label: string): string {
+  if (cta.isDirectDownload && cta.directDownloadFilename) {
+    return `<a class="${className}" href="${escapeHtml(cta.href)}" data-direct-download="${escapeHtml(cta.directDownloadFilename)}">${ICONS.download}<span>${escapeHtml(label)}</span></a>`;
+  }
+  return `<a class="${className}" href="${escapeHtml(cta.href)}" target="_blank" rel="noopener noreferrer">${ICONS.download}<span>${escapeHtml(label)}</span></a>`;
+}
+
 function renderHistoryPanel(): string {
-  const list = state.history.filter((item) => item.version !== state.latest.version);
-  if (!state.showHistory || list.length === 0) return "";
+  if (state.sourceMode !== "live" || !state.showHistory) return "";
+  const latestVersion = state.latest?.version;
+  const list = state.history.filter((item) => item.version !== latestVersion);
+  if (list.length === 0) return "";
 
   const rows = list
     .map(
       (item) => `
       <tr>
         <td class="mono" style="color: var(--text-strong); font-weight: 600;">v${escapeHtml(item.version)}</td>
-        <td class="mono">${escapeHtml(formatDate(item.publishedAt))}</td>
-        <td class="mono">${escapeHtml(formatBytes(item.sizeBytes))}</td>
-        <td class="mono" title="${escapeHtml(item.sha256)}">${escapeHtml(item.sha256 ? `${item.sha256.slice(0, 12)}…` : "—")}</td>
+        <td class="mono">${escapeHtml(formatReleaseDate(item.publishedAt, "live"))}</td>
+        <td class="mono">${escapeHtml(formatReleaseSize(item.sizeBytes, "live"))}</td>
+        <td class="mono" title="${escapeHtml(item.sha256)}">${escapeHtml(item.sha256 ? `${item.sha256.slice(0, 12)}…` : "见官方发布页")}</td>
         <td style="text-align: right;">
           <a class="mini-btn" href="${escapeHtml(item.url)}" data-direct-download="${escapeHtml(item.filename)}">
             ${ICONS.download}<span>直接下载</span>
@@ -380,9 +370,10 @@ function render(): void {
   if (!root) return;
 
   const rel = state.latest;
+  const cta = resolveDownloadCta(state.sourceMode, rel, SITE_CONFIG.githubReleasesUrl);
   const activeScreen = SCREENS[state.activeTab] || SCREENS[0];
-  const verifyCmd = `Get-FileHash ".\\${rel.filename}" -Algorithm SHA256`;
-  const historyCount = state.history.filter((x) => x.version !== rel.version).length;
+  const historyCount =
+    state.sourceMode === "live" && rel ? state.history.filter((x) => x.version !== rel.version).length : 0;
 
   root.innerHTML = `
     <div class="bg-scene" aria-hidden="true">
@@ -395,7 +386,7 @@ function render(): void {
         <a class="brand" href="#top">
           <img class="brand-icon" src="/app-icon.png" alt="FD Claude 安全启动器图标" width="26" height="26" />
           <span class="brand-name">${escapeHtml(staticData.displayName)}</span>
-          <span class="version-pill">v${escapeHtml(rel.version)}</span>
+          <span class="version-pill">${escapeHtml(cta.versionPillText)}</span>
         </a>
 
         <nav class="nav-links" aria-label="主导航">
@@ -421,9 +412,9 @@ function render(): void {
       <section class="hero">
         <div class="container">
           <div class="hero-badge-row">
-            <span class="pill-badge is-live">
-              <span class="dot-pulse"></span>
-              <span>现网最新版 v${escapeHtml(rel.version)} · GitHub 官方直链</span>
+            <span class="pill-badge ${cta.sourceMode === "live" ? "is-live" : ""}">
+              ${cta.sourceMode === "live" ? '<span class="dot-pulse"></span>' : ""}
+              <span>${escapeHtml(cta.heroBadgeText)}</span>
             </span>
             <span class="pill-badge">Windows 10/11 x64 · ${escapeHtml(staticData.license)} 免费开源 · 配合 Clash Verge Rev</span>
           </div>
@@ -439,10 +430,7 @@ function render(): void {
           </p>
 
           <div class="hero-cta-row">
-            <a class="btn-primary" href="${escapeHtml(rel.url)}" data-direct-download="${escapeHtml(rel.filename)}">
-              ${ICONS.download}
-              <span>直接下载 Windows 安装包 (v${escapeHtml(rel.version)})</span>
-            </a>
+            ${renderPrimaryCtaLink(cta, "btn-primary", cta.heroPrimaryLabel)}
             <a class="btn-secondary" href="#download">
               ${ICONS.terminal}
               <span>SHA-256 校验指纹</span>
@@ -450,11 +438,11 @@ function render(): void {
           </div>
 
           <div class="hero-meta">
-            <span>${escapeHtml(rel.filename)}</span>
+            <span>${escapeHtml(cta.displayFilename)}</span>
             <span class="meta-sep">·</span>
-            <span>${escapeHtml(formatBytes(rel.sizeBytes))}</span>
+            <span>${escapeHtml(cta.sizeText)}</span>
             <span class="meta-sep">·</span>
-            <span>更新于 ${escapeHtml(formatDate(rel.publishedAt))}</span>
+            <span>${cta.sourceMode === "live" ? `更新于 ${escapeHtml(cta.dateText)}` : `发布日期 ${escapeHtml(cta.dateText)}`}</span>
             <span class="meta-sep">·</span>
             <a class="audit-link" href="${escapeHtml(SITE_CONFIG.securityAuditUrl)}" target="_blank" rel="noopener noreferrer">
               查看开源安全审计白皮书 ↗
@@ -617,24 +605,22 @@ function render(): void {
           <div class="section-center-head" style="margin-bottom: 24px;">
             <div class="section-kicker">DIRECT DOWNLOAD</div>
             <h2 class="section-title">立即获取 Windows 安装包</h2>
-            <p class="section-sub">直连 GitHub Releases 官方构建，本页静默直接下载，附带完整 SHA-256 指纹校验。</p>
+            <p class="section-sub">${escapeHtml(cta.downloadSubNote)}</p>
           </div>
 
           <div class="download-shell">
             <div class="download-box">
               <div class="dl-top">
                 <div class="dl-title-group">
-                  <span class="dl-filename">${escapeHtml(rel.filename)}</span>
+                  <span class="dl-filename">${escapeHtml(cta.displayFilename)}</span>
                   <div class="dl-submeta">
-                    <span>版本 v${escapeHtml(rel.version)}</span>
-                    <span>大小 ${escapeHtml(formatBytes(rel.sizeBytes))}</span>
-                    <span>发布 ${escapeHtml(formatDate(rel.publishedAt))}</span>
+                    <span>版本 ${escapeHtml(cta.versionDisplayText)}</span>
+                    <span>大小 ${escapeHtml(cta.sizeText)}</span>
+                    <span>发布 ${escapeHtml(cta.dateText)}</span>
                     <span>Windows 10/11 x64 (NSIS)</span>
                   </div>
                 </div>
-                <a class="btn-primary btn-primary-sm" href="${escapeHtml(rel.url)}" data-direct-download="${escapeHtml(rel.filename)}">
-                  ${ICONS.download}<span>直接下载</span>
-                </a>
+                ${renderPrimaryCtaLink(cta, "btn-primary btn-primary-sm", cta.cardPrimaryLabel)}
               </div>
 
               <div class="hash-stack">
@@ -642,20 +628,24 @@ function render(): void {
                   <div class="hash-row">
                     <span class="hash-title">SHA-256 指纹（GitHub 官方生成）</span>
                     ${
-                      rel.sha256
+                      cta.canCopySha256
                         ? `<button type="button" class="mini-btn" id="copy-sha-btn">${ICONS.copy}<span>复制</span></button>`
                         : ""
                     }
                   </div>
-                  <code class="hash-code">${escapeHtml(rel.sha256 || "同步中…")}</code>
+                  <code class="hash-code">${escapeHtml(cta.sha256Text)}</code>
                 </div>
 
                 <div class="hash-block">
                   <div class="hash-row">
-                    <span class="hash-title">${ICONS.terminal}<span>PowerShell 本地校验</span></span>
-                    <button type="button" class="mini-btn" id="copy-cmd-btn">${ICONS.copy}<span>复制</span></button>
+                    <span class="hash-title">${ICONS.terminal}<span>PowerShell 本地校验${cta.canCopyVerifyCommand ? "" : "（请替换为官方发布页实际文件名）"}</span></span>
+                    ${
+                      cta.canCopyVerifyCommand
+                        ? `<button type="button" class="mini-btn" id="copy-cmd-btn">${ICONS.copy}<span>复制</span></button>`
+                        : ""
+                    }
                   </div>
-                  <code class="hash-code">${escapeHtml(verifyCmd)}</code>
+                  <code class="hash-code">${escapeHtml(cta.verifyCommand)}</code>
                 </div>
               </div>
 
@@ -699,8 +689,8 @@ function render(): void {
 
   document.querySelectorAll<HTMLAnchorElement>("a[data-direct-download]").forEach((anchor) => {
     anchor.addEventListener("click", () => {
-      const filename = anchor.getAttribute("data-direct-download") || rel.filename;
-      notifyDirectDownload(filename);
+      const filename = anchor.getAttribute("data-direct-download");
+      if (filename) notifyDirectDownload(filename);
     });
   });
 
@@ -734,12 +724,16 @@ function render(): void {
 
   const shaBtn = document.getElementById("copy-sha-btn") as HTMLButtonElement | null;
   shaBtn?.addEventListener("click", () => {
-    if (state.latest.sha256) void copyText(state.latest.sha256, shaBtn, "已复制 SHA-256 指纹");
+    if (cta.canCopySha256 && state.latest?.sha256) {
+      void copyText(state.latest.sha256, shaBtn, "已复制 SHA-256 指纹");
+    }
   });
 
   const cmdBtn = document.getElementById("copy-cmd-btn") as HTMLButtonElement | null;
   cmdBtn?.addEventListener("click", () => {
-    void copyText(verifyCmd, cmdBtn, "已复制 PowerShell 校验命令");
+    if (cta.canCopyVerifyCommand) {
+      void copyText(cta.verifyCommand, cmdBtn, "已复制 PowerShell 校验命令");
+    }
   });
 
   document.getElementById("toggle-history-btn")?.addEventListener("click", () => {
@@ -755,82 +749,16 @@ window.addEventListener("keydown", (ev) => {
   else if (ev.key === "ArrowRight") openLightbox(state.lightboxIndex + 1);
 });
 
-function parseGithubReleases(rawList: unknown[]): ReleaseItem[] {
-  const items: ReleaseItem[] = [];
-  for (const entry of rawList) {
-    if (!entry || typeof entry !== "object") continue;
-    const rel = entry as Record<string, unknown>;
-    if (rel.draft || rel.prerelease) continue;
-    const assets = Array.isArray(rel.assets) ? rel.assets : [];
-    const exe = assets.find((a) => {
-      if (!a || typeof a !== "object") return false;
-      const name = (a as Record<string, unknown>).name;
-      return typeof name === "string" && name.toLowerCase().endsWith("-setup.exe");
-    }) as Record<string, unknown> | undefined;
-
-    if (!exe || typeof exe.browser_download_url !== "string") continue;
-    const version = String(rel.tag_name || "").replace(/^v/i, "").trim();
-    if (!version) continue;
-
-    const digestRaw = typeof exe.digest === "string" ? exe.digest.trim() : "";
-    const shaMatch = digestRaw.match(/^sha256:([a-fA-F0-9]{64})$/);
-
-    items.push({
-      version,
-      publishedAt: String(rel.published_at || rel.created_at || ""),
-      filename: String(exe.name),
-      url: exe.browser_download_url,
-      releasePageUrl: String(rel.html_url || `${SITE_CONFIG.githubReleasesUrl}/tag/v${version}`),
-      sizeBytes: Number(exe.size) || 0,
-      sha256: shaMatch ? shaMatch[1].toUpperCase() : "",
-      platform: "windows-x86_64",
-      installerType: "NSIS",
-      minOs: "Windows 10 / 11 (x64)",
-    });
-  }
-  return items;
-}
-
 async function hydrateReleases(): Promise<void> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 6000);
-
-  try {
-    const res = await fetch(SITE_CONFIG.releasesApiPath, {
-      method: "GET",
-      signal: controller.signal,
-    });
-    const contentType = res.headers.get("content-type") || "";
-    if (res.ok && contentType.includes("application/json")) {
-      const manifest = (await res.json()) as Partial<ReleasesManifest>;
-      if (manifest?.latest?.version && manifest?.latest?.url) {
-        state.latest = manifest.latest;
-        state.history = Array.isArray(manifest.history) ? manifest.history : [manifest.latest];
-        state.sourceMode = "live";
-        render();
-        return;
-      }
-    }
-
-    const ghRes = await fetch(SITE_CONFIG.githubApiReleasesUrl, {
-      headers: { Accept: "application/vnd.github+json" },
-      signal: controller.signal,
-    });
-    if (!ghRes.ok) throw new Error(`HTTP ${ghRes.status}`);
-    const ghJson = (await ghRes.json()) as unknown;
-    const history = Array.isArray(ghJson) ? parseGithubReleases(ghJson) : [];
-    if (history.length === 0) throw new Error("empty releases");
-
-    state.latest = history[0];
-    state.history = history;
-    state.sourceMode = "live";
-    render();
-  } catch {
-    state.sourceMode = "fallback";
-    render();
-  } finally {
-    window.clearTimeout(timeout);
-  }
+  const result = await fetchVerifiedReleases({
+    releasesApiPath: SITE_CONFIG.releasesApiPath,
+    githubApiReleasesUrl: SITE_CONFIG.githubApiReleasesUrl,
+    githubReleasesUrl: SITE_CONFIG.githubReleasesUrl,
+  });
+  state.sourceMode = result.sourceMode;
+  state.latest = result.latest;
+  state.history = result.history;
+  render();
 }
 
 render();

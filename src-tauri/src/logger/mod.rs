@@ -116,6 +116,28 @@ pub fn log_error(module: &str, message: impl AsRef<str>) {
     write_log("ERROR", module, message.as_ref());
 }
 
+/// 「吞错但留痕」统一入口（AGENTS.md 第 5 节）：替代 `.ok()` / `let _ =` 静默丢弃 `Result` 的写法。
+/// `event` 用稳定的蛇形事件名（如 `flushdns_failed`），错误文本自动脱敏。
+pub fn log_swallow(module: &str, event: &str, err: &dyn std::fmt::Display) {
+    log_event("WARN", module, event, None, err.to_string(), None);
+}
+
+/// 带原因码与耗时的失败日志（`reason` 如 timeout / io_error / parse_error / not_ready）。
+pub fn log_failure(
+    module: &str,
+    event: &str,
+    reason: &str,
+    duration_ms: Option<u64>,
+    message: impl AsRef<str>,
+    meta: Option<Value>,
+) {
+    let mut m = serde_json::json!({ "reason": reason });
+    if let (Some(extra), Some(obj)) = (meta, m.as_object_mut()) {
+        obj.insert("detail".into(), extra);
+    }
+    log_event("WARN", module, event, duration_ms, message, Some(m));
+}
+
 /// 写入指定目录（JSONL 格式，自动脱敏 + 单文件超 5MB 自动归档滚动；通过专用写线程复用文件句柄落盘）
 pub fn write_structured_to_dir(
     dir: &Path,

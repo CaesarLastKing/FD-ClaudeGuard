@@ -24,7 +24,7 @@ fn discover_claude_log_dirs_with_refresh(force_refresh: bool) -> Vec<PathBuf> {
         dirs_to_check.push(local.join("Claude").join("logs"));
         // 兼容 MSIX 新版 Claude 桌面端（%LOCALAPPDATA%\Claude-Data\claude_*\logs）
         let claude_data = local.join("Claude-Data");
-        if crate::config::ensure_no_reparse_point_in_path(&claude_data, "扫描日志目录").is_ok() {
+        if crate::config::ensure_no_reparse_point_in_path(&claude_data, "扫描日志目录").is_ok() { // 候选目录不存在/含重解析点则跳过；重解析点拒绝在 discover_claude_log_files 统一留痕
             if let Ok(entries) = fs::read_dir(&claude_data) {
                 for e in entries.flatten().take(256) {
                     let p = e.path();
@@ -38,7 +38,7 @@ fn discover_claude_log_dirs_with_refresh(force_refresh: bool) -> Vec<PathBuf> {
             }
         }
         let packages = local.join("Packages");
-        if crate::config::ensure_no_reparse_point_in_path(&packages, "扫描 MSIX 目录").is_ok() {
+        if crate::config::ensure_no_reparse_point_in_path(&packages, "扫描 MSIX 目录").is_ok() { // 非 MSIX 安装无此目录，属常态
             if let Ok(entries) = fs::read_dir(&packages) {
                 for e in entries.flatten().take(1024) {
                     let p = e.path();

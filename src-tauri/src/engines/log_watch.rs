@@ -1,4 +1,12 @@
+use crate::killswitch::obs;
 use std::time::Duration;
+
+/// 事件源异常留痕（节流 60s）：`reason` 为稳定原因码，附带 OS 错误码便于复盘
+#[cfg(windows)]
+fn watch_fail(event: &str, reason: &str, scope: &str, detail: &str) {
+    let os = std::io::Error::last_os_error();
+    obs::failure("log_watch", event, reason, scope, None, format!("{detail} os_error={os}"));
+}
 
 const CLAUDE_LOG_WATCH_FALLBACK_RECONCILE_SECS: u64 = 60;
 #[cfg(not(windows))]
@@ -59,8 +67,8 @@ impl StopEvent {
     }
 
     pub(crate) fn signal(&self) {
-        unsafe {
-            windows_sys::Win32::System::Threading::SetEvent(self.0);
+        if unsafe { windows_sys::Win32::System::Threading::SetEvent(self.0) } == 0 {
+            watch_fail("stop_signal_failed", "set_event_failed", "", "SetEvent 失败，监听线程将滞留至兜底窗口");
         }
     }
 }
@@ -128,7 +136,10 @@ pub(crate) fn spawn_claude_log_fs_watcher(
                 }
                 let fp = tokio::task::spawn_blocking(crate::watchdog::claude_logs_fingerprint)
                     .await
-                    .unwrap_or(last_seen_fp);
+                    .unwrap_or_else(|e| {
+                        obs::join_failed("log_watch", "fingerprint_join", &e);
+                        last_seen_fp
+                    });
                 if fp != last_seen_fp {
                     last_seen_fp = fp;
                     if tx.send(fp).is_err() {
@@ -152,9 +163,13 @@ fn spawn_windows_claude_log_fs_notifier(
         crate::logger::log_warn("log_watch", "CreateEventW 创建停止事件失败，降级为无停止事件监听");
     }
     let stop_thread = stop.clone();
-    let _ = std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("fd-claude-log-os-watch".into())
-        .spawn(move || windows_log_watch_loop(tx, initial_fp, stop_thread.as_deref()));
+        .spawn(move || windows_log_watch_loop(tx, initial_fp, stop_thread.as_deref()))
+    {
+        // 线程拉起失败 = 日志异常识别零监听，必须留证据（调用方仍靠其它兜底路径）
+        obs::swallow("log_watch", "watch_thread_spawn_failed", "spawn_failed", &e);
+    }
     stop
 }
 
@@ -183,6 +198,7 @@ fn reconcile_fp(
     let fp = crate::watchdog::claude_logs_fingerprint();
     if fp != *last_seen_fp {
         *last_seen_fp = fp;
+        // 发送失败 = 接收端已销毁（正常退出路径），调用方据 false 结束线程，无需记录
         return tx.send(fp).is_ok();
     }
     true
@@ -205,6 +221,9 @@ fn open_dir_handles(flags: u32) -> LogWatchHandles {
         let h = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, flags) };
         if !h.is_null() && h != INVALID_HANDLE_VALUE {
             handles.0.push(h);
+        } else {
+            let leaf = std::path::Path::new(dir).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            watch_fail("watch_handle_open_failed", "invalid_handle", &leaf, &format!("FindFirstChangeNotificationW 失败 dir_leaf={leaf}"));
         }
     }
     handles
@@ -237,6 +256,7 @@ fn windows_log_watch_loop(
 
         if handles.0.is_empty() {
             // 目标日志目录尚未创建：等待停止事件或下个低频兜底窗口，醒来后重新发现目录并对账
+            obs::note("INFO", "log_watch", "no_watch_dirs", "", None, "无可监听的 Claude 日志目录，进入兜底等待", None);
             let wait_ms = (CLAUDE_LOG_WATCH_FALLBACK_RECONCILE_SECS * 1000) as u32;
             let r = match stop {
                 Some(ev) => unsafe { WaitForSingleObject(ev.0, wait_ms) },
@@ -250,7 +270,7 @@ fn windows_log_watch_loop(
             }
             if r != WAIT_TIMEOUT {
                 // WAIT_FAILED 等异常：绝不让监听线程永久退出（否则日志异常识别静默停摆），退避后重试
-                crate::logger::log_warn("log_watch", format!("等待停止事件异常 (r={r})，5s 后重试"));
+                watch_fail("wait_failed", "wait_failed", "idle", &format!("等待停止事件异常 (r={r})，5s 后重试"));
                 std::thread::sleep(Duration::from_secs(5));
             }
             if tx.is_closed() || !reconcile_fp(&tx, &mut last_seen_fp) {
@@ -283,6 +303,7 @@ fn windows_log_watch_loop(
                 break; // 重建句柄，感知新建日志目录
             }
             if wait_res == WAIT_FAILED {
+                watch_fail("wait_failed", "wait_failed", "multi", &format!("WaitForMultipleObjects 失败 handles={}，5s 后重建句柄", wait_set.len()));
                 std::thread::sleep(Duration::from_secs(5));
                 break;
             }
@@ -291,6 +312,7 @@ fn windows_log_watch_loop(
                 return; // 收到停止事件
             }
             if idx >= wait_set.len() {
+                watch_fail("wait_abnormal", "abandoned_or_unknown", "multi", &format!("等待返回值异常 r={wait_res} handles={}，2s 后重建句柄", wait_set.len()));
                 std::thread::sleep(Duration::from_secs(2));
                 break;
             }
@@ -301,6 +323,7 @@ fn windows_log_watch_loop(
                 return;
             }
             if !renewed {
+                watch_fail("watch_renew_failed", "invalid_handle", "", "FindNextChangeNotification 失败（句柄失效），2s 后重建句柄");
                 std::thread::sleep(Duration::from_secs(2));
                 break;
             }

@@ -1,7 +1,32 @@
+import type { CloudProbeSnapshot } from "../types/cloudProbe";
 import type { AccountAuditReport } from "../types/guard";
 
 export const SUBSCRIPTION_DATE_KIND_NEXT_CHARGE = "next_charge";
 export const SUBSCRIPTION_DATE_KIND_PLAN_ENDING = "plan_ending";
+export const SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD = "current_period_start";
+
+/**
+ * P2-01：仅当云端快照明确标记 `subscriptionCreatedAtSource === "current_period_start"` 时，
+ * 才允许回退采信云端快照中的当期订阅小时数与周期起点 ISO；
+ * 防止升级后未重跑云端核验前误用 v0.5.4 历史缓存快照（无 source 标记）中的首次订阅日推算当期时长。
+ */
+export function pickTrustedCloudSubscriptionAgeSeed(
+  cloudSnapshot?: Pick<
+    CloudProbeSnapshot,
+    "subscriptionAgeHours" | "subscriptionCreatedAt" | "subscriptionCreatedAtSource"
+  > | null,
+): [number | null, string | null] {
+  if (
+    cloudSnapshot?.subscriptionCreatedAtSource ===
+    SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD
+  ) {
+    return [
+      cloudSnapshot.subscriptionAgeHours ?? null,
+      cloudSnapshot.subscriptionCreatedAt ?? null,
+    ];
+  }
+  return [null, null];
+}
 
 const ISO_DATETIME_IN_LABEL_RE =
   /\b(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?\b/g;
@@ -52,9 +77,7 @@ export function isStoreManagedNoDate(
   const hasKnownSubAge =
     subAgeText !== undefined
       ? subAgeText != null
-      : report.subscriptionAgeDays != null ||
-        report.subscriptionAgeHours != null ||
-        Boolean(report.cloudSnapshot?.subscriptionCreatedAt);
+      : report.subscriptionAgeDays != null || report.subscriptionAgeHours != null;
   if (hasKnownSubAge) {
     return false;
   }

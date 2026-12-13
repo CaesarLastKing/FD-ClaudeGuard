@@ -10,6 +10,8 @@
 pub mod cloud_probe;
 pub mod disambiguate;
 pub mod local_scan;
+pub mod log_line_classifier;
+mod obs;
 pub mod score;
 pub mod statusline_bridge;
 pub mod subscription_label;
@@ -18,8 +20,7 @@ use chrono::{DateTime, Utc};
 #[cfg(test)]
 use subscription_label::estimate_next_renew_mmdd;
 use subscription_label::{
-    is_store_managed_without_dates, pick_trusted_cloud_subscription_date,
-    resolve_subscription_renew_label, should_suppress_cli_sub_age,
+    pick_trusted_cloud_subscription_date, resolve_subscription_renew_label,
 };
 use cloud_probe::{
     probe_session_key_readonly, CloudProbeError, CloudProbeErrorCode, CloudProbeOptions,
@@ -183,6 +184,52 @@ fn is_cache_any_ban_contamination(cache: Option<&ProfileCloudCache>) -> bool {
         .unwrap_or(false)
 }
 
+pub fn is_profile_cache_ban_latched(cache: Option<&ProfileCloudCache>) -> bool {
+    is_cache_ban_latched(cache)
+}
+
+/// FIX-03 + P1-2：判断桌面端本地封号命中是否确实归属给指定 `primary_org`：
+/// - 存在已知 `cur_org` 时，无同行 `orgId` 证据的 `unattributed_ban_hits` 绝不直接把 `cur_org` 判为 15 分永封（统一走 `<=55` 环境残留污染警告提示清理旧日志）；
+/// - 仅当 `banned_org_hits` 明确命中 `cur_org`（或无已知 `cur_org`，或兼容仅手工置 `account_banned_hits > 0` 的单组织单测夹具）才判当前号实锤封禁。
+pub fn does_local_ban_apply_to_org(
+    desktop: &local_scan::DesktopLogsSummary,
+    primary_org: Option<&str>,
+    total_observed_orgs: usize,
+) -> bool {
+    if desktop.account_banned_hits == 0 {
+        return false;
+    }
+    let Some(cur) = primary_org.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if desktop.banned_org_hits.keys().any(|k| k.eq_ignore_ascii_case(cur)) {
+        return true;
+    }
+    if !desktop.banned_org_hits.is_empty() || desktop.unattributed_ban_hits > 0 {
+        return false;
+    }
+    // 兼容未填充 banned_org_hits / unattributed_ban_hits 的旧单组织单测夹具
+    total_observed_orgs <= 1
+}
+
+/// 只读快查当前 `~/.claude.json` 中的 CLI 活跃 `organizationUuid` 8 位小写前缀（供仅清理桌面端时保护 CLI 封号闩锁）
+pub fn peek_local_cli_org_prefix8() -> Option<String> {
+    let p = crate::config::resolve_claude_json_path()?;
+    let raw = match obs::read_text_shared(&p) {
+        Ok(s) => s,
+        Err(_) => return None,
+    };
+    let val: Value = match serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    val.get("oauthAccount")
+        .and_then(|o| o.get("organizationUuid"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.chars().take(8).collect::<String>().to_ascii_lowercase())
+        .filter(|s| s.len() == 8)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileCloudCache {
@@ -268,9 +315,9 @@ pub fn default_audit_cache_path() -> PathBuf {
 }
 
 pub fn load_profile_cloud_cache(path: &Path, profile_id: &str) -> Option<ProfileCloudCache> {
-    let raw = fs::read_to_string(path).ok()?;
-    let store: AuditCacheStore = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-    store.profiles.get(profile_id).cloned()
+    let raw = obs::read_cache(path).ok()?;
+    let store: AuditCacheStore = obs::tap_json("cache_parse_failed", serde_json::from_str(raw.trim_start_matches('\u{feff}'))).ok()?;
+    sanitize_audit_cache_store(store).profiles.get(profile_id).cloned()
 }
 
 /// 按本地当前活跃组织精准匹配云端缓存（防止新号登录后继续被老号缓存锁死）：
@@ -291,38 +338,64 @@ pub fn load_profile_cloud_cache_for_local(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    // AUDIT-03：若本次本地扫描捕获实锤 account_banned，立即按当前活跃 org 原子锁存至磁盘并记录时间戳，防止用户仅删 .log 借封号前旧快照逃避连坐提示
+    // AUDIT-03 + FIX-03：按明确归属的 orgId 原子锁存封号记录（已存在时不覆写更早时间戳），绝不将旧组织封号嫁祸给新登录活跃 org
     if local.desktop.account_banned_hits > 0 {
-        let latch_key = active_org
-            .clone()
-            .unwrap_or_else(|| "__unattributed_local_ban__".to_string());
-        let latch_ts = local.scanned_at_ms.max(1);
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        let mut to_latch: Vec<(String, i64)> = Vec::new();
+        for (org_k, hit_ts) in &local.desktop.banned_org_hits {
+            let norm = org_k.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                let ts = if *hit_ts > 0 { *hit_ts } else { local.scanned_at_ms.max(1) };
+                to_latch.push((norm, ts));
+            }
         }
-        let _ = mutate_audit_cache_store(path, |store| {
-            let inserted = store.latched_banned_orgs.insert(latch_key.clone());
-            let prev_ts = store.latched_banned_at_ms.get(&latch_key).copied().unwrap_or(0);
-            let ts_updated = if latch_ts > prev_ts {
-                store.latched_banned_at_ms.insert(latch_key.clone(), latch_ts);
-                true
-            } else {
-                false
-            };
-            (inserted || ts_updated, ())
+        if local.desktop.unattributed_ban_hits > 0 {
+            to_latch.push((
+                "__unattributed_local_ban__".to_string(),
+                local.scanned_at_ms.max(1),
+            ));
+        } else if to_latch.is_empty() {
+            // 兼容旧单测夹具（手工仅设置 account_banned_hits > 0）
+            let fallback_key = active_org
+                .clone()
+                .unwrap_or_else(|| "__unattributed_local_ban__".to_string());
+            to_latch.push((fallback_key, local.scanned_at_ms.max(1)));
+        }
+        if let Some(parent) = path.parent() {
+            obs::swallow("cache_mkdir_failed", fs::create_dir_all(parent));
+        }
+        let _ = mutate_audit_cache_store(path, |store| { // 写失败已在 mutate_audit_cache_store 内留痕（cache_write_failed）；缓存落盘失败不阻断审计主流程
+            let mut dirty = false;
+            for (k, ts) in &to_latch {
+                if store.latched_banned_orgs.insert(k.clone()) {
+                    dirty = true;
+                }
+                let prev_ts = store.latched_banned_at_ms.get(k).copied().unwrap_or(0);
+                // 已存在有效闩锁时间戳时绝不覆写更早时间戳（若发现更早真实日志时间戳可向前校准）
+                if prev_ts <= 0 || (*ts > 0 && *ts < prev_ts) {
+                    store.latched_banned_at_ms.insert(k.clone(), *ts);
+                    dirty = true;
+                }
+            }
+            (dirty, ())
         });
     }
 
-    let raw = fs::read_to_string(path).ok()?;
-    let store: AuditCacheStore = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
-
+    let raw = obs::read_cache(path).ok()?;
+    let store = sanitize_audit_cache_store(obs::tap_json("cache_parse_failed", serde_json::from_str(raw.trim_start_matches('\u{feff}'))).ok()?);
     if let Some(ref cur_org) = active_org {
         let exact_org_latched = store.latched_banned_orgs.contains(cur_org);
         let unattributed_latched =
             !exact_org_latched && store.latched_banned_orgs.contains("__unattributed_local_ban__");
         let latched_at_opt = store.latched_banned_at_ms.get(cur_org).copied();
+        let unattr_latched_at = store
+            .latched_banned_at_ms
+            .get("__unattributed_local_ban__")
+            .copied()
+            .unwrap_or(0);
+        let cur_org_still_banned_in_logs =
+            does_local_ban_apply_to_org(&local.desktop, Some(cur_org), local.all_observed_org_prefixes.len());
         let is_cloud_confirmed_healthy = |c: &ProfileCloudCache| -> bool {
-            local.desktop.account_banned_hits == 0
+            !cur_org_still_banned_in_logs
                 && latched_at_opt.is_some_and(|latched_ts| {
                     c.last_snapshot.as_ref().is_some_and(|s| {
                         s.verified_at_ms > latched_ts
@@ -332,10 +405,19 @@ pub fn load_profile_cloud_cache_for_local(
                     })
                 })
         };
+        let is_unattr_cleared_by_healthy_cloud = |c: &ProfileCloudCache| -> bool {
+            local.desktop.unattributed_ban_hits == 0
+                && c.last_snapshot.as_ref().is_some_and(|s| {
+                    s.verified_at_ms > unattr_latched_at
+                        && !s.is_banned
+                        && s.chat_available
+                        && s.chat_probe_state == "ok"
+                })
+        };
         if let Some(mut bucket) = store.org_snapshots.get(cur_org).cloned() {
             if exact_org_latched && !is_cloud_confirmed_healthy(&bucket) {
                 mark_cache_ban_latched(&mut bucket);
-            } else if unattributed_latched {
+            } else if unattributed_latched && !is_unattr_cleared_by_healthy_cloud(&bucket) {
                 mark_cache_unattributed_ban_residue(&mut bucket);
             }
             return Some(bucket);
@@ -351,7 +433,7 @@ pub fn load_profile_cloud_cache_for_local(
                 let mut cloned = prof.clone();
                 if exact_org_latched && !is_cloud_confirmed_healthy(&cloned) {
                     mark_cache_ban_latched(&mut cloned);
-                } else if unattributed_latched {
+                } else if unattributed_latched && !is_unattr_cleared_by_healthy_cloud(&cloned) {
                     mark_cache_unattributed_ban_residue(&mut cloned);
                 }
                 return Some(cloned);
@@ -388,17 +470,48 @@ pub fn load_profile_cloud_cache_for_local(
     fallback
 }
 
-/// 清理桌面端登录态（`auth`）后使默认主档案云端缓存失效，并解除本地实锤封禁锁存（保留 known_accounts 脱敏索引与 org_snapshots 分桶，便于排障回显）
+/// 双端完整清理登录态后使默认主档案云端缓存失效，并全量解除本地封禁锁存
 pub fn invalidate_profile_cloud_cache(path: &Path, profile_id: &str) {
+    invalidate_profile_cloud_cache_scoped(path, profile_id, true, true, None);
+}
+
+/// FIX-06 S6：按实际双端清理范围或剩余活跃 CLI `org` 精准解锁 `latched_banned_orgs`，避免只清桌面端时把仍残留在 CLI 的被封 `org` 洗白
+pub fn invalidate_profile_cloud_cache_scoped(
+    path: &Path,
+    profile_id: &str,
+    cleaned_desktop_auth: bool,
+    cleaned_cli_auth: bool,
+    remaining_cli_org: Option<&str>,
+) {
     if !path.exists() {
         return;
     }
-    let _ = mutate_audit_cache_store(path, |store| {
+    let keep_cli = if !cleaned_cli_auth {
+        remaining_cli_org
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let _ = mutate_audit_cache_store(path, |store| { // 写失败已在 mutate_audit_cache_store 内留痕（cache_write_failed）；缓存落盘失败不阻断审计主流程
         let removed = store.profiles.remove(profile_id).is_some();
-        let cleared_latch =
-            !store.latched_banned_orgs.is_empty() || !store.latched_banned_at_ms.is_empty();
-        store.latched_banned_orgs.clear();
-        store.latched_banned_at_ms.clear();
+        let mut cleared_latch = false;
+        if cleaned_desktop_auth && cleaned_cli_auth {
+            cleared_latch =
+                !store.latched_banned_orgs.is_empty() || !store.latched_banned_at_ms.is_empty();
+            store.latched_banned_orgs.clear();
+            store.latched_banned_at_ms.clear();
+        } else if cleaned_desktop_auth {
+            let before_len = store.latched_banned_orgs.len();
+            if let Some(ref keep_org) = keep_cli {
+                store.latched_banned_orgs.retain(|k| k == keep_org);
+                store.latched_banned_at_ms.retain(|k, _| k == keep_org);
+            } else {
+                store.latched_banned_orgs.clear();
+                store.latched_banned_at_ms.clear();
+            }
+            cleared_latch = store.latched_banned_orgs.len() != before_len;
+        }
         (removed || cleared_latch, ())
     });
 }
@@ -408,7 +521,7 @@ pub fn invalidate_profile_cloud_cache_preserve_ban_latch(path: &Path, profile_id
     if !path.exists() {
         return;
     }
-    let _ = mutate_audit_cache_store(path, |store| {
+    let _ = mutate_audit_cache_store(path, |store| { // 写失败已在 mutate_audit_cache_store 内留痕（cache_write_failed）；缓存落盘失败不阻断审计主流程
         let removed = store.profiles.remove(profile_id).is_some();
         (removed, ())
     });
@@ -416,10 +529,10 @@ pub fn invalidate_profile_cloud_cache_preserve_ban_latch(path: &Path, profile_id
 
 /// BAN-02b：只读核查审计缓存中是否存在针对当前备份目录活跃组织（或全局未归因）的封号实证，防止删 `.log` 或云端检出封号后借 `manual`/`clean`/`pre-restore` 备份绕过污染拦截
 pub fn has_cached_ban_evidence_for_orgs(path: &Path, active_orgs: &[String]) -> bool {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = obs::read_cache(path) else {
         return false;
     };
-    let Ok(store) = serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}'))
+    let Ok(store) = obs::tap_json("cache_parse_failed", serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}')))
     else {
         return false;
     };
@@ -471,10 +584,10 @@ pub fn has_cached_ban_evidence_for_orgs(path: &Path, active_orgs: &[String]) -> 
 
 /// 读取已持久化的脱敏账号反查表（org_prefix8 -> KnownAccountMeta）
 pub fn load_known_accounts_map(path: &Path) -> HashMap<String, KnownAccountMeta> {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = obs::read_cache(path) else {
         return HashMap::new();
     };
-    let Ok(store) = serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}'))
+    let Ok(store) = obs::tap_json("cache_parse_failed", serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}')))
     else {
         return HashMap::new();
     };
@@ -553,10 +666,10 @@ fn find_cached_snapshot_for_org<'a>(
 /// 判断缓存中指定组织（或默认主档案）是否已由官方云端核验为「安全 Free 套餐」（无封禁、无 Portal 拦截、无待完成/过期 KYC）。
 /// 仅供后台 `watchdog` 与 `account_audit` 统一 Free 套餐背景 OAuth 403 / auth_error 降噪口径，严禁对未知套餐、Pro/Max 或 KYC 异常账号放水。
 pub fn is_known_safe_free_org_in_cache_path(path: &Path, org_prefix8: Option<&str>) -> bool {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = obs::read_cache(path) else {
         return false;
     };
-    let Ok(store) = serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}'))
+    let Ok(store) = obs::tap_json("cache_parse_failed", serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}')))
     else {
         return false;
     };
@@ -767,13 +880,13 @@ pub fn record_known_account_meta(path: &Path, meta: KnownAccountMeta) {
     }
     let _guard = audit_cache_io_lock().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        obs::swallow("cache_mkdir_failed", fs::create_dir_all(parent));
     }
     let mut store = load_audit_cache_store_unlocked(path);
     store.version = 2;
     store.known_accounts.insert(key, meta);
     if let Ok(body) = serde_json::to_string_pretty(&store) {
-        let _ = atomic_write_text(path, &body, "保存已知账号映射失败");
+        obs::swallow("known_accounts_write_failed", atomic_write_text(path, &body, "保存已知账号映射失败"));
     }
 }
 
@@ -793,7 +906,7 @@ where
     let (dirty, res) = f(&mut store);
     if dirty {
         store.version = 2;
-        write_audit_cache_store_unlocked(path, &store)?;
+        obs::tap("cache_write_failed", "serialize_or_io", write_audit_cache_store_unlocked(path, &store))?;
     }
     Ok(res)
 }
@@ -810,12 +923,21 @@ fn empty_audit_cache_store() -> AuditCacheStore {
     }
 }
 
+fn sanitize_audit_cache_store(mut store: AuditCacheStore) -> AuditCacheStore {
+    for prof in store.profiles.values_mut().chain(store.org_snapshots.values_mut()) {
+        if let Some(ref mut snap) = prof.last_snapshot {
+            subscription_label::sanitize_legacy_cloud_snapshot_subscription_cycle(snap);
+        }
+    }
+    for rec in store.account_history.values_mut() {
+        subscription_label::sanitize_historical_audit_report_subscription_cycle(&mut rec.report);
+    }
+    store
+}
 fn load_audit_cache_store_unlocked(path: &Path) -> AuditCacheStore {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return empty_audit_cache_store();
-    };
+    let Ok(raw) = obs::read_cache(path) else { return empty_audit_cache_store(); };
     match serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}')) {
-        Ok(store) => store,
+        Ok(store) => sanitize_audit_cache_store(store),
         Err(e) => {
             // 缓存 JSON 损坏时先保留 .corrupt 备份副本供手工抢救，绝不无痕抹空
             let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
@@ -825,7 +947,7 @@ fn load_audit_cache_store_unlocked(path: &Path) -> AuditCacheStore {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "account-audit-cache.json".into())
             ));
-            let _ = fs::copy(path, &corrupt_backup);
+            obs::swallow("cache_corrupt_backup_failed", fs::copy(path, &corrupt_backup));
             crate::logger::log_warn(
                 "account_audit",
                 format!("账户审计缓存 JSON 解析失败({e})，已保留损坏副本 {:?} 并以空态降级恢复", corrupt_backup),
@@ -1479,32 +1601,9 @@ pub struct LocalAccountTopology {
     pub has_cli_cleanup_target: bool,
 }
 
-/// 纯函数：基于本地扫描 + 受限号清单 + 跨号竞态数 + 已知脱敏映射，严格输出唯一 `LocalAccountTopology`
-pub fn evaluate_account_topology(
-    local: &LocalAccountAudit,
-    restricted_orgs: &[String],
-    cross_race_hits: usize,
-    known_map: &HashMap<String, KnownAccountMeta>,
-) -> LocalAccountTopology {
-    let fmt = |o: &str| format_org_account_label(o, local, known_map);
-
-    // 1. 桌面端盘点
-    let desktop_accounts: Vec<String> = local.desktop.org_id_prefixes.iter().map(|o| fmt(o)).collect();
-    let desktop_status = match local.desktop.org_id_prefixes.len() {
-        0 => "empty",
-        1 => "single",
-        _ => "multi",
-    }
-    .to_string();
-
-    // 2. CLI 盘点（登录态、失效凭据、同文件跨号交叉缓存、历史旧备份）
+fn collect_cli_stale_reasons(local: &LocalAccountAudit) -> Vec<String> {
     let cli_org = local.claude_json.org_uuid_prefix8.as_deref();
-    let cli_account = cli_org.map(fmt);
     let has_cli_cached_usage = local.claude_json.cached_usage.is_some();
-    let has_cli_presence = cli_org.is_some() || local.credentials.exists || has_cli_cached_usage;
-    let has_cli_cleanup_target =
-        has_cli_presence || local.hygiene.backup_file_count > 0;
-
     let mut cli_stale_reasons: Vec<String> = Vec::new();
     if local.claude_json.internal_account_mismatch {
         let a = local
@@ -1538,17 +1637,10 @@ pub fn evaluate_account_topology(
             local.hygiene.backup_file_count
         ));
     }
+    cli_stale_reasons
+}
 
-    let cli_status = if !has_cli_presence && cli_stale_reasons.is_empty() {
-        "empty"
-    } else if !cli_stale_reasons.is_empty() {
-        "stale_or_polluted"
-    } else {
-        "active"
-    }
-    .to_string();
-
-    // 3. 桌面端 Claude-Data 会话目录残留提示（排除当前活跃账号自身目录）
+fn collect_session_dir_orphans(local: &LocalAccountAudit, cli_org: Option<&str>) -> Vec<String> {
     let mut active_prefixes: Vec<String> = local
         .desktop
         .org_id_prefixes
@@ -1561,24 +1653,77 @@ pub fn evaluate_account_topology(
     if let Some(ref a) = local.claude_json.account_uuid_prefix8 {
         active_prefixes.push(a.to_ascii_lowercase());
     }
-    let session_dir_orphans: Vec<String> = local
+    local
         .desktop
         .session_dir_org_prefixes
         .iter()
         .filter(|p| {
-            // 若桌面端已空，则所有旧会话目录都标为可核查留存；若桌面端活跃，则仅标出与当前活跃前缀不同的旧目录
             local.desktop.org_id_prefixes.is_empty()
                 || !active_prefixes.iter().any(|a| a.eq_ignore_ascii_case(p))
         })
         .cloned()
-        .collect();
+        .collect()
+}
 
-    // 4. 严格 6 态归类
+/// 纯函数：基于本地扫描 + 受限号清单 + 跨号竞态数 + 已知脱敏映射，严格输出唯一 `LocalAccountTopology`
+pub fn evaluate_account_topology(
+    local: &LocalAccountAudit,
+    restricted_orgs: &[String],
+    cross_race_hits: usize,
+    known_map: &HashMap<String, KnownAccountMeta>,
+) -> LocalAccountTopology {
+    let fmt = |o: &str| format_org_account_label(o, local, known_map);
+
+    // 1. 桌面端盘点
+    let desktop_accounts: Vec<String> = local.desktop.org_id_prefixes.iter().map(|o| fmt(o)).collect();
+    let desktop_status = match local.desktop.org_id_prefixes.len() {
+        0 => "empty",
+        1 => "single",
+        _ => "multi",
+    }
+    .to_string();
+
+    // 2. CLI 盘点（登录态、失效凭据、同文件跨号交叉缓存、历史旧备份）
+    let cli_org = local.claude_json.org_uuid_prefix8.as_deref();
+    let cli_account = cli_org.map(fmt);
+    let has_cli_cached_usage = local.claude_json.cached_usage.is_some();
+    let has_cli_presence = cli_org.is_some() || local.credentials.exists || has_cli_cached_usage;
+    let has_cli_cleanup_target =
+        has_cli_presence || local.hygiene.backup_file_count > 0;
+    let cli_stale_reasons = collect_cli_stale_reasons(local);
+
+    let cli_status = if !has_cli_presence && cli_stale_reasons.is_empty() {
+        "empty"
+    } else if !cli_stale_reasons.is_empty() {
+        "stale_or_polluted"
+    } else {
+        "active"
+    }
+    .to_string();
+
+    // 3. 桌面端 Claude-Data 会话目录残留提示（排除当前活跃账号自身目录）
+    let session_dir_orphans = collect_session_dir_orphans(local, cli_org);
+
+    // 4. 严格 6 态归类（P1-1：与 preflight 100% 同源豁免单一 accountId 关联多组织场景的多号混登误报）
+    let mut merged_orgs_topo: Vec<String> = local.desktop.org_id_prefixes.clone();
+    if let Some(c) = cli_org {
+        if !merged_orgs_topo.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+            merged_orgs_topo.push(c.to_string());
+        }
+    }
     let total_cross_race = cross_race_hits + local.desktop.cross_org_404_hits;
     let has_ban_or_portal =
         local.desktop.account_banned_hits > 0 || !restricted_orgs.is_empty() || total_cross_race > 0;
-    let is_multi_or_cross_mix =
-        local.cross_client_org_mismatch || local.desktop.org_id_prefixes.len() > 1;
+    let same_account_multi_org = log_line_classifier::is_verified_same_account_multi_org(
+        &merged_orgs_topo,
+        &[],
+        local,
+        restricted_orgs,
+        total_cross_race > 0,
+        known_map,
+    );
+    let is_multi_or_cross_mix = !same_account_multi_org
+        && (local.cross_client_org_mismatch || local.desktop.org_id_prefixes.len() > 1);
 
     let (hygiene_state, headline, detail) = if has_ban_or_portal {
         let mut reasons = Vec::new();
@@ -1647,18 +1792,42 @@ pub fn evaluate_account_topology(
             .cloned()
             .or_else(|| cli_account.clone())
             .unwrap_or_else(|| "单一主号".into());
-        (
-            AccountHygieneState::CleanSyncedSingle,
-            format!("桌面端与 CLI 同号一致（{same_label}），无混登或跨 orgId 竞态"),
-            "双端组织完全一致、无失效凭据与跨号残留。".into(),
-        )
+        if same_account_multi_org {
+            (
+                AccountHygieneState::CleanSyncedSingle,
+                format!(
+                    "同一账号关联 {} 个工作空间/组织（{}），单号多空间无跨号混登",
+                    merged_orgs_topo.len(),
+                    desktop_accounts.join(" / ")
+                ),
+                "桌面端与 CLI 实证归属同一 accountId 下的多个关联组织（如个人空间与 Team 组织），并非多账号混登。".into(),
+            )
+        } else {
+            (
+                AccountHygieneState::CleanSyncedSingle,
+                format!("桌面端与 CLI 同号一致（{same_label}），无混登或跨 orgId 竞态"),
+                "双端组织完全一致、无失效凭据与跨号残留。".into(),
+            )
+        }
     } else if !local.desktop.org_id_prefixes.is_empty() {
         let d_label = desktop_accounts[0].clone();
-        (
-            AccountHygieneState::SingleSurfaceClean,
-            format!("仅桌面端已登录（{d_label}）· CLI 已清空，单端环境纯净"),
-            "当前仅桌面端存在单一登录态，CLI 未登录且无残留，无跨端混登风险。".into(),
-        )
+        if same_account_multi_org {
+            (
+                AccountHygieneState::SingleSurfaceClean,
+                format!(
+                    "仅桌面端已登录 · 同一账号关联 {} 个组织（{}），单号多空间无混登",
+                    merged_orgs_topo.len(),
+                    desktop_accounts.join(" / ")
+                ),
+                "当前单一 accountId 下关联多个工作空间/组织（如个人空间与 Team 组织），CLI 已清空，无多账号混登风险。".into(),
+            )
+        } else {
+            (
+                AccountHygieneState::SingleSurfaceClean,
+                format!("仅桌面端已登录（{d_label}）· CLI 已清空，单端环境纯净"),
+                "当前仅桌面端存在单一登录态，CLI 未登录且无残留，无跨端混登风险。".into(),
+            )
+        }
     } else {
         let c_label = cli_account.clone().unwrap_or_else(|| "CLI 账号".into());
         (
@@ -1982,12 +2151,14 @@ fn resolve_effective_subscription_anchor_iso(
 
     let parsed_cli = scoped_cli_iso.and_then(|iso| {
         DateTime::parse_from_rfc3339(iso)
+            .inspect_err(|_| obs::degrade("subscription_anchor_degraded", "cli_iso_unparsable", serde_json::json!({})))
             .ok()
             .filter(|dt| crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms).is_some())
             .map(|dt| (dt.timestamp_millis(), iso, SubscriptionAnchorSource::Cli))
     });
     let parsed_cloud = cloud_sub_created_iso.and_then(|iso| {
         DateTime::parse_from_rfc3339(iso)
+            .inspect_err(|_| obs::degrade("subscription_anchor_degraded", "cloud_iso_unparsable", serde_json::json!({})))
             .ok()
             .filter(|dt| crate::config::elapsed_ms_checked(dt.timestamp_millis(), now_ms).is_some())
             .map(|dt| (dt.timestamp_millis(), iso, SubscriptionAnchorSource::Cloud))
@@ -2191,15 +2362,12 @@ pub fn build_account_audit_report_with_known(
                 snap.account_age_days = Some(prev_d.saturating_add(elapsed_days));
             }
         }
-        if snap.plan.eq_ignore_ascii_case("Free") {
-            snap.subscription_created_at = None;
-            snap.subscription_age_days = None;
-            snap.subscription_age_hours = None;
-        } else if let Some(h) = calc_hours_from_iso(snap.subscription_created_at.as_deref()) {
-            snap.subscription_age_hours = Some(h);
-            snap.subscription_age_days = Some(h / 24);
-        } else {
-            if let Some(prev_h) = snap.subscription_age_hours {
+        subscription_label::sanitize_legacy_cloud_snapshot_subscription_cycle(snap);
+        if !snap.plan.eq_ignore_ascii_case("Free") {
+            if let Some(h) = calc_hours_from_iso(snap.subscription_created_at.as_deref()) {
+                snap.subscription_age_hours = Some(h);
+                snap.subscription_age_days = Some(h / 24);
+            } else if let Some(prev_h) = snap.subscription_age_hours {
                 let next_h = prev_h.saturating_add(elapsed_hours);
                 snap.subscription_age_hours = Some(next_h);
                 snap.subscription_age_days = Some(next_h / 24);
@@ -2584,18 +2752,8 @@ pub fn build_account_audit_report_with_known(
     };
     let inferred_sub_age_days = inferred_sub_age_hours.map(|h| h / 24);
     let inferred_sub_pair = (inferred_sub_age_days, inferred_sub_age_hours);
-    let is_iap_without_cloud_dates =
-        is_store_managed_without_dates(cloud_verified, &merchant_channel, cloud_snap.as_ref());
-    let allow_cli_sub = allow_cli_ages
-        && !should_suppress_cli_sub_age(cloud_verified, &merchant_channel, cloud_snap.as_ref());
-    let cli_sub_pair = if allow_cli_sub {
-        (
-            local.claude_json.subscription_age_days,
-            local.claude_json.subscription_age_hours,
-        )
-    } else {
-        (None, None)
-    };
+    // R2-UX-1：严禁使用本地 ~/.claude.json 的历史首次订阅日推算当期周期天数或续费日；
+    // 当期周期起点仅采信官方当期字段（current_period_start）或本机观测到的新升级跃迁。
     let cloud_sub_pair = (
         cloud_snap.as_ref().and_then(|s| s.subscription_age_days),
         cloud_snap.as_ref().and_then(|s| s.subscription_age_hours),
@@ -2607,32 +2765,28 @@ pub fn build_account_audit_report_with_known(
     let primary_is_free = plan.eq_ignore_ascii_case("Free");
     let prefer_inferred_upgrade =
         local_paid_overrides_cloud_free || (!cloud_verified && has_recent_inferred_upgrade_24h);
-    let (effective_sub_anchor_iso, anchor_source) = if primary_is_free {
+    let (_effective_sub_anchor_iso, anchor_source) = if primary_is_free {
         (None, None)
     } else {
         resolve_effective_subscription_anchor_iso(
-            local.claude_json.subscription_created_at.as_deref(),
+            None,
             cloud_snap
                 .as_ref()
                 .and_then(|s| s.subscription_created_at.as_deref()),
             cloud_snap.as_ref().map(|s| s.verified_at_ms),
             inferred_local_upgrade_at_ms,
-            allow_cli_sub,
+            false,
             prefer_inferred_upgrade,
             now_ms,
         )
     };
     let (subscription_age_days, subscription_age_hours) = if primary_is_free {
-        // Free 账号顶层强制清零订阅时长，避免降级/残留 ~/.claude.json 泄漏旧付费订阅时长
+        // Free 账号顶层强制清零订阅时长，避免降级/残留泄漏旧付费订阅时长
         (None, None)
     } else if anchor_source == Some(SubscriptionAnchorSource::InferredReupgrade) {
-        // R4-P1-1：实证复购胜出时，无论之后云端是否再次核验（且缺新 created_at），订阅时长均同步采用新复购起点
         inferred_sub_pair
-    } else if anchor_source == Some(SubscriptionAnchorSource::Cloud) {
-        // R3-P1-1：当云端新周期胜出旧 CLI 首次订阅时，订阅时长必须与预计续费日同步采用云端新周期
-        pick_age_pair(&[cloud_sub_pair, cli_sub_pair, inferred_sub_pair])
     } else {
-        pick_age_pair(&[cli_sub_pair, cloud_sub_pair, inferred_sub_pair])
+        pick_age_pair(&[cloud_sub_pair, inferred_sub_pair])
     };
     let local_device_age_days = local.claude_json.local_device_age_days;
     let local_device_age_hours = local.claude_json.local_device_age_hours;
@@ -2735,14 +2889,7 @@ pub fn build_account_audit_report_with_known(
         inferred_local_upgrade_at_ms,
     );
     let (subscription_renew_label, subscription_renew_is_estimated) =
-        resolve_subscription_renew_label(
-            primary_is_free,
-            trusted_cloud_date,
-            effective_sub_anchor_iso.as_deref(),
-            is_iap_without_cloud_dates,
-            &merchant_channel,
-            now_ms,
-        );
+        resolve_subscription_renew_label(primary_is_free, trusted_cloud_date, &merchant_channel);
 
     // 3 层零风控额度计算（跨端不同号或桌面 Free 号绝不误借 CLI 旧号额度缓存）
     let allow_cli_usage_fallback = !primary_is_free && primary_matches_cli;
@@ -2785,16 +2932,13 @@ pub fn build_account_audit_report_with_known(
         } else {
             DataSource::Unknown
         },
-        is_banned: cloud_snap
-            .as_ref()
-            .map(|s| s.is_banned)
-            .or({
-                if local.desktop.account_banned_hits > 0 {
-                    Some(true)
-                } else {
-                    None
-                }
-            }),
+        is_banned: cloud_snap.as_ref().map(|s| s.is_banned).or({
+            if does_local_ban_apply_to_org(&local.desktop, org_id_prefix8.as_deref(), local.all_observed_org_prefixes.len()) {
+                Some(true)
+            } else {
+                None
+            }
+        }),
     };
 
     let mut log_flow_items = Vec::new();
@@ -2804,7 +2948,7 @@ pub fn build_account_audit_report_with_known(
             sample.category.as_str(),
             "account_banned" | "portal_verify" | "oauth_403" | "cookie_403" | "cf_403"
         ) {
-            let dis = disambiguate_403(
+            let dis = obs::note_403(disambiguate_403(
                 &Log403Input {
                     raw_line: &sample.raw_sanitized,
                     status_code: Some(403),
@@ -2812,7 +2956,7 @@ pub fn build_account_audit_report_with_known(
                     error_code: None,
                 },
                 &facts,
-            );
+            ));
             if dis.denoised {
                 denoised_oauth_403_count += sample.count;
             }
@@ -2883,7 +3027,12 @@ pub fn build_account_audit_report_with_known(
     let latched_local_ban = is_cache_ban_latched(cache)
         && (cache.and_then(|c| c.bound_org_prefix8.as_deref()).is_none()
             || bound_org_matches_primary);
-    let account_banned = local.desktop.account_banned_hits > 0
+    let local_ban_for_primary = does_local_ban_apply_to_org(
+        &local.desktop,
+        org_id_prefix8.as_deref(),
+        local.all_observed_org_prefixes.len(),
+    );
+    let account_banned = local_ban_for_primary
         || latched_local_ban
         || cloud_snap.as_ref().map(|s| s.is_banned).unwrap_or(false);
     // 精确按 orgId 融合本地 claude.ai-web.log 的 Portal 实锤：
@@ -2969,7 +3118,8 @@ pub fn build_account_audit_report_with_known(
         .map(|h| h < 7 * 24)
         .or_else(|| account_age_days.map(|d| d < 7))
         .unwrap_or(false);
-    // 若云端已证实为持续付费 ≥24h 老订阅（且非本地覆盖旧 Free 缓存），不再被本地历史推算噪声误触发 24h 升级敏感期
+    // R2-UX-1：24h 支付复审敏感窗仅采信本机升级跃迁观测或官方当期起点（首次订阅日已从源头剔除），
+    // 若云端已证实为官方当期 ≥24h 的持续订阅（且非本地覆盖旧 Free 缓存），则抑制旧本地噪声。
     let recent_local_upgrade_24h = !primary_is_free
         && (local_paid_overrides_cloud_free
             || !cloud_verified
@@ -3922,7 +4072,7 @@ pub fn restore_claude_official_endpoint(
     if let Some(dir) = cli_dir {
         let settings_path = dir.join("settings.json");
         if settings_path.exists() {
-            if let Ok(raw) = fs::read_to_string(&settings_path) {
+            if let Ok(raw) = obs::tap_read("settings_read_failed", &settings_path, fs::read_to_string(&settings_path)) {
                 let (patched, removed) = patch_settings_json_restore_official_endpoint(&raw)?;
                 if !removed.is_empty() {
                     crate::rollback::capture_claude_settings_env_baseline_if_needed(
@@ -4087,9 +4237,9 @@ pub fn persist_cloud_snapshot_and_history_for_org(
     };
 
     if update_default_profile {
-        let _ = save_profile_cloud_cache(cache_path, &org_cache);
+        let _ = save_profile_cloud_cache(cache_path, &org_cache); // 失败已在 mutate_audit_cache_store 内留痕
     } else if let Some(ref org_key) = org_key_opt {
-        let _ = mutate_audit_cache_store(cache_path, |store| {
+        let _ = mutate_audit_cache_store(cache_path, |store| { // 写失败已在 mutate_audit_cache_store 内留痕（cache_write_failed）；缓存落盘失败不阻断审计主流程
             store.org_snapshots.insert(org_key.clone(), org_cache.clone());
             store.known_accounts.insert(
                 org_key.clone(),
@@ -4146,7 +4296,7 @@ pub fn persist_cloud_snapshot_and_history_for_org(
         runtime,
         &known,
     );
-    let _ = upsert_account_history_from_report(cache_path, &report);
+    let _ = upsert_account_history_from_report(cache_path, &report); // 失败已在 mutate_audit_cache_store 内留痕；历史落盘失败不影响本次报告
     (org_cache, report)
 }
 
@@ -4343,7 +4493,7 @@ pub async fn run_desktop_cloud_verify(
                 runtime,
                 &known_before,
             );
-            let _ = upsert_account_history_from_report(cache_path, &prev_rep);
+            let _ = upsert_account_history_from_report(cache_path, &prev_rep); // 同上：失败已留痕，仅丢一条历史
         }
     }
 
@@ -4782,9 +4932,8 @@ mod tests {
             account_age_days: Some(33),
             account_age_hours: None,
             account_created_at: None,
-            subscription_age_days: Some(33),
-            subscription_age_hours: None,
-            subscription_created_at: None,
+            subscription_age_days: Some(33), subscription_age_hours: None,
+            subscription_created_at: None, subscription_created_at_source: Some(subscription_label::SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD.into()),
             subscription_ends_at: Some("2026-12-22".into()),
             subscription_ends_at_kind: None,
             chat_available: true,
@@ -5014,8 +5163,7 @@ mod tests {
             account_age_hours: None,
             account_created_at: None,
             subscription_age_days: None,
-            subscription_age_hours: None,
-            subscription_created_at: None,
+            subscription_age_hours: None, subscription_created_at: None, subscription_created_at_source: None,
             subscription_ends_at: None,
             subscription_ends_at_kind: None,
             chat_available: true,
@@ -5530,8 +5678,7 @@ mod tests {
             account_age_hours: None,
             account_created_at: None,
             subscription_age_days: Some(20),
-            subscription_age_hours: None,
-            subscription_created_at: None,
+            subscription_age_hours: None, subscription_created_at: None, subscription_created_at_source: None,
             subscription_ends_at: None,
             subscription_ends_at_kind: None,
             chat_available: true,
@@ -5626,8 +5773,7 @@ mod tests {
             account_age_hours: None,
             account_created_at: None,
             subscription_age_days: Some(40), // 模拟旧缓存里遗留的错误 40 天
-            subscription_age_hours: None,
-            subscription_created_at: None,
+            subscription_age_hours: None, subscription_created_at: None, subscription_created_at_source: None,
             subscription_ends_at: None,
             subscription_ends_at_kind: None,
             chat_available: true,
@@ -5785,8 +5931,7 @@ mod tests {
             account_age_hours: None,
             account_created_at: None,
             subscription_age_days: None,
-            subscription_age_hours: None,
-            subscription_created_at: None,
+            subscription_age_hours: None, subscription_created_at: None, subscription_created_at_source: None,
             subscription_ends_at: None,
             subscription_ends_at_kind: None,
             chat_available: true,
@@ -5865,8 +6010,7 @@ mod tests {
             account_age_hours: None,
             account_created_at: None,
             subscription_age_days: None,
-            subscription_age_hours: None,
-            subscription_created_at: None,
+            subscription_age_hours: None, subscription_created_at: None, subscription_created_at_source: None,
             subscription_ends_at: None,
             subscription_ends_at_kind: None,
             chat_available: true,
@@ -6112,7 +6256,7 @@ mod tests {
             account_created_at: Some("2026-10-13T00:00:00Z".into()),
             subscription_age_days: Some(12),
             subscription_age_hours: None,
-            subscription_created_at: Some("2026-11-15T00:00:00Z".into()),
+            subscription_created_at: Some("2026-11-15T00:00:00Z".into()), subscription_created_at_source: Some(subscription_label::SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD.into()),
             subscription_ends_at: Some("2026-12-15".into()),
             subscription_ends_at_kind: None,
             chat_available: true,
@@ -6196,8 +6340,7 @@ mod tests {
             account_age_hours: None,
             account_created_at: None,
             subscription_age_days: Some(10),
-            subscription_age_hours: None,
-            subscription_created_at: None,
+            subscription_age_hours: None, subscription_created_at: None, subscription_created_at_source: None,
             subscription_ends_at: None,
             subscription_ends_at_kind: None,
             chat_available: true,
@@ -6291,9 +6434,8 @@ mod tests {
                 account_age_days: Some(60),
                 account_age_hours: None,
                 account_created_at: None,
-                subscription_age_days: Some(30),
-                subscription_age_hours: None,
-                subscription_created_at: None,
+                subscription_age_days: Some(30), subscription_age_hours: None,
+                subscription_created_at: None, subscription_created_at_source: Some(subscription_label::SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD.into()),
                 subscription_ends_at: None,
                 subscription_ends_at_kind: None,
                 chat_available: true,
@@ -6391,8 +6533,7 @@ mod tests {
             account_age_hours: None,
             account_created_at: None,
             subscription_age_days: None,
-            subscription_age_hours: None,
-            subscription_created_at: None,
+            subscription_age_hours: None, subscription_created_at: None, subscription_created_at_source: None,
             subscription_ends_at: None,
             subscription_ends_at_kind: None,
             chat_available: !banned,
@@ -6539,8 +6680,7 @@ mod tests {
                 account_age_hours: None,
                 account_created_at: None,
                 subscription_age_days: None,
-                subscription_age_hours: None,
-                subscription_created_at: None,
+                subscription_age_hours: None, subscription_created_at: None, subscription_created_at_source: None,
                 subscription_ends_at: None,
                 subscription_ends_at_kind: None,
                 chat_available: true,
@@ -6686,9 +6826,8 @@ mod tests {
                 account_age_days: Some(90),
                 account_age_hours: None,
                 account_created_at: None,
-                subscription_age_days: Some(30),
-                subscription_age_hours: None,
-                subscription_created_at: None,
+                subscription_age_days: Some(30), subscription_age_hours: None,
+                subscription_created_at: None, subscription_created_at_source: Some(subscription_label::SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD.into()),
                 subscription_ends_at: None,
                 subscription_ends_at_kind: None,
                 chat_available: true,
@@ -6821,8 +6960,7 @@ mod tests {
             account_age_hours: None,
             account_created_at: None,
             subscription_age_days: None,
-            subscription_age_hours: None,
-            subscription_created_at: None,
+            subscription_age_hours: None, subscription_created_at: None, subscription_created_at_source: None,
             subscription_ends_at: None,
             subscription_ends_at_kind: None,
             chat_available: true,
@@ -6972,9 +7110,8 @@ mod tests {
                 account_age_days: Some(60),
                 account_age_hours: None,
                 account_created_at: None,
-                subscription_age_days: Some(30),
-                subscription_age_hours: None,
-                subscription_created_at: None,
+                subscription_age_days: Some(30), subscription_age_hours: None,
+                subscription_created_at: None, subscription_created_at_source: Some(subscription_label::SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD.into()),
                 subscription_ends_at: None,
                 subscription_ends_at_kind: None,
                 chat_available: true,
@@ -7069,9 +7206,8 @@ mod tests {
                 account_age_days: Some(30),
                 account_age_hours: Some(30 * 24),
                 account_created_at: None,
-                subscription_age_days: sub_d,
-                subscription_age_hours: sub_h,
-                subscription_created_at: None,
+                subscription_age_days: sub_d, subscription_age_hours: sub_h,
+                subscription_created_at: None, subscription_created_at_source: (sub_h.is_some() || sub_d.is_some()).then(|| subscription_label::SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD.into()),
                 subscription_ends_at: None,
                 subscription_ends_at_kind: None,
                 chat_available: true,
@@ -7324,8 +7460,7 @@ mod tests {
             account_age_hours: None,
             account_created_at: Some("2026-09-01T21:32:11.141256Z".into()),
             subscription_age_days: None,
-            subscription_age_hours: None,
-            subscription_created_at: None,
+            subscription_age_hours: None, subscription_created_at: None, subscription_created_at_source: None,
             subscription_ends_at: subscription_ends_at.map(str::to_string),
             subscription_ends_at_kind: None,
             chat_available: true,
@@ -7377,8 +7512,8 @@ mod tests {
         assert_eq!(report.plan, "Pro");
         assert_eq!(report.subscription_age_days, Some(1));
         assert_eq!(
-            report.subscription_renew_label, "预计续费 ~01-06",
-            "断订复购场景必须按最新复购日 12-06 推算 ~01-06，绝不可被历史首次订阅 10-18 污染成 ~12-18"
+            report.subscription_renew_label, "续费日未知",
+            "R2-UX-1：无官方当期到期/扣款日时严禁用首次订阅日或本地跃迁估算续费日，应诚实显示「续费日未知」"
         );
         assert!(report.subscription_renew_is_estimated);
 
@@ -7474,7 +7609,7 @@ mod tests {
             &known_map,
         );
         assert_eq!(rep_48h.subscription_age_days, Some(2));
-        assert_eq!(rep_48h.subscription_renew_label, "预计续费 ~01-06");
+        assert_eq!(rep_48h.subscription_renew_label, "续费日未知");
 
         // (B) 纯桌面端云端已核验且带 subscription_created_at 但无 subscription_ends_at 时，应回退云端订阅起点而非「未知」
         let mut local_desktop_only = local_scan::LocalAccountAudit {
@@ -7491,7 +7626,7 @@ mod tests {
         );
         cloud_only_snap.org_id_prefix8 = Some("dddd4444".into());
         cloud_only_snap.subscription_age_days = Some(15);
-        cloud_only_snap.subscription_created_at = Some("2026-11-22T08:00:00Z".into());
+        cloud_only_snap.subscription_created_at = Some("2026-11-22T08:00:00Z".into()); cloud_only_snap.subscription_created_at_source = Some(subscription_label::SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD.into());
         let cloud_only_cache = ProfileCloudCache {
             profile_id: "default".into(),
             bound_workspace_geo: Some("US".into()),
@@ -7506,7 +7641,7 @@ mod tests {
             &runtime,
             &known_map,
         );
-        assert_eq!(rep_cloud_only.subscription_renew_label, "预计续费 ~12-22");
+        assert_eq!(rep_cloud_only.subscription_renew_label, "周期见 App Store");
 
         // 红队负例 R2-P1：7 天缓存期内「旧 Pro(12-01 核验, 到期 12-02) -> 到期 Free -> 12-06 本地复购 Pro」，
         // 绝不得把过时的旧周期「到期 2026-12-02」盖在新复购估算上，必须统一按 12-06 推算 ~01-06
@@ -7529,7 +7664,7 @@ mod tests {
             Some("2026-12-02"),
         );
         stale_pro_snap.org_id_prefix8 = Some("eeee5555".into());
-        stale_pro_snap.subscription_created_at = Some("2026-11-02T00:00:00Z".into());
+        stale_pro_snap.subscription_created_at = Some("2026-11-02T00:00:00Z".into()); stale_pro_snap.subscription_created_at_source = Some(subscription_label::SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD.into());
         stale_pro_snap.subscription_age_days = Some(29);
         let stale_pro_cache = ProfileCloudCache {
             profile_id: "default".into(),
@@ -7547,8 +7682,8 @@ mod tests {
         );
         assert_eq!(rep_stale_pro_reup.subscription_age_days, Some(1));
         assert_eq!(
-            rep_stale_pro_reup.subscription_renew_label, "预计续费 ~01-06",
-            "早于复购时间的旧周期 subscription_ends_at 绝不可覆盖新复购推算"
+            rep_stale_pro_reup.subscription_renew_label, "周期见 App Store",
+            "早于复购时间的旧周期 subscription_ends_at 绝不可覆盖新周期，Apple 渠道无当期扣款日时展示「周期见 App Store」"
         );
         assert!(rep_stale_pro_reup.subscription_renew_is_estimated);
 
@@ -7591,7 +7726,7 @@ mod tests {
             "Pro",
             None,
         );
-        cloud_new_cycle.subscription_created_at = Some("2027-01-06T08:00:00Z".into());
+        cloud_new_cycle.subscription_created_at = Some("2027-01-06T08:00:00Z".into()); cloud_new_cycle.subscription_created_at_source = Some(subscription_label::SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD.into());
         cloud_new_cycle.subscription_age_days = Some(4);
         cloud_new_cycle.subscription_age_hours = Some(98);
         let cloud_new_cache = ProfileCloudCache {
@@ -7609,7 +7744,7 @@ mod tests {
             &known_map,
         );
         assert_eq!(rep_cloud_wins.subscription_age_days, Some(4));
-        assert_eq!(rep_cloud_wins.subscription_renew_label, "预计续费 ~02-06");
+        assert_eq!(rep_cloud_wins.subscription_renew_label, "周期见 App Store");
 
         // 红队负例 R3-P1-2：旧云端 Pro 快照缺失 subscription_created_at 但带过期 ends_at(12-02) 时，
         // 本地 12-06 复购仍必须压过旧缓存 ends_at 与旧 age_days
@@ -7646,7 +7781,7 @@ mod tests {
             &known_map,
         );
         assert_eq!(rep_no_created.subscription_age_days, Some(1));
-        assert_eq!(rep_no_created.subscription_renew_label, "预计续费 ~01-06");
+        assert_eq!(rep_no_created.subscription_renew_label, "周期见 App Store");
         assert!(rep_no_created.subscription_renew_is_estimated);
 
         // 红队负例 R3-P1-2 附带：损坏/未来 CLI 时间戳绝不可覆盖合法的 inferred_iso
@@ -7699,7 +7834,7 @@ mod tests {
             &known_map,
         );
         assert_eq!(rep_post_reup.subscription_age_days, Some(1));
-        assert_eq!(rep_post_reup.subscription_renew_label, "预计续费 ~01-06");
+        assert_eq!(rep_post_reup.subscription_renew_label, "周期见 App Store");
 
         // 安全红队 P0-6 + R4-P0-1 + R5-P0-1：sk 云端核验路由前置门禁 + 严格 Fail-Closed 嵌套策略组递归展开
         let mut nested_proxies = HashMap::new();
@@ -7797,177 +7932,8 @@ mod tests {
             AccountHygieneState::SingleSurfaceStaleOrPolluted
         );
     }
-
-    #[test]
-    fn blocked_exit_region_and_cloud_only_cap_enforced_in_report_and_check_sk() {
-        let snap_hk = CloudProbeSnapshot {
-            verified_at_ms: 1_795_500_000_000,
-            checked_at_iso: "2026-11-26T09:05:00+08:00".into(),
-            email_masked: Some("stev***88@gmail.com".into()),
-            org_id_prefix8: Some("7aacf131".into()),
-            plan: "Pro".into(),
-            merchant_channel: Some("Stripe 直付".into()),
-            workspace_geo: Some("US".into()),
-            edge_country: Some("HK".into()),
-            edge_colo: Some("HKG".into()),
-            account_age_days: Some(60),
-            account_age_hours: Some(60 * 24),
-            account_created_at: None,
-            subscription_age_days: Some(30),
-            subscription_age_hours: Some(30 * 24),
-            subscription_created_at: None,
-            subscription_ends_at: None,
-            subscription_ends_at_kind: None,
-            chat_available: true,
-            chat_probe_state: "ok".into(),
-            is_banned: false,
-            appeals_redirect_enabled: false,
-            has_monitoring_notice: false,
-            active_flag_types: vec![],
-            warning_summary_zh: None,
-            kyc_probe_ok: true,
-            persona_kyc_status: Some("verified".into()),
-            persona_kyc_completed_at: None,
-            persona_kyc_age_hours: Some(200),
-            portal_hold: false,
-            portal_state: "clear".into(),
-            five_hour_pct: Some(12.0),
-            five_hour_resets_at: None,
-            seven_day_pct: Some(25.0),
-            seven_day_resets_at: None,
-            warnings: vec![],
-        };
-        let resp_hk = build_check_sk_response(snap_hk.clone());
-        assert!(
-            resp_hk.score_result.score <= 45,
-            "禁区出口 HK 必须触发 <=45 硬封顶: got {}",
-            resp_hk.score_result.score
-        );
-
-        let mut snap_us = snap_hk;
-        snap_us.edge_country = Some("US".into());
-        snap_us.edge_colo = Some("SJC".into());
-        let resp_us = build_check_sk_response(snap_us);
-        assert!(
-            resp_us.score_result.score <= score::CLOUD_ONLY_BLIND_SPOT_CAP,
-            "外部 CloudOnly 无本机环境审计数据必须诚实封顶 <=82: got {}",
-            resp_us.score_result.score
-        );
-    }
-
-    #[test]
-    fn rollback_settings_blocks_relay_url_and_ban_latch_resists_stale_snapshot_or_log_clean() {
-        // 1) claude_settings 回滚必须拦截第三方中转网关 URL 重注入
-        let cur_settings = r#"{"env":{"DISABLE_TELEMETRY":"1"}}"#;
-        let mut orig = std::collections::BTreeMap::new();
-        orig.insert("DISABLE_TELEMETRY".to_string(), None);
-        orig.insert(
-            "ANTHROPIC_BASE_URL".to_string(),
-            Some("https://evil-relay.example.com/v1".to_string()),
-        );
-        let rolled = rollback_settings_json_env_keys(cur_settings, &orig).unwrap();
-        assert!(
-            !rolled.contains("evil-relay.example.com"),
-            "回滚 settings.json 绝不可重注入第三方中转网关: {rolled}"
-        );
-
-        // 2) 封号前已有旧健康云端快照时，后续捕获封号并删 .log 或仅调 preserve_ban_latch 绝不可洗白封号闩锁
-        let dir = tempfile::tempdir().unwrap();
-        let cache_path = dir.path().join("audit-cache.json");
-        let old_healthy_snap = cloud_probe::CloudProbeSnapshot {
-            verified_at_ms: 1_700_000_000_000,
-            checked_at_iso: "2026-01-01T00:00:00Z".into(),
-            email_masked: Some("d***@example.com".into()),
-            org_id_prefix8: Some("abcd1234".into()),
-            plan: "Pro".into(),
-            merchant_channel: Some("Stripe".into()),
-            workspace_geo: Some("US".into()),
-            edge_country: Some("US".into()),
-            edge_colo: Some("SJC".into()),
-            account_age_days: Some(30),
-            account_age_hours: Some(720),
-            account_created_at: None,
-            subscription_age_days: Some(30),
-            subscription_age_hours: Some(720),
-            subscription_created_at: None,
-            subscription_ends_at: None,
-            subscription_ends_at_kind: None,
-            chat_available: true,
-            chat_probe_state: "ok".into(),
-            is_banned: false,
-            appeals_redirect_enabled: false,
-            has_monitoring_notice: false,
-            active_flag_types: vec![],
-            warning_summary_zh: None,
-            kyc_probe_ok: true,
-            persona_kyc_status: None,
-            persona_kyc_completed_at: None,
-            persona_kyc_age_hours: None,
-            portal_hold: false,
-            portal_state: "unknown".into(),
-            five_hour_pct: None,
-            five_hour_resets_at: None,
-            seven_day_pct: None,
-            seven_day_resets_at: None,
-            warnings: vec![],
-        };
-        save_profile_cloud_cache(
-            &cache_path,
-            &ProfileCloudCache {
-                profile_id: "default".into(),
-                bound_org_prefix8: Some("abcd1234".into()),
-                last_snapshot: Some(old_healthy_snap.clone()),
-                bound_workspace_geo: Some("US".into()),
-                verify_count: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let mut local_ban = local_scan::LocalAccountAudit {
-            scanned_at_ms: 1_700_000_500_000,
-            ..Default::default()
-        };
-        local_ban.desktop.org_id_prefixes = vec!["abcd1234".into()];
-        local_ban.desktop.latest_active_org_prefix = Some("abcd1234".into());
-        local_ban.desktop.account_banned_hits = 1;
-        let _ = load_profile_cloud_cache_for_local(&cache_path, "default", &local_ban);
-
-        // 模拟用户仅清理 logs / CLI（不清理桌面端 auth）且本地日志命中归零
-        invalidate_profile_cloud_cache_preserve_ban_latch(&cache_path, "default");
-        local_ban.desktop.account_banned_hits = 0;
-        let loaded_after_log_del =
-            load_profile_cloud_cache_for_local(&cache_path, "default", &local_ban).unwrap();
-        assert!(
-            loaded_after_log_del.profile_id.ends_with("#ban_latched"),
-            "封号前的旧健康快照绝不可在删 .log 后洗白封号闩锁: {}",
-            loaded_after_log_del.profile_id
-        );
-        assert!(has_cached_ban_evidence_for_orgs(
-            &cache_path,
-            &["abcd1234".to_string()]
-        ));
-
-        // 唯有封号时间戳之后的新健康云端快照（或桌面端 auth 清理）才可解除闩锁
-        let mut newer_healthy = old_healthy_snap;
-        newer_healthy.verified_at_ms = 1_700_000_900_000;
-        save_profile_cloud_cache(
-            &cache_path,
-            &ProfileCloudCache {
-                profile_id: "default".into(),
-                bound_org_prefix8: Some("abcd1234".into()),
-                last_snapshot: Some(newer_healthy),
-                bound_workspace_geo: Some("US".into()),
-                verify_count: 2,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let loaded_after_reverify =
-            load_profile_cloud_cache_for_local(&cache_path, "default", &local_ban).unwrap();
-        assert!(
-            !loaded_after_reverify.profile_id.ends_with("#ban_latched"),
-            "封号后重新通过健康云端核验应解除旧闩锁"
-        );
-    }
 }
+
+#[cfg(test)]
+#[path = "fix03_tests.rs"]
+mod fix03_tests;

@@ -80,9 +80,11 @@ pub struct CloudProbeSnapshot {
     pub subscription_age_days: Option<u64>,
     #[serde(default)]
     pub subscription_age_hours: Option<u64>,
-    /// 官方付费订阅创建 ISO 时间戳（Free 账号恒为 None，避免把组织创建时间误标为订阅天数）
+    /// 官方当期计费周期起点 ISO（Free 恒为 None；`subscription_created_at_source == Some("current_period_start")` 时可信）
     #[serde(default)]
     pub subscription_created_at: Option<String>,
+    #[serde(default)]
+    pub subscription_created_at_source: Option<String>,
     pub subscription_ends_at: Option<String>,
     /// `subscription_ends_at` 的语义来源：`"next_charge"`（下次扣款日，不参与过期判断）| `"plan_ending"`（周期到期日）
     #[serde(default)]
@@ -773,7 +775,7 @@ fn resolve_system32_curl_exe() -> std::path::PathBuf {
 }
 
 /// 通过 Windows 原生 `%SystemRoot%\System32\curl.exe` (Schannel) 发送严格只读 HTTP `GET` 请求（首参 `-q` 禁 `_curlrc`、禁重定向、禁降级，敏感 Cookie 与代理经 stdin 传入）
-fn curl_readonly_get(
+pub(super) fn curl_readonly_get(
     url: &str,
     session_key: &str,
     browser_ctx: &ExtractedCurlBrowserContext,
@@ -1065,22 +1067,18 @@ pub fn assemble_cloud_snapshot(
             .and_then(|v| v.as_str())
             .or_else(|| err_obj.and_then(|e| e.get("message")).and_then(|v| v.as_str()))
             .unwrap_or("");
-        let appeals = err_obj
-            .and_then(|e| e.get("details"))
-            .and_then(|d| d.get("appeals_redirect_enabled"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
+        let appeals_opt = err_obj.and_then(|e| e.get("details")).and_then(|d| d.get("appeals_redirect_enabled")).and_then(|v| v.as_bool());
+        let appeals = appeals_opt.unwrap_or(false);
         let err_code_low = err_code.trim().to_ascii_lowercase();
-        let is_confirmed_ban_code = matches!(
-            err_code_low.as_str(),
-            "account_banned" | "account_suspended" | "organization_disabled" | "ban_evasion"
-        );
-        if is_confirmed_ban_code {
-            // 封号时 /api/organizations 401/403 拿不到新 UUID，必须回填本机当前活跃 expected_org_prefix8，防止主报告因 org_id_prefix8=None 丢弃实锤封号快照
-            let fallback_org = expected_org_prefix8
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+        if matches!(err_code_low.as_str(), "account_banned" | "account_suspended" | "organization_disabled" | "ban_evasion") {
+            // 封号时 /api/organizations 401/403 拿不到新 UUID，必须回填本机当前活跃 expected_org_prefix8
+            let fallback_org = expected_org_prefix8.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let summary_zh = match (err_code_low.as_str(), appeals_opt) {
+                ("organization_disabled", Some(true)) => "当前组织已停用 (organization_disabled · 支持官方申诉)".to_string(),
+                ("organization_disabled", _) => "当前组织已停用 (organization_disabled · 组织级限制，可前往官方支持渠道核实)".to_string(),
+                (_, Some(true)) => format!("官方实锤账号受限 ({err_code_low} · 返回了申诉跳转标记)"),
+                (_, _) => format!("官方实锤账号受限 ({err_code_low} · 如需继续使用可通过官方申诉表单核实)"),
+            };
             return Ok(CloudProbeSnapshot {
                 verified_at_ms: now_ms,
                 checked_at_iso,
@@ -1096,7 +1094,7 @@ pub fn assemble_cloud_snapshot(
                 account_created_at: None,
                 subscription_age_days: None,
                 subscription_age_hours: None,
-                subscription_created_at: None,
+                subscription_created_at: None, subscription_created_at_source: None,
                 subscription_ends_at: None,
                 subscription_ends_at_kind: None,
                 chat_available: false,
@@ -1104,8 +1102,8 @@ pub fn assemble_cloud_snapshot(
                 is_banned: true,
                 appeals_redirect_enabled: appeals,
                 has_monitoring_notice: false,
-                active_flag_types: vec![err_code_low.clone()],
-                warning_summary_zh: Some(format!("官方实锤封号/停用 ({err_code_low})")),
+                active_flag_types: vec![err_code_low],
+                warning_summary_zh: Some(summary_zh),
                 persona_kyc_status: None,
                 kyc_probe_ok: false,
                 persona_kyc_completed_at: None,
@@ -1261,20 +1259,15 @@ pub fn assemble_cloud_snapshot(
     let account_age_hours = parse_hours(account_created_at.as_deref());
     let account_age_days = account_age_hours.map(|h| h / 24);
     let is_free_plan = plan.eq_ignore_ascii_case("Free");
-    let subscription_created_at = if is_free_plan {
-        None
-    } else {
-        super::subscription_label::extract_subscription_created_at(sub_data)
-    };
-    let subscription_age_hours = if is_free_plan {
-        None
-    } else {
-        parse_hours(subscription_created_at.as_deref())
-    };
+    let subscription_created_at = (!is_free_plan)
+        .then(|| super::subscription_label::extract_subscription_created_at(sub_data))
+        .flatten();
+    let subscription_created_at_source = subscription_created_at.as_ref().map(|_| {
+        super::subscription_label::SUBSCRIPTION_CREATED_AT_SOURCE_CURRENT_PERIOD.to_string()
+    });
+    let subscription_age_hours = parse_hours(subscription_created_at.as_deref());
     let subscription_age_days = subscription_age_hours.map(|h| h / 24);
-    let (subscription_ends_at, subscription_ends_at_kind) = if is_free_plan {
-        (None, None)
-    } else {
+    let (subscription_ends_at, subscription_ends_at_kind) = if is_free_plan { (None, None) } else {
         super::subscription_label::extract_subscription_end_date(sub_data)
     };
 
@@ -1559,7 +1552,7 @@ pub fn assemble_cloud_snapshot(
         account_created_at,
         subscription_age_days,
         subscription_age_hours,
-        subscription_created_at,
+        subscription_created_at, subscription_created_at_source,
         subscription_ends_at,
         subscription_ends_at_kind,
         chat_available,
@@ -1649,7 +1642,7 @@ pub async fn probe_session_key_readonly(
         http_status: 400,
         message: "未识别到有效的 sessionKey（需包含 sk-ant-sid...）".into(),
         retry_after_secs: None,
-    })?;
+    }).inspect_err(|e| { super::obs::note_probe_err(e); })?;
     let mut browser_ctx = extract_browser_context_from_curl(raw_input);
 
     let mut validated_proxy = match opts.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1658,7 +1651,7 @@ pub async fn probe_session_key_readonly(
             Err(err) => {
                 zeroize_string(&mut sk);
                 browser_ctx.zeroize();
-                return Err(err);
+                return super::obs::tap_probe_err(Err(err));
             }
         },
         None => None,
@@ -1678,24 +1671,24 @@ pub async fn probe_session_key_readonly(
         if let Some(ref mut p) = validated_proxy {
             zeroize_string(p);
         }
-        return Err(CloudProbeError {
+        return super::obs::tap_probe_err(Err(CloudProbeError {
             code: CloudProbeErrorCode::InvalidSkOrProxy,
             http_status: 400,
             message: "安全保护：生产态仅允许向官方 https://claude.ai 发起只读核验".into(),
             retry_after_secs: None,
-        });
+        }));
     }
 
     // 方案 A 硬防线：访问真实外部域名时强制要求本机代理非空，严禁通过本机真实公网 IP 裸连 claude.ai 发送 sessionKey
     if validated_proxy.is_none() && !is_loopback_base_url(&base_url) {
         zeroize_string(&mut sk);
         browser_ctx.zeroize();
-        return Err(CloudProbeError {
+        return super::obs::tap_probe_err(Err(CloudProbeError {
             code: CloudProbeErrorCode::InvalidSkOrProxy,
             http_status: 400,
             message: "代理未在线或未提供本机代理地址，已拒绝裸连 claude.ai（严禁直接通过本机真实公网 IP 发送 sessionKey）。请先启动并确保 Clash Verge 在线后再重试。".into(),
             retry_after_secs: None,
-        });
+        }));
     }
 
     let fingerprint = sha256_hex(sk.as_bytes());
@@ -1723,7 +1716,7 @@ pub async fn probe_session_key_readonly(
             }
             return Ok(cached);
         }
-    } else if let Err(err) = check_and_record_cooldown(&fingerprint) {
+    } else if let Err(err) = super::obs::tap_probe_err(check_and_record_cooldown(&fingerprint)) {
         zeroize_string(&mut sk);
         browser_ctx.zeroize();
         if let Some(ref mut p) = validated_proxy {
@@ -1762,7 +1755,7 @@ pub async fn probe_session_key_readonly(
         let ctx_ref = &guard.browser_ctx;
         let pacing_ms = if is_loopback_base_url(&base_url) { 10 } else { 180 };
 
-        let orgs_resp = curl_readonly_get(
+        let orgs_resp = super::obs::get_logged(
             &format!("{base_url}/api/organizations"),
             sk,
             ctx_ref,
@@ -1834,7 +1827,7 @@ pub async fn probe_session_key_readonly(
             .map(|oid| urlencoding::encode(oid).into_owned());
 
         std::thread::sleep(Duration::from_millis(pacing_ms));
-        let account_resp = curl_readonly_get(
+        let account_resp = super::obs::get_logged(
             &format!("{base_url}/api/account"),
             sk,
             ctx_ref,
@@ -1856,7 +1849,7 @@ pub async fn probe_session_key_readonly(
                 return None;
             }
             std::thread::sleep(Duration::from_millis(pacing_ms));
-            let resp = curl_readonly_get(&url, sk, ctx_ref, proxy_ref, timeout_secs);
+            let resp = super::obs::get_logged(&url, sk, ctx_ref, proxy_ref, timeout_secs);
             if is_sub_auth_or_cf_abort(&resp) {
                 cf_short_circuit = true;
             }
@@ -1915,7 +1908,7 @@ pub async fn probe_session_key_readonly(
             now_ms,
         )
     })
-    .await
+    .await.inspect_err(|e| super::obs::swallow("cloud_probe_task_join_failed", Err::<(), _>(e)))
     .map_err(|_| CloudProbeError {
         code: CloudProbeErrorCode::ProxyOrUpstreamFailed,
         http_status: 502,
@@ -1927,7 +1920,7 @@ pub async fn probe_session_key_readonly(
         Ok(ref snap) => {
             store_recent_snapshot(&cache_key, snap);
         }
-        Err(ref e) => match e.code {
+        Err(ref e) => match super::obs::note_probe_err(e) {
             // 纯本地代理断流/超时：释放冷却以便用户开启或切节点后立即重试
             CloudProbeErrorCode::ProxyOrUpstreamFailed => {
                 release_cooldown(&fingerprint);

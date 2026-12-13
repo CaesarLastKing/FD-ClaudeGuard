@@ -101,6 +101,7 @@ describe("v0.2.9 真机回归：熔断与盯防联动、无锁文案清理与出
         mustPassed: 11,
         mustTotal: 11,
         killSwitchActive: true,
+        killSwitchFirewallApplied: true,
       },
       preflight: {
         ...FALLBACK_PREFLIGHT,

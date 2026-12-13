@@ -86,27 +86,29 @@ where
     if !should_continue() {
         return false;
     }
-    let Ok(mut child) = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
+    let mut child = match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            super::obs::swallow("killswitch", "interruptible_spawn_failed", "spawn_failed", &e);
+            return false;
+        }
     };
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
             Ok(None) => {
                 if !should_continue() {
+                    // kill/wait 失败仅意味着子进程已自行退出，无需处理
                     let _ = child.kill();
                     let _ = child.wait();
+                    super::obs::note("INFO", "killswitch", "interruptible_aborted", "", None, "外部命令因世代推进被打断并回收", None);
                     return false;
                 }
                 std::thread::sleep(poll_interval);
             }
-            Err(_) => {
-                let _ = child.kill();
+            Err(e) => {
+                super::obs::swallow("killswitch", "interruptible_wait_failed", "io_error", &e);
+                let _ = child.kill(); // 句柄已异常，尽力回收；失败无可补救
                 let _ = child.wait();
                 return false;
             }

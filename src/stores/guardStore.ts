@@ -1,186 +1,21 @@
 import { create } from "zustand";
-import { resolveNextSnapshotByRev } from "@/stores/snapshotRev";
 import {
-  DEFAULT_CONFIG,
-  FALLBACK_PREFLIGHT,
-  FALLBACK_SNAPSHOT,
-  FALLBACK_STARTUP_AUDIT,
-  ipc,
-} from "@/lib/ipc";
-import type {
-  AccountAuditReport,
-  AppConfig,
-  AppConfigPatch,
-  AppUpdateInfo,
-  AuditSubTab,
-  BackupInfo,
-  DeepAuditProgress,
-  GuardSnapshot,
-  NavTab,
-  NodeReport,
-  PreflightReport,
-  RiskModalState,
-  RollbackOverview,
-  SettingsModalTab,
-  StartupAuditReport,
-  ToastAction,
-  ToastMessage,
-} from "@/types/guard";
+  appendSideRefreshNote,
+  applyThemeToDom,
+  buildConfigUpdatedToast,
+  buildFixItemToast,
+  buildInstallUpdateToast,
+  buildRefreshPreflightToast,
+  EMPTY_NODES,
+  evaluateCurrentNodeRetestOutcome,
+  IDLE_DEEP_AUDIT,
+  resolveUpdateInfoAfterInstall,
+} from "@/stores/guardHelpers";
+import { resolveNextSnapshotByRev } from "@/stores/snapshotRev";
+import { DEFAULT_CONFIG, FALLBACK_PREFLIGHT, FALLBACK_SNAPSHOT, FALLBACK_STARTUP_AUDIT, ipc, isTauriRuntime } from "@/lib/ipc";
+import type { CleanModalState, GuardStore } from "@/stores/guardStoreTypes";
 
-const IDLE_DEEP_AUDIT: DeepAuditProgress = {
-  running: false,
-  phase: "idle",
-  currentIndex: 0,
-  total: 0,
-  currentNode: "",
-  originalNode: "",
-  currentNodeVerified: false,
-  message: "",
-};
-
-const EMPTY_NODES: NodeReport = {
-  connected: false,
-  endpoint: "待探测",
-  groupName: "Claude-Fixed",
-  currentNode: "未连接",
-  totalRawNodes: 0,
-  filteredBlockedCount: 0,
-  nodes: [],
-};
-
-export interface CleanModalState {
-  open: boolean;
-  sourceLabel?: string;
-  onCompleted?: (info: BackupInfo, selectedCategories: string[]) => void | Promise<void>;
-}
-
-interface GuardStore {
-  config: AppConfig;
-  snapshot: GuardSnapshot;
-  preflight: PreflightReport;
-  startupAudit: StartupAuditReport;
-  nodeReport: NodeReport;
-  deepAudit: DeepAuditProgress;
-  supportModalOpen: boolean;
-  settingsModalOpen: boolean;
-  settingsModalTab: SettingsModalTab;
-  networkRescueAlert: boolean;
-  rollbackOverview: RollbackOverview | null;
-  checking: boolean;
-  fixing: boolean;
-  fixingItemId: string | null;
-  launching: boolean;
-  exitingClaude: boolean;
-  switchingNodeName: string | null;
-  activeTab: NavTab;
-  auditSubTab: AuditSubTab;
-  nodesSubTab: "quality" | "traffic";
-  nodesQualityFilter: "usable" | "fixed" | "same" | "quarantine";
-  accountAudit: AccountAuditReport | null;
-  accountAuditLoading: boolean;
-  accountAuditError: string | null;
-  selectedCheckId: string;
-  playbookOpen: boolean;
-  playbookFocusId: string | null;
-  playbookFocusSeq: number;
-  ackedLogIds: string[];
-  ackedFlowIds: string[];
-  toasts: ToastMessage[];
-  riskModal: RiskModalState | null;
-  cleanModal: CleanModalState | null;
-  updateInfo: AppUpdateInfo | null;
-  updateChecking: boolean;
-  updateInstalling: boolean;
-  updateProgress: {
-    stage: string;
-    downloadedBytes: number;
-    totalBytes?: number | null;
-    percent?: number | null;
-  } | null;
-  updateError: string | null;
-  initialized: boolean;
-
-  bootstrap: () => Promise<void>;
-  refreshPreflight: (silent?: boolean) => Promise<void>;
-  fixPreflightItem: (itemId: string) => Promise<void>;
-  oneClickFixAll: () => Promise<void>;
-  safeLaunchClaude: () => Promise<void>;
-  safeExitClaude: () => Promise<void>;
-  refreshNodes: (force?: boolean) => Promise<boolean>;
-  startDeepNodeAudit: (
-    forceAll?: boolean,
-    targetNode?: string,
-    targetNodes?: string[]
-  ) => Promise<void>;
-  cancelDeepNodeAudit: () => Promise<void>;
-  setDeepAuditFromEvent: (progress: DeepAuditProgress) => void;
-  switchNode: (name: string, forceIgnoreRisk?: boolean) => Promise<void>;
-  updateConfig: (patch: AppConfigPatch, toastLabel?: string) => Promise<void>;
-  setActiveTab: (tab: NavTab) => void;
-  setAuditSubTab: (sub: AuditSubTab) => void;
-  setNodesSubTab: (sub: "quality" | "traffic") => void;
-  setNodesQualityFilter: (filter: "usable" | "fixed" | "same" | "quarantine") => void;
-  refreshStartupAudit: () => Promise<void>;
-  setStartupAudit: (report: StartupAuditReport) => void;
-  refreshAccountAudit: (silent?: boolean) => Promise<void>;
-  setAccountAudit: (report: AccountAuditReport) => void;
-  patchAccountQuota: (quota: AccountAuditReport["quota"]) => void;
-  setSelectedCheckId: (id: string) => void;
-  focusFirstUnhealthyCheck: () => void;
-  setPlaybookOpen: (open: boolean) => void;
-  openPlaybookFocus: (ruleId: string) => void;
-  ackLogId: (id: string) => Promise<boolean>;
-  ackLogIds: (ids: string[]) => Promise<boolean>;
-  ackAllLogIds: (ids: string[]) => Promise<boolean>;
-  ackAllFlowIds: (ids: string[]) => Promise<boolean>;
-  pushToast: (
-    title: string,
-    body: string,
-    type?: ToastMessage["type"],
-    options?: { badge?: string; action?: ToastAction; durationMs?: number }
-  ) => void;
-  dismissToast: (id: string) => void;
-  openRiskModal: (modal: Omit<RiskModalState, "open" | "id">) => number;
-  closeRiskModal: () => void;
-  closeRiskModalIf: (id: number) => void;
-  openCleanModal: (modal?: Omit<CleanModalState, "open">) => void;
-  closeCleanModal: () => void;
-  setSnapshot: (snap: GuardSnapshot) => void;
-  setPreflightFromEvent: (report: PreflightReport) => void;
-  setConfigFromEvent: (cfg: AppConfig) => void;
-  setSupportModalOpen: (open: boolean) => void;
-  openSettingsModal: (tab?: SettingsModalTab) => void;
-  closeSettingsModal: () => void;
-  toggleSettingsModal: () => void;
-  setSettingsModalTab: (tab: SettingsModalTab) => void;
-  setNetworkRescueAlert: (alert: boolean) => void;
-  setRollbackOverview: (overview: RollbackOverview | null) => void;
-  hydrateCachedUpdateInfo: () => Promise<AppUpdateInfo | null>;
-  setUpdateInfo: (info: AppUpdateInfo | null) => void;
-  checkForAppUpdate: (silent?: boolean) => Promise<AppUpdateInfo | null>;
-  installAppUpdate: () => Promise<void>;
-  setUpdateProgress: (
-    progress: {
-      stage: string;
-      downloadedBytes: number;
-      totalBytes?: number | null;
-      percent?: number | null;
-    } | null
-  ) => void;
-}
-
-function applyThemeToDom(theme: "dark" | "light") {
-  if (typeof document !== "undefined") {
-    document.documentElement.setAttribute("data-theme", theme);
-  }
-  try {
-    if (typeof window !== "undefined" && window.localStorage) {
-      window.localStorage.setItem("fd-guard-theme", theme);
-    }
-  } catch {
-    // 忽略无痕/受限环境下的 localStorage 异常
-  }
-}
+export type { CleanModalState };
 
 // Toast 定时器注册表：支持手动关闭或挤压淘汰时及时 clearTimeout，彻底避免泄漏
 const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -197,12 +32,16 @@ let ackFlowReqSeq = 0;
 let accountAuditReqSeq = 0;
 let accountAuditInFlightCount = 0;
 let configReqSeq = 0;
+let configEventGen = 0;
+let startupAuditEventGen = 0;
+let selectedCheckTouchedGen = 0;
 let riskModalIdSeq = 0;
 // 深度核验事件版本号：防止 invoke 返回值晚于事件终态倒灌 running:true 永锁主按钮
 let deepAuditEventSeq = 0;
 
 export const useGuardStore = create<GuardStore>((set, get) => ({
   config: DEFAULT_CONFIG,
+  configLoaded: true,
   snapshot: FALLBACK_SNAPSHOT,
   preflight: FALLBACK_PREFLIGHT,
   startupAudit: FALLBACK_STARTUP_AUDIT,
@@ -219,6 +58,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   launching: false,
   exitingClaude: false,
   switchingNodeName: null,
+  retestingCurrentNode: false,
   activeTab: "console",
   auditSubTab: "audit",
   nodesSubTab: "quality",
@@ -236,6 +76,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   riskModal: null,
   cleanModal: null,
   updateInfo: null,
+  updateInfoFromLive: false,
   updateChecking: false,
   updateInstalling: false,
   updateProgress: null,
@@ -248,54 +89,86 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const seqNode = ++nodesReqSeq;
     const seqAudit = ++accountAuditReqSeq;
     const seqCfg = ++configReqSeq;
+    const startCfgEventGen = configEventGen;
+    const startStartupEventGen = startupAuditEventGen;
+    const startSelectedGen = selectedCheckTouchedGen;
     const startAckLogSeq = ackLogReqSeq;
     const beforeAuditEvSeq = deepAuditEventSeq;
     preflightInFlightCount += 1;
     accountAuditInFlightCount += 1;
     set({ checking: true, accountAuditLoading: true });
     try {
-      let auditErr: string | null = null;
-      const [config, preflight, startupAudit, nodeReport, deepAudit] = await Promise.all([
+      const [cfgRes, preRes, startRes, nodeRes, deepRes] = await Promise.allSettled([
         ipc.getConfig(),
         ipc.runPreflightChecks(false),
         ipc.auditStartupItems(),
         ipc.getNodesAndQuality(),
         ipc.getDeepAuditStatus(),
       ]);
-      // 等 runPreflightChecks 就绪后再拉取账户审计，并按单调 rev 合并最新快照（防旧快照倒灌）
-      const accountAudit = await ipc.auditAccountLocal().catch((e) => {
-        auditErr = String(e);
-        return null;
-      });
-      const snapshot = await ipc.getSnapshot();
-      applyThemeToDom(config.theme);
-      const firstFail =
-        preflight.items.find((x) => x.part === "must" && x.status !== "ok") ??
-        preflight.items[0];
-      const canApplyPreflight =
-        seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
+      const [auditRes, snapRes] = await Promise.allSettled([
+        ipc.auditAccountLocal(),
+        ipc.getSnapshot(),
+      ]);
+      const cfgUnchanged = seqCfg === configReqSeq && configEventGen === startCfgEventGen;
+      if (cfgRes.status === "fulfilled" && cfgUnchanged) {
+        applyThemeToDom(cfgRes.value.theme);
+      }
+      const canApplyPre = seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
+      const preVal = preRes.status === "fulfilled" ? preRes.value : null;
+      const firstFail = preVal
+        ? (preVal.items.find((x) => x.part === "must" && x.status !== "ok") ?? preVal.items[0])
+        : null;
       set((state) => ({
-        config: seqCfg === configReqSeq ? config : state.config,
-        snapshot: resolveNextSnapshotByRev(state.snapshot, snapshot),
-        preflight: canApplyPreflight ? preflight : state.preflight,
-        startupAudit,
-        nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
+        config: cfgRes.status === "fulfilled" && cfgUnchanged ? cfgRes.value : state.config,
+        configLoaded:
+          cfgRes.status === "fulfilled" ? true : cfgUnchanged ? false : state.configLoaded,
+        snapshot:
+          snapRes.status === "fulfilled"
+            ? resolveNextSnapshotByRev(state.snapshot, snapRes.value)
+            : state.snapshot,
+        preflight: preVal && canApplyPre ? preVal : state.preflight,
+        startupAudit:
+          startRes.status === "fulfilled" && startupAuditEventGen === startStartupEventGen
+            ? startRes.value
+            : state.startupAudit,
+        nodeReport:
+          nodeRes.status === "fulfilled" && seqNode === nodesReqSeq
+            ? nodeRes.value
+            : state.nodeReport,
         deepAudit:
-          deepAuditEventSeq === beforeAuditEvSeq ? deepAudit : state.deepAudit,
-        accountAudit: seqAudit === accountAuditReqSeq ? accountAudit : state.accountAudit,
-        accountAuditError: seqAudit === accountAuditReqSeq ? auditErr : state.accountAuditError,
+          deepRes.status === "fulfilled" && deepAuditEventSeq === beforeAuditEvSeq
+            ? deepRes.value
+            : state.deepAudit,
+        accountAudit:
+          seqAudit === accountAuditReqSeq
+            ? auditRes.status === "fulfilled"
+              ? auditRes.value
+              : null
+            : state.accountAudit,
+        accountAuditError:
+          seqAudit === accountAuditReqSeq
+            ? auditRes.status === "rejected"
+              ? String(auditRes.reason)
+              : null
+            : state.accountAuditError,
         ackedLogIds:
-          seqCfg === configReqSeq && ackLogReqSeq === startAckLogSeq
-            ? Array.isArray(config.ackedLogIds)
-              ? config.ackedLogIds
+          cfgRes.status === "fulfilled" && cfgUnchanged && ackLogReqSeq === startAckLogSeq
+            ? Array.isArray(cfgRes.value.ackedLogIds)
+              ? cfgRes.value.ackedLogIds
               : []
             : state.ackedLogIds,
-        selectedCheckId: firstFail?.id ?? "node_proxy",
+        selectedCheckId:
+          selectedCheckTouchedGen === startSelectedGen && firstFail
+            ? firstFail.id
+            : state.selectedCheckId,
         initialized: true,
       }));
-    } catch (err) {
-      set({ initialized: true });
-      get().pushToast("初始化探测失败", String(err), "danger");
+      if (cfgRes.status === "rejected" && cfgUnchanged) {
+        get().pushToast("读取守护配置失败", String(cfgRes.reason), "danger");
+      } else if (preRes.status === "rejected" || snapRes.status === "rejected") {
+        const reason = preRes.status === "rejected" ? preRes.reason : (snapRes as PromiseRejectedResult).reason;
+        get().pushToast("初始化探测未完全就绪", String(reason), "danger");
+      }
     } finally {
       preflightInFlightCount = Math.max(0, preflightInFlightCount - 1);
       accountAuditInFlightCount = Math.max(0, accountAuditInFlightCount - 1);
@@ -307,35 +180,42 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   async refreshPreflight(silent = false) {
-    // P0-1：彻底分离「in-flight 生命周期 (finally 必清 checking)」与「请求/事件代际 (仅防老响应倒灌)」
-    // 绝不因后端在 invoke 返回前先 emit("guard://preflight-updated") 而提前 return 锁死全控制台按钮！
     const seq = ++preflightReqSeq;
     const nodeSeq = ++nodesReqSeq;
     const startEventGen = preflightEventGen;
+    const startStartupEventGen = startupAuditEventGen;
     preflightInFlightCount += 1;
     set({ checking: true });
     try {
-      const [preflight, startupAudit, nodeReport] = await Promise.all([
-        ipc.runPreflightChecks(true),
-        ipc.auditStartupItems(),
-        ipc.getNodesAndQuality(),
-      ]);
+      const pPre = ipc.runPreflightChecks(true);
+      const pStart = ipc.auditStartupItems();
+      const pNode = ipc.getNodesAndQuality();
+      pStart.catch(() => {});
+      pNode.catch(() => {});
+      const preflight = await pPre;
       const snapshot = await ipc.getSnapshot();
+      const [startRes, nodeRes] = await Promise.allSettled([pStart, pNode]);
       if (seq !== preflightReqSeq) return;
       const eventArrivedDuringCall = preflightEventGen !== startEventGen;
-      set((state) => ({
-        preflight: eventArrivedDuringCall ? state.preflight : preflight,
-        snapshot: resolveNextSnapshotByRev(state.snapshot, snapshot),
-        startupAudit,
-        // 仅当期间未发生更新的切节点/节点刷新请求时才写入 nodeReport，防旧节点快照倒灌
-        nodeReport: nodeSeq === nodesReqSeq ? nodeReport : state.nodeReport,
-      }));
+      let acceptedSnap = snapshot;
+      set((state) => {
+        acceptedSnap = resolveNextSnapshotByRev(state.snapshot, snapshot);
+        return {
+          preflight: eventArrivedDuringCall ? state.preflight : preflight,
+          snapshot: acceptedSnap,
+          startupAudit:
+            startRes.status === "fulfilled" && startupAuditEventGen === startStartupEventGen
+              ? startRes.value
+              : state.startupAudit,
+          nodeReport:
+            nodeRes.status === "fulfilled" && nodeSeq === nodesReqSeq
+              ? nodeRes.value
+              : state.nodeReport,
+        };
+      });
       if (!silent) {
-        get().pushToast(
-          "已重跑全部真实探针",
-          `必须项通过 ${snapshot.mustPassed}/${snapshot.mustTotal}，建议项通过 ${snapshot.optPassed}/${snapshot.optTotal}，15 分钟自动巡检已重置。`,
-          snapshot.mustPassed === snapshot.mustTotal ? "ok" : "info"
-        );
+        const toast = buildRefreshPreflightToast(acceptedSnap);
+        get().pushToast(toast.title, toast.body, toast.type);
       }
     } catch (err) {
       if (seq === preflightReqSeq) {
@@ -353,31 +233,39 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
+    const startStartupEventGen = startupAuditEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, fixingItemId: itemId });
     try {
       const res = await ipc.fixPreflightItem(itemId);
-      const [startupAudit, nodeReport] = await Promise.all([
+      set((state) => ({
+        preflight:
+          seqPre === preflightReqSeq && preflightEventGen === startPreEventGen
+            ? res.report
+            : state.preflight,
+        snapshot: resolveNextSnapshotByRev(state.snapshot, res.snapshot),
+      }));
+      const [startRes, nodeRes] = await Promise.allSettled([
         ipc.auditStartupItems(),
         ipc.getNodesAndQuality(),
       ]);
-      const canApplyPreflight =
-        seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
       set((state) => ({
-        preflight: canApplyPreflight ? res.report : state.preflight,
-        snapshot: resolveNextSnapshotByRev(state.snapshot, res.snapshot),
-        startupAudit,
-        nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
+        startupAudit:
+          startRes.status === "fulfilled" && startupAuditEventGen === startStartupEventGen
+            ? startRes.value
+            : state.startupAudit,
+        nodeReport:
+          nodeRes.status === "fulfilled" && seqNode === nodesReqSeq
+            ? nodeRes.value
+            : state.nodeReport,
         fixing: false,
         fixingItemId: null,
       }));
-      get().pushToast(
-        res.success && !res.requiresManualStep
-          ? "已自动修复并实测通过"
-          : "需要你手动完成操作",
-        res.message,
-        res.success && !res.requiresManualStep ? "ok" : "info"
-      );
+      const toast = buildFixItemToast(res, {
+        startupFailed: startRes.status === "rejected",
+        nodesFailed: nodeRes.status === "rejected",
+      });
+      get().pushToast(toast.title, toast.body, toast.type);
     } catch (err) {
       set({ fixing: false, fixingItemId: null });
       get().pushToast("单项修复失败", String(err), "danger");
@@ -388,28 +276,41 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
+    const startStartupEventGen = startupAuditEventGen;
     const seqNode = ++nodesReqSeq;
     set({ fixing: true, fixingItemId: "__all__" });
     try {
       const res = await ipc.oneClickFixAll();
-      const [startupAudit, nodeReport] = await Promise.all([
+      set((state) => ({
+        preflight:
+          seqPre === preflightReqSeq && preflightEventGen === startPreEventGen
+            ? res.report
+            : state.preflight,
+        snapshot: resolveNextSnapshotByRev(state.snapshot, res.snapshot),
+        selectedCheckId: res.skippedManualId ?? state.selectedCheckId,
+      }));
+      const [startRes, nodeRes] = await Promise.allSettled([
         ipc.auditStartupItems(),
         ipc.getNodesAndQuality(),
       ]);
-      const canApplyPreflight =
-        seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
       set((state) => ({
-        preflight: canApplyPreflight ? res.report : state.preflight,
-        snapshot: resolveNextSnapshotByRev(state.snapshot, res.snapshot),
-        startupAudit,
-        nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
-        selectedCheckId: res.skippedManualId ?? state.selectedCheckId,
+        startupAudit:
+          startRes.status === "fulfilled" && startupAuditEventGen === startStartupEventGen
+            ? startRes.value
+            : state.startupAudit,
+        nodeReport:
+          nodeRes.status === "fulfilled" && seqNode === nodesReqSeq
+            ? nodeRes.value
+            : state.nodeReport,
         fixing: false,
         fixingItemId: null,
       }));
       get().pushToast(
         res.skippedManualId ? "已完成可自动修复项，请配合处理剩余项" : "全部必须项已处理完毕",
-        res.summary,
+        appendSideRefreshNote(res.summary, {
+          startupFailed: startRes.status === "rejected",
+          nodesFailed: nodeRes.status === "rejected",
+        }),
         res.skippedManualId ? "info" : "ok"
       );
     } catch (err) {
@@ -456,6 +357,35 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     } catch (err) {
       get().pushToast("刷新节点列表失败", String(err), "danger");
       return false;
+    }
+  },
+
+  async retestCurrentLockedNode() {
+    if (get().retestingCurrentNode) return false;
+    const seq = ++nodesReqSeq;
+    set({ retestingCurrentNode: true });
+    try {
+      const nodeReport = await ipc.retestCurrentLockedNode();
+      if (!isTauriRuntime()) {
+        // 预览模式下无后台事件推送，显式对齐最新预检与快照防旧 nodeDown 残留
+        await get().refreshPreflight(true);
+      }
+      if (seq === nodesReqSeq) {
+        set({ nodeReport });
+      }
+      const cur = nodeReport.nodes.find((n) => n.isCurrent);
+      const outcome = evaluateCurrentNodeRetestOutcome(
+        cur,
+        nodeReport.currentNode,
+        get().snapshot.nodeDown
+      );
+      get().pushToast(outcome.toast.title, outcome.toast.body, outcome.toast.type);
+      return outcome.ok;
+    } catch (err) {
+      get().pushToast("重测当前锁定节点失败", String(err), "danger");
+      return false;
+    } finally {
+      set({ retestingCurrentNode: false });
     }
   },
 
@@ -532,18 +462,27 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     set({ fixing: true, switchingNodeName: name });
     try {
       const res = await ipc.switchLockedNode(name, forceIgnoreRisk);
-      const nodeReport = await ipc.getNodesAndQuality();
-      const canApplyPreflight =
-        seqPre === preflightReqSeq && preflightEventGen === startPreEventGen;
       set((state) => ({
-        preflight: canApplyPreflight ? res.report : state.preflight,
+        preflight:
+          seqPre === preflightReqSeq && preflightEventGen === startPreEventGen
+            ? res.report
+            : state.preflight,
         snapshot: resolveNextSnapshotByRev(state.snapshot, res.snapshot),
-        nodeReport: seqNode === nodesReqSeq ? nodeReport : state.nodeReport,
+      }));
+      const [nodeRes] = await Promise.allSettled([ipc.getNodesAndQuality()]);
+      set((state) => ({
+        nodeReport:
+          nodeRes.status === "fulfilled" && seqNode === nodesReqSeq
+            ? nodeRes.value
+            : state.nodeReport,
         fixing: false,
         switchingNodeName: null,
       }));
-      get().pushToast("已切换锁定节点", res.message, "ok");
-      // 切换锁定节点后同步静默刷新账户审计，让出口地区与跨洲一致性立即联动更新
+      get().pushToast(
+        "已切换锁定节点",
+        appendSideRefreshNote(res.message, { nodesFailed: nodeRes.status === "rejected" }),
+        "ok"
+      );
       void get().refreshAccountAudit(true);
     } catch (err) {
       set({ fixing: false, switchingNodeName: null });
@@ -557,7 +496,6 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       const updated = await ipc.updateConfig(patch);
       if (seq !== configReqSeq) return;
       applyThemeToDom(updated.theme);
-      // 仅修改自启相关配置时才重新扫描开机启动项，改主题/静音/遥测等不再无谓扫注册表
       const needsStartupReaudit =
         patch.bootStart !== undefined || patch.bootHudOnly !== undefined;
       const startupAudit = needsStartupReaudit
@@ -570,6 +508,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         else ids.delete("pb_24h");
         return {
           config: updated,
+          configLoaded: true,
           startupAudit,
           snapshot: {
             ...state.snapshot,
@@ -578,19 +517,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         };
       });
 
-      // P2-2：6 项核心防线前后端均已锁死常驻保护，移除已不可达的 lockCfAndStripeToClaude 分支，并按后端真实落盘值 updated 生成提示文案
       if (toastLabel) {
-        const firstKey = Object.keys(patch)[0] as keyof AppConfig | undefined;
-        const realVal = firstKey !== undefined ? updated[firstKey] : undefined;
-        const isBool = typeof realVal === "boolean";
-        const suffix = isBool ? (realVal ? "已开启" : "已关闭") : "已更新";
-        const detail =
-          patch.bootHudOnly === true && updated.bootHudOnly
-            ? "下次开机将只显示桌面悬浮状态卡，不弹出主控制台。"
-            : patch.notifyEnabled === false && !updated.notifyEnabled
-            ? "已静音普通预警；熔断与防裸奔等危急警报仍保持强制提醒。"
-            : "配置策略已实时保存。";
-        get().pushToast(`${toastLabel}${suffix}`, detail, realVal === false ? "info" : "ok");
+        const t = buildConfigUpdatedToast(patch, updated, toastLabel);
+        get().pushToast(t.title, t.body, t.type);
       }
     } catch (err) {
       get().pushToast("保存配置失败", String(err), "danger");
@@ -663,6 +592,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   setStartupAudit(report) {
+    startupAuditEventGen += 1;
     set({ startupAudit: report });
   },
 
@@ -719,10 +649,12 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   setSelectedCheckId(id) {
+    selectedCheckTouchedGen += 1;
     set({ selectedCheckId: id });
   },
 
   focusFirstUnhealthyCheck() {
+    selectedCheckTouchedGen += 1;
     const items = get().preflight.items;
     const first =
       items.find((x) => x.part === "must" && x.status !== "ok") ??
@@ -772,23 +704,34 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     }
   },
 
-  async ackAllLogIds(ids) {
+  async ackAllLogIds(ids, excludeCritical = false) {
     const uniq = Array.from(new Set(ids.filter(Boolean)));
     const seq = ++ackLogReqSeq;
     const prevAcked = get().ackedLogIds;
     const prevSnap = get().snapshot;
     const prevRev = prevSnap.rev ?? 0;
-    set((state) => ({
-      ackedLogIds: Array.from(new Set([...state.ackedLogIds, ...uniq])),
-      snapshot: {
-        ...state.snapshot,
-        unreadLogAnomalies: 0,
-        unreadLogCritical: 0,
-        unreadLogWarnings: 0,
-      },
-    }));
+    set((state) => {
+      const keepCrit = state.snapshot.unreadLogCritical ?? 0;
+      return {
+        ackedLogIds: excludeCritical
+          ? state.ackedLogIds
+          : Array.from(new Set([...state.ackedLogIds, ...uniq])),
+        snapshot: excludeCritical
+          ? {
+              ...state.snapshot,
+              unreadLogWarnings: 0,
+              unreadLogAnomalies: keepCrit,
+            }
+          : {
+              ...state.snapshot,
+              unreadLogAnomalies: 0,
+              unreadLogCritical: 0,
+              unreadLogWarnings: 0,
+            },
+      };
+    });
     try {
-      const snap = await ipc.ackAllLogEvents();
+      const snap = await ipc.ackAllLogEvents(excludeCritical);
       if (seq === ackLogReqSeq) {
         set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
       }
@@ -796,7 +739,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     } catch (err) {
       if (seq === ackLogReqSeq) {
         set((state) => ({
-          ackedLogIds: prevAcked,
+          ackedLogIds: excludeCritical ? state.ackedLogIds : prevAcked,
           snapshot:
             (state.snapshot.rev ?? 0) === prevRev
               ? {
@@ -919,8 +862,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const geoChanged =
       prevGeo?.status !== nextGeo?.status || prevGeo?.summary !== nextGeo?.summary;
     set({ preflight: report });
-    // 后台 15 分钟全量巡检或节点事件触发出口状态变更时，复用带代际号保护的 refreshNodes，防旧缓存覆盖并发切节点
-    if (get().initialized && (geoChanged || get().activeTab === "nodes")) {
+    // 后台 15 分钟全量巡检或节点事件触发出口状态变更时，复用带代际号保护的 refreshNodes；
+    // 原地单测（retestingCurrentNode）进行中时跳过二次 refreshNodes，防止事件先于返回值送达自增 nodesReqSeq 误丢重测结果
+    if (get().initialized && !get().retestingCurrentNode && (geoChanged || get().activeTab === "nodes")) {
       void get().refreshNodes(false);
     }
     if (get().initialized && geoChanged) {
@@ -929,9 +873,10 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   setConfigFromEvent(cfg) {
-    // P1-1：不递增 configReqSeq，避免后端在 update_config 返回前先广播 guard://config-changed 吞掉调用方自己的 Toast 与自启重扫
+    // P1-1 + P-02：递增 configEventGen 防止 bootstrap 旧只读响应倒灌，不递增 configReqSeq 保留 updateConfig 自身 Toast
+    configEventGen += 1;
     applyThemeToDom(cfg.theme);
-    set({ config: cfg, ackedLogIds: cfg.ackedLogIds ?? [] });
+    set({ config: cfg, configLoaded: true, ackedLogIds: cfg.ackedLogIds ?? [] });
   },
 
   setSupportModalOpen(open) {
@@ -942,16 +887,20 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     try {
       const cached = await ipc.getCachedAppUpdate();
       if (cached) {
-        set({ updateInfo: cached });
+        set((state) =>
+          state.updateInfoFromLive && state.updateInfo !== null
+            ? state
+            : { updateInfo: state.updateInfo ?? cached }
+        );
       }
-      return cached;
+      return get().updateInfo ?? cached;
     } catch {
       return null;
     }
   },
 
   setUpdateInfo(info) {
-    set({ updateInfo: info });
+    set({ updateInfo: info, updateInfoFromLive: info !== null });
   },
 
   async checkForAppUpdate(silent = false) {
@@ -959,8 +908,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     set({ updateChecking: true, updateError: null });
     try {
       const info = await ipc.checkAppUpdate(!silent);
-      set({ updateInfo: info });
-      // 仅用户主动点击「检查更新」时做操作反馈；后台静默检查绝不再弹出右下角 Toast 打扰，仅静默点亮顶栏与守卫配置微标
+      set({ updateInfo: info, updateInfoFromLive: true });
       if (!silent) {
         get().pushToast(
           info.available ? `发现新版本 v${info.latestVersion ?? ""}` : "当前已是最新版本",
@@ -987,10 +935,15 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
 
   async installAppUpdate() {
     if (get().updateInstalling) return;
+    const prevInfo = get().updateInfo;
+    const expectedVer = prevInfo?.available ? (prevInfo.latestVersion ?? null) : null;
     set({ updateInstalling: true, updateProgress: null, updateError: null });
     try {
-      const msg = await ipc.installAppUpdate();
-      get().pushToast("更新包校验通过", msg, "ok");
+      const outcome = await ipc.installAppUpdate(expectedVer);
+      const nextInfo = resolveUpdateInfoAfterInstall(prevInfo, outcome);
+      if (nextInfo !== undefined) set({ updateInfo: nextInfo, updateInfoFromLive: nextInfo !== null });
+      const toast = buildInstallUpdateToast(outcome);
+      get().pushToast(toast.title, toast.body, toast.type);
     } catch (err) {
       const msg = String(err);
       set({ updateError: msg });

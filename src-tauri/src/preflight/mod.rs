@@ -28,24 +28,37 @@ use serde_json::json;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+pub(crate) mod dns_probe;
+mod clash_ctl;
+mod fix_flows;
+mod obs;
+mod api_probe;
+mod status_and_summary;
+pub use clash_ctl::{patch_verge_yaml_tun_and_sysproxy, sync_clash_mode_to_disk_without_baseline};
+pub(crate) use clash_ctl::is_clash_verge_installed;
+use clash_ctl::{
+    bring_clash_verge_to_front, ensure_claude_group_locked_after_restart, restart_clash_and_wait_online,
+    snapshot_current_claude_node, sync_clash_ipv6_to_disk, sync_clash_mode_to_disk,
+    sync_clash_verge_tun_yaml, wait_clash_online_brief,
+};
+use obs::{FixErr, FlatFixErr, LogErr};
+
+#[derive(Debug, Clone, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 pub struct FixResult {
     pub item_id: String,
     pub success: bool,
     pub requires_manual_step: bool,
+    #[serde(rename = "actionOk")] pub action_ok: Option<bool>,
     pub message: String,
     pub report: PreflightReport,
     pub snapshot: GuardSnapshot,
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 pub struct BatchFixResult {
     pub fixed_ids: Vec<String>,
     pub skipped_manual_id: Option<String>,
@@ -53,7 +66,6 @@ pub struct BatchFixResult {
     pub report: PreflightReport,
     pub snapshot: GuardSnapshot,
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnthropicServiceStatus {
@@ -144,72 +156,40 @@ pub fn merge_claude_privacy_settings(existing_json: Option<&str>) -> Result<Stri
     Ok(merged)
 }
 
-/// 精准扫描本地 Claude 日志中的「确认封禁 / 强制吊销 / 地区封锁」污染残留
-/// 注：len=164（Persona 身份验证 KYC 或尚未开通付费订阅权限）绝不当作封号污染红灯！
+/// 精准扫描本地 Claude 日志中的「确认封禁 / 强制吊销 / 地区封锁」污染残留（FIX-03：严格逐行分类，严禁整段跨行拼接；自动排除布尔 false、成功续期、len=1300 与单独 400 invalid_grant）
 pub fn scan_text_for_ban_contamination(text: &str) -> Vec<&'static str> {
-    let lower = text.to_lowercase();
     let mut hits = Vec::new();
-    let simple = [
-        ("account_banned", "account_banned"),
-        ("account_suspended", "account_suspended"),
-        ("organization_disabled", "organization_disabled"),
-        ("region_unavailable", "region_unavailable"),
-        ("ban_evasion", "ban_evasion"),
-        ("oauth token revoked", "oauth_token_revoked"),
-        ("400 invalid_grant", "oauth_invalid_grant"),
-    ];
-    for (pat, label) in simple {
-        if lower.contains(pat) {
-            hits.push(label);
+    for line in text.lines() {
+        for tag in crate::account_audit::log_line_classifier::classify_claude_log_line(line)
+            .ban_contamination_tags
+        {
+            if !hits.contains(&tag) {
+                hits.push(tag);
+            }
         }
-    }
-    if lower.contains("a live token was expired early") && lower.contains("forced_renewal") {
-        hits.push("forced_token_revocation");
-    }
-    // 依据真实取证日志：封号强吊为 permission_error len=130/len=123；而 len=164 为身份验证(KYC)/未订阅，不计为封号污染
-    if lower.contains("permission_error") && (lower.contains("len=130") || lower.contains("len=123"))
-    {
-        hits.push("oauth_403_revoked_permission");
     }
     hits
 }
 
-/// 检测本地日志中是否存在「需身份验证(KYC)/无有效订阅权限(len=164)」模糊提示记录（标黄风险，待用户核实或清理）
+/// 检测本地日志中是否存在「需身份验证(KYC)/无有效订阅权限(len=164/156)」模糊提示记录（逐行判定，严禁跨行拼接）
 pub fn scan_text_for_kyc_or_perm_notice(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    (lower.contains("permission_error") && lower.contains("len=164"))
-        || (lower.contains("fresh exchange failed") && lower.contains("auth_error"))
+    text.lines().any(|line| {
+        crate::account_audit::log_line_classifier::classify_claude_log_line(line)
+            .is_kyc_or_perm_notice
+    })
 }
 
-/// 检测本地日志中是否存在实锤身份认证（Persona KYC / Verification Portal）遗留特征
+/// 检测本地日志中是否存在实锤身份认证（Persona KYC / Verification Portal）遗留特征（逐行判定，排除布尔 false）
 pub fn scan_text_for_identity_verify_confirmed(text: &str) -> Vec<&'static str> {
-    let lower = text.to_lowercase();
     let mut hits = Vec::new();
-    let portal_patterns = [
-        "portal.anthropic.com/verify",
-        "verification_portal",
-        "verification_required",
-        "identity_verification_required",
-    ];
-    if portal_patterns.iter().any(|p| lower.contains(p)) {
-        hits.push("portal_verification");
-    }
-    let persona_patterns = [
-        "withpersona",
-        "persona_kyc",
-        "persona_verification",
-        "persona_inquiry",
-        "kyc_required",
-        "kyc_expired",
-        "kyc_blocked",
-        "kyc_pending",
-        "\"kyc_status\":\"pending\"",
-        "\"kyc_status\":\"required\"",
-        "\"kyc_status\":\"expired\"",
-        "\"kyc_status\":\"failed\"",
-    ];
-    if persona_patterns.iter().any(|p| lower.contains(p)) {
-        hits.push("persona_kyc_verification");
+    for line in text.lines() {
+        for tag in crate::account_audit::log_line_classifier::classify_claude_log_line(line)
+            .verify_confirmed_tags
+        {
+            if !hits.contains(&tag) {
+                hits.push(tag);
+            }
+        }
     }
     hits
 }
@@ -357,60 +337,7 @@ const NEUTRAL_HTTP_PROBE_UA: &str =
 /// 增量 5 + ANTI-IOC-01：实时拉取 Anthropic 官方状态页 API，区分官方宕机/529 与本地风控
 /// 绝对红线：当 Clash 本地代理未就绪（`mixed_port == None`）时直接跳过，严禁回退无代理直连暴露国内/禁区真实公网 IP，且严禁发送防封工具专属 UA 指纹！
 pub async fn fetch_anthropic_official_status(mixed_port: Option<u16>) -> AnthropicServiceStatus {
-    let Some(port) = mixed_port else {
-        return AnthropicServiceStatus {
-            indicator: "unknown".into(),
-            description: "本地代理尚未就绪，已安全跳过官方状态页探测（防直连暴露真实 IP）".into(),
-        };
-    };
-    let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) else {
-        return AnthropicServiceStatus {
-            indicator: "unknown".into(),
-            description: "状态探测代理初始化失败".into(),
-        };
-    };
-    let Ok(c) = reqwest::Client::builder()
-        .proxy(proxy)
-        .timeout(Duration::from_millis(2500))
-        .user_agent(NEUTRAL_HTTP_PROBE_UA)
-        .build()
-    else {
-        return AnthropicServiceStatus {
-            indicator: "unknown".into(),
-            description: "状态探测初始化失败".into(),
-        };
-    };
-
-    if let Ok(resp) = c
-        .get("https://status.anthropic.com/api/v2/summary.json")
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                let indicator = val
-                    .get("status")
-                    .and_then(|s| s.get("indicator"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("none")
-                    .to_string();
-                let desc = val
-                    .get("status")
-                    .and_then(|s| s.get("description"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("All Systems Operational");
-                return AnthropicServiceStatus {
-                    description: translate_anthropic_status_zh(&indicator, desc),
-                    indicator,
-                };
-            }
-        }
-    }
-
-    AnthropicServiceStatus {
-        indicator: "unknown".into(),
-        description: "官方状态页暂未响应".into(),
-    }
+    status_and_summary::probe_official_status(mixed_port).await.0
 }
 
 /// 并行执行全部两级三大纯粹操作边界真实探针（12 项必须 + 7 项建议，共 19 项）
@@ -511,7 +438,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         (item_fw, firewall_ms),
         (item_webrtc, webrtc_ms),
         (item_browser_ext, browser_ext_ms),
-        (anthropic_status, anthropic_status_ms),
+        (anthropic_status, official_status_diag),
     ) = tokio::join!(
         async {
             let t = std::time::Instant::now();
@@ -580,8 +507,8 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
                 tokio::task::spawn_blocking(move || audit_windows_startup_items(boot_start)),
             )
             .await
-            .ok()
-            .and_then(|r| r.ok())
+            .log_ok("probe_startup_audit_timeout")
+            .and_then(|r| r.log_ok("probe_startup_audit_join_failed"))
             .unwrap_or_else(|| crate::state::StartupAuditReport {
                 entries: Vec::new(),
                 claude_autostart_risk: false,
@@ -609,11 +536,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
             let r = probe_browser_proxy_extensions().await;
             (r, t.elapsed().as_millis() as u64)
         },
-        async {
-            let t = std::time::Instant::now();
-            let r = fetch_anthropic_official_status(if clash_online { Some(mixed_port) } else { None }).await;
-            (r, t.elapsed().as_millis() as u64)
-        },
+        status_and_summary::probe_official_status(if clash_online { Some(mixed_port) } else { None }),
     );
     let parallel_phase_ms = t_parallel.elapsed().as_millis() as u64;
 
@@ -649,13 +572,8 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         item_browser_ext,
     ];
 
-    let must_all: Vec<&PreflightItem> = items.iter().filter(|i| i.part == CheckPart::Must).collect();
-    let must_passed = must_all.iter().filter(|i| i.status == CheckStatus::Ok).count() as u32;
-    let must_total = must_all.len() as u32;
-    let opt_all: Vec<&PreflightItem> = items.iter().filter(|i| i.part == CheckPart::Opt).collect();
-    let opt_passed = opt_all.iter().filter(|i| i.status == CheckStatus::Ok).count() as u32;
-    let opt_total = opt_all.len() as u32;
-    let must_fail = must_total.saturating_sub(must_passed);
+    let (must_passed, must_total, opt_passed, opt_total, must_fail) =
+        status_and_summary::count_preflight_parts(&items);
 
     let mut triggered_playbook_ids = Vec::new();
     if cfg.calm_24h {
@@ -778,14 +696,13 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
     let node_unusable_now = geo_failed || node_is_blocked || geo_blocked || cf_blocked;
     let node_has_issue = node_unusable_now || landing_drifted;
     let t_live_flow = std::time::Instant::now();
-    let live_flow_anomalies = if clash_online {
-        crate::killswitch::get_live_claude_connections()
-            .await
-            .into_iter()
-            .filter(|c| c.anomaly)
-            .count()
+    let (live_flow_anomalies, flow_anomalies_evaluated) = if clash_online {
+        match crate::killswitch::try_get_live_claude_connections().await {
+            Ok(conns) => (conns.into_iter().filter(|c| c.anomaly).count(), true),
+            Err(_) => (0, false),
+        }
     } else {
-        0
+        (0, true)
     };
     let live_flow_ms = t_live_flow.elapsed().as_millis() as u64;
     let snapshot = GuardSnapshot {
@@ -797,7 +714,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         latency_ms: exit_latency_ms,
         latency_label: exit_latency_label,
         bg_claude_procs,
-        kill_switch_active: false,
+        kill_switch_active: false, kill_switch_firewall_applied: None,
         kill_hold_active: false,
         kill_hold_remaining_secs: 0,
         kill_hold_blocked_count: 0,
@@ -820,6 +737,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         unread_log_warnings: 0,
         active_flow_anomalies: live_flow_anomalies + usize::from(node_has_issue),
         live_flow_anomalies,
+        flow_anomalies_evaluated,
         next_full_audit_epoch_ms: now_epoch_ms() + FULL_AUDIT_INTERVAL_MS,
         triggered_playbook_ids,
         hud_events,
@@ -839,12 +757,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         items,
     };
 
-    let failed_ids: Vec<&str> = report
-        .items
-        .iter()
-        .filter(|i| i.part == CheckPart::Must && i.status != CheckStatus::Ok)
-        .map(|i| i.id.as_str())
-        .collect();
+    let geo_source_failed = exit_geo_sub.geo_source == "failed";
     let elapsed_ms = total_start.elapsed().as_millis() as u64;
     crate::telemetry::record_preflight_latency_ms(elapsed_ms);
     crate::telemetry::record_preflight_for_wake_window();
@@ -871,42 +784,16 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         firewall_ms,
         webrtc_ms,
         browser_ext_ms,
-        anthropic_status_ms,
+        anthropic_status_ms: official_status_diag.duration_ms,
         timezone_ms,
         live_flow_ms,
     };
-    crate::logger::log_event(
-        "INFO",
-        "preflight",
-        "preflight_done",
-        Some(elapsed_ms),
-        format!(
-            "{} 项真实探针完成 ({elapsed_ms}ms) | ep={endpoint_kind} | claude={bg_claude_procs} | must={}/{} | opt={}/{} | node={} ({}) | ip={} | status={} | failed_must={:?}",
-            report.items.len(),
-            snapshot.must_passed,
-            snapshot.must_total,
-            snapshot.opt_passed,
-            snapshot.opt_total,
-            snapshot.current_node,
-            snapshot.region_code,
-            snapshot.exit_ip_masked,
-            snapshot.anthropic_status_indicator,
-            failed_ids
-        ),
-        Some(serde_json::json!({
-            "endpointKind": endpoint_kind,
-            "bgClaudeProcs": bg_claude_procs,
-            "mustPassed": snapshot.must_passed,
-            "mustTotal": snapshot.must_total,
-            "optPassed": snapshot.opt_passed,
-            "optTotal": snapshot.opt_total,
-            "region": snapshot.region_code,
-            "landingDrifted": landing_drifted,
-            "cfBlocked": cf_blocked,
-            "failedMust": failed_ids,
-            "timingsMs": timings
-        })),
-    );
+    let reason_signals = status_and_summary::StructuredReasonSignals {
+        clash_online, endpoint_kind, node_is_blocked, geo_blocked, cf_blocked, geo_source_failed,
+        landing_drifted, oauth_triggered, ban_triggered, acct_conflict, endpoint_risk, boot_risk,
+        rule_audit: Some(&rule_audit),
+    };
+    status_and_summary::emit_preflight_done(&report, &snapshot, &timings, &official_status_diag, &reason_signals);
 
     if let Ok(mut guard) = latest_rule_audit_cache().write() {
         *guard = rule_audit.clone();
@@ -1594,7 +1481,7 @@ async fn probe_exit_geo(
                 ),
             )
             .await
-            .ok()
+            .log_ok("probe_204_rtt_timeout")
             .flatten(),
             None => None,
         };
@@ -1618,16 +1505,7 @@ async fn probe_exit_geo(
             .unwrap_or_else(|_| Err("多源出口 IP 探测总超时（4.5s）".into()));
             (res, t.elapsed().as_millis() as u64)
         },
-        async {
-            let t = std::time::Instant::now();
-            let res = tokio::time::timeout(
-                Duration::from_millis(4500),
-                probe_anthropic_reachability(&proxy_url),
-            )
-            .await
-            .unwrap_or_else(|_| (false, false, "探测 Anthropic API 超时 (4.5s)".into()));
-            (res, t.elapsed().as_millis() as u64)
-        },
+        api_probe::probe_anthropic_reachability_timed(&proxy_url),
         async {
             let t = std::time::Instant::now();
             let res = tokio::time::timeout(
@@ -1635,7 +1513,7 @@ async fn probe_exit_geo(
                 probe_claude_web_cf_challenge(&proxy_url),
             )
             .await
-            .unwrap_or(false);
+            .log_default("probe_cf_challenge_timeout");
             (res, t.elapsed().as_millis() as u64)
         },
         pure_rtt_fut,
@@ -1646,15 +1524,15 @@ async fn probe_exit_geo(
                 crate::mihomo::collect_claude_trace_samples(&proxy_url, 2, 80),
             )
             .await
-            .unwrap_or_default();
+            .log_default("probe_claude_trace_timeout");
             (res, t.elapsed().as_millis() as u64)
         },
         async {
             // 与 probe_single_account_lock 共享本地 profile 扫描结果，彻底消灭后置串行 2.1s 重复扫盘
             tokio::time::timeout(Duration::from_secs(4), bound_geo_rx)
                 .await
-                .ok()
-                .and_then(|r| r.ok())
+                .log_ok("probe_bound_geo_timeout")
+                .and_then(|r| r.log_ok("probe_bound_geo_channel_closed"))
                 .flatten()
         },
     );
@@ -2294,69 +2172,6 @@ pub fn classify_ip_purity_and_risk(
     ("待验 IP", "unknown", "未识别 ASN")
 }
 
-/// 增量 12：极轻量无状态只读探针（绝不带账号 Cookie/Token），校验 api.anthropic.com 可达性并识别 CF 403 拉黑
-/// 遇到单次网络抖动或刚切节点冷握手超时时自动重试 1 次（间隔 450ms），避免健康节点被瞬时毛刺误判不可用
-async fn probe_anthropic_reachability(proxy_url: &str) -> (bool, bool, String) {
-    let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
-        return (false, false, "代理配置错误".into());
-    };
-
-    let mut last_err = String::new();
-    for (attempt, timeout_ms) in [(0usize, 2400u64), (1usize, 2400u64)] {
-        let Ok(client) = reqwest::Client::builder()
-            .proxy(proxy.clone())
-            .timeout(Duration::from_millis(timeout_ms))
-            .user_agent(NEUTRAL_HTTP_PROBE_UA)
-            .build()
-        else {
-            return (false, false, "客户端初始化失败".into());
-        };
-
-        match client.get("https://api.anthropic.com/v1/models").send().await {
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                let cf_mitigated = resp
-                    .headers()
-                    .get("cf-mitigated")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let server_hdr = resp
-                    .headers()
-                    .get("server")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_lowercase();
-                // 无认证头访问 /v1/models 正常返回 401 (authentication_error)，说明 TLS/CF 通道完全畅通；
-                // 若返回 403 且含 Cloudflare 特征则为 IP 被拉黑拦截盾
-                if code == 403 && (!cf_mitigated.is_empty() || server_hdr.contains("cloudflare")) {
-                    return (false, true, format!("CF 403 已拉黑 (HTTP 403, server={server_hdr})"));
-                }
-                if code == 401 || code == 200 || code == 400 || code == 404 || code == 405 {
-                    return (
-                        true,
-                        false,
-                        format!("可达 (TLS 正常 · 无认证响应 HTTP {code} · 非 CF 403)"),
-                    );
-                }
-                if code >= 500 && attempt == 0 {
-                    last_err = format!("临时服务端错误 HTTP {code}");
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    continue;
-                }
-                return (true, false, format!("响应 HTTP {code}"));
-            }
-            Err(e) => {
-                last_err = format!("连接异常: {e}");
-                if attempt == 0 {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            }
-        }
-    }
-
-    (false, false, last_err)
-}
-
 /// 无状态真实探测 claude.ai/login 是否触发 Cloudflare 人机弹盾（用于节点表标注黄色风险盾）
 async fn probe_claude_web_cf_challenge(proxy_url: &str) -> bool {
     let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
@@ -2380,20 +2195,23 @@ async fn probe_claude_web_cf_challenge(proxy_url: &str) -> bool {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text().await.log_default("probe_cf_body_read_failed");
             let snippet: String = body.chars().take(1200).collect();
             crate::mihomo::is_claude_web_cf_challenge(status, &cf_mitigated, &snippet)
         }
-        Err(_) => false,
+        Err(e) => {
+            obs::swallow_err("probe_cf_challenge_request_failed", &e);
+            false
+        }
     }
 }
 
 async fn probe_geo_ipapi_is(client: reqwest::Client) -> Option<GeoProbeInfo> {
-    let resp = client.get("https://api.ipapi.is/").send().await.ok()?;
+    let resp = client.get("https://api.ipapi.is/").send().await.log_ok("geo_ipapi_is_request_failed")?;
     if !resp.status().is_success() {
         return None;
     }
-    let val = resp.json::<Value>().await.ok()?;
+    let val = resp.json::<Value>().await.log_ok("geo_parse_failed")?;
     let ip = val.get("ip").and_then(|v| v.as_str()).unwrap_or("");
     let country = val
         .get("location")
@@ -2467,11 +2285,11 @@ async fn probe_geo_ipapi_is(client: reqwest::Client) -> Option<GeoProbeInfo> {
 }
 
 async fn probe_geo_ipinfo_io(client: reqwest::Client) -> Option<GeoProbeInfo> {
-    let resp = client.get("https://ipinfo.io/json").send().await.ok()?;
+    let resp = client.get("https://ipinfo.io/json").send().await.log_ok("geo_ipinfo_request_failed")?;
     if !resp.status().is_success() {
         return None;
     }
-    let val = resp.json::<Value>().await.ok()?;
+    let val = resp.json::<Value>().await.log_ok("geo_parse_failed")?;
     let ip = val.get("ip").and_then(|v| v.as_str())?;
     let country = val.get("country").and_then(|v| v.as_str())?;
     if ip.is_empty() || country.is_empty() {
@@ -2497,11 +2315,11 @@ async fn probe_geo_ip_api_com(client: reqwest::Client) -> Option<GeoProbeInfo> {
         .get("http://ip-api.com/json/?fields=status,countryCode,regionName,city,timezone,query,org,isp,as,proxy,hosting,mobile")
         .send()
         .await
-        .ok()?;
+        .log_ok("geo_ip_api_com_request_failed")?;
     if !resp.status().is_success() {
         return None;
     }
-    let val = resp.json::<Value>().await.ok()?;
+    let val = resp.json::<Value>().await.log_ok("geo_parse_failed")?;
     if val.get("status").and_then(|v| v.as_str()) != Some("success") {
         return None;
     }
@@ -2533,11 +2351,11 @@ async fn probe_geo_ip_api_com(client: reqwest::Client) -> Option<GeoProbeInfo> {
 }
 
 async fn probe_geo_country_is(client: reqwest::Client) -> Option<GeoProbeInfo> {
-    let resp = client.get("https://api.country.is/").send().await.ok()?;
+    let resp = client.get("https://api.country.is/").send().await.log_ok("geo_country_is_request_failed")?;
     if !resp.status().is_success() {
         return None;
     }
-    let val = resp.json::<Value>().await.ok()?;
+    let val = resp.json::<Value>().await.log_ok("geo_parse_failed")?;
     let ip = val.get("ip").and_then(|v| v.as_str())?;
     let country = val.get("country").and_then(|v| v.as_str())?;
     if ip.is_empty() || country.is_empty() {
@@ -2680,12 +2498,12 @@ async fn probe_ipv6_windows_only() -> PreflightItem {
         fallback_teredo,
         reg_disabled_components,
     ) = adapters_res
-        .ok()
-        .and_then(|r| r.ok())
+        .log_ok("probe_ipv6_adapters_timeout")
+        .and_then(|r| r.log_ok("probe_ipv6_adapters_join_failed"))
         .unwrap_or_else(|| (Vec::new(), Vec::new(), Vec::new(), None, None));
     let teredo_enabled = teredo_res
-        .ok()
-        .and_then(|r| r.ok())
+        .log_ok("probe_ipv6_teredo_timeout")
+        .and_then(|r| r.log_ok("probe_ipv6_teredo_join_failed"))
         .flatten()
         .or(fallback_teredo)
         .unwrap_or(false);
@@ -3351,7 +3169,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                     if should_clear_proxy_env_var(k, &v, expected_port) {
                         hkcu_orig_pairs.push((k.to_string(), v.clone()));
                         backed_up.insert(format!("hkcu:{k}"), Value::String(v));
-                        if env_key.delete_value(k).is_ok() {
+                        if env_key.delete_value(k).log_ok("fix_sys_env_hkcu_delete_failed").is_some() {
                             reg_changed = true;
                         }
                     }
@@ -3365,7 +3183,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                 if let Ok(v) = vol_key.get_value::<String, _>(k) {
                     if should_clear_proxy_env_var(k, &v, expected_port) {
                         backed_up.insert(format!("hkcu_volatile:{k}"), Value::String(v));
-                        if vol_key.delete_value(k).is_ok() {
+                        if vol_key.delete_value(k).log_ok("fix_sys_env_volatile_delete_failed").is_some() {
                             reg_changed = true;
                         }
                     }
@@ -3383,7 +3201,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                                     format!("hkcu_volatile_{sub_name}:{k}"),
                                     Value::String(v),
                                 );
-                                if sub_key.delete_value(k).is_ok() {
+                                if sub_key.delete_value(k).log_ok("fix_sys_env_volatile_sub_delete_failed").is_some() {
                                     reg_changed = true;
                                 }
                             }
@@ -3403,7 +3221,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                         if should_clear_proxy_env_var(k, &v, expected_port) {
                             hklm_orig_pairs.push((k.to_string(), v.clone()));
                             backed_up.insert(format!("hklm:{k}"), Value::String(v));
-                            if sys_env_key.delete_value(k).is_ok() {
+                            if sys_env_key.delete_value(k).log_ok("fix_sys_env_hklm_delete_failed").is_some() {
                                 reg_changed = true;
                             }
                         }
@@ -3440,7 +3258,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                                     hklm_orig_pairs.push((k, v));
                                 }
                             }
-                            Err(err) => hklm_perm_err = Some(err),
+                            Err(err) => { obs::swallow_err("fix_sys_env_hklm_elevated_failed", &err); hklm_perm_err = Some(err); }
                         }
                     }
                 }
@@ -3462,7 +3280,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                 wininet_orig_enable = Some(enabled);
                 wininet_orig_server = Some(server.clone());
                 backed_up.insert("wininet:ProxyServer".into(), Value::String(server));
-                if inet.set_value("ProxyServer", &format!("127.0.0.1:{expected_port}")).is_ok() {
+                if inet.set_value("ProxyServer", &format!("127.0.0.1:{expected_port}")).log_ok("fix_sys_env_set_proxy_server_failed").is_some() {
                     reg_changed = true;
                 }
             }
@@ -3470,7 +3288,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
             if !auto_cfg.trim().is_empty() {
                 wininet_orig_auto_config = Some(auto_cfg.clone());
                 backed_up.insert("wininet:AutoConfigURL".into(), Value::String(auto_cfg));
-                if inet.delete_value("AutoConfigURL").is_ok() {
+                if inet.delete_value("AutoConfigURL").log_ok("fix_sys_env_delete_pac_failed").is_some() {
                     reg_changed = true;
                 }
             }
@@ -3488,7 +3306,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                 } else {
                     cleaned.join(";")
                 };
-                if inet.set_value("ProxyOverride", &new_val).is_ok() {
+                if inet.set_value("ProxyOverride", &new_val).log_ok("fix_sys_env_set_override_failed").is_some() {
                     reg_changed = true;
                 }
             }
@@ -3508,7 +3326,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                 &cmds.join("; "),
                 "重置物理网卡 127.0.0.1 DNS 为自动获取",
             ) {
-                dns_fix_err = Some(err);
+                obs::swallow_err("fix_sys_env_reset_dns_failed", &err); dns_fix_err = Some(err);
             }
         }
         if reg_changed {
@@ -3519,8 +3337,8 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
     // 同步移除 settings.json 中全部第三方端点覆盖键（统一复用 ALL_ANTHROPIC_ENDPOINT_ENV_KEYS，全 5 键均纳入 First-Write-Wins 基线且写盘失败绝不静默吞错）
     let mut settings_write_err: Option<String> = None;
     if let Some(settings_path) = claude_settings_path() {
-        if let Ok(raw) = fs::read_to_string(&settings_path) {
-            if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
+        if let Some(raw) = obs::read_opt("fix_sys_env_read_settings_failed", fs::read_to_string(&settings_path)) {
+            if let Some(mut val) = serde_json::from_str::<Value>(&raw).log_ok("fix_sys_env_parse_settings_failed") {
                 let mut modified = false;
                 let mut removed_settings_env: std::collections::HashMap<String, Option<String>> =
                     std::collections::HashMap::new();
@@ -3544,7 +3362,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                     match serde_json::to_string_pretty(&val) {
                         Ok(serialized) => {
                             if let Err(e) = atomic_write_text(&settings_path, &serialized) {
-                                settings_write_err = Some(format!(
+                                obs::swallow_err("fix_sys_env_write_settings_failed", &e); settings_write_err = Some(format!(
                                     "清理 ~/.claude/settings.json 第三方端点失败（未写基线）: {e}"
                                 ));
                             } else {
@@ -3589,11 +3407,11 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
     if !backed_up.is_empty() {
         if let Some(home) = dirs::home_dir() {
             let dir = home.join(".fd-claude-guard");
-            let _ = fs::create_dir_all(&dir);
+            obs::swallow("fix_sys_env_backup_dir_failed", fs::create_dir_all(&dir));
             let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let backup_json =
-                serde_json::to_string_pretty(&Value::Object(backed_up)).unwrap_or_default();
-            let _ = atomic_write_text(&dir.join(format!("env-backup-{ts}.json")), &backup_json);
+                serde_json::to_string_pretty(&Value::Object(backed_up)).log_default("fix_sys_env_backup_serialize_failed");
+            obs::swallow("fix_sys_env_backup_write_failed", atomic_write_text(&dir.join(format!("env-backup-{ts}.json")), &backup_json));
         }
     }
 
@@ -3819,15 +3637,16 @@ fn fix_windows_location_privacy() -> Result<String, String> {
             if !had_loc_baseline {
                 crate::rollback::clear_location_baseline();
             }
+            obs::swallow_err("fix_location_hklm_elevated_failed", &err);
             return Err(err);
         }
 
         // 2. HKLM 提权成功后，再写入当前用户级与桌面应用级定位权限
-        if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(CONSENT_SUBKEY) {
-            let _ = key.set_value("Value", &"Deny");
+        if let Some((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(CONSENT_SUBKEY).log_ok("fix_location_hkcu_create_failed") {
+            obs::swallow("fix_location_hkcu_set_failed", key.set_value("Value", &"Deny"));
         }
-        if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(NON_PACKAGED_SUBKEY) {
-            let _ = key.set_value("Value", &"Deny");
+        if let Some((key, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(NON_PACKAGED_SUBKEY).log_ok("fix_location_nonpackaged_create_failed") {
+            obs::swallow("fix_location_nonpackaged_set_failed", key.set_value("Value", &"Deny"));
         }
     }
     Ok("已将系统/用户/桌面应用定位权限设为 Deny，并停止禁用 Windows 地理定位服务 lfsvc（可随时在「系统设置 → 清理恢复」一键撤回）。".into())
@@ -4252,6 +4071,7 @@ fn ensure_clash_verge_service_ready() -> Result<bool, String> {
                     "sc.exe start clash_verge_service | Out-Null",
                     "启动 Clash Verge TUN 系统服务",
                 ) {
+                    obs::swallow_err("tun_service_start_failed", &err);
                     launch_err = Some(err);
                 }
             }
@@ -4261,6 +4081,7 @@ fn ensure_clash_verge_service_ready() -> Result<bool, String> {
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
+            obs::wait_timeout("tun_service_ready_timeout", 2500, "service_stopped");
             Err(match launch_err {
                 Some(err) => format!(
                     "检测到 Clash Verge TUN 系统服务已安装但未启动，尝试启动失败：{err}"
@@ -4295,7 +4116,7 @@ async fn probe_tun_adapter(
                     crate::mihomo::fetch_tun_bypass_risks(ep, allow_tun_route_exclude),
                 )
                 .await
-                .unwrap_or_default();
+                .log_default("probe_tun_bypass_risks_timeout");
             }
         }
         Vec::new()
@@ -4311,12 +4132,12 @@ async fn probe_tun_adapter(
     let installer_fut = tokio::task::spawn_blocking(|| find_clash_verge_service_installer().is_some());
     let (tun_bypass_risks, wintun_res, svc_res, installer_res) =
         tokio::join!(bypass_fut, wintun_fut, svc_fut, installer_fut);
-    let wintun_adapter = wintun_res.ok().and_then(|r| r.ok()).flatten();
+    let wintun_adapter = wintun_res.log_ok("probe_wintun_timeout").and_then(|r| r.log_ok("probe_wintun_join_failed")).flatten();
     let svc_state = svc_res
-        .ok()
-        .and_then(|r| r.ok())
+        .log_ok("probe_clash_service_timeout")
+        .and_then(|r| r.log_ok("probe_clash_service_join_failed"))
         .unwrap_or(ClashServiceState::NotInstalled);
-    let has_svc_installer = installer_res.unwrap_or(false);
+    let has_svc_installer = installer_res.log_default("probe_svc_installer_join_failed");
 
     let base_online = tun_enable && wintun_adapter.is_some();
     let passed = base_online && tun_bypass_risks.is_empty();
@@ -4504,108 +4325,32 @@ async fn probe_dns_fake_ip(mihomo_cfg: Option<&MihomoConfigs>) -> PreflightItem 
         .map(|c| c.dns_enhanced_mode.clone())
         .unwrap_or_else(|| "unknown".into());
 
-    // P1-10：3 路 DNS 解析均套上 3s 硬超时，避免无响应 DNS 服务器拖死整轮预检
-    let dns_timeout = Duration::from_secs(3);
-    let (res_web, res_api, res_console, doh_browsers) = tokio::join!(
-        async {
-            tokio::time::timeout(dns_timeout, tokio::net::lookup_host("claude.ai:443"))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-        },
-        async {
-            tokio::time::timeout(dns_timeout, tokio::net::lookup_host("api.anthropic.com:443"))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-        },
-        async {
-            tokio::time::timeout(
-                dns_timeout,
-                tokio::net::lookup_host("console.anthropic.com:443"),
-            )
+    // 逐域探测（保留 outcome / 耗时；修复后窗口内自动重试），详见 dns_probe.rs
+    let (probes, doh_browsers) = tokio::join!(dns_probe::probe_core_domains(), async {
+        tokio::task::spawn_blocking(detect_browsers_with_doh_enabled)
             .await
-            .ok()
-            .and_then(|r| r.ok())
-        },
-        async {
-            tokio::task::spawn_blocking(detect_browsers_with_doh_enabled)
-                .await
-                .unwrap_or_default()
-        }
-    );
+            .unwrap_or_default()
+    });
 
-    let probe_results: [(&str, Vec<IpAddr>); 3] = [
-        (
-            "claude.ai",
-            res_web
-                .map(|it| it.map(|sa| sa.ip()).collect())
-                .unwrap_or_default(),
-        ),
-        (
-            "api.anthropic.com",
-            res_api
-                .map(|it| it.map(|sa| sa.ip()).collect())
-                .unwrap_or_default(),
-        ),
-        (
-            "console.anthropic.com",
-            res_console
-                .map(|it| it.map(|sa| sa.ip()).collect())
-                .unwrap_or_default(),
-        ),
-    ];
-
-    let mut fake_hits: Vec<(&str, Option<Ipv4Addr>, bool, String)> = Vec::with_capacity(3);
-    for (host, ips) in &probe_results {
-        let hit = ips.iter().find_map(|ip| match ip {
-            IpAddr::V4(v4) if is_fake_ip_v4(*v4) => Some(*v4),
-            _ => None,
-        });
-        // P1-A5：若同时解析出真实公网 IPv6 AAAA 记录，说明仍存在双栈 IPv6 逃逸风险，绝不假绿
-        let has_real_v6 = ips.iter().any(|ip| match ip {
-            IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
-            _ => false,
-        });
-        let preview = if ips.is_empty() {
-            "解析失败".into()
-        } else {
-            ips.iter()
-                .take(2)
-                .map(|ip| ip.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        fake_hits.push((host, hit, has_real_v6, preview));
-    }
-
-    let passed = fake_hits
-        .iter()
-        .all(|(_, hit, has_v6, _)| hit.is_some() && !*has_v6);
-    let first_hit_ip = fake_hits[0].1;
-    let failed_hosts: Vec<String> = fake_hits
-        .iter()
-        .filter(|(_, hit, has_v6, _)| hit.is_none() || *has_v6)
-        .map(|(host, _, _, preview)| format!("{host} -> {preview}"))
-        .collect();
+    let passed = dns_probe::all_passed(&probes);
+    let first_hit_ip = probes[0].first_fake_v4().map(|ip| ip.to_string()).unwrap_or_default();
 
     let summary = if passed {
         if doh_browsers.is_empty() {
             format!(
-                "Fake-IP 生效 · 实测 3 组核心域全落 Fake-IP（claude.ai = {}）",
-                first_hit_ip.unwrap()
+                "Fake-IP 生效 · 实测 3 组核心域全落 Fake-IP（claude.ai = {first_hit_ip}）"
             )
         } else {
             format!(
-                "Fake-IP 生效 ({}) · 提醒：{} 开启了安全 DNS（建议网页版在浏览器设置里关闭）",
-                first_hit_ip.unwrap(),
+                "Fake-IP 生效 ({first_hit_ip}) · 提醒：{} 开启了安全 DNS（建议网页版在浏览器设置里关闭）",
                 doh_browsers.join(" / ")
             )
         }
     } else {
         format!(
-            "核心域未全部落入 198.18.0.0/15 Fake-IP 网段（{}）",
-            failed_hosts.join("；")
+            "核心域未全部落入 198.18.0.0/15 Fake-IP 网段（{}）· {}",
+            dns_probe::failed_hosts_text(&probes),
+            dns_probe::reason_category_text(&probes)
         )
     };
 
@@ -4617,24 +4362,9 @@ async fn probe_dns_fake_ip(mihomo_cfg: Option<&MihomoConfigs>) -> PreflightItem 
             doh_browsers.join(", ")
         )
     };
-    let probe_lines: Vec<String> = fake_hits
-        .iter()
-        .map(|(host, hit, has_v6, preview)| {
-            format!(
-                "Real DNS Probe ({host}): {preview} [{}]",
-                if hit.is_some() && !*has_v6 {
-                    "Fake-IP OK"
-                } else if *has_v6 {
-                    "IPv6 AAAA LEAK"
-                } else {
-                    "NOT MATCHED"
-                }
-            )
-        })
-        .collect();
     let evidence = format!(
         "Mihomo dns.enhanced-mode: {enhanced_mode}\n{}\nFake-IP (198.18.0.0/15): {}\nBrowser DoH Audit (Read-Only): {doh_line}",
-        probe_lines.join("\n"),
+        dns_probe::evidence_lines(&probes),
         if passed { "ALL 3 MATCHED (OK)" } else { "PARTIAL / NOT MATCHED" }
     );
 
@@ -4674,7 +4404,7 @@ async fn probe_dns_fake_ip(mihomo_cfg: Option<&MihomoConfigs>) -> PreflightItem 
     }
 }
 
-/// 评估「本地封号与身份验证残留审查（claude_ban）」纯逻辑（仅凭实锤拦截；模糊 len=164 不拦截，仅在说明提示）
+/// 评估「本地封号与身份验证残留审查（claude_ban）」纯逻辑（兼容无读取失败计数的调用）
 pub fn evaluate_local_ban_contamination(
     scanned_files: usize,
     ban_hits: &[String],
@@ -4683,18 +4413,33 @@ pub fn evaluate_local_ban_contamination(
     current_node: &str,
     contaminated_node: Option<&str>,
 ) -> (PreflightItem, bool) {
-    let mut all_fail_hits: Vec<String> = Vec::new();
-    for h in ban_hits {
-        if !all_fail_hits.contains(h) {
-            all_fail_hits.push(h.clone());
-        }
-    }
-    for h in verify_hits {
-        if !all_fail_hits.contains(h) {
-            all_fail_hits.push(h.clone());
-        }
-    }
+    evaluate_local_ban_contamination_with_io(
+        scanned_files,
+        0,
+        ban_hits,
+        verify_hits,
+        has_kyc_notice,
+        current_node,
+        contaminated_node,
+    )
+}
 
+/// FIX-03：支持如实展示日志读取失败份数，并诚实区分「继续使用原号前往官方验证/申诉（清理本机不解除云端限制）」与「停用受限号净化本机防连坐」
+pub fn evaluate_local_ban_contamination_with_io(
+    scanned_files: usize,
+    unreadable_files: usize,
+    ban_hits: &[String],
+    verify_hits: &[String],
+    has_kyc_notice: bool,
+    current_node: &str,
+    contaminated_node: Option<&str>,
+) -> (PreflightItem, bool) {
+    let mut all_fail_hits: Vec<String> = Vec::new();
+    for h in ban_hits.iter().chain(verify_hits.iter()) {
+        if !all_fail_hits.contains(h) {
+            all_fail_hits.push(h.clone());
+        }
+    }
     let has_ban_or_verify_fail = !all_fail_hits.is_empty();
     let has_portal = verify_hits.iter().any(|h| h.contains("portal"));
     let has_persona = verify_hits.iter().any(|h| h.contains("persona"));
@@ -4704,7 +4449,14 @@ pub fn evaluate_local_ban_contamination(
         (true, false) => "Persona",
         (false, false) => "身份认证",
     };
-
+    let only_org_disabled = !ban_hits.is_empty()
+        && ban_hits.iter().all(|h| h == "organization_disabled")
+        && verify_hits.is_empty();
+    let scan_line = if unreadable_files > 0 {
+        format!("日志扫描: 成功 {scanned_files} 份（读取失败 {unreadable_files} 份）")
+    } else {
+        format!("日志扫描: {scanned_files} 份")
+    };
     let trimmed_node = current_node.trim();
     let node_still_contaminated = match contaminated_node {
         Some(cn) if !cn.trim().is_empty() && !trimmed_node.is_empty() => cn.trim() == trimmed_node,
@@ -4713,50 +4465,42 @@ pub fn evaluate_local_ban_contamination(
 
     let (status, summary, guide, fix_label, evidence) = if has_ban_or_verify_fail {
         let sum = if !verify_hits.is_empty() && ban_hits.is_empty() {
-            format!("检出身份认证遗留（{verify_tag}），需清理账户记录并更换节点")
+            format!("检出身份认证限制（{verify_tag}），继续用原号请官方验证，换新号请先清理并换节点")
+        } else if only_org_disabled {
+            "检出当前组织已停用（organization_disabled），核实请走官方支持，换号请先清理".to_string()
         } else if !verify_hits.is_empty() {
-            format!("检出封号与身份认证（{verify_tag}）遗留，需清理账户记录并更换节点")
+            format!("检出封禁/受限与身份认证（{verify_tag}）记录，请按原号申诉或换号清理分流处置")
         } else {
-            "检出本地封号/禁区污染残留，需清理账户记录并更换节点".to_string()
+            "检出本地封禁/禁区污染残留，继续用原号请官方申诉，换登新号请先清理并换节点".to_string()
         };
         let gd = if !verify_hits.is_empty() {
-            "存在 Persona / Portal 身份认证遗留，仅重登无法消除关联。请先清理账户记录，再前往「节点流量」更换干净节点。".to_string()
+            "① 若需继续使用原账号：请保持稳定合规节点前往 Anthropic 官方验证门户（Portal / Persona）完成核验（清理本机记录不会解除云端验证限制）；② 若决定停用该号换登其他健康账号：请先点「清理账户记录（备份）」净化本机残留并前往「节点流量」更换干净节点防连坐。".to_string()
         } else {
-            "存在确认封号或禁区污染残留。请先清理账户记录（清理前强制 ZIP 备份），再前往「节点流量」更换干净节点。".to_string()
+            "① 若需继续使用原账号/原组织：请前往 Anthropic 官方申诉或支持渠道核实（注意：清理本机记录仅隔离本地缓存，不会解除云端封禁或组织停用）；② 若决定停用受限号、准备换登其他健康账号：请先点「清理账户记录（备份）」净化本机残留并前往「节点流量」更换干净节点防连坐。".to_string()
         };
         let ev = format!(
-            "日志扫描: {scanned_files} 份\n封号 / 禁区: {}\n身份认证: {}\n处置要求: 清记录 + 换节点",
-            if ban_hits.is_empty() {
-                "0 命中".to_string()
-            } else {
-                ban_hits.join(", ")
-            },
-            if verify_hits.is_empty() {
-                "无".to_string()
-            } else {
-                format!("{verify_tag} 实锤")
-            }
+            "{scan_line}\n封号 / 禁区: {}\n身份认证: {}\n处置边界: 继续用原号走官方验证/申诉；换登新号先清本机记录 + 换节点",
+            if ban_hits.is_empty() { "0 命中".to_string() } else { ban_hits.join(", ") },
+            if verify_hits.is_empty() { "无".to_string() } else { format!("{verify_tag} 实锤") }
         );
+        (CheckStatus::Fail, sum, gd, Some("清理账户记录（备份）".to_string()), ev)
+    } else if scanned_files == 0 && unreadable_files > 0 {
         (
-            CheckStatus::Fail,
-            sum,
-            gd,
-            Some("清理账户记录（备份）".to_string()),
-            ev,
+            CheckStatus::Warn,
+            format!("有 {unreadable_files} 份本地日志读取失败，未能完成完整封号残留核验"),
+            "日志文件可能被系统权限限制或异常锁定，建议关闭异常占用进程后重新执行全面复测。".to_string(),
+            None,
+            format!("{scan_line}\n封号 / 禁区: 未能完整读取\n身份认证: 未能完整读取"),
         )
     } else if node_still_contaminated {
-        // 换节点仅为建议项，绝不阻断 12/12 启动：清理干净本地封号/验证记录后即判定通过（Ok）
         (
             CheckStatus::Ok,
             "本地记录已清理通过（建议前往「节点流量」更换节点）".to_string(),
             "本地封号与身份认证记录已清理干净，本项已放行通过。当前仍处于触发验证时的旧节点，更换节点为非强制建议项，可按需前往「节点流量」切换其他干净节点。".to_string(),
             Some("前往「节点流量」更换节点".to_string()),
-            format!(
-                "日志扫描: {scanned_files} 份\n封号 / 禁区: 0 命中\n身份认证: 无\n节点建议: 与上次一致（建议更换，不阻断）"
-            ),
+            format!("{scan_line}\n封号 / 禁区: 0 命中\n身份认证: 无\n节点建议: 与上次一致（建议更换，不阻断）"),
         )
     } else {
-        // 模糊权限提示（如 len=164 / fresh exchange failed）绝不拦截启动，仅在说明里客观提示
         let gd = if has_kyc_notice {
             "本地目录无确认封号、禁区或 Persona / Portal 身份认证实锤。日志中另见 OAuth 权限提示（非封号与验证实锤，不拦截启动，可按需前往「账户审计 → 实时日志」查看）。".to_string()
         } else {
@@ -4766,12 +4510,14 @@ pub fn evaluate_local_ban_contamination(
             CheckStatus::Ok,
             if scanned_files == 0 {
                 "未发现本地封号或身份认证残留".to_string()
+            } else if unreadable_files > 0 {
+                format!("已扫描 {scanned_files} 份本地日志（{unreadable_files} 份未读），0 封号与身份认证残留")
             } else {
                 format!("已扫描 {scanned_files} 份本地日志，0 封号与身份认证残留")
             },
             gd,
             None,
-            format!("日志扫描: {scanned_files} 份\n封号 / 禁区: 0 命中\n身份认证: 无"),
+            format!("{scan_line}\n封号 / 禁区: 0 命中\n身份认证: 无"),
         )
     };
 
@@ -4800,10 +4546,10 @@ pub fn evaluate_local_ban_contamination(
 }
 
 async fn probe_local_ban_contamination(current_node: &str) -> (PreflightItem, bool) {
-    let (scanned_files, ban_hits, verify_hits, has_kyc_notice) =
+    let (scanned_files, unreadable_files, ban_hits, verify_hits, has_kyc_notice) =
         tokio::task::spawn_blocking(scan_claude_logs_for_ban)
             .await
-            .unwrap_or_else(|_| (0, Vec::new(), Vec::new(), false));
+            .unwrap_or_else(|_| (0, 0, Vec::new(), Vec::new(), false));
 
     if !ban_hits.is_empty() || !verify_hits.is_empty() {
         record_contaminated_node_in_session(current_node);
@@ -4811,13 +4557,14 @@ async fn probe_local_ban_contamination(current_node: &str) -> (PreflightItem, bo
         clear_contaminated_node_if_switched(current_node);
     }
 
-    let contaminated_node = console_guard_session()
-        .read()
-        .ok()
-        .and_then(|st| st.contaminated_node_name.clone());
+    let contaminated_node = match console_guard_session().read() {
+        Ok(st) => st.contaminated_node_name.clone(),
+        Err(_) => None,
+    };
 
-    evaluate_local_ban_contamination(
+    evaluate_local_ban_contamination_with_io(
         scanned_files,
+        unreadable_files,
         &ban_hits,
         &verify_hits,
         has_kyc_notice,
@@ -4828,7 +4575,7 @@ async fn probe_local_ban_contamination(current_node: &str) -> (PreflightItem, bo
 
 fn read_file_tail_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut f = fs::File::open(path)?;
+    let mut f = crate::account_audit::local_scan::open_shared_readonly(path)?;
     let len = f.metadata()?.len();
     if len > max_bytes {
         f.seek(SeekFrom::End(-(max_bytes as i64)))?;
@@ -4838,36 +4585,47 @@ fn read_file_tail_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>>
     Ok(buf)
 }
 
-fn scan_claude_logs_for_ban() -> (usize, Vec<String>, Vec<String>, bool) {
-    // 统一复用 watchdog 的目录发现（已覆盖 Classic + MSIX + Claude-Data），消除多套路径口径不一致
+fn scan_claude_logs_for_ban() -> (usize, usize, Vec<String>, Vec<String>, bool) {
+    // 统一复用 watchdog 的目录发现（已覆盖 Classic + MSIX + Claude-Data），并跳过第三方 MCP 插件日志
     let log_files = crate::watchdog::discover_claude_log_files();
     let mut scanned = 0usize;
+    let mut unreadable = 0usize;
     let mut ban_hits: Vec<String> = Vec::new();
     let mut verify_hits: Vec<String> = Vec::new();
     let mut has_kyc_notice = false;
 
     for path in log_files {
-        scanned += 1;
-        // P2-4：按文件尾部流式 seek 最多读取 2MB，杜绝大日志整文件 fs::read 造成内存尖峰
-        if let Ok(bytes) = read_file_tail_bytes(&path, 2 * 1024 * 1024) {
-            let text = String::from_utf8_lossy(&bytes);
-            if scan_text_for_kyc_or_perm_notice(&text) {
-                has_kyc_notice = true;
-            }
-            for hit in scan_text_for_ban_contamination(&text) {
-                if !ban_hits.iter().any(|x| x == hit) {
-                    ban_hits.push(hit.to_string());
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if crate::account_audit::log_line_classifier::is_mcp_log_filename(fname) {
+            continue;
+        }
+        // FIX-03：仅在共享只读真实读取成功后再递增 scanned，读取失败计入 unreadable 并留痕
+        match read_file_tail_bytes(&path, 2 * 1024 * 1024) {
+            Ok(bytes) => {
+                scanned += 1;
+                let text = String::from_utf8_lossy(&bytes);
+                if scan_text_for_kyc_or_perm_notice(&text) {
+                    has_kyc_notice = true;
+                }
+                for hit in scan_text_for_ban_contamination(&text) {
+                    if !ban_hits.iter().any(|x| x == hit) {
+                        ban_hits.push(hit.to_string());
+                    }
+                }
+                for hit in scan_text_for_identity_verify_confirmed(&text) {
+                    if !verify_hits.iter().any(|x| x == hit) {
+                        verify_hits.push(hit.to_string());
+                    }
                 }
             }
-            for hit in scan_text_for_identity_verify_confirmed(&text) {
-                if !verify_hits.iter().any(|x| x == hit) {
-                    verify_hits.push(hit.to_string());
-                }
+            Err(err) => {
+                unreadable += 1;
+                obs::swallow_err("claude_ban_read_log_failed", &format!("{}: {err}", path.display()));
             }
         }
     }
 
-    // 仅当本机仍存在活跃登录态时，联合检查当前账号云端核验缓存中的 Persona / Portal 实锤状态
+    // 仅当本机仍存在活跃登录态时，联合检查当前账号云端核验缓存与历史封禁闩锁（消除日志轮转后预检假绿）
     let ctx = crate::account_audit::local_scan::ProfileContext::default_local(None, None, None);
     let local_audit = crate::account_audit::local_scan::scan_local_profile(&ctx);
     let has_active_local_account = !local_audit.desktop.org_id_prefixes.is_empty()
@@ -4878,11 +4636,13 @@ fn scan_claude_logs_for_ban() -> (usize, Vec<String>, Vec<String>, bool) {
             "default",
             &local_audit,
         ) {
+            if crate::account_audit::is_profile_cache_ban_latched(Some(&cache))
+                && !ban_hits.iter().any(|x| x == "latched_historical_ban")
+            {
+                ban_hits.push("latched_historical_ban".to_string());
+            }
             if let Some(ref snap) = cache.last_snapshot {
-                // 与账户审计 100% 同源：命中云端实锤封号同样必须阻断启动，绝不亮绿灯放行
-                if snap.is_banned
-                    && !ban_hits.iter().any(|x| x == "cloud_confirmed_ban")
-                {
+                if snap.is_banned && !ban_hits.iter().any(|x| x == "cloud_confirmed_ban") {
                     ban_hits.push("cloud_confirmed_ban".to_string());
                 }
                 if (snap.portal_hold
@@ -4894,7 +4654,6 @@ fn scan_claude_logs_for_ban() -> (usize, Vec<String>, Vec<String>, bool) {
                 {
                     verify_hits.push("portal_verification".to_string());
                 }
-                // 与 disambiguate::is_kyc_blocked_status 100% 同源（完整覆盖全部 11 种受限/拒签 KYC 状态）
                 if crate::account_audit::disambiguate::is_kyc_blocked_status(
                     snap.persona_kyc_status.as_deref(),
                 ) && !verify_hits.iter().any(|x| x == "persona_kyc_verification")
@@ -4905,7 +4664,7 @@ fn scan_claude_logs_for_ban() -> (usize, Vec<String>, Vec<String>, bool) {
         }
     }
 
-    (scanned, ban_hits, verify_hits, has_kyc_notice)
+    (scanned, unreadable, ban_hits, verify_hits, has_kyc_notice)
 }
 
 fn split_console_account_label(raw: &str) -> (String, String) {
@@ -4939,7 +4698,113 @@ fn split_console_account_label(raw: &str) -> (String, String) {
     }
 }
 
-/// 评估「单号卫生锁（claude_acct）」纯逻辑（严格三态：0 号绿 / 1 号未确认黄 / 确认后绿 / ≥2 号红；全量禁止出现组织号与「主号」）
+/// FIX-03 + P1-1：判定是否为「单一账号（同一 accountId）关联多个组织」而非多账号混登（与 `account_audit` 100% 同源）
+fn is_single_account_multi_org(
+    merged_orgs: &[String],
+    audit: &crate::watchdog::AccountLogAudit,
+    local_audit: &crate::account_audit::local_scan::LocalAccountAudit,
+    topology: &crate::account_audit::LocalAccountTopology,
+    known_accounts: &HashMap<String, crate::account_audit::KnownAccountMeta>,
+    has_cross_race: bool,
+) -> bool {
+    if topology.hygiene_state == crate::account_audit::AccountHygieneState::HighRiskBanContamination
+    {
+        return false;
+    }
+    crate::account_audit::log_line_classifier::is_verified_same_account_multi_org(
+        merged_orgs,
+        &audit.unique_account_ids,
+        local_audit,
+        &audit.restricted_org_ids,
+        has_cross_race,
+        known_accounts,
+    )
+}
+
+fn build_same_account_multi_org_branch(
+    org_count: usize,
+    desc_list: &str,
+    short_id: &str,
+    cli_status_text: &str,
+    current_confirmed: bool,
+) -> (CheckStatus, String, String, Option<String>, Vec<String>) {
+    if current_confirmed {
+        (
+            CheckStatus::Ok,
+            format!("已确认同一账号关联 {org_count} 个组织（{desc_list}），单号环境可用"),
+            "你已确认当前关联的多个工作空间/组织均属于同一本人账号，未检出跨号冲突或受限组织。".into(),
+            None,
+            vec![
+                format!("状态: 已确认同一账号关联 {org_count} 个组织"),
+                format!("当前活跃: {short_id}"),
+                format!("关联组织: {desc_list}"),
+                format!("CLI: {cli_status_text}"),
+            ],
+        )
+    } else {
+        (
+            CheckStatus::Warn,
+            format!("检出同一账号关联 {org_count} 个组织（{desc_list}），请确认是否继续使用"),
+            "检测到单一账号（同一 accountId）下关联多个组织（如个人空间与 Team 组织），并非多账号混登。若确认均为本人同一账号，点「确认继续使用当前号」即可通过；若曾登录他人账号，请先清理登录状态。".into(),
+            Some("确认继续使用当前号".into()),
+            vec![
+                format!("状态: 同一账号关联 {org_count} 个组织（待确认）"),
+                format!("当前活跃: {short_id}"),
+                format!("关联组织: {desc_list}"),
+                format!("CLI: {cli_status_text}"),
+            ],
+        )
+    }
+}
+
+fn build_multi_account_fail_branch(
+    merged_short_labels: &[String],
+    desktop_short_labels: &[String],
+    cli_status_text: &str,
+    detected_count: usize,
+    flags: (bool, bool, usize, bool),
+) -> (CheckStatus, String, String, Option<String>, Vec<String>) {
+    let (has_restricted, has_cross_race, race_count, internal_account_mismatch) = flags;
+    let desc_list = if merged_short_labels.is_empty() {
+        "多个账号记录".to_string()
+    } else {
+        merged_short_labels.join(" / ")
+    };
+    let sum = if has_restricted {
+        format!("[{FD_ERR_LOG_POLLUTE}] 检出多账号遗留且含受限账号（{desc_list}），请清理登录状态")
+    } else if has_cross_race {
+        format!("[{FD_ERR_LOG_POLLUTE}] 检出跨账号混合请求（{desc_list}），请清理登录状态")
+    } else {
+        format!("[{FD_ERR_LOG_POLLUTE}] 检出 {detected_count} 个账号遗留或混登（{desc_list}），请清理登录状态")
+    };
+    let mut lines = vec![
+        "状态: 检出多账号遗留（需清理）".to_string(),
+        format!("检出账号数: {detected_count} 个"),
+        format!(
+            "桌面端: {}",
+            if desktop_short_labels.is_empty() {
+                "未登录".to_string()
+            } else {
+                desktop_short_labels.join(" / ")
+            }
+        ),
+        format!("CLI: {cli_status_text}"),
+    ];
+    if race_count > 0 {
+        lines.push(format!("跨号冲突: {race_count} 项"));
+    } else if internal_account_mismatch {
+        lines.push("终端交叉残留: 是".to_string());
+    }
+    (
+        CheckStatus::Fail,
+        sum,
+        "当前仅支持单账号安全登录。本机检出多个账号遗留或混登记录，必须清理登录状态后再仅登录单一健康账号。".to_string(),
+        Some("清理登录状态（先备份）".to_string()),
+        lines,
+    )
+}
+
+/// 评估「单号卫生锁（claude_acct）」纯逻辑（严格区分 1 账号多组织 Warn/Ok 与多账号混登 Fail）
 pub fn evaluate_single_account_lock(
     audit: &crate::watchdog::AccountLogAudit,
     local_audit: &crate::account_audit::local_scan::LocalAccountAudit,
@@ -4949,7 +4814,6 @@ pub fn evaluate_single_account_lock(
     let fmt_console = |o: &str| -> String {
         crate::account_audit::format_org_account_label_for_console(o, local_audit, known_accounts)
     };
-
     let topology = crate::account_audit::evaluate_account_topology(
         local_audit,
         &audit.restricted_org_ids,
@@ -4980,16 +4844,25 @@ pub fn evaluate_single_account_lock(
 
     let has_cross_race =
         !audit.cross_account_hits.is_empty() || local_audit.desktop.cross_org_404_hits > 0;
-    let multi_account_detected = merged_orgs.len() > 1
-        || audit.unique_account_ids.len() > 1
-        || has_cross_race
-        || local_audit.cross_client_org_mismatch
-        || local_audit.claude_json.internal_account_mismatch
-        || matches!(
-            topology.hygiene_state,
-            crate::account_audit::AccountHygieneState::CrossSurfaceMix
-                | crate::account_audit::AccountHygieneState::HighRiskBanContamination
-        );
+    let same_account_multi_org = is_single_account_multi_org(
+        &merged_orgs,
+        audit,
+        local_audit,
+        &topology,
+        known_accounts,
+        has_cross_race,
+    );
+    let multi_account_detected = !same_account_multi_org
+        && (merged_orgs.len() > 1
+            || audit.unique_account_ids.len() > 1
+            || has_cross_race
+            || local_audit.cross_client_org_mismatch
+            || local_audit.claude_json.internal_account_mismatch
+            || matches!(
+                topology.hygiene_state,
+                crate::account_audit::AccountHygieneState::CrossSurfaceMix
+                    | crate::account_audit::AccountHygieneState::HighRiskBanContamination
+            ));
 
     let detected_count = merged_orgs
         .len()
@@ -5019,61 +4892,43 @@ pub fn evaluate_single_account_lock(
         _ => false,
     };
 
-    // 仅真正未清干净的 CLI 失效凭据/交叉残留判为 Warn；
-    // Claude-Data 下的历史工作会话目录默认受防误删保护不勾选清理，绝不能因此把默认清理死锁在 Warn！
     let has_orphan_residue = !topology.cli_stale_reasons.is_empty();
     let has_protected_session_dirs = !local_audit.desktop.session_dir_org_prefixes.is_empty();
-    let cli_status_text = cli_short_label
-        .as_deref()
-        .unwrap_or("未登录");
+    let cli_status_text = cli_short_label.as_deref().unwrap_or("未登录");
     let race_count = audit.cross_account_hits.len() + local_audit.desktop.cross_org_404_hits;
 
     let (status, summary, guide, fix_label, ev_lines) = if multi_account_detected {
-        let desc_list = if merged_short_labels.is_empty() {
-            "多个账号记录".to_string()
-        } else {
-            merged_short_labels.join(" / ")
-        };
         let has_restricted = !audit.restricted_org_ids.is_empty()
             || topology.hygiene_state
                 == crate::account_audit::AccountHygieneState::HighRiskBanContamination;
-        let sum = if has_restricted {
-            format!(
-                "[{FD_ERR_LOG_POLLUTE}] 检出多账号遗留且含受限账号（{desc_list}），请清理登录状态"
-            )
-        } else if has_cross_race {
-            format!(
-                "[{FD_ERR_LOG_POLLUTE}] 检出跨账号混合请求（{desc_list}），请清理登录状态"
-            )
-        } else {
-            format!(
-                "[{FD_ERR_LOG_POLLUTE}] 检出 {detected_count} 个账号遗留或混登（{desc_list}），请清理登录状态"
-            )
-        };
-        let mut lines = vec![
-            "状态: 检出多账号遗留（需清理）".to_string(),
-            format!("检出账号数: {detected_count} 个"),
-            format!(
-                "桌面端: {}",
-                if desktop_short_labels.is_empty() {
-                    "未登录".to_string()
-                } else {
-                    desktop_short_labels.join(" / ")
-                }
+        build_multi_account_fail_branch(
+            &merged_short_labels,
+            &desktop_short_labels,
+            cli_status_text,
+            detected_count,
+            (
+                has_restricted,
+                has_cross_race,
+                race_count,
+                local_audit.claude_json.internal_account_mismatch,
             ),
-            format!("CLI: {cli_status_text}"),
-        ];
-        if race_count > 0 {
-            lines.push(format!("跨号冲突: {race_count} 项"));
-        } else if local_audit.claude_json.internal_account_mismatch {
-            lines.push("终端交叉残留: 是".to_string());
-        }
-        (
-            CheckStatus::Fail,
-            sum,
-            "当前仅支持单账号安全登录。本机检出多个账号遗留或混登记录，必须清理登录状态后再仅登录单一健康账号。".to_string(),
-            Some("清理登录状态（先备份）".to_string()),
-            lines,
+        )
+    } else if same_account_multi_org {
+        let desc_list = if merged_short_labels.is_empty() {
+            "多个关联组织".to_string()
+        } else {
+            merged_short_labels.join(" / ")
+        };
+        let cur_short = latest_org
+            .as_deref()
+            .map(|o| split_console_account_label(&fmt_console(o)).0)
+            .unwrap_or_else(|| "当前已登录账号".into());
+        build_same_account_multi_org_branch(
+            merged_orgs.len(),
+            &desc_list,
+            &cur_short,
+            cli_status_text,
+            current_confirmed,
         )
     } else if let Some(ref cur_org) = latest_org {
         let (short_id, surface_plan) = split_console_account_label(&fmt_console(cur_org));
@@ -5206,10 +5061,10 @@ async fn probe_single_account_lock(
     });
 
     let (log_res, profile_res) = tokio::join!(log_audit_fut, profile_fut);
-    let audit = log_res.unwrap_or_default();
-    let (local_audit, known_accounts, bound_geo) = profile_res.unwrap_or_default();
+    let audit = log_res.log_default("probe_account_lock_log_join_failed");
+    let (local_audit, known_accounts, bound_geo) = profile_res.log_default("probe_account_lock_profile_join_failed");
     if let Some(tx) = bound_geo_tx {
-        let _ = tx.send(bound_geo);
+        let _ = tx.send(bound_geo); // swallow-ok: 接收端已因 4s 超时丢弃，属正常竞态
     }
 
     let (confirmed_key, launched_clean_empty) = console_guard_session()
@@ -5258,7 +5113,7 @@ async fn probe_claude_official_endpoint() -> (PreflightItem, bool) {
         crate::account_audit::local_scan::scan_settings_and_hygiene(cli_dir.as_deref(), true)
     })
     .await
-    .unwrap_or_default();
+    .log_default("probe_endpoint_hygiene_join_failed");
 
     let has_settings_override = hygiene.settings_non_official_endpoint.is_some();
     let has_env_override = !hygiene.system_env_endpoint_conflicts.is_empty();
@@ -5332,7 +5187,7 @@ async fn probe_claude_privacy_settings() -> PreflightItem {
         crate::account_audit::local_scan::scan_settings_and_hygiene(cli_dir.as_deref(), true)
     })
     .await
-    .unwrap_or_default();
+    .log_default("probe_privacy_hygiene_join_failed");
 
     let enabled = hygiene.privacy_enabled_count;
     let total = crate::account_audit::local_scan::PRIVACY_ENV_KEYS.len();
@@ -5559,10 +5414,10 @@ async fn probe_firewall_ready() -> PreflightItem {
     );
     let (helper_res, active_res) = tokio::join!(helper_fut, active_fut);
     let (task_installed, probe_writable, detail) = helper_res
-        .ok()
-        .and_then(|r| r.ok())
+        .log_ok("probe_firewall_helper_timeout")
+        .and_then(|r| r.log_ok("probe_firewall_helper_join_failed"))
         .unwrap_or_else(|| (false, false, "Probe timeout or error".into()));
-    let active_block_rules = active_res.ok().and_then(|r| r.ok()).unwrap_or(false);
+    let active_block_rules = active_res.log_ok("probe_firewall_rules_timeout").and_then(|r| r.log_ok("probe_firewall_rules_join_failed")).unwrap_or(false);
 
     // 必须实测当前进程真能写入 Defender 防火墙规则且不存在未解除的阻断规则才报绿，杜绝升级重启后残留 BlockOut 规则假绿死锁
     let ready = probe_writable && !active_block_rules;
@@ -5872,7 +5727,7 @@ fn fix_browser_webrtc_policy() -> Result<String, String> {
             let res = RegKey::predef(HKEY_CURRENT_USER)
                 .create_subkey(subkey)
                 .and_then(|(key, _)| key.set_value("WebRtcIPHandling", &"disable_non_proxied_udp"));
-            if res.is_ok() {
+            if res.log_ok("fix_webrtc_hkcu_write_failed").is_some() {
                 hkcu_ok.push(*label);
             } else {
                 need_elevated.push((*label, *subkey));
@@ -5901,12 +5756,14 @@ fn fix_browser_webrtc_policy() -> Result<String, String> {
             if !had_webrtc_baseline && hkcu_ok.is_empty() {
                 crate::rollback::clear_webrtc_baseline();
             }
+            obs::swallow_err("fix_webrtc_hklm_elevated_failed", &err);
             return Err(err);
         }
 
         // 3. 写入后立刻真实回读验证（若用户点取消 UAC 绝不报假成功）
         let (all_locked, _, remaining, _) = inspect_browser_webrtc_sync();
         if !all_locked {
+            obs::fail("fix_webrtc_verify_failed", "permission", None, format!("回读验证未锁定 remaining={remaining}"), None);
             return Err(format!(
                 "未能写入浏览器 WebRTC 策略（仍有 {remaining} 款浏览器未锁定，请确认已同意 UAC 管理员授权）。"
             ));
@@ -6375,176 +6232,52 @@ pub async fn execute_fix_item(
     cfg: &AppConfig,
     bg_claude_procs: u32,
 ) -> Result<FixResult, String> {
+    execute_fix_item_with_outcome(item_id, cfg, bg_claude_procs)
+        .await
+        .map(|(res, _)| res)
+}
+
+/// 执行单项修复并同时返回动作本身执行结果 `action_ok`（供外层一键嵌套调用精确区分动作成功与碰巧变绿）
+pub(super) async fn execute_fix_item_with_outcome(
+    item_id: &str,
+    cfg: &AppConfig,
+    bg_claude_procs: u32,
+) -> Result<(FixResult, Option<bool>), String> {
     let started = std::time::Instant::now();
-    let mut requires_manual_step = false;
-    let message: String;
+    obs::fix_begin(item_id).await; // 修复前快照：Clash 管道是否在线
 
+    let (message, requires_manual_step, action_ok) = match item_id {
+        "node_group" | "node_geo" | "opt_exit_geo" | "node_tun" | "node_proxy" | "node_dns" => {
+            run_clash_and_node_fix_branch(item_id, cfg, started).await?
+        }
+        _ => run_claude_and_system_fix_branch(item_id, started).await?,
+    };
+
+    let bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
+    let res = fix_flows::finalize_fix_item(
+        item_id,
+        started,
+        message,
+        requires_manual_step,
+        action_ok,
+        bundle,
+    );
+    Ok((res, action_ok))
+}
+
+async fn run_clash_and_node_fix_branch(
+    item_id: &str,
+    cfg: &AppConfig,
+    started: std::time::Instant,
+) -> Result<(String, bool, Option<bool>), String> {
     match item_id {
-        "claude_tel" => {
-            tokio::task::spawn_blocking(fix_claude_privacy_and_telemetry)
-                .await
-                .map_err(|e| format!("隐私变量修复调度异常: {e}"))??;
-            message = "已无损补齐 4/4 官方隐私降噪变量（已保存首次基线可撤回）并清空 ~/.claude/telemetry/ 缓存。".into();
-        }
-        "claude_endpoint" => {
-            message = tokio::task::spawn_blocking(|| {
-                let cli_dir = crate::config::resolve_claude_cli_dir();
-                crate::account_audit::restore_claude_official_endpoint(cli_dir.as_deref(), true)
-            })
-            .await
-            .map_err(|e| format!("端点恢复调度异常: {e}"))??;
-        }
-        "claude_ban" => {
-            let info = tokio::task::spawn_blocking(backup_and_clean_claude_dirs)
-                .await
-                .map_err(|e| format!("目录备份清理调度异常: {e}"))??;
-            reset_console_session_on_cleanup();
-            message = format!(
-                "已先原子备份至 {}（{}）并清理本地污染目录，请同时前往节点流量更换节点。",
-                info.file_name, info.size_label
-            );
-        }
-        "sys_env" => {
-            let port = resolve_active_mixed_port().await;
-            message = tokio::task::spawn_blocking(move || fix_system_proxy_and_env(port))
-                .await
-                .map_err(|e| format!("系统代理修复调度异常: {e}"))??;
-        }
-        "claude_acct" => {
-            // 绝不擅自乱删：交由前端引导确认当前号或清理登录状态
-            requires_manual_step = true;
-            message = "请在控制台确认继续使用当前号，或点击清理全部登录状态。".into();
-        }
         "node_group" => {
-            let mut quick_actions: Vec<String> = Vec::new();
-            let mut need_full_inject = false;
-            let mut quick_switched_node: Option<String> = None;
-            let ep_opt = discover_endpoint().await;
-            if let Some(ep) = ep_opt.as_ref() {
-                let m_cfg = fetch_configs(ep).await.ok();
-                let clash_mode = m_cfg
-                    .as_ref()
-                    .map(|c| c.mode.to_ascii_lowercase())
-                    .unwrap_or_else(|| "rule".to_string());
-                if m_cfg.as_ref().map(|c| c.ipv6).unwrap_or(false) {
-                    let _ = patch_ipv6_disabled(ep).await;
-                    let _ = sync_clash_ipv6_to_disk(false);
-                    quick_actions.push("已关闭 Clash ipv6:false 并持久化至 config.yaml".into());
-                }
-                if clash_mode == "direct" || clash_mode == "global" {
-                    // 无论直连还是全局模式，均强制切回 Rule 规则模式（防全局绕过 14 条遥测 REJECT 与 QUIC 禁用），并继续检查规则表
-                    patch_clash_mode_rule(ep).await?;
-                    let _ = sync_clash_mode_to_disk("rule");
-                    let prev_label = if clash_mode == "global" { "全局 (GLOBAL)" } else { "直连 (DIRECT)" };
-                    quick_actions.push(format!("已将 Clash 从「{prev_label}」切回「规则 (Rule)」模式"));
-                }
-                if let Ok(proxies) = fetch_proxies_raw(ep).await {
-                    let rules = fetch_rules_raw(ep).await.ok();
-                    let mut audit = rules
-                        .as_deref()
-                        .map(|r| {
-                            audit_claude_rules(
-                                r,
-                                Some(&proxies),
-                                m_cfg.as_ref(),
-                                cfg.lock_cf_and_stripe_to_claude,
-                            )
-                        })
-                        .unwrap_or_default();
-                    let disk_script = clash_verge_config_dir()
-                        .map(|d| d.join("profiles").join("Script.js"))
-                        .and_then(|p| fs::read_to_string(p).ok());
-                    audit.script_drift_reason = detect_script_js_drift(
-                        disk_script.as_deref(),
-                        cfg.lock_cf_and_stripe_to_claude,
-                    );
-
-                    if let Some(g) = extract_proxy_group(&proxies, "Claude-Fixed") {
-                        // 1) 若 Claude-Fixed 当前误选禁区或 DIRECT/REJECT，自动切回最优安全白名单节点并掐断旧连接
-                        if is_blocked_node_name(&g.now)
-                            || g.now.eq_ignore_ascii_case("DIRECT")
-                            || g.now.eq_ignore_ascii_case("REJECT")
-                            || g.now.eq_ignore_ascii_case("REJECT-DROP")
-                        {
-                            let safe_candidates = crate::engines::node_lock::filter_adoptable_nodes(&g.all);
-                            if let Some(safe) = pick_best_compliant_node(&safe_candidates) {
-                                let _ = crate::killswitch::close_all_live_claude_connections_on(ep).await;
-                                crate::engines::node_lock::record_intentional_node_switch(&safe);
-                                select_proxy_in_group(ep, "Claude-Fixed", &safe).await?;
-                                let _ = crate::killswitch::close_all_live_claude_connections_except_node_on(ep, Some(&safe)).await;
-                                quick_actions.push(format!("已将 Claude-Fixed 自动切回合规节点「{safe}」"));
-                                quick_switched_node = Some(safe);
-                            } else {
-                                need_full_inject = true;
-                            }
-                        }
-
-                        // 2) 若策略组不是 Selector 或存在任何规则/遥测/QUIC/进程/CF盾/dns.ipv6/Script.js 缺口，均走完整无损注入热重载
-                        if !g.group_type.eq_ignore_ascii_case("Selector")
-                            || audit.has_required_upgrade_gap()
-                        {
-                            need_full_inject = true;
-                        }
-                    } else {
-                        need_full_inject = true;
-                    }
-                } else {
-                    need_full_inject = true;
-                }
-            }
-            if !need_full_inject && !quick_actions.is_empty() {
-                message = quick_actions.join("；") + "，正在复测验收。";
-            } else if let Some(ep) = ep_opt.as_ref() {
-                // 无损更新全局 Script.js + 自动排雷损坏的订阅空脚本 + 直接注入生效配置 clash-verge.yaml 并热重载 Mihomo（0 手动步骤立即生效！）
-                match apply_clash_rules_directly_and_reload_with_custom(
-                    ep,
-                    cfg.lock_cf_and_stripe_to_claude,
-                    &cfg.custom_claude_domains,
-                    &cfg.custom_reject_domains,
-                    &[],
-                    quick_switched_node.as_deref().or(cfg.locked_node_for_ip.as_deref()),
-                )
-                .await
-                {
-                    Ok(ok_msg) => {
-                        message = if quick_actions.is_empty() {
-                            ok_msg
-                        } else {
-                            format!("{}；{}", quick_actions.join("；"), ok_msg)
-                        };
-                    }
-                    Err(err) => {
-                        let script_path = clash_verge_config_dir()
-                            .map(|d| d.join("profiles").join("Script.js").to_string_lossy().to_string())
-                            .unwrap_or_else(|| "%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev\\profiles\\Script.js".into());
-                        let _ = write_clash_override_script_with_custom(
-                            cfg.lock_cf_and_stripe_to_claude,
-                            &cfg.custom_claude_domains,
-                            &cfg.custom_reject_domains,
-                        );
-                        let _ = bring_clash_verge_to_front();
-                        requires_manual_step = true;
-                        message = format!(
-                            "已写入全局覆写脚本（{script_path}），但自动热重载失败（{err}）。手动生效步骤：① 打开 Clash Verge → 左侧「订阅」；② 点击当前订阅右侧刷新/重载按钮（或右键当前订阅 → 编辑脚本确认有 return config;）；③ 返回此处点「重新实测」。"
-                        );
-                    }
-                }
-            } else {
-                let backup_note = write_clash_override_script_with_custom(
-                    cfg.lock_cf_and_stripe_to_claude,
-                    &cfg.custom_claude_domains,
-                    &cfg.custom_reject_domains,
-                )?;
-                let _ = bring_clash_verge_to_front();
-                requires_manual_step = true;
-                message = format!(
-                    "{backup_note}。Clash Verge 当前未在线，请先启动 Clash Verge 后点击「重新实测」完成自动验收。"
-                );
-            }
+            let (msg, manual) = obs::fix_end_err(item_id, started, fix_flows::node_group(item_id, cfg).await)?;
+            Ok((msg, manual, Some(!manual)))
         }
         "node_geo" => {
             if let Some(ep) = discover_endpoint().await {
-                if let Ok(proxies) = fetch_proxies_raw(&ep).await {
+                if let Some(proxies) = fetch_proxies_raw(&ep).await.log_ok("fix_node_geo_fetch_proxies_failed") {
                     if let Some(g) = extract_proxy_group(&proxies, "Claude-Fixed") {
                         // BUG-P1-15：排除当前已失败的 g.now，并优先按 pick_best_compliant_node 挑选最优合规备选节点
                         let others: Vec<String> = g
@@ -6559,38 +6292,25 @@ pub async fn execute_fix_item(
                             .cloned()
                             .collect();
                         if let Some(safe) = pick_best_compliant_node(&others) {
-                            let _ = crate::killswitch::close_all_live_claude_connections_on(&ep).await;
+                            let _ = crate::killswitch::close_all_live_claude_connections_on(&ep).await; // 返回连接数，仅统计用途
                             sync_clash_selection_everywhere(&ep, &safe).await?;
                             let _ = crate::killswitch::close_all_live_claude_connections_except_node_on(&ep, Some(&safe)).await;
-                            #[cfg(windows)]
-                            {
-                                let _ = tokio::task::spawn_blocking(|| {
-                                    use std::os::windows::process::CommandExt;
-                                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                                    let _ = crate::config::system_command("ipconfig")
-                                        .creation_flags(CREATE_NO_WINDOW)
-                                        .arg("/flushdns")
-                                        .status();
-                                })
-                                .await;
-                            }
+                            dns_probe::flush_dns_cache_logged().await;
                             crate::mihomo::reset_node_drift_history(&safe);
-                            message = format!("已从「{}」切换至最优合规备选节点「{safe}」，并已掐断旧连接与刷新 DNS 缓存，正在重测出口 IP 与 Anthropic 可达性。", g.now);
+                            obs::fix_step(item_id, "node_switched", true, None, "已切换备选节点并刷新 DNS");
+                            let msg = format!("已从「{}」切换至最优合规备选节点「{safe}」，并已掐断旧连接与刷新 DNS 缓存，正在重测出口 IP 与 Anthropic 可达性。", g.now);
+                            Ok((msg, false, Some(true)))
                         } else {
-                            requires_manual_step = true;
-                            message = "Claude-Fixed 中未找到其他可用的非禁区备选节点，请在 Clash 订阅中补充白名单节点。".into();
+                            Ok(("Claude-Fixed 中未找到其他可用的非禁区备选节点，请在 Clash 订阅中补充白名单节点。".into(), true, Some(false)))
                         }
                     } else {
-                        requires_manual_step = true;
-                        message = "请先完成「策略组与全家桶规则锁死」后再切换安全节点。".into();
+                        Ok(("请先完成「策略组与全家桶规则锁死」后再切换安全节点。".into(), true, Some(false)))
                     }
                 } else {
-                    requires_manual_step = true;
-                    message = "无法读取 Mihomo 节点列表，请确认 Clash Verge 已启动。".into();
+                    Ok(("无法读取 Mihomo 节点列表，请确认 Clash Verge 已启动。".into(), true, Some(false)))
                 }
             } else {
-                requires_manual_step = true;
-                message = "未检测到 Clash Verge 运行，请先启动代理客户端。".into();
+                Ok(("未检测到 Clash Verge 运行，请先启动代理客户端。".into(), true, Some(false)))
             }
         }
         "opt_exit_geo" => {
@@ -6598,18 +6318,95 @@ pub async fn execute_fix_item(
             if let Some(ep) = discover_endpoint().await {
                 let cur_node = crate::mihomo::fetch_proxy_group_now(&ep, "Claude-Fixed")
                     .await
-                    .unwrap_or_default();
+                    .unwrap_or_default(); // Option<String>：无选中节点即空串，随后走「请先选择节点」引导
                 if !cur_node.is_empty() && !is_blocked_node_name(&cur_node) {
                     crate::mihomo::reset_node_drift_history(&cur_node);
-                    message = format!("已校准节点「{cur_node}」的 24h 出口漂移基线并完成复测；如需更换为 ISP 原生住宅节点请前往「节点流量」挑选。");
+                    let msg = format!("已校准节点「{cur_node}」的 24h 出口漂移基线并完成复测；如需更换为 ISP 原生住宅节点请前往「节点流量」挑选。");
+                    Ok((msg, false, Some(true)))
                 } else {
-                    requires_manual_step = true;
-                    message = "请先前往「节点流量」页选择一个非禁区的 ISP 原生或稳定合规节点。".into();
+                    Ok(("请先前往「节点流量」页选择一个非禁区的 ISP 原生或稳定合规节点。".into(), true, Some(false)))
                 }
             } else {
-                requires_manual_step = true;
-                message = "未检测到 Clash Verge 在线，请先启动代理客户端。".into();
+                Ok(("未检测到 Clash Verge 在线，请先启动代理客户端。".into(), true, Some(false)))
             }
+        }
+        "node_tun" => {
+            let (msg, manual) = obs::fix_end_err(item_id, started, fix_flows::node_tun(item_id, cfg).await)?;
+            Ok((msg, manual, Some(!manual)))
+        }
+        "node_proxy" => {
+            let mut online = wait_clash_online_brief(500).await;
+            if !online {
+                let launched = bring_clash_verge_to_front();
+                obs::fix_step(item_id, "launch_clash_verge", launched, None, "Clash 未在线，尝试唤起");
+                if launched {
+                    online = wait_clash_online_brief(6000).await;
+                }
+                if !online {
+                    online = restart_clash_and_wait_online(false).await;
+                }
+            }
+            obs::fix_step(item_id, "clash_online_final", online, None, "node_proxy 启动/重启流程结束");
+            if online {
+                let relock_note = ensure_claude_group_locked_after_restart(None).await;
+                let msg = format!("已成功启动 / 重启 Clash Verge，Mihomo 命名管道与本地代理端口已就绪{relock_note}。");
+                Ok((msg, false, Some(true)))
+            } else {
+                let port = resolve_active_mixed_port().await;
+                let msg = format!("已尝试启动 / 重启 Clash Verge，但未检测到 Mihomo 在线或 {port} 端口就绪，请检查 Clash Verge 安装状态或关闭冲突代理端口。");
+                Ok((msg, true, Some(false)))
+            }
+        }
+        "node_dns" => Ok(fix_flows::node_dns(started, cfg).await),
+        _ => Ok(("已刷新该项探测状态。".into(), true, None)),
+    }
+}
+
+async fn run_claude_and_system_fix_branch(
+    item_id: &str,
+    started: std::time::Instant,
+) -> Result<(String, bool, Option<bool>), String> {
+    match item_id {
+        "claude_tel" => {
+            tokio::task::spawn_blocking(fix_claude_privacy_and_telemetry)
+                .await
+                .map_err(|e| format!("隐私变量修复调度异常: {e}"))
+                .flat_log(item_id, started)?;
+            Ok(("已无损补齐 4/4 官方隐私降噪变量（已保存首次基线可撤回）并清空 ~/.claude/telemetry/ 缓存。".into(), false, Some(true)))
+        }
+        "claude_endpoint" => {
+            let msg = tokio::task::spawn_blocking(|| {
+                let cli_dir = crate::config::resolve_claude_cli_dir();
+                crate::account_audit::restore_claude_official_endpoint(cli_dir.as_deref(), true)
+            })
+            .await
+            .map_err(|e| format!("端点恢复调度异常: {e}"))
+            .flat_log(item_id, started)?;
+            Ok((msg, false, Some(true)))
+        }
+        "claude_ban" => {
+            let info = tokio::task::spawn_blocking(backup_and_clean_claude_dirs)
+                .await
+                .map_err(|e| format!("目录备份清理调度异常: {e}"))
+                .flat_log(item_id, started)?;
+            reset_console_session_on_cleanup();
+            let msg = format!(
+                "已先原子备份至 {}（{}）并清理本地污染目录，请同时前往节点流量更换节点。",
+                info.file_name, info.size_label
+            );
+            Ok((msg, false, Some(true)))
+        }
+        "sys_env" => {
+            let port = resolve_active_mixed_port().await;
+            let msg = tokio::task::spawn_blocking(move || fix_system_proxy_and_env(port))
+                .await
+                .map_err(|e| format!("系统代理修复调度异常: {e}"))
+                .flat_log(item_id, started)?;
+            Ok((msg, false, Some(true)))
+        }
+        "claude_acct" => {
+            // 绝不擅自乱删：交由前端引导确认当前号或清理登录状态
+            Ok(("请在控制台确认继续使用当前号，或点击清理全部登录状态。".into(), true, None))
         }
         "sys_ipv6" => {
             // P1-10：UAC 提权与 PowerShell 脚本移入 spawn_blocking，不阻塞 Tokio 异步调度线程
@@ -6627,22 +6424,18 @@ pub async fn execute_fix_item(
                 res
             })
             .await
-            .map_err(|e| format!("IPv6 禁用调度异常: {e}"))?;
+            .map_err(|e| format!("IPv6 禁用调度异常: {e}")).log_fix_err(item_id, started)?;
             match ipv6_res {
-                Ok(_) => {
-                    message = "已禁用 Windows 物理网卡 ms_tcpip6 绑定与 Teredo/6to4/ISATAP 隧道，并写入 DisabledComponents=0x21（可随时在「系统设置 → 清理恢复」一键撤回）。".into();
-                }
-                Err(err) => {
-                    requires_manual_step = true;
-                    message = err;
-                }
+                Ok(_) => Ok(("已禁用 Windows 物理网卡 ms_tcpip6 绑定与 Teredo/6to4/ISATAP 隧道，并写入 DisabledComponents=0x21（可随时在「系统设置 → 清理恢复」一键撤回）。".into(), false, Some(true))),
+                Err(err) => Ok((err, true, Some(false))),
             }
         }
         "sys_location" => {
-            // 仅关闭 Windows 定位权限与 lfsvc 服务，绝不碰 Clash 与 Claude 目录
-            message = tokio::task::spawn_blocking(fix_windows_location_privacy)
+            let msg = tokio::task::spawn_blocking(fix_windows_location_privacy)
                 .await
-                .map_err(|e| format!("定位隐私修复调度异常: {e}"))??;
+                .map_err(|e| format!("定位隐私修复调度异常: {e}"))
+                .flat_log(item_id, started)?;
+            Ok((msg, false, Some(true)))
         }
         "opt_boot" => {
             #[cfg(windows)]
@@ -6654,56 +6447,40 @@ pub async fn execute_fix_item(
                     .args(["/C", "start", "", "ms-settings:startupapps"])
                     .spawn();
             }
-            requires_manual_step = true;
-            message = "已打开 Windows「启动应用」管理页，请手动关闭 Claude 自启（我们绝不擅自删除你的启动项），关闭后点「重新实测」即复扫变绿。".into();
+            Ok(("已打开 Windows「启动应用」管理页，请手动关闭 Claude 自启（我们绝不擅自删除你的启动项），关闭后点「重新实测」即复扫变绿。".into(), true, None))
         }
         "opt_ntp" => {
             #[cfg(windows)]
             let ntp_res = tokio::task::spawn_blocking(|| {
-                crate::rollback::run_ps_elevated_checked(
-                    NTP_RESYNC_PS_SCRIPT,
-                    "同步 Windows 系统时间",
-                )
+                crate::rollback::run_ps_elevated_checked(NTP_RESYNC_PS_SCRIPT, "同步 Windows 系统时间")
             })
             .await
-            .map_err(|e| format!("时间同步调度异常: {e}"))?;
+            .map_err(|e| format!("时间同步调度异常: {e}")).log_fix_err(item_id, started)?;
             #[cfg(not(windows))]
             let ntp_res: Result<(), String> = Ok(());
             match ntp_res {
-                Ok(_) => {
-                    message =
-                        "已触发 Windows 时间服务 w32tm /resync /force 同步，正在重测 UTC 偏差。"
-                            .into();
-                }
-                Err(err) => {
-                    requires_manual_step = true;
-                    message = format!(
-                        "时间同步未完成（{err}），请在 Windows「日期和时间」手动点击「立即同步」。"
-                    );
-                }
+                Ok(_) => Ok(("已触发 Windows 时间服务 w32tm /resync /force 同步，正在重测 UTC 偏差。".into(), false, Some(true))),
+                Err(err) => Ok((format!("时间同步未完成（{err}），请在 Windows「日期和时间」手动点击「立即同步」。"), true, Some(false))),
             }
         }
         "opt_fw" => {
             let res = tokio::task::spawn_blocking(crate::killswitch::install_firewall_helper_task)
                 .await
-                .map_err(|e| format!("防火墙守护安装线程异常: {e}"))?;
+                .map_err(|e| format!("防火墙守护安装线程异常: {e}")).log_fix_err(item_id, started)?;
             match res {
                 Ok(ok_msg) => {
-                    if !crate::rollback::is_current_process_elevated() {
-                        requires_manual_step = true;
-                    }
-                    message = ok_msg;
+                    let manual = !crate::rollback::is_current_process_elevated();
+                    Ok((ok_msg, manual, Some(true)))
                 }
-                Err(err) => {
-                    requires_manual_step = true;
-                    message = err;
-                }
+                Err(err) => Ok((err, true, Some(false))),
             }
         }
         "opt_webrtc" => {
-            message = tokio::task::spawn_blocking(fix_browser_webrtc_policy)
+            let msg = tokio::task::spawn_blocking(fix_browser_webrtc_policy)
                 .await
-                .map_err(|e| format!("WebRTC 策略修复调度异常: {e}"))??;
+                .map_err(|e| format!("WebRTC 策略修复调度异常: {e}"))
+                .flat_log(item_id, started)?;
+            Ok((msg, false, Some(true)))
         }
         "opt_tz" => {
             #[cfg(windows)]
@@ -6715,191 +6492,13 @@ pub async fn execute_fix_item(
                     .args(["/C", "start", "", "ms-settings:dateandtime"])
                     .spawn();
             }
-            requires_manual_step = true;
-            message = "已打开 Windows「日期和时间」设置页，我们绝不擅自改动你的系统时钟，请按需调整后点「重新实测」。".into();
+            Ok(("已打开 Windows「日期和时间」设置页，我们绝不擅自改动你的系统时钟，请按需调整后点「重新实测」。".into(), true, None))
         }
         "opt_browser_ext" => {
-            requires_manual_step = true;
-            message = "我们绝不擅自删除你的浏览器插件，请在浏览器扩展管理中确认未对 claude.ai 单独配置与当前 Clash 本地代理冲突的分流端口。".into();
+            Ok(("我们绝不擅自删除你的浏览器插件，请在浏览器扩展管理中确认未对 claude.ai 单独配置与当前 Clash 本地代理冲突的分流端口。".into(), true, None))
         }
-        "node_tun" => {
-            // TUN-01 零重启快路径：若当前 Mihomo TUN 与虚拟网卡已在线，仅因原订阅携带公网 route-exclude-address 或 strict-route:false 未过检，
-            // 直接写入覆写硬化规则并热重载 Mihomo（无需重启 Clash Verge，不打断现有正常代理会话）！
-            let already_tun_online = match discover_endpoint().await {
-                Some(ep) => fetch_configs(&ep).await.map(|c| c.tun_enable).unwrap_or(false),
-                None => false,
-            } && tokio::task::spawn_blocking(inspect_wintun_adapter)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
-            if already_tun_online {
-                match apply_fake_ip_dns_and_reload_with_options(cfg.lock_cf_and_stripe_to_claude)
-                    .await
-                {
-                    Ok(_) => {
-                        message = "已完成 Clash TUN 路由硬化（锁定 strict-route: true、清洗公网 route-exclude-address 并补齐 dns-hijack），Mihomo 已平滑热重载生效。".into();
-                    }
-                    Err(err) => {
-                        requires_manual_step = true;
-                        message = format!("热重载硬化 Clash TUN 路由配置失败: {err}");
-                    }
-                }
-            } else {
-            // 1. 先检查并按需协助安装/拉起 Clash Verge TUN 系统服务（clash_verge_service）
-            let svc_ready = tokio::task::spawn_blocking(ensure_clash_verge_service_ready)
-                .await
-                .unwrap_or_else(|_| Err("检查 Clash Verge 服务状态失败".into()));
-            match svc_ready {
-                Err(err_msg) => {
-                    let _ = bring_clash_verge_to_front();
-                    requires_manual_step = true;
-                    message = err_msg;
-                }
-                Ok(svc_installed_now) => {
-                    // 2. 重启前先快照当前 Claude-Fixed 选中的合规节点，避免重启后脱组/换节点
-                    let prev_node = snapshot_current_claude_node().await;
-                    // 3. 自动先关闭系统代理（enable_system_proxy: false + 清 WinINET ProxyEnable=0），再写 enable_tun_mode: true
-                    let _ = sync_clash_verge_tun_yaml(true);
-                    let online = restart_clash_and_wait_online(true).await;
-                    if online {
-                        // 4. 重启上线后自动把 GLOBAL 与策略组锁回 Claude-Fixed 及原合规节点
-                        let relock_note =
-                            ensure_claude_group_locked_after_restart(prev_node.as_deref()).await;
-                        let tun_live = match discover_endpoint().await {
-                            Some(ep) => fetch_configs(&ep).await.map(|c| c.tun_enable).unwrap_or(false),
-                            None => false,
-                        };
-                        let adapter_live = tokio::task::spawn_blocking(inspect_wintun_adapter)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some();
-                        if tun_live && adapter_live {
-                            let svc_prefix = if svc_installed_now {
-                                "已协助安装并启动 Clash TUN 系统服务、"
-                            } else {
-                                ""
-                            };
-                            message = format!(
-                                "{svc_prefix}已自动关闭系统代理并开启 Clash 虚拟网卡 (TUN)，首页开关/内核/网卡三端同步生效{relock_note}。"
-                            );
-                        } else {
-                            let _ = bring_clash_verge_to_front();
-                            requires_manual_step = true;
-                            message = "已重启 Clash Verge，但系统未检测到在线虚拟网卡（可能未完成 Clash Verge 服务模式授权）。请在 Clash Verge「设置 → 服务模式」确认已安装运行后再开启虚拟网卡。".into();
-                        }
-                    } else {
-                        let _ = bring_clash_verge_to_front();
-                        requires_manual_step = true;
-                        message = "已写入 verge.yaml（关系统代理 + 开 TUN），但自动重启 Clash Verge 超时，请手动打开 Clash Verge 确认「虚拟网卡模式 (TUN)」已开启。".into();
-                    }
-                }
-            }
-            }
-        }
-        "node_proxy" => {
-            // 优先先写入持久化配置再启动 / 重启 Clash Verge，并轮询等待直至 Mihomo 与本地端口就绪
-            let mut online = wait_clash_online_brief(500).await;
-            if !online {
-                let launched = bring_clash_verge_to_front();
-                if launched {
-                    online = wait_clash_online_brief(6000).await;
-                }
-                if !online {
-                    online = restart_clash_and_wait_online(false).await;
-                }
-            }
-            if online {
-                let relock_note = ensure_claude_group_locked_after_restart(None).await;
-                message = format!(
-                    "已成功启动 / 重启 Clash Verge，Mihomo 命名管道与本地代理端口已就绪{relock_note}。"
-                );
-            } else {
-                let port = resolve_active_mixed_port().await;
-                requires_manual_step = true;
-                message = format!(
-                    "已尝试启动 / 重启 Clash Verge，但未检测到 Mihomo 在线或 {port} 端口就绪，请检查 Clash Verge 安装状态或关闭冲突代理端口。"
-                );
-            }
-        }
-        "node_dns" => {
-            // BUG-P0-11 + E3：真正写入 Fake-IP DNS 配置（含 dns.ipv6:false 与 fallback/fake-ip-filter 兜底）至 clash-verge.yaml 与 Script.js 并热重载 Mihomo + 刷新本地 DNS 缓存
-            match apply_fake_ip_dns_and_reload_with_options(cfg.lock_cf_and_stripe_to_claude).await {
-                Ok(ok_msg) => {
-                    message = ok_msg;
-                }
-                Err(err) => {
-                    let _ = bring_clash_verge_to_front();
-                    requires_manual_step = true;
-                    message = format!(
-                        "自动写入 Fake-IP DNS 失败（{err}）。请确认 Clash Verge 在线并已开启虚拟网卡模式，或在 Clash 设置中开启 Fake-IP 后点击「重新实测」。"
-                    );
-                }
-            }
-        }
-        _ => {
-            requires_manual_step = true;
-            message = "已刷新该项探测状态。".into();
-        }
+        _ => Ok(("已刷新该项探测状态。".into(), true, None)),
     }
-
-    let bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
-    let rechecked_item = bundle.report.items.iter().find(|i| i.id == item_id);
-    let item_ok = rechecked_item
-        .map(|i| i.status == CheckStatus::Ok)
-        .unwrap_or(false);
-
-    // 联动防断流守门：若刚执行完 Clash 配置类修复（node_group / node_dns），复测却出现 Clash 在线但出口 IP 探测失败，主动告警并指引一键网络急救
-    let mut final_message = if !item_ok && !requires_manual_step {
-        format_post_fix_recheck_failure_message(item_id, &message, rechecked_item)
-    } else {
-        message
-    };
-    if matches!(item_id, "node_group" | "node_dns")
-        && bundle.snapshot.clash_online
-        && (bundle.snapshot.exit_ip_masked == "探测失败"
-            || bundle.report.items.iter().any(|i| {
-                i.id == "node_geo"
-                    && i.status == CheckStatus::Fail
-                    && (i.summary.contains("探测失败")
-                        || i.summary.contains("超时或失败")
-                        || i.summary.contains("不可达"))
-            }))
-    {
-        crate::logger::log_event(
-            "WARN",
-            "preflight",
-            "post_fix_connectivity_drop",
-            None,
-            format!("执行 {item_id} 修复后检测到出口探测失败（ip={}），建议检查 DNS 死锁或执行一键网络急救", bundle.snapshot.exit_ip_masked),
-            Some(serde_json::json!({ "itemId": item_id, "maskedIp": bundle.snapshot.exit_ip_masked })),
-        );
-        final_message.push_str(" 注意：热重载后检测到出口探测异常，请检查节点连通性或点击「系统设置 → 清理恢复 → 一键网络急救」自愈。");
-    }
-
-    crate::logger::log_event(
-        if item_ok { "INFO" } else { "WARN" },
-        "preflight",
-        "fix_item",
-        Some(started.elapsed().as_millis() as u64),
-        format!("单项修复 item={item_id} ok={item_ok} msg={final_message}"),
-        Some(serde_json::json!({
-            "itemId": item_id,
-            "ok": item_ok,
-            "requiresManual": !item_ok && requires_manual_step
-        })),
-    );
-
-    Ok(FixResult {
-        item_id: item_id.into(),
-        // 严格以二次复测真实结果 item_ok 为准，严禁自动项未通过仍报假成功
-        success: item_ok,
-        requires_manual_step: !item_ok && requires_manual_step,
-        message: final_message,
-        report: bundle.report,
-        snapshot: bundle.snapshot,
-    })
 }
 
 /// 一键顺序修复所有可自动处理的必须项，精准停在首个需手动/引导确认项
@@ -6913,7 +6512,7 @@ pub async fn execute_one_click_fix_all(
 ) -> Result<BatchFixResult, String> {
     let started = std::time::Instant::now();
     let mut current_bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
-    let mut fixed_ids = Vec::new();
+    let mut ledger = fix_flows::OneClickAttemptLedger::new();
 
     let proxy_failed = current_bundle
         .report
@@ -6939,171 +6538,50 @@ pub async fn execute_one_click_fix_all(
                 || i.summary.contains("争夺路由"))
     });
 
-    // 1. 合并单次重启前置门禁：
-    //    - P1-4：若 Clash 原本离线 (proxy_failed)，严禁因为 probe_tun_adapter(None) 必然报 Fail 就预先改写 verge.yaml 强开 TUN 并关系统代理；
-    //      先干净拉起 Clash 上线并复测，仅当 Clash 已在线且 TUN 确实未开时才执行 TUN 开启与平滑重启。
-    let mut attempted_ids: Vec<String> = Vec::new();
+    // 1. 第一顺位合并单次重启门禁（严格区分记录 attempted 与 action_ok）
     if !proxy_port_conflict && (proxy_failed || tun_failed) {
-        let mut can_enable_tun = !proxy_failed && tun_failed;
-        if can_enable_tun {
-            let svc_ok = tokio::task::spawn_blocking(ensure_clash_verge_service_ready)
-                .await
-                .unwrap_or_else(|_| Err("检查 Clash Verge 服务状态失败".into()));
-            if svc_ok.is_err() {
-                can_enable_tun = false;
-            }
-        }
-        let prev_node = snapshot_current_claude_node().await;
-        if can_enable_tun {
-            let _ = sync_clash_verge_tun_yaml(true);
-        }
-        if group_failed_init {
-            let _ = write_clash_override_script_with_custom(
-                cfg.lock_cf_and_stripe_to_claude,
-                &cfg.custom_claude_domains,
-                &cfg.custom_reject_domains,
-            );
-            if let Some(dir) = clash_verge_config_dir() {
-                let _ = repair_broken_active_profile_script(&dir);
-            }
-        }
-        let online = if proxy_failed {
-            // Clash 原本离线：直接启动（不篡改用户现有 TUN/系统代理偏好）
-            if bring_clash_verge_to_front() && wait_clash_online_brief(6500).await {
-                tokio::time::sleep(Duration::from_millis(700)).await;
-                true
-            } else {
-                restart_clash_and_wait_online(false).await
-            }
-        } else if can_enable_tun {
-            // Clash 在线但 TUN 未开：平滑重启一次加载 verge.yaml 使界面开关与内核同步亮蓝（同时关闭系统代理防双开）
-            restart_clash_and_wait_online(true).await
-        } else {
-            true
-        };
-
-        if online {
-            // 重启上线后自动把 GLOBAL 与策略组锁回 Claude-Fixed 及重启前的合规节点
-            let _ = ensure_claude_group_locked_after_restart(prev_node.as_deref()).await;
-            current_bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
-            if proxy_failed {
-                attempted_ids.push("node_proxy".to_string());
-                // 若刚才仅拉起 Clash 后发现该实例确实未开 TUN 且服务就绪，则热补一次 TUN 开启（不再遗留一轮修不完）
-                let still_tun_failed = current_bundle
-                    .report
-                    .items
-                    .iter()
-                    .any(|i| i.id == "node_tun" && i.status != CheckStatus::Ok);
-                if still_tun_failed {
-                    if let Ok(res) = execute_fix_item("node_tun", cfg, bg_claude_procs).await {
-                        if res.success {
-                            attempted_ids.push("node_tun".to_string());
-                            current_bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
-                        }
-                    }
-                }
-            } else if tun_failed {
-                attempted_ids.push("node_tun".to_string());
-            }
-            if group_failed_init {
-                attempted_ids.push("node_group".to_string());
-            }
-        }
+        fix_flows::one_click_merged_restart(
+            cfg,
+            bg_claude_procs,
+            &mut current_bundle,
+            &mut ledger,
+            proxy_failed,
+            tun_failed,
+            group_failed_init,
+        )
+        .await;
     }
 
-    // 2. 第二顺位：若策略组与规则仍未通过（例如 GLOBAL 脱组 / Direct 模式 / 未热重载），无感 API 立即修好（不重启 Clash）
+    // 2. 第二顺位：若策略组与规则仍未通过，在隔离嵌套作用域内走无感 API 热重载并按动作真实结果记账
     let group_failed = current_bundle
         .report
         .items
         .iter()
         .any(|i| i.id == "node_group" && i.status != CheckStatus::Ok);
     if group_failed {
-        if let Ok(res) = execute_fix_item("node_group", cfg, bg_claude_procs).await {
+        let (group_res, _) = dns_probe::run_in_fix_scope(
+            "nested_fix_item",
+            execute_fix_item_with_outcome("node_group", cfg, bg_claude_procs),
+        )
+        .await;
+        let group_action_ok = group_res
+            .as_ref()
+            .is_ok_and(|(_, act_ok)| *act_ok == Some(true));
+        ledger.record("node_group", group_action_ok);
+        if let Ok((res, _)) = group_res {
             if res.success {
-                if !attempted_ids.iter().any(|x| x == "node_group") {
-                    attempted_ids.push("node_group".to_string());
-                }
                 current_bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
             }
         }
     }
 
-    // 3. 第三顺位：其余必须项有序自动修复（漂移 Warn 默认重置基准 + 系统环境 + Claude 隐私/污染清理）
+    // 3. 第三顺位：其余必须项有序自动修复
     let current_node_name = current_bundle.snapshot.current_node.clone();
-    for item in current_bundle
-        .report
-        .items
-        .iter()
-        .filter(|i| i.part == CheckPart::Must && i.status != CheckStatus::Ok)
-    {
-        match item.id.as_str() {
-            "node_dns" => {
-                if apply_fake_ip_dns_and_reload_with_options(cfg.lock_cf_and_stripe_to_claude)
-                    .await
-                    .is_ok()
-                {
-                    attempted_ids.push("node_dns".to_string());
-                }
-            }
-            "node_geo" => {
-                // 仅漂移风险提示 (Warn) 时按默认选项重置当前节点漂移基准并复测；
-                // 真不可用 (Fail：禁区/CF 403/离线/高危黑名单) 绝不擅自跨洲乱切，保留给用户点备用项去「节点流量」更换
-                if item.status == CheckStatus::Warn && !current_node_name.is_empty() {
-                    crate::mihomo::reset_node_drift_history(&current_node_name);
-                    attempted_ids.push("node_geo".to_string());
-                }
-            }
-            "claude_tel" => {
-                if tokio::task::spawn_blocking(fix_claude_privacy_and_telemetry)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .is_some()
-                {
-                    attempted_ids.push("claude_tel".to_string());
-                }
-            }
-            "claude_endpoint" => {
-                if tokio::task::spawn_blocking(|| {
-                    let cli_dir = crate::config::resolve_claude_cli_dir();
-                    crate::account_audit::restore_claude_official_endpoint(cli_dir.as_deref(), true)
-                })
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .is_some()
-                {
-                    attempted_ids.push("claude_endpoint".to_string());
-                }
-            }
-            "sys_env" => {
-                let active_port = resolve_active_mixed_port().await;
-                if tokio::task::spawn_blocking(move || fix_system_proxy_and_env(active_port))
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .is_some()
-                {
-                    attempted_ids.push("sys_env".to_string());
-                }
-            }
-            // claude_ban / claude_acct（涉及本地目录清理，必须弹出透明分项清单由用户勾选确认，绝不静默删文件）、sys_ipv6/sys_location（需 UAC）保留引导用户单独确认
-            _ => {}
-        }
-    }
+    fix_flows::one_click_remaining(cfg, &current_bundle.report.items, &current_node_name, &mut ledger).await;
 
-    // P1-11：fixed_ids 严格以最终 after 复测结果中真实变为 CheckStatus::Ok 的项为准，杜绝“执行无报错但实际仍失败”的假成功
+    // P1-11 + A2：fixed_ids 仅允许从动作本身成功 (action_ok_ids) 且最终 after 复测真实变为 CheckStatus::Ok 的项中产生
     let after = run_all_preflight_checks(cfg, bg_claude_procs).await;
-    for id in attempted_ids {
-        let now_ok = after
-            .report
-            .items
-            .iter()
-            .any(|i| i.id == id && i.status == CheckStatus::Ok);
-        if now_ok && !fixed_ids.iter().any(|x| x == &id) {
-            fixed_ids.push(id);
-        }
-    }
+    let fixed_ids = ledger.compute_fixed_ids(&after.report.items);
     let first_remaining = after
         .report
         .items
@@ -7131,7 +6609,9 @@ pub async fn execute_one_click_fix_all(
         &summary,
         Some(serde_json::json!({
             "fixedIds": fixed_ids,
-            "skippedManualId": skipped_manual_id
+            "skippedManualId": skipped_manual_id,
+            "attempted": ledger.attempted_ids(),
+            "actionSucceeded": ledger.action_ok_ids(),
         })),
     );
 
@@ -7511,8 +6991,8 @@ pub fn build_claude_fixed_rules_full(
     rules
 }
 
-/// 禁区节点 exclude-filter 正则（用于 proxy-providers 节点池订阅过滤；保护 🇨🇳台湾 与国内运营商海外专线，100% 兼容 Go RE2）
-pub const CLAUDE_BLOCKED_EXCLUDE_FILTER: &str = r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))";
+/// 禁区节点 exclude-filter 正则（与 `mihomo::BLOCKED_EXCLUDE_FILTER` 100% 单一真源，兼容 Go RE2）
+pub const CLAUDE_BLOCKED_EXCLUDE_FILTER: &str = crate::mihomo::BLOCKED_EXCLUDE_FILTER;
 
 const SCRIPT_BLOCKED_BEGIN: &str = "// === FD-CLAUDE-GUARD:BLOCKED-REGION:BEGIN ===";
 const SCRIPT_BLOCKED_END: &str = "// === FD-CLAUDE-GUARD:BLOCKED-REGION:END ===";
@@ -7533,7 +7013,7 @@ fn render_blocked_region_js_block() -> String {
         r#"{SCRIPT_BLOCKED_BEGIN}
 const BLOCKED_REGION_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))/i;
 const BLOCKED_CITY_OR_FLAG_RE = /(🇨🇳|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus)/i;
-const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\\d|澳\\d|俄\\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))";
+const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\\d|澳\\d|俄\\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$)|(?-i:(?:^|[^A-Za-z])BY(?:[^A-Za-z]|$)|(?:^|[^A-Za-z])CU(?:$|[^A-Za-z49\\s_-]|[\\s_-]+(?:$|[^49Vv]))|(?:^|[^Ss][\\s_-]|[^A-Za-z\\s_-])MO(?:[^A-Za-z]|$)))";
 const TAIWAN_SAFE_RE = /(台湾|臺灣|Taiwan|🇹🇼)/i;
 const CARRIER_PREFIX_RE = /(中国移动|中國移動|中国联通|中國聯通|中国电信|中國電信|中国广电|中國廣電|CU(?:\s|-)?(?:9929|4837|VIP))/gi;
 const SAFE_OVERSEAS_HINT_RE = /(新加坡|Singapore|🇸🇬|美国|美國|United\s*States|USA|🇺🇸|日本|Japan|🇯🇵|台湾|臺灣|Taiwan|🇹🇼|韩国|韓國|Korea|🇰🇷|英国|英國|United\s*Kingdom|🇬🇧|德国|德國|Germany|🇩🇪|澳大利亚|澳大利亞|澳洲|Australia|🇦🇺|加拿大|Canada|🇨🇦|法国|法國|France|🇫🇷|荷兰|荷蘭|Netherlands|🇳🇱|印度|India|🇮🇳|泰国|泰國|Thailand|🇹🇭|马来|馬來|Malaysia|🇲🇾|越南|Vietnam|🇻🇳|印尼|Indonesia|🇮🇩|菲律宾|菲律賓|Philippines|🇵🇭|(?:^|[^a-z])(SG|US|JP|TW|KR|GB|UK|DE|AU|CA|FR|NL|IN|TH|MY|VN|ID|PH)(?:[^a-z]|$))/i;
@@ -8268,7 +7748,7 @@ fn ensure_global_script_registered_in_profiles_yaml(dir: &Path) -> Result<bool, 
 
     let bak = dir.join("profiles.yaml.fd-bak");
     if !bak.exists() {
-        let _ = fs::copy(&profiles_yaml_path, &bak);
+        obs::swallow("profiles_yaml_backup_failed", fs::copy(&profiles_yaml_path, &bak));
     }
     let serialized = serde_yaml::to_string(&doc)
         .map_err(|e| format!("序列化 profiles.yaml 失败: {e}"))?;
@@ -8326,7 +7806,7 @@ fn write_clash_override_script_with_custom_and_geosite(
     fs::create_dir_all(&profiles_dir).map_err(|e| format!("创建 profiles 目录失败: {e}"))?;
 
     let target = profiles_dir.join("Script.js");
-    let registered_script = ensure_global_script_registered_in_profiles_yaml(&dir).unwrap_or(false);
+    let registered_script = ensure_global_script_registered_in_profiles_yaml(&dir).log_default("script_register_profiles_yaml_failed");
     let reg_note = if registered_script {
         "，并已自动在 profiles.yaml 中注册激活全局 Script.js"
     } else {
@@ -8334,7 +7814,7 @@ fn write_clash_override_script_with_custom_and_geosite(
     };
 
     let existing = if target.exists() {
-        fs::read_to_string(&target).ok()
+        obs::read_opt("script_read_existing_failed", fs::read_to_string(&target))
     } else {
         None
     };
@@ -8361,7 +7841,7 @@ fn write_clash_override_script_with_custom_and_geosite(
         ScriptMergeMode::MarkerUpdated | ScriptMergeMode::CustomPreservedInPlace => {
             let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let backup_path = profiles_dir.join(format!("Script.js.bak-{ts}"));
-            let _ = fs::copy(&target, &backup_path);
+            obs::swallow("script_backup_copy_failed", fs::copy(&target, &backup_path));
             atomic_write_text(&target, &script_content)
                 .map_err(|e| format!("更新 Script.js 失败: {e}"))?;
             let mode_desc = if mode == ScriptMergeMode::CustomPreservedInPlace {
@@ -8528,15 +8008,15 @@ fn repair_broken_active_profile_script(dir: &Path) -> (Option<String>, Option<St
     };
 
     let script_path = dir.join("profiles").join(&file_name);
-    let Ok(script_raw) = fs::read_to_string(&script_path) else {
+    let Some(script_raw) = obs::read_opt("repair_script_read_failed", fs::read_to_string(&script_path)) else {
         return (None, saved_node);
     };
     if let Some(fixed) = repair_broken_script_text(&script_raw) {
         let bak = dir.join("profiles").join(format!("{file_name}.fd-bak"));
         if !bak.exists() {
-            let _ = fs::copy(&script_path, &bak);
+            obs::swallow("repair_script_backup_failed", fs::copy(&script_path, &bak));
         }
-        if atomic_write_text(&script_path, &fixed).is_ok() {
+        if atomic_write_text(&script_path, &fixed).log_ok("repair_script_write_failed").is_some() {
             return (
                 Some(format!("已自动修复当前订阅损坏的空脚本 {file_name}（补全 return config）")),
                 saved_node,
@@ -8576,6 +8056,42 @@ pub fn inject_claude_fixed_into_yaml_value_with_custom(
         removed_rules,
         false,
     )
+}
+
+/// FIX-06 S1：当纯 `proxy-providers` 经运行态 `fetch_proxies_raw` 核实展开后 0 合规节点时，强制把 `Claude-Fixed` 改写为 `proxies: ["REJECT"]` Fail-Closed
+pub fn enforce_fail_closed_reject_on_claude_fixed(doc: &mut serde_yaml::Value) -> bool {
+    let Some(groups) = doc
+        .as_mapping_mut()
+        .and_then(|m| m.get_mut(serde_yaml::Value::String("proxy-groups".into())))
+        .and_then(|v| v.as_sequence_mut())
+    else {
+        return false;
+    };
+    for g in groups.iter_mut() {
+        let Some(gmap) = g.as_mapping_mut() else {
+            continue;
+        };
+        let is_target = gmap
+            .get(serde_yaml::Value::String("name".into()))
+            .and_then(|v| v.as_str())
+            == Some("Claude-Fixed");
+        if is_target {
+            let has_explicit_proxies = gmap
+                .get(serde_yaml::Value::String("proxies".into()))
+                .and_then(|v| v.as_sequence())
+                .is_some_and(|s| !s.is_empty());
+            if !has_explicit_proxies {
+                gmap.remove(serde_yaml::Value::String("use".into()));
+                gmap.remove(serde_yaml::Value::String("exclude-filter".into()));
+                gmap.insert(
+                    serde_yaml::Value::String("proxies".into()),
+                    serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("REJECT".into())]),
+                );
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 全量版 YAML 注入纯函数：支持按本地 `geosite.dat` 存在性决定是否追加 `GEOSITE,google/youtube`
@@ -8844,8 +8360,8 @@ pub fn inject_claude_fixed_into_yaml_value_full(
             serde_yaml::Value::Bool(false),
         );
     }
-    let _ = harden_sniffer_and_fake_ip_filter_in_yaml_value(doc);
-    let _ = sanitize_clash_dns_deadlock_in_yaml_value(doc, true);
+    obs::swallow("inject_harden_sniffer_failed", harden_sniffer_and_fake_ip_filter_in_yaml_value(doc));
+    let _ = sanitize_clash_dns_deadlock_in_yaml_value(doc, true); // swallow-ok: 返回 bool「是否有改动」，无错误语义
 
     Ok(safe_count)
 }
@@ -8983,7 +8499,7 @@ pub fn sync_clash_profiles_selected(dir: &Path, target_node: &str, synced_groups
     let path = dir.join("profiles.yaml");
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(patched) = patch_profiles_yaml_selected(&raw, target_node, synced_groups) {
-            let _ = atomic_write_text(&path, &patched);
+            obs::swallow("profiles_selected_write_failed", atomic_write_text(&path, &patched));
         }
     }
 }
@@ -9004,7 +8520,7 @@ pub async fn sync_clash_selection_everywhere(
         return Err(err);
     }
 
-    if let Ok(proxies) = fetch_proxies_raw(endpoint).await {
+    if let Some(proxies) = fetch_proxies_raw(endpoint).await.log_ok("sync_selection_fetch_proxies_failed") {
         if let Some(primary_group) = crate::mihomo::pick_primary_user_selector_group(&proxies) {
             if let Some(v) = proxies.get(&primary_group) {
                 let contains_target = v
@@ -9015,19 +8531,19 @@ pub async fn sync_clash_selection_everywhere(
                 if contains_target {
                     let cur_now = v.get("now").and_then(|n| n.as_str()).unwrap_or("");
                     if cur_now != target_node {
-                        let _ = select_proxy_in_group(endpoint, &primary_group, target_node).await;
+                        obs::swallow("sync_selection_primary_group_failed", select_proxy_in_group(endpoint, &primary_group, target_node).await);
                     }
                     synced_groups.push(primary_group);
                 }
             }
         }
-        if let Ok(m_cfg) = fetch_configs(endpoint).await {
+        if let Some(m_cfg) = fetch_configs(endpoint).await.log_ok("sync_selection_fetch_configs_failed") {
             if m_cfg.mode.eq_ignore_ascii_case("global") {
                 let global_now = extract_proxy_group(&proxies, "GLOBAL")
                     .map(|gg| gg.now)
                     .unwrap_or_default();
                 if !global_now.eq_ignore_ascii_case("Claude-Fixed") {
-                    let _ = select_proxy_in_group(endpoint, "GLOBAL", "Claude-Fixed").await;
+                    obs::swallow("sync_selection_global_lock_failed", select_proxy_in_group(endpoint, "GLOBAL", "Claude-Fixed").await);
                 }
             }
         }
@@ -9079,7 +8595,7 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
 
     // 3. 优先采用持久化锁定的合规节点（防止后台深测临时切节点时被误抓成主选节点并污染主策略组）；
     // 其次才保留已存在 Claude-Fixed 的当前合规节点；首次建组绝不盲抄其他策略组节点，统一走最佳合规节点算法
-    let proxies_before = fetch_proxies_raw(endpoint).await.ok();
+    let proxies_before = fetch_proxies_raw(endpoint).await.log_ok("apply_rules_fetch_proxies_failed");
     let locked_candidate = preferred_locked_node
         .map(str::trim)
         .filter(|n| !n.is_empty() && !is_blocked_node_name(n))
@@ -9107,6 +8623,9 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
             .map_err(|e| format!("解析 clash-verge.yaml 失败: {e}"))?;
     let mut doc = base_doc.clone();
     let has_geosite_dat = has_valid_geosite_dat(&dir, Some(&base_doc));
+    let provider_zero_compliant = proxies_before
+        .as_ref()
+        .is_some_and(crate::mihomo::has_zero_compliant_runtime_leaf_proxies);
     let safe_count = inject_claude_fixed_into_yaml_value_full(
         &mut doc,
         lock_cf_and_stripe,
@@ -9115,10 +8634,20 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
         removed_rules,
         has_geosite_dat,
     )?;
+    if provider_zero_compliant && enforce_fail_closed_reject_on_claude_fixed(&mut doc) {
+        crate::logger::log_event(
+            "WARN",
+            "preflight",
+            "provider_zero_compliant_fail_closed",
+            None,
+            "纯 proxy-providers 订阅展开后 0 合规海外节点，已将 Claude-Fixed 回退为 REJECT Fail-Closed",
+            None,
+        );
+    }
 
     let bak_yaml = dir.join("clash-verge.yaml.fd-bak");
     if !bak_yaml.exists() {
-        let _ = fs::copy(&runtime_yaml, &bak_yaml);
+        obs::swallow("apply_rules_backup_yaml_failed", fs::copy(&runtime_yaml, &bak_yaml));
     }
     let merged_yaml = serde_yaml::to_string(&doc)
         .map_err(|e| format!("序列化 clash-verge.yaml 失败: {e}"))?;
@@ -9128,6 +8657,7 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
     // 5. 通过 Mihomo API 直接提交完整 YAML payload 强制热重载生效（失败自动降级去 GEOSITE 重试，最终失败无条件回滚磁盘）
     let mut script_note = script_note;
     if let Err(first_err) = reload_config_via_payload(endpoint, &merged_yaml).await {
+        obs::swallow_err("apply_rules_reload_failed", &first_err);
         let mut recovered = false;
         if has_geosite_dat {
             let mut fallback_doc = base_doc;
@@ -9141,6 +8671,9 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
             )
             .is_ok()
             {
+                if provider_zero_compliant {
+                    enforce_fail_closed_reject_on_claude_fixed(&mut fallback_doc);
+                }
                 if let Ok(fallback_yaml) = serde_yaml::to_string(&fallback_doc) {
                     if atomic_write_text(&runtime_yaml, &fallback_yaml).is_ok()
                         && reload_config_via_payload(endpoint, &fallback_yaml)
@@ -9148,12 +8681,12 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
                             .is_ok()
                     {
                         recovered = true;
-                        let _ = write_clash_override_script_with_custom_and_geosite(
+                        obs::swallow("apply_rules_geosite_script_failed", write_clash_override_script_with_custom_and_geosite(
                             lock_cf_and_stripe,
                             custom_claude_domains,
                             custom_reject_domains,
                             Some(false),
-                        );
+                        ));
                         script_note = format!(
                             "{script_note}；检测到 geosite.dat 不兼容已自动降级为纯域名规则并热重载成功"
                         );
@@ -9162,19 +8695,19 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
             }
         }
         if !recovered {
-            let _ = atomic_write_text(&runtime_yaml, &raw_yaml);
+            obs::swallow("apply_rules_rollback_yaml_failed", atomic_write_text(&runtime_yaml, &raw_yaml));
             return Err(format!(
                 "Mihomo 热重载拒绝了配置文件（已自动原子回滚磁盘 clash-verge.yaml 原文件）：{first_err}"
             ));
         }
     }
     // 热重载成功后再持久化关闭 config.yaml 顶层 ipv6: false
-    let _ = sync_clash_ipv6_to_disk(false);
+    obs::swallow("apply_rules_sync_ipv6_disk_failed", sync_clash_ipv6_to_disk(false));
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // 6. 恢复 Claude-Fixed 历史合规节点；若是首次建组，按最佳合规节点算法择优，并同步 Clash 主组与 profiles.yaml selected[0]=Claude-Fixed
     let mut chosen_node_note = String::new();
-    if let Ok(proxies_after) = fetch_proxies_raw(endpoint).await {
+    if let Some(proxies_after) = fetch_proxies_raw(endpoint).await.log_ok("apply_rules_fetch_after_failed") {
         if let Some(g) = extract_proxy_group(&proxies_after, "Claude-Fixed") {
             let target_node = preferred_node
                 .filter(|p| g.all.iter().any(|n| n == p))
@@ -9728,7 +9261,7 @@ fn harden_dns_and_sniffer_in_yaml_value(
     }
 
     if ensure_full_fake_ip_dns {
-        let _ = sanitize_clash_dns_deadlock_in_yaml_value(doc, true);
+        let _ = sanitize_clash_dns_deadlock_in_yaml_value(doc, true); // swallow-ok: 返回 bool「是否有改动」，无错误语义
     }
     Ok(())
 }
@@ -9746,425 +9279,16 @@ fn harden_sniffer_and_fake_ip_filter_in_yaml_value(
     harden_dns_and_sniffer_in_yaml_value(doc, false)
 }
 
-/// 一键向 clash-verge.yaml 与全局 Script.js 写入 Fake-IP DNS 配置并热重载 Mihomo + 刷新 Windows DNS 缓存（重载前后自动保留 Claude-Fixed 原选节点）
+/// 一键向 clash-verge.yaml 与全局 Script.js 写入 Fake-IP DNS 配置并热重载 Mihomo（DNS 修复专用入口，自动追踪 DNS 修复窗口）
 async fn apply_fake_ip_dns_and_reload_with_options(
     lock_cf_and_stripe: bool,
 ) -> Result<String, String> {
-    let dir = clash_verge_config_dir()
-        .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
-    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
-    let saved_cfg = crate::config::load_config(&crate::config::default_config_path());
-    let _ = write_clash_override_script_with_custom(
-        lock_cf_and_stripe,
-        &saved_cfg.custom_claude_domains,
-        &saved_cfg.custom_reject_domains,
-    );
-
-    let runtime_yaml = dir.join("clash-verge.yaml");
-    if !runtime_yaml.exists() {
-        return Err("未找到 clash-verge.yaml 生效配置文件".to_string());
-    }
-    let raw_yaml = fs::read_to_string(&runtime_yaml)
-        .map_err(|e| format!("读取 clash-verge.yaml 失败: {e}"))?;
-    let mut doc: serde_yaml::Value =
-        serde_yaml::from_str(raw_yaml.trim_start_matches('\u{feff}'))
-            .map_err(|e| format!("解析 clash-verge.yaml 失败: {e}"))?;
-    inject_fake_ip_dns_into_yaml_value(&mut doc)?;
-    let merged_yaml = serde_yaml::to_string(&doc)
-        .map_err(|e| format!("序列化 clash-verge.yaml 失败: {e}"))?;
-    atomic_write_text(&runtime_yaml, &merged_yaml)
-        .map_err(|e| format!("写入 clash-verge.yaml 失败: {e}"))?;
-
-    if let Some(ep) = discover_endpoint().await {
-        // P1-A5：热重载前快照当前 Claude-Fixed 锁定节点，重载后立即恢复，防止节点静默跳回首项
-        let prev_selected = fetch_proxies_raw(&ep)
-            .await
-            .ok()
-            .and_then(|p| extract_proxy_group(&p, "Claude-Fixed"))
-            .map(|g| g.now)
-            .filter(|n| !n.is_empty() && !is_blocked_node_name(n));
-        if let Err(reload_err) = reload_config_via_payload(&ep, &merged_yaml).await {
-            let _ = atomic_write_text(&runtime_yaml, &raw_yaml);
-            return Err(format!(
-                "Fake-IP DNS 热重载失败（已自动回滚磁盘 clash-verge.yaml 原文件）：{reload_err}"
-            ));
-        }
-        crate::engines::node_lock::restore_node_after_dns_reload(&ep, prev_selected.as_deref()).await;
-        #[cfg(windows)]
-        {
-            let _ = tokio::task::spawn_blocking(|| {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                let _ = crate::config::system_command("ipconfig")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .arg("/flushdns")
-                    .status();
-            })
-            .await;
-        }
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        Ok("已写入 dns.enhanced-mode: fake-ip 至 Clash 配置与全局脚本、热重载内核并刷新本地 DNS 缓存，正在复测 claude.ai 解析。".into())
-    } else {
-        Err("已将 Fake-IP DNS 写入磁盘配置，但 Clash Verge 当前未在线，无法热重载".into())
-    }
+    fix_flows::apply_fake_ip_dns_and_reload_with_mode(lock_cf_and_stripe, true).await
 }
 
 /// 原子写文本文件（全仓统一委托至 crate::config::atomic_write_text_safe：重解析点防护 + Win32 MoveFileExW）
 fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
     crate::config::atomic_write_text_safe(path, content, "原子写入配置文件失败")
-}
-
-/// 同步更新 Clash Verge 磁盘配置中的 mode 字段（config.yaml / clash-verge.yaml），剥离 UTF-8 BOM 并原子落盘（不触发基线写入，供撤回与急救复用）
-pub fn sync_clash_mode_to_disk_without_baseline(mode: &str) -> Result<(), String> {
-    let dir = clash_verge_config_dir()
-        .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
-    for file_name in ["config.yaml", "clash-verge.yaml"] {
-        let path = dir.join(file_name);
-        if let Ok(raw) = fs::read_to_string(&path) {
-            let clean = raw.trim_start_matches('\u{feff}');
-            let mut replaced = false;
-            let mut out: Vec<String> = clean
-                .lines()
-                .map(|line| {
-                    if !replaced && line.starts_with("mode:") {
-                        replaced = true;
-                        format!("mode: {mode}")
-                    } else {
-                        line.to_string()
-                    }
-                })
-                .collect();
-            if !replaced {
-                out.push(format!("mode: {mode}"));
-            }
-            let _ = atomic_write_text(&path, &(out.join("\n") + "\n"));
-        }
-    }
-    Ok(())
-}
-
-/// 同步更新 Clash Verge 磁盘配置中的 mode 字段（先执行 First-Write-Wins 基线捕获，防止覆盖原始 mode）
-fn sync_clash_mode_to_disk(mode: &str) -> Result<(), String> {
-    let dir = clash_verge_config_dir()
-        .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
-    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
-    sync_clash_mode_to_disk_without_baseline(mode)
-}
-
-/// 同步更新 Clash Verge 磁盘配置（config.yaml / clash-verge.yaml）顶层 ipv6 字段：
-/// 先执行 First-Write-Wins 基线捕获，再仅改顶层 `ipv6:` 行，绝不触碰缩进子键 `dns.ipv6`。
-fn sync_clash_ipv6_to_disk(ipv6_enabled: bool) -> Result<(), String> {
-    let dir = clash_verge_config_dir()
-        .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
-    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
-    for file_name in ["config.yaml", "clash-verge.yaml"] {
-        let path = dir.join(file_name);
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if crate::rollback::read_top_level_yaml_bool(&raw, "ipv6") != Some(ipv6_enabled) {
-                let updated =
-                    crate::rollback::patch_top_level_yaml_bool(&raw, "ipv6", ipv6_enabled);
-                let _ = atomic_write_text(&path, &updated);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// 纯函数：更新 verge.yaml 的 enable_tun_mode，并在开启 TUN 时同步关闭 enable_system_proxy 防止双开
-pub fn patch_verge_yaml_tun_and_sysproxy(
-    raw: &str,
-    tun_enabled: bool,
-    disable_sysproxy: bool,
-) -> String {
-    let mut tun_replaced = false;
-    let mut sys_replaced = false;
-    let mut out: Vec<String> = raw
-        .lines()
-        .map(|line| {
-            if !tun_replaced && line.starts_with("enable_tun_mode:") {
-                tun_replaced = true;
-                format!("enable_tun_mode: {tun_enabled}")
-            } else if disable_sysproxy && !sys_replaced && line.starts_with("enable_system_proxy:") {
-                sys_replaced = true;
-                "enable_system_proxy: false".to_string()
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
-    if !tun_replaced {
-        out.push(format!("enable_tun_mode: {tun_enabled}"));
-    }
-    if disable_sysproxy && !sys_replaced {
-        out.push("enable_system_proxy: false".to_string());
-    }
-    out.join("\n") + "\n"
-}
-
-/// 关闭 Windows WinINET 系统代理开关（开启纯 TUN 模式前防系统代理与 TUN 双开残留；先记录原始 ProxyEnable 基线并立即广播刷新）
-fn disable_windows_system_proxy_registry() {
-    #[cfg(windows)]
-    {
-        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
-        use winreg::RegKey;
-        if let Ok(inet) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            KEY_READ | KEY_WRITE,
-        ) {
-            let orig_enable: u32 = inet.get_value("ProxyEnable").unwrap_or(0);
-            if orig_enable != 0 {
-                crate::rollback::capture_clash_wininet_proxy_enable_if_needed(orig_enable);
-                if inet.set_value("ProxyEnable", &0u32).is_ok() {
-                    crate::rollback::notify_windows_env_and_inet_refresh();
-                }
-            }
-        }
-    }
-}
-
-/// 同步更新 Clash Verge verge.yaml 中的 enable_tun_mode（开启 TUN 时同步关闭系统代理防双开）
-fn sync_clash_verge_tun_yaml(enabled: bool) -> Result<(), String> {
-    let dir = clash_verge_config_dir()
-        .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
-    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
-    let path = dir.join("verge.yaml");
-    if let Ok(raw) = fs::read_to_string(&path) {
-        let updated = patch_verge_yaml_tun_and_sysproxy(&raw, enabled, enabled);
-        atomic_write_text(&path, &updated).map_err(|e| format!("更新 verge.yaml 失败: {e}"))?;
-    }
-    if enabled {
-        disable_windows_system_proxy_registry();
-    }
-    Ok(())
-}
-
-/// 重启 Clash Verge 前快照当前 Claude-Fixed 选中的合规节点，防止重启后换节点
-async fn snapshot_current_claude_node() -> Option<String> {
-    let ep = discover_endpoint().await?;
-    let proxies = fetch_proxies_raw(&ep).await.ok()?;
-    extract_proxy_group(&proxies, "Claude-Fixed")
-        .map(|g| g.now)
-        .filter(|n| !n.is_empty() && !is_blocked_node_name(n))
-}
-
-/// Clash Verge 重启上线后自动核查并锁回 GLOBAL → Claude-Fixed 与用户锁定节点（锁定值优先于重启前快照，快照可能已是漂移节点；策略组丢失则自动补注入）
-async fn ensure_claude_group_locked_after_restart(preferred_node: Option<&str>) -> String {
-    let Some(ep) = discover_endpoint().await else {
-        return String::new();
-    };
-    let mut proxies_opt = fetch_proxies_raw(&ep).await.ok();
-    let has_group = proxies_opt
-        .as_ref()
-        .and_then(|pm| extract_proxy_group(pm, "Claude-Fixed"))
-        .is_some();
-
-    if !has_group {
-        let saved_cfg = crate::config::load_config(&crate::config::default_config_path());
-        if apply_clash_rules_directly_and_reload_with_custom(
-            &ep,
-            saved_cfg.lock_cf_and_stripe_to_claude,
-            &saved_cfg.custom_claude_domains,
-            &saved_cfg.custom_reject_domains,
-            &[],
-            preferred_node.or(saved_cfg.locked_node_for_ip.as_deref()),
-        )
-        .await
-        .is_ok()
-        {
-            proxies_opt = fetch_proxies_raw(&ep).await.ok();
-        }
-    }
-
-    let mut notes: Vec<String> = Vec::new();
-    if let Some(proxies) = proxies_opt {
-        if let Some(g) = extract_proxy_group(&proxies, "Claude-Fixed") {
-            let target = crate::engines::node_lock::pick_locked_or_fallback_node(preferred_node, Some(&g.all))
-                .or_else(|| {
-                    if !g.now.is_empty() && !is_blocked_node_name(&g.now) {
-                        Some(g.now.clone())
-                    } else {
-                        crate::mihomo::pick_best_verified_node(&g.all)
-                    }
-                });
-            if let Some(t) = target.as_deref() {
-                if sync_clash_selection_everywhere(&ep, t).await.is_ok() && g.now != t {
-                    crate::mihomo::reset_node_drift_history(t);
-                    notes.push(format!("已恢复并同步锁定节点「{t}」"));
-                }
-            }
-        }
-        if let Ok(m_cfg) = fetch_configs(&ep).await {
-            if m_cfg.mode.eq_ignore_ascii_case("global") {
-                let global_now = extract_proxy_group(&proxies, "GLOBAL")
-                    .map(|gg| gg.now)
-                    .unwrap_or_default();
-                if !global_now.eq_ignore_ascii_case("Claude-Fixed")
-                    && select_proxy_in_group(&ep, "GLOBAL", "Claude-Fixed")
-                        .await
-                        .is_ok()
-                    {
-                        notes.push("已自动将 GLOBAL 锁回 Claude-Fixed".to_string());
-                    }
-            }
-        }
-    }
-
-    if notes.is_empty() {
-        String::new()
-    } else {
-        format!("（{}）", notes.join("，"))
-    }
-}
-
-/// 轮询等待 Clash Verge Mihomo 管道与本地代理端口上线（最多等待 max_wait_ms 毫秒）
-async fn wait_clash_online_brief(max_wait_ms: u64) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_millis(max_wait_ms);
-    loop {
-        if let Some(ep) = discover_endpoint().await {
-            let port = fetch_configs(&ep)
-                .await
-                .map(|c| c.mixed_port)
-                .unwrap_or(7890);
-            let open = tokio::task::spawn_blocking(move || {
-                TcpStream::connect_timeout(
-                    &SocketAddr::from(([127, 0, 0, 1], port)),
-                    Duration::from_millis(250),
-                )
-                .is_ok()
-            })
-            .await
-            .unwrap_or(false);
-            if open {
-                return true;
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(450)).await;
-    }
-}
-
-/// 安全开启 Clash TUN（严禁使用 taskkill /F 强杀 Clash 进程导致物理网卡残留 127.0.0.1 DNS）：
-/// 1) 若 Clash 在线，优先通过 Mihomo API `PATCH /configs {"tun":{"enable":true}}` 热开启 TUN；
-/// 2) 若 Clash 未运行，则安全拉起 Clash Verge 进程加载已写入的 `verge.yaml`；
-/// 3) 等待 Wintun 虚拟网卡与内核状态就绪。
-async fn enable_clash_tun_safely_without_kill(wait_tun: bool) -> bool {
-    if let Some(ep) = discover_endpoint().await {
-        if wait_tun {
-            let _ = patch_tun_enabled(&ep, true).await;
-        }
-    } else {
-        if !bring_clash_verge_to_front() {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-        if !wait_clash_online_brief(9000).await {
-            return false;
-        }
-        if wait_tun {
-            if let Some(ep) = discover_endpoint().await {
-                let _ = patch_tun_enabled(&ep, true).await;
-            }
-        }
-    }
-
-    if wait_tun {
-        let deadline = std::time::Instant::now() + Duration::from_millis(4000);
-        loop {
-            let tun_ok = match discover_endpoint().await {
-                Some(ep) => fetch_configs(&ep).await.map(|c| c.tun_enable).unwrap_or(false),
-                None => false,
-            };
-            let adapter_ok = tokio::task::spawn_blocking(inspect_wintun_adapter)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
-            if tun_ok && adapter_ok {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(350)).await;
-        }
-    }
-    true
-}
-
-/// 严禁再对第三方代理客户端执行 `taskkill /F` 强制硬杀，避免跳过退出钩子残留物理网卡 127.0.0.1 DNS。
-async fn restart_clash_and_wait_online(wait_tun: bool) -> bool {
-    enable_clash_tun_safely_without_kill(wait_tun).await
-}
-
-/// 检测本机是否已安装 Clash Verge Rev 客户端（供前端精准决定是否显示「下载安装」或「启动 Clash」）
-pub(crate) fn is_clash_verge_installed() -> bool {
-    #[cfg(windows)]
-    {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            candidates.push(PathBuf::from(pf).join(r"Clash Verge\clash-verge.exe"));
-        }
-        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-            candidates.push(PathBuf::from(pf86).join(r"Clash Verge\clash-verge.exe"));
-        }
-        if let Some(local_app) = dirs::data_local_dir() {
-            candidates.push(local_app.join(r"Programs\Clash Verge\clash-verge.exe"));
-            candidates.push(local_app.join(r"Clash Verge\clash-verge.exe"));
-        }
-        candidates.into_iter().any(|p| p.exists())
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-/// 安全降权启动或唤起已安装的 Clash Verge 主窗口到前台：
-/// - 严禁以管理员 High IL 直接执行 `%LOCALAPPDATA%` 等用户可写目录程序或任意同名运行进程 `.Path`（封堵 LPE）；
-/// - 所有候选路径先校验无重解析点，并统一经普通权限桌面外壳 `explorer.exe` 降权拉起（Clash Verge 单实例自动将已有窗口置前）。
-fn bring_clash_verge_to_front() -> bool {
-    #[cfg(windows)]
-    {
-        if !crate::process::is_windows_explorer_running() {
-            return false;
-        }
-        let Some(explorer_exe) = crate::process::resolve_system_explorer_exe() else {
-            return false;
-        };
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            candidates.push(PathBuf::from(pf).join(r"Clash Verge\clash-verge.exe"));
-        }
-        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-            candidates.push(PathBuf::from(pf86).join(r"Clash Verge\clash-verge.exe"));
-        }
-        if let Some(local_app) = dirs::data_local_dir() {
-            candidates.push(local_app.join(r"Programs\Clash Verge\clash-verge.exe"));
-            candidates.push(local_app.join(r"Clash Verge\clash-verge.exe"));
-        }
-
-        for path in candidates {
-            if !path.is_file() {
-                continue;
-            }
-            if crate::config::ensure_no_reparse_point_in_path(&path, "校验 Clash Verge 路径失败")
-                .is_err()
-            {
-                continue;
-            }
-            // 通过当前会话受保护的 %SystemRoot%\explorer.exe 委派执行，彻底杜绝 High IL 继承与 CWD 劫持
-            if Command::new(&explorer_exe).arg(&path).spawn().is_ok() {
-                return true;
-            }
-        }
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
 }
 
 #[cfg(test)]
@@ -12470,225 +11594,11 @@ if (
             );
         }
     }
-
-    #[test]
-    fn script_v5_upgrades_to_v6_with_tun_harden_and_custom_neutralize_roundtrips() {
-        // 1) 旧版 SCHEMA v5（无 TUN-HARDEN）标准脚本升级必须注入 TUN-HARDEN 与 v6
-        let full_v6 = render_full_override_script_with_custom_and_geosite(true, &[], &[], false);
-        let simulated_v5 = replace_marker_block(
-            &full_v6.replace("FD-CLAUDE-GUARD-SCHEMA: v6", "FD-CLAUDE-GUARD-SCHEMA: v5"),
-            SCRIPT_TUN_HARDEN_BEGIN,
-            SCRIPT_TUN_HARDEN_END,
-            "// legacy v5 without tun harden",
-        )
-        .unwrap()
-        .replace(SCRIPT_TUN_HARDEN_BEGIN, "")
-        .replace(SCRIPT_TUN_HARDEN_END, "");
-        assert!(detect_script_js_drift(Some(&simulated_v5), true).is_some());
-        let (upgraded, mode) = merge_clash_override_script(Some(&simulated_v5), true);
-        assert_eq!(mode, ScriptMergeMode::FallbackReplaced);
-        assert!(upgraded.contains("FD-CLAUDE-GUARD-SCHEMA: v6"));
-        assert!(upgraded.contains("isSafePrivateOrReservedCidr"));
-
-        // 2) 含用户自定义扩展的 Script.js 经撤回中立化后再执行合并修复，100% 保留自定义代码并恢复建组与 TUN-HARDEN
-        let custom_script = format!("{full_v6}\nconst USER_CUSTOM_CORP_RULE = \"10.88.0.0/16\";\n");
-        assert!(is_custom_user_override_script(&custom_script));
-        let dir = tempfile::tempdir().unwrap();
-        let sp = dir.path().join("Script.js");
-        fs::write(&sp, &custom_script).unwrap();
-        let _ = crate::rollback::safe_rollback_script_js_file(&sp, None).unwrap();
-        let neutralized = fs::read_to_string(&sp).unwrap();
-        assert!(neutralized.starts_with("// [FD-CLAUDE-GUARD-NEUTRALIZED]"));
-        assert!(neutralized.contains("USER_CUSTOM_CORP_RULE"));
-
-        let (remerged, rmode) = merge_clash_override_script(Some(&neutralized), true);
-        assert_eq!(rmode, ScriptMergeMode::MarkerUpdated);
-        assert!(!remerged.starts_with("// [FD-CLAUDE-GUARD-NEUTRALIZED]"));
-        assert!(remerged.contains("USER_CUSTOM_CORP_RULE"));
-        assert!(remerged.contains("isSafePrivateOrReservedCidr"));
-        assert!(remerged.contains("config[\"proxy-groups\"].unshift(claudeGroup)"));
-    }
-
-    #[test]
-    fn parse_netsh_teredo_active_ignores_client_header_rows_and_detects_real_active() {
-        // 1) 已禁用但包含 Client Refresh Interval / Client Port 字段绝不误报
-        let disabled_out = "\
-Teredo Parameters
----------------------------------------------
-Type                    : disabled
-Server Name             : win1910.ipv6.microsoft.com.
-Client Refresh Interval : 30 seconds
-Client Port             : unspecified
-State                   : offline
-Error                   : none
-";
-        assert!(!parse_netsh_teredo_active(disabled_out));
-
-        // 2) Type=disabled 但 State 为过渡态/非英文时仍应判为未启用
-        let disabled_weird_state = "\
-Type                    : disabled
-Client Refresh Interval : 30 seconds
-State                   : probe
-";
-        assert!(!parse_netsh_teredo_active(disabled_weird_state));
-
-        // 3) 默认 natawareclient 但 State=offline / dormant 判为未活跃
-        let offline_client = "\
-Type                    : natawareclient
-Client Refresh Interval : 30 seconds
-State                   : offline
-";
-        assert!(!parse_netsh_teredo_active(offline_client));
-
-        // 4) 真实活跃态（Type=enterpriseclient + State=qualified）必须检出
-        let active_qualified = "\
-Type                    : enterpriseclient
-Client Refresh Interval : 30 seconds
-State                   : qualified
-";
-        assert!(parse_netsh_teredo_active(active_qualified));
-
-        // 5) 中文键名与中文状态兼容
-        let zh_disabled = "类型 : 禁用\n状态 : 脱机\n";
-        assert!(!parse_netsh_teredo_active(zh_disabled));
-        let zh_active = "类型 : 客户端\n状态 : 已限定\n";
-        assert!(parse_netsh_teredo_active(zh_active));
-
-        // 6) PowerShell Get-NetTeredoConfiguration / Get-NetTeredoState 英文属性主路径
-        assert_eq!(parse_ps_teredo_active("Disabled", ""), Some(false));
-        assert_eq!(parse_ps_teredo_active("Disabled", "offline"), Some(false));
-        assert_eq!(parse_ps_teredo_active("Client", "qualified"), Some(true));
-        assert_eq!(
-            parse_ps_teredo_active("EnterpriseClient", "probe"),
-            Some(true)
-        );
-        assert_eq!(parse_ps_teredo_active("Client", "offline"), Some(false));
-        assert_eq!(parse_ps_teredo_active("Default", "dormant"), Some(false));
-        // Get-NetTeredoState 在禁用/无对象时 State 为空且 Type=Default，需返回 None 交由 netsh 回退确认
-        assert_eq!(parse_ps_teredo_active("Default", ""), None);
-        assert_eq!(parse_ps_teredo_active("", ""), None);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn parse_netsh_teredo_active_decodes_real_cp936_gbk_bytes_without_fail_open() {
-        // 真实中文 Windows (CP936 / GBK) 下 `netsh interface teredo show state` 原始字节夹具：
-        // - "Teredo 参数" -> b"Teredo " + [0xB2, 0xCE, 0xCA, 0xFD]
-        // - "类型" -> [0xC0, 0xE0, 0xD0, 0xCD]
-        // - "客户端刷新间隔" -> [0xBF, 0xCD, 0xBB, 0xA7, 0xB6, 0xCB, 0xCB, 0xA2, 0xD0, 0xC2, 0xBC, 0xE4, 0xB8, 0xF4]
-        // - "状态" -> [0xD7, 0xB4, 0xCC, 0xAC]
-        // 注意：中文版 Windows 的键名为 GBK 中文，而枚举值仍常为英文 disabled / client / qualified / offline
-        fn build_gbk_teredo_sample(type_val: &str, state_val: &str) -> Vec<u8> {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(b"Teredo ");
-            buf.extend_from_slice(&[0xB2, 0xCE, 0xCA, 0xFD]); // 参数
-            buf.extend_from_slice(b"\r\n---------------------------------------------\r\n");
-            buf.extend_from_slice(&[0xC0, 0xE0, 0xD0, 0xCD]); // 类型
-            buf.extend_from_slice(format!("                    : {type_val}\r\n").as_bytes());
-            buf.extend_from_slice(&[
-                0xBF, 0xCD, 0xBB, 0xA7, 0xB6, 0xCB, 0xCB, 0xA2, 0xD0, 0xC2, 0xBC, 0xE4, 0xB8, 0xF4,
-            ]); // 客户端刷新间隔
-            buf.extend_from_slice(b"          : 30 seconds\r\n");
-            buf.extend_from_slice(&[0xD7, 0xB4, 0xCC, 0xAC]); // 状态
-            buf.extend_from_slice(format!("                    : {state_val}\r\n").as_bytes());
-            buf
-        }
-
-        // 1) 已禁用：类型=disabled, 状态=offline -> 必须返回 false
-        let gbk_disabled = build_gbk_teredo_sample("disabled", "offline");
-        let decoded_disabled =
-            crate::startup_audit::decode_windows_bytes_with_code_page(&gbk_disabled, 936);
-        assert!(decoded_disabled.contains("类型"));
-        assert!(decoded_disabled.contains("状态"));
-        assert!(!parse_netsh_teredo_active(&decoded_disabled));
-
-        // 2) 真实活跃态：类型=client, 状态=qualified -> 必须返回 true；
-        //    同步反向证伪：旧的 from_utf8_lossy 会把 GBK 键名解成 U+FFFD 乱码，错误返回 false（fail-open）！
-        let gbk_active = build_gbk_teredo_sample("client", "qualified");
-        assert!(
-            !parse_netsh_teredo_active(&String::from_utf8_lossy(&gbk_active)),
-            "证伪：直接 from_utf8_lossy 解码 GBK 字节必然丢失“类型/状态”键导致漏报"
-        );
-        let decoded_active =
-            crate::startup_audit::decode_windows_bytes_with_code_page(&gbk_active, 936);
-        assert!(decoded_active.contains("类型"));
-        assert!(decoded_active.contains("状态"));
-        assert!(
-            parse_netsh_teredo_active(&decoded_active),
-            "按 CP936 解码 GBK 字节后必须检出 client+qualified 活跃 Teredo"
-        );
-
-        // 3) 未连接态：类型=client, 状态=offline -> 必须返回 false
-        let gbk_offline = build_gbk_teredo_sample("client", "offline");
-        let decoded_offline =
-            crate::startup_audit::decode_windows_bytes_with_code_page(&gbk_offline, 936);
-        assert!(!parse_netsh_teredo_active(&decoded_offline));
-
-        // 4) 若当前宿主机 OEM 代码页本身为 CP936（中文 Windows），端到端验证默认 OEM 解码入口同样命中
-        let oem_cp = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
-        if oem_cp == 936 {
-            assert!(!parse_netsh_teredo_active_bytes(&gbk_disabled));
-            assert!(parse_netsh_teredo_active_bytes(&gbk_active));
-            assert!(!parse_netsh_teredo_active_bytes(&gbk_offline));
-        }
-    }
-
-    #[test]
-    fn post_fix_recheck_failure_message_appends_real_reason_and_ipv6_probe_hint() {
-        let base_msg = "已禁用 Windows 物理网卡 ms_tcpip6 绑定与 Teredo/6to4/ISATAP 隧道，并写入 DisabledComponents=0x21。";
-        let ipv6_probe_fail = PreflightItem {
-            id: "sys_ipv6".into(),
-            part: CheckPart::Must,
-            cat: "2. Windows 系统环境（改系统）".into(),
-            icon: "ipv6".into(),
-            mode: "管理员一键 + 实测".into(),
-            title: "Windows 网卡 IPv6 禁用".into(),
-            status: CheckStatus::Fail,
-            summary: "[FD_ERR_4649] 严重：真实外网 IPv6 探针可直连出网，存在真实本地 IP 泄漏风险！".into(),
-            evidence: String::new(),
-            guide: String::new(),
-            fix_label: None,
-            is_kill_item: true,
-            is_failover: false,
-        };
-        let out = format_post_fix_recheck_failure_message("sys_ipv6", base_msg, Some(&ipv6_probe_fail));
-        assert!(out.contains("但复测仍未通过：[FD_ERR_4649]"));
-        assert!(out.contains("ipv6: false"));
-        assert!(out.contains("Tailscale"));
-
-        // 非 IPv6 项仅附带真实复测摘要，不误附 IPv6 提示
-        let mut generic_fail = ipv6_probe_fail.clone();
-        generic_fail.id = "node_dns".into();
-        generic_fail.is_kill_item = false;
-        generic_fail.summary = "DNS 仍未落入 Fake-IP 网段".into();
-        let out_dns = format_post_fix_recheck_failure_message("node_dns", "已尝试写入 Fake-IP。", Some(&generic_fail));
-        assert!(out_dns.contains("但复测仍未通过：DNS 仍未落入 Fake-IP 网段"));
-        assert!(!out_dns.contains("Tailscale"));
-    }
-
-    #[tokio::test]
-    #[ignore = "真机只读 preflight 分项耗时基准测试（连续 5 轮打印每一项毫秒耗时与中位数）"]
-    async fn live_preflight_timing_breakdown() {
-        let cfg = crate::config::load_config(&crate::config::default_config_path());
-        let mut totals = Vec::new();
-        for round in 1..=5 {
-            let bundle = run_all_preflight_checks(&cfg, 0).await;
-            totals.push(bundle.timings.total_ms);
-            println!(
-                "[ROUND {round}] total={}ms | must={}/{} opt={}/{} | {}",
-                bundle.timings.total_ms,
-                bundle.snapshot.must_passed,
-                bundle.snapshot.must_total,
-                bundle.snapshot.opt_passed,
-                bundle.snapshot.opt_total,
-                serde_json::to_string(&bundle.timings).unwrap()
-            );
-        }
-        totals.sort_unstable();
-        let med = totals[totals.len() / 2];
-        println!("[SUMMARY] totals={totals:?} median={med}ms");
-    }
 }
 
 #[cfg(test)]
 mod tests_config_honesty;
+
+#[cfg(test)]
+#[path = "fix03_s1_tests.rs"]
+mod fix03_s1_tests;

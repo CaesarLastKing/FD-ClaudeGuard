@@ -129,18 +129,53 @@ fn is_kyc_blocked(status: Option<&str>) -> bool {
     is_kyc_blocked_status(status)
 }
 
-/// 三方共享真源：判定日志行（已转小写）是否命中官方实锤封号 / 强制吊销特征
-pub fn is_confirmed_ban_log_line(lower: &str) -> bool {
-    lower.contains("account_banned")
-        || lower.contains("account_suspended")
-        || lower.contains("organization_disabled")
-        || lower.contains("ban_evasion")
-        || lower.contains("signups_disabled")
-        || lower.contains("oauth token revoked")
-        || lower.contains("forced_renewal")
-        || (lower.contains("400") && lower.contains("invalid_grant"))
-        || (lower.contains("permission_error")
-            && (lower.contains("len=130") || lower.contains("len=123")))
+/// 三方共享真源：判定日志行是否命中官方实锤封号 / 强制吊销特征（统一委托 `log_line_classifier` 排除布尔 `false`、成功续期、`len=1300` 与单独 `400 invalid_grant`）
+pub fn is_confirmed_ban_log_line(line: &str) -> bool {
+    crate::account_audit::log_line_classifier::classify_claude_log_line(line)
+        .is_confirmed_account_ban
+}
+
+fn build_confirmed_ban_disambiguation(
+    line: &str,
+    err_code_lower: &str,
+    facts: &AccountFacts,
+) -> Option<DisambiguatedRisk> {
+    let cls = crate::account_audit::log_line_classifier::classify_claude_log_line(line);
+    let confirmed_ban = matches!(
+        err_code_lower,
+        "account_banned" | "account_suspended" | "organization_disabled" | "ban_evasion"
+    ) || cls.is_confirmed_account_ban;
+    if !confirmed_ban {
+        return None;
+    }
+    let is_org_disabled = err_code_lower == "organization_disabled"
+        || (err_code_lower.is_empty() && cls.is_organization_disabled);
+    let (chip, title, explanation) = if is_org_disabled {
+        (
+            "403 消歧 · 组织停用".into(),
+            "官方返回当前工作空间/组织已停用（organization_disabled）".into(),
+            "属于组织/Team 级停用限制（未必代表个人主账号全局封禁）；若同一账号关联其他健康组织可在官方网页核实，换登其他账号前建议先备份清理本机残留。".into(),
+        )
+    } else {
+        (
+            "403 消歧 · 实锤封号".into(),
+            "官方返回账号封禁或强制吊销（account_banned）".into(),
+            "命中官方实锤封禁特征；若需继续使用原号请前往官方申诉渠道核实（清理本机记录不会解除云端限制），若准备换登其他账号请先双端备份清理防连坐。".into(),
+        )
+    };
+    Some(DisambiguatedRisk {
+        category: Http403Category::AccountBannedConfirmed,
+        risk_level: DisambiguatedRiskLevel::Critical,
+        denoised: false,
+        chip_label: chip,
+        title,
+        explanation,
+        basis_source: if facts.is_banned == Some(true) {
+            DataSource::OfficialProbe
+        } else {
+            DataSource::LocalConfig
+        },
+    })
 }
 
 /// 三方共享真源：判定日志行（已转小写）是否命中带凭证 403 / 引导接口 403 高危特征
@@ -168,25 +203,9 @@ pub fn disambiguate_403(input: &Log403Input<'_>, facts: &AccountFacts) -> Disamb
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
 
-    // 7. 官方实锤封号（最高优先级）
-    let confirmed_ban = matches!(
-        err_code_lower.as_str(),
-        "account_banned" | "account_suspended" | "organization_disabled" | "ban_evasion"
-    ) || is_confirmed_ban_log_line(&lower);
-    if confirmed_ban {
-        return DisambiguatedRisk {
-            category: Http403Category::AccountBannedConfirmed,
-            risk_level: DisambiguatedRiskLevel::Critical,
-            denoised: false,
-            chip_label: "403 消歧 · 实锤封号".into(),
-            title: "官方返回账号封禁或强制吊销（account_banned）".into(),
-            explanation: "命中官方实锤封禁特征，强烈建议在彻底备份清理本机桌面端与 CLI 目录前不要同机切换备用号。".into(),
-            basis_source: if facts.is_banned == Some(true) {
-                DataSource::OfficialProbe
-            } else {
-                DataSource::LocalConfig
-            },
-        };
+    // 7. 官方实锤封号 / 组织停用（最高优先级）
+    if let Some(ban_risk) = build_confirmed_ban_disambiguation(input.raw_line, &err_code_lower, facts) {
+        return ban_risk;
     }
 
     // 6. 官方门户验证受限（待核验，与永久封号严格区分）
@@ -258,7 +277,8 @@ pub fn disambiguate_403(input: &Log403Input<'_>, facts: &AccountFacts) -> Disamb
         || lower.contains("oauth failed"))
         && lower.contains("permission_error"))
         || (lower.contains("permission_error")
-            && (lower.contains("len=164") || lower.contains("len=156")))
+            && (crate::account_audit::log_line_classifier::has_exact_len_token(&lower, 164)
+                || crate::account_audit::log_line_classifier::has_exact_len_token(&lower, 156)))
         || (lower.contains("subscription_details") && lower.contains("missing permissions"));
     if oauth_perm_403 {
         let is_verified_free_plan = facts.plan_source == DataSource::OfficialProbe
@@ -323,7 +343,8 @@ pub fn disambiguate_403(input: &Log403Input<'_>, facts: &AccountFacts) -> Disamb
         || lower.contains("invalid authorization")
         || lower.contains("authentication_error")
         || lower.contains("session_stale_relogin")
-        || lower.contains("no sessionkey cookie found");
+        || lower.contains("no sessionkey cookie found")
+        || crate::account_audit::log_line_classifier::is_plain_invalid_grant_session_expired(&lower);
     if session_expired {
         return DisambiguatedRisk {
             category: Http403Category::SessionExpired403,

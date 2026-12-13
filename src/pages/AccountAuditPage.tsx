@@ -23,8 +23,7 @@ import {
   SEVEN_DAY_RESET_MAX_MS,
   formatDurationAge,
   formatResetCountdown,
-  isQuotaResetOutOfBounds,
-  resolveAgeHours,
+  isQuotaResetOutOfBounds, resolveAgeHours,
 } from "@/lib/protocol";
 import {
   formatRenewLabelForDisplay,
@@ -32,151 +31,26 @@ import {
   isStoreManagedRenewLabel,
   isSubscriptionExpired,
   payWindowSummary as formatPayWindowSummary,
+  pickTrustedCloudSubscriptionAgeSeed,
 } from "@/lib/subscriptionDisplay";
 import { LogAnalysisPage } from "@/pages/LogAnalysisPage";
+import { LogMonitorCard } from "@/pages/audit/LogMonitorCard";
+import {
+  buildMinimalProbePayload,
+  canFallbackCliAges,
+  clampPct,
+  extractSkFromInput,
+  formatBytesReadable,
+  formatHistoryTimestamp,
+  formatKycPendingDetail,
+  isKycPendingOrBlocked,
+  resolveLiveAgeHours,
+  resolveLogUnreadVisual,
+  scoreColorCss,
+  type AuditGroupView,
+} from "@/pages/audit/accountAuditHelpers";
 import { useGuardStore } from "@/stores/guardStore";
 import type { AccountAuditReport, ArchivedAccountSummary } from "@/types/guard";
-
-function formatHistoryTimestamp(ms: number): string {
-  if (!ms || Number.isNaN(ms)) return "未知时间";
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
-    d.getHours()
-  )}:${pad(d.getMinutes())}`;
-}
-
-function isKycPendingOrBlocked(status?: string | null): boolean {
-  if (!status) return false;
-  const s = status.trim().toLowerCase();
-  if (!s) return false;
-  return s !== "verified" && s !== "approved" && s !== "not_required";
-}
-
-function formatKycPendingDetail(status: string): string {
-  const s = status.trim().toLowerCase();
-  if (s === "expired") {
-    return "实名验证已过期（待重新完成 KYC · 未通过前属高敏态）";
-  }
-  if (s === "failed" || s === "declined" || s === "rejected") {
-    return `实名验证未通过 (${status}) · 风险偏高，请核实官方提示`;
-  }
-  return `待完成 Persona 实名验证 (${status}) · 未通过前属高敏态`;
-}
-
-function extractSkFromInput(raw: string): string | null {
-  if (!raw) return null;
-  const m = raw.match(/sk-ant-sid[0-9a-zA-Z_-]{16,}/);
-  return m ? m[0] : null;
-}
-
-interface MetricAction {
-  label: string;
-  primary?: boolean;
-  disabled?: boolean;
-  busy?: boolean;
-  onClick?: () => void;
-}
-
-interface MetricCell {
-  k: string;
-  v: string;
-  cls: "ok" | "warn" | "danger";
-  boxState?: "" | "is-warn" | "is-danger";
-  /** 工具无法自动检测时贴克制中性灰「无法自动检测」标签 */
-  manual?: boolean;
-  btn?: MetricAction;
-}
-
-interface ReadonlyCell {
-  k: string;
-  v: string;
-  cls?: "" | "warn";
-  boxState?: "" | "is-warn";
-}
-
-interface AuditGroupView {
-  part: "user" | "tool";
-  id: string;
-  icon: React.ReactNode;
-  prefix: string;
-  prefixCls: "redline" | "warn-exp" | "privacy-low";
-  title: string;
-  status: "ok" | "pending" | "warn" | "danger";
-  statusText: string;
-  summary: string;
-  isSkPanel?: boolean;
-  readonlyMetrics?: ReadonlyCell[];
-  cols?: 1 | 2 | 3;
-  metrics?: MetricCell[];
-  advice?: string;
-  allowReverify?: boolean;
-  /** 展开区右下角简洁跳转按钮（如「查看宝典详解 →」「前往控制台 →」） */
-  footerAction?: {
-    label: string;
-    testId?: string;
-    onClick: () => void;
-  };
-}
-
-function formatBytesReadable(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
-}
-
-function scoreColorCss(colorToken: string): { pillCls: string; barColor: string } {
-  switch (colorToken) {
-    case "red":
-      return { pillCls: "s-crit", barColor: "var(--bad-dot)" };
-    case "orange":
-      return { pillCls: "s-mid", barColor: "var(--warning-dot)" };
-    case "amber":
-      return { pillCls: "s-watch", barColor: "var(--warning-dot)" };
-    default:
-      return { pillCls: "s-safe", barColor: "var(--ok-dot)" };
-  }
-}
-
-/** 唯一前端单号隔离回退真源：严格对齐后端 `allow_cli_ages` 白名单（含无 UUID 封号 bound_org 回退） */
-function canFallbackCliAges(r: AccountAuditReport): boolean {
-  const src = r.primarySource;
-  if (src !== "cli" && src !== "cli_stale" && src !== "cli_and_desktop") {
-    return false;
-  }
-  if (!r.cloudVerified) return true;
-  const cliOrg = r.local.claudeJson.orgUuidPrefix8?.trim().toLowerCase();
-  const cloudOrg = (r.cloudSnapshot?.orgIdPrefix8 ?? r.orgIdPrefix8)?.trim().toLowerCase();
-  return Boolean(cliOrg && cloudOrg && cliOrg === cloudOrg);
-}
-
-/**
- * 实时视图挂机时钟推进（R2-FE-P1-2 严格主源锁定）：
- * - 当后端聚合字段 `explicitHours != null` 时，**只基于后端真源做线性时钟推进**，绝不用次级 `iso` 反向覆写后端聚合值（守住 `inferred_sub_pair` 覆盖与 `cli > cloud` 锁源）；
- * - 仅当 `explicitHours == null`（兼容旧历史快照）时，才回退解析 `iso`。
- */
-function resolveLiveAgeHours(
-  explicitHours: number | null | undefined,
-  iso: string | null | undefined,
-  auditedAtMs: number,
-  nowMs: number,
-  isHistory: boolean,
-): number | null {
-  if (typeof explicitHours === "number" && Number.isFinite(explicitHours) && explicitHours >= 0) {
-    const base = Math.floor(explicitHours);
-    if (!isHistory && auditedAtMs > 0 && nowMs > auditedAtMs) {
-      const extraHours = Math.floor((nowMs - auditedAtMs) / 3_600_000);
-      return base + Math.max(0, extraHours);
-    }
-    return base;
-  }
-  return resolveAgeHours(null, iso, nowMs);
-}
-
-function clampPct(pct: number | null | undefined): number {
-  if (typeof pct !== "number" || !Number.isFinite(pct)) return 0;
-  return Math.max(0, Math.min(100, pct));
-}
 
 export function AccountAuditPage() {
   const report = useGuardStore((s) => s.accountAudit);
@@ -223,8 +97,11 @@ export function AccountAuditPage() {
   const pendingMismatchSkRef = useRef<string>("");
   const ownedMismatchModalIdRef = useRef<number | null>(null);
   const historyReqSeqRef = useRef(0);
+  const viewingHistoryOrgRef = useRef<string | null>(null);
+  const inFlightHistoryOrgRef = useRef<string | null>(null);
 
   busyKeyRef.current = busyKey;
+  viewingHistoryOrgRef.current = viewingHistoryOrg;
 
   const isViewingHistory = Boolean(viewingHistoryOrg && historyReport);
   const activeReport = isViewingHistory ? historyReport : report;
@@ -274,7 +151,9 @@ export function AccountAuditPage() {
 
   const handleSelectCurrentAccount = () => {
     historyReqSeqRef.current += 1;
+    inFlightHistoryOrgRef.current = null;
     setHistoryLoading(false);
+    viewingHistoryOrgRef.current = null;
     setViewingHistoryOrg(null);
     setHistoryReport(null);
     setSubTab("audit");
@@ -283,11 +162,13 @@ export function AccountAuditPage() {
   const handleSelectHistoryAccount = async (item: ArchivedAccountSummary) => {
     if (historyLoading) return;
     const seq = ++historyReqSeqRef.current;
+    inFlightHistoryOrgRef.current = item.orgPrefix8;
     setHistoryLoading(true);
     try {
       const loaded = await ipc.getAccountAuditHistoryReport(item.orgPrefix8);
       if (!mountedRef.current || seq !== historyReqSeqRef.current) return;
       if (loaded) {
+        viewingHistoryOrgRef.current = item.orgPrefix8;
         setViewingHistoryOrg(item.orgPrefix8);
         setHistoryReport(loaded);
         setForceSkInputMode(false);
@@ -300,6 +181,7 @@ export function AccountAuditPage() {
       pushToast("加载历史档案失败", String(err), "danger");
     } finally {
       if (mountedRef.current && seq === historyReqSeqRef.current) {
+        inFlightHistoryOrgRef.current = null;
         setHistoryLoading(false);
       }
     }
@@ -328,19 +210,33 @@ export function AccountAuditPage() {
       onPrimary: async () => {
         try {
           const nextList = await ipc.deleteAccountAuditHistory(item.orgPrefix8);
-          if (viewingHistoryOrg?.toLowerCase() === item.orgPrefix8.toLowerCase()) {
-            setViewingHistoryOrg(null);
-            setHistoryReport(null);
+          const deletedLower = item.orgPrefix8.toLowerCase();
+          // 若被删档案正处于慢查询在途或当前查看态，立即失效在途 seq 并清理详情区，防止旧快照复活
+          if (inFlightHistoryOrgRef.current?.toLowerCase() === deletedLower) {
+            historyReqSeqRef.current += 1;
+            inFlightHistoryOrgRef.current = null;
+            if (mountedRef.current) setHistoryLoading(false);
           }
-          if (report) {
-            const curOrg = report.orgIdPrefix8?.toLowerCase();
-            setAccountAudit({
-              ...report,
-              archivedAccounts: nextList.filter(
-                (a) => !curOrg || a.orgPrefix8.toLowerCase() !== curOrg
-              ),
-            });
+          if (viewingHistoryOrgRef.current?.toLowerCase() === deletedLower) {
+            viewingHistoryOrgRef.current = null;
+            if (mountedRef.current) {
+              setViewingHistoryOrg(null);
+              setHistoryReport(null);
+            }
           }
+          // 仅基于最新 store 中的 accountAudit 局部替换 archivedAccounts，避免旧闭包覆盖新报告或误递增 reqSeq
+          useGuardStore.setState((s) => {
+            if (!s.accountAudit) return s;
+            const curOrg = s.accountAudit.orgIdPrefix8?.toLowerCase();
+            return {
+              accountAudit: {
+                ...s.accountAudit,
+                archivedAccounts: nextList.filter(
+                  (a) => !curOrg || a.orgPrefix8.toLowerCase() !== curOrg
+                ),
+              },
+            };
+          });
           pushToast("已删除历史账号档案", `已移除 ${label} (${item.orgPrefix8}) 的历史记录。`, "ok");
         } catch (err) {
           pushToast("删除历史记录失败", String(err), "danger");
@@ -377,6 +273,7 @@ export function AccountAuditPage() {
     return () => {
       mountedRef.current = false;
       historyReqSeqRef.current += 1;
+      inFlightHistoryOrgRef.current = null;
       pendingMismatchSkRef.current = "";
       setSkInput("");
       if (ownedMismatchModalIdRef.current != null) {
@@ -391,8 +288,10 @@ export function AccountAuditPage() {
     setGuideOpen(false);
     // P2-3 + P2-5：若当前正在查看历史归档快照，先作废在途历史加载并清理 historyReport，切回本机实时档案
     historyReqSeqRef.current += 1;
+    inFlightHistoryOrgRef.current = null;
     setHistoryLoading(false);
-    if (viewingHistoryOrg || historyReport) {
+    if (viewingHistoryOrgRef.current || historyReport) {
+      viewingHistoryOrgRef.current = null;
       setViewingHistoryOrg(null);
       setHistoryReport(null);
     }
@@ -493,76 +392,6 @@ export function AccountAuditPage() {
     }
   };
 
-  /** PROBE-01 + R2-P1-14 + Zone-B P1-2：纯 sessionKey 原样传递；若粘贴了 Copy as cURL，保留 Sec-Ch-Ua* RFC 8941 结构化双引号并以单引号安全包裹最小白名单头与伴生 Cookie 传入 IPC */
-  const buildMinimalProbePayload = (raw: string, sk: string): string => {
-    const trimmed = raw.trim();
-    if (!/curl\s|-H\s|--header|-b\s|--cookie/i.test(trimmed)) {
-      return sk;
-    }
-    const norm = trimmed
-      .replace(/\^\\"/g, '\\"')
-      .replace(/\^"/g, '\\"')
-      .replace(/\^%/g, "%")
-      .replace(/\^&/g, "&");
-    const safeHeaders: string[] = [];
-    const rawCookies: string[] = [];
-    const headerRe = /(?:-H|--header)\s+(?:'([^'\r\n]+)'|"((?:\\.|[^"\\\r\n])+)")/gi;
-    let hm: RegExpExecArray | null;
-    while ((hm = headerRe.exec(norm)) !== null) {
-      const rawLine = (hm[1] ?? hm[2] ?? "").replace(/\\"/g, '"');
-      const idx = rawLine.indexOf(":");
-      if (idx <= 0) continue;
-      const k = rawLine.slice(0, idx).trim().toLowerCase();
-      const v = rawLine
-        .slice(idx + 1)
-        .trim()
-        .replace(/[\r\n']/g, "");
-      if (!v) continue;
-      if (
-        k === "user-agent" ||
-        k === "sec-ch-ua" ||
-        k === "sec-ch-ua-mobile" ||
-        k === "sec-ch-ua-platform" ||
-        k === "accept-language"
-      ) {
-        safeHeaders.push(`-H '${k}: ${v.slice(0, 240)}'`);
-      } else if (k === "cookie") {
-        rawCookies.push(v);
-      }
-    }
-    const cookieRe = /(?:-b|--cookie)\s+(?:'([^'\r\n]+)'|"((?:\\.|[^"\\\r\n])+)")/gi;
-    let cm: RegExpExecArray | null;
-    while ((cm = cookieRe.exec(norm)) !== null) {
-      const cStr = cm[1] ?? cm[2] ?? "";
-      if (cStr) rawCookies.push(cStr);
-    }
-    const allowedCookies = new Set([
-      "cf_clearance",
-      "__cf_bm",
-      "_cfuvid",
-      "anthropic-device-id",
-      "ant-did",
-      "lastactiveorg",
-      "activitysessionid",
-    ]);
-    const keptCookies: string[] = [`sessionKey=${sk}`];
-    for (const blob of rawCookies) {
-      for (const part of blob.split(";")) {
-        const eq = part.indexOf("=");
-        if (eq <= 0) continue;
-        const ck = part.slice(0, eq).trim();
-        const cv = part.slice(eq + 1).trim();
-        if (cv && cv.length <= 2048 && !/[\r\n"';\\]/.test(cv) && allowedCookies.has(ck.toLowerCase())) {
-          keptCookies.push(`${ck}=${cv}`);
-        }
-      }
-    }
-    if (safeHeaders.length === 0 && keptCookies.length <= 1) {
-      return sk;
-    }
-    return `curl "https://claude.ai/api/organizations" ${safeHeaders.join(" ")} -b "${keptCookies.join("; ")}"`;
-  };
-
   const handleVerifyCloud = async (allowSwitchPrimary = false) => {
     if (!extractedSk) return;
     const minimalPayload = buildMinimalProbePayload(skInput, extractedSk);
@@ -658,6 +487,7 @@ export function AccountAuditPage() {
   const unreadCriticalCount = hasExplicitLogSplit
     ? (snapshot.unreadLogCritical ?? 0)
     : unreadLogsCount;
+  const logVisual = resolveLogUnreadVisual(unreadLogsCount, unreadCriticalCount);
   const autoAckInFlightRef = useRef(false);
   const autoAckedSigRef = useRef<string | null>(null);
   // 30 秒轻量时钟刷新，避免 5h / 7d 额度倒计时与云端核验相对时间长期冻结
@@ -675,6 +505,9 @@ export function AccountAuditPage() {
       autoAckedSigRef.current = null;
       return;
     }
+    if (!report || loading || auditError || report.logFlowItems.length === 0) {
+      return;
+    }
     if (unreadLogsCount <= 0) {
       autoAckedSigRef.current = null;
       return;
@@ -682,8 +515,10 @@ export function AccountAuditPage() {
     if (unreadCriticalCount > 0) {
       return;
     }
-    const allIds = report?.logFlowItems.map((i) => i.id) ?? [];
-    const batchSig = `${unreadLogsCount}:${allIds.join(",")}`;
+    const nonCritIds = report.logFlowItems
+      .filter((i) => i.chipTone !== "danger")
+      .map((i) => i.id);
+    const batchSig = `${unreadLogsCount}:${nonCritIds.join(",")}`;
     if (autoAckInFlightRef.current || autoAckedSigRef.current === batchSig) {
       return;
     }
@@ -691,11 +526,11 @@ export function AccountAuditPage() {
     autoAckedSigRef.current = batchSig;
     void useGuardStore
       .getState()
-      .ackAllLogIds(allIds)
+      .ackAllLogIds(nonCritIds, true)
       .finally(() => {
         autoAckInFlightRef.current = false;
       });
-  }, [subTab, unreadLogsCount, unreadCriticalCount, report]);
+  }, [subTab, unreadLogsCount, unreadCriticalCount, report, loading, auditError]);
 
   // 组装上下两段共 7 项（严格对齐 v12 结构；查看历史快照时展示该历史账号的评估详情并保护本机写操作）
   const groups = useMemo<AuditGroupView[]>(() => {
@@ -724,20 +559,12 @@ export function AccountAuditPage() {
             isViewingHistory,
           )
         : null;
-    const subHours = isFreePlan
-      ? null
+    // R2-UX-1 + P2-01：严禁回退本地 .claude.json 或无 source 的历史云端快照推算当期时长，仅认 current_period_start
+    const subHours = isFreePlan ? null
       : cur.subscriptionAgeHours != null
       ? resolveLiveAgeHours(cur.subscriptionAgeHours, null, cur.auditedAtMs, nowRefMs, isViewingHistory)
       : subDays != null
-      ? resolveLiveAgeHours(
-          (allowCliIsoFallback ? local.claudeJson.subscriptionAgeHours : null) ??
-            cloudSnapshot?.subscriptionAgeHours,
-          (allowCliIsoFallback ? local.claudeJson.subscriptionCreatedAt : null) ??
-            cloudSnapshot?.subscriptionCreatedAt,
-          cur.auditedAtMs,
-          nowRefMs,
-          isViewingHistory,
-        )
+      ? resolveLiveAgeHours(...pickTrustedCloudSubscriptionAgeSeed(cloudSnapshot), cur.auditedAtMs, nowRefMs, isViewingHistory)
       : null;
     const regAgeText = formatDurationAge(regHours, regDays);
     const subAgeText = isFreePlan ? null : formatDurationAge(subHours, subDays);
@@ -792,6 +619,7 @@ export function AccountAuditPage() {
       : typeof cur.inNewAcctWindow === "boolean"
       ? cur.inNewAcctWindow
       : regDays != null && regDays < 7;
+    // R2-UX-1：24h 支付复审窗仅采信本机升级跃迁观测或官方当期起点（首次订阅日已从源头剔除）
     const inPayWindow = isViewingHistory && typeof cur.inPayWindow === "boolean"
       ? cur.inPayWindow
       : !isFreePlan &&
@@ -2136,28 +1964,17 @@ export function AccountAuditPage() {
             )}
             <span>
               {snap.isBanned
-                ? "账号已封禁"
-                : chatRestricted
-                ? "对话受限"
-                : chatUnknown
-                ? "对话探测未完成"
-                : stale
-                ? `对话可用${staleTag}`
-                : "对话可用"}
+                ? snap.activeFlagTypes?.includes("organization_disabled") ? "组织已停用" : "账号已封禁"
+                : chatRestricted ? "对话受限" : chatUnknown ? "对话探测未完成" : stale ? `对话可用${staleTag}` : "对话可用"}
             </span>
           </div>
           <div className="audit-pstat-sub">
             {snap.isBanned
-              ? snap.appealsRedirectEnabled
-                ? "官方实锤封禁 · 允许提交申诉"
-                : "官方实锤封禁 · 无申诉入口"
-              : chatRestricted
-              ? "对话接口实锤受限 · 请核实官方提示"
-              : chatUnknown
-              ? "本次网络或 CF 波动未测通对话域，可稍后重验"
-              : stale
-              ? "核验超 7 天，建议重验刷新"
-              : "对话畅通 · 无封禁限制"}
+              ? snap.activeFlagTypes?.includes("organization_disabled")
+                ? "当前组织已停用 · 可前往官方支持核实"
+                : snap.appealsRedirectEnabled ? "官方实锤封禁 · 允许提交申诉" : "官方实锤受限 · 可经官方申诉渠道核实"
+              : chatRestricted ? "对话接口实锤受限 · 请核实官方提示" : chatUnknown ? "本次网络或 CF 波动未测通对话域，可稍后重验"
+              : stale ? "核验超 7 天，建议重验刷新" : "对话畅通 · 无封禁限制"}
           </div>
         </div>
 
@@ -2445,7 +2262,9 @@ export function AccountAuditPage() {
             className="guard-btn guard-btn-flat guard-btn-sm"
             onClick={() => {
               historyReqSeqRef.current += 1;
+              inFlightHistoryOrgRef.current = null;
               setHistoryLoading(false);
+              viewingHistoryOrgRef.current = null;
               setViewingHistoryOrg(null);
               setHistoryReport(null);
               void refreshAccountAudit(false);
@@ -2475,16 +2294,24 @@ export function AccountAuditPage() {
               role="tab"
               aria-selected={subTab === "logs"}
               data-testid="tab-account-logs"
-              className={`audit-seg-btn ${subTab === "logs" ? "active" : ""}`}
+              className={`audit-seg-btn ${subTab === "logs" ? "active" : logVisual.segHintClass}`}
               onClick={() => setSubTab("logs")}
             >
-              <span>实时日志</span>
-              {unreadLogsCount > 0 && (
+              {logVisual.level !== "none" && (
                 <span
-                  className="guard-chip guard-chip-warn tabular"
+                  data-testid="tab-account-logs-dot"
+                  className={logVisual.dotClass}
+                  style={{ width: 5.5, height: 5.5 }}
+                />
+              )}
+              <span>实时日志</span>
+              {logVisual.badgeCount > 0 && (
+                <span
+                  data-testid="tab-account-logs-badge"
+                  className={`${logVisual.chipClass} tabular`}
                   style={{ height: 17, padding: "0 5px", fontSize: 10 }}
                 >
-                  {unreadLogsCount}
+                  {logVisual.badgeCount}
                 </span>
               )}
             </button>
@@ -2918,68 +2745,13 @@ export function AccountAuditPage() {
               );
             })()}
 
-            <div className="audit-history-section" data-testid="audit-log-monitor-section">
-              <div className="audit-pane-hd">
-                <span
-                  className="audit-pane-title"
-                  style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
-                >
-                  <Activity size={11.5} strokeWidth={1.6} />
-                  <span>日志监控</span>
-                </span>
-              </div>
-
-              <button
-                type="button"
-                data-testid="audit-pulse-card"
-                className="audit-live-pulse"
-                onClick={() => setSubTab("logs")}
-              >
-                <div
-                  style={{
-                    width: "100%",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    fontSize: 12,
-                    fontWeight: 500,
-                    color: "var(--text-strong)",
-                  }}
-                >
-                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span className={`guard-dot ${unreadLogsCount > 0 ? "warn" : ""}`} />
-                    实时异常日志流
-                  </span>
-                  <span
-                    className="tabular"
-                    style={{
-                      fontSize: 11,
-                      flexShrink: 0,
-                      color: unreadLogsCount > 0 ? "var(--warning)" : "var(--text-3)",
-                    }}
-                  >
-                    {unreadLogsCount} 未读
-                  </span>
-                </div>
-                <div style={{ fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.48 }}>
-                  {report.local.desktop.cookie403Hits > 0
-                    ? `捕获 ${report.local.desktop.cookie403Hits} 条退出回传 Cookie 403 高危前兆；${report.denoisedOauth403Count} 条 OAuth 403 已降噪。`
-                    : report.local.desktop.cfShield403Hits > 0
-                    ? `403 消歧：${report.local.desktop.cfShield403Hits} 条 CF 入口盾（非封号）；${report.denoisedOauth403Count} 条背景 OAuth 403 已自动降噪。`
-                    : unreadLogsCount > 0
-                    ? `捕获 ${unreadLogsCount} 条待核异常事件（含鉴权 / 403 预警，未降噪）；另有 ${
-                        report.denoisedOauth403Count
-                      } 条背景 OAuth 403 已静默降噪。`
-                    : nonDenoisedLogCount > 0
-                    ? `近 24 小时已确认留档 ${nonDenoisedLogCount} 条历史记录（未读已清零）；另有 ${report.denoisedOauth403Count} 条背景 OAuth 403 已静默降噪。`
-                    : `近 24 小时日志平稳；${report.denoisedOauth403Count} 条背景 OAuth 403 已静默降噪。`}
-                </div>
-                <div style={{ fontSize: 11.5, color: "var(--primary)", fontWeight: 500 }}>
-                  进入日志流 →
-                </div>
-              </button>
-            </div>
+            <LogMonitorCard
+              report={report}
+              unreadLogsCount={unreadLogsCount}
+              nonDenoisedLogCount={nonDenoisedLogCount}
+              logVisual={logVisual}
+              onOpenLogs={() => setSubTab("logs")}
+            />
           </div>
 
           <div className="audit-foot-hint">
@@ -3062,28 +2834,11 @@ export function AccountAuditPage() {
                     profileRegHours,
                     viewReport.accountAgeDays,
                   );
-                  const profileSubHours = isFreeAccount
-                    ? null
+                  const profileSubHours = isFreeAccount ? null
                     : viewReport.subscriptionAgeHours != null
-                    ? resolveLiveAgeHours(
-                        viewReport.subscriptionAgeHours,
-                        null,
-                        viewReport.auditedAtMs,
-                        profileNowMs,
-                        isViewingHistory,
-                      )
+                    ? resolveLiveAgeHours(viewReport.subscriptionAgeHours, null, viewReport.auditedAtMs, profileNowMs, isViewingHistory)
                     : rawDays != null
-                    ? resolveLiveAgeHours(
-                        (allowProfileCliFallback
-                          ? viewReport.local.claudeJson.subscriptionAgeHours
-                          : null) ?? viewReport.cloudSnapshot?.subscriptionAgeHours,
-                        (allowProfileCliFallback
-                          ? viewReport.local.claudeJson.subscriptionCreatedAt
-                          : null) ?? viewReport.cloudSnapshot?.subscriptionCreatedAt,
-                        viewReport.auditedAtMs,
-                        profileNowMs,
-                        isViewingHistory,
-                      )
+                    ? resolveLiveAgeHours(...pickTrustedCloudSubscriptionAgeSeed(viewReport.cloudSnapshot), viewReport.auditedAtMs, profileNowMs, isViewingHistory)
                     : null;
                   const profileSubText = isFreeAccount
                     ? null
@@ -3219,8 +2974,8 @@ export function AccountAuditPage() {
                             }}
                             title={
                               viewReport.cloudVerified
-                                ? "云端实时核验 · 点击切换「订阅时长」与「到期/续费日」"
-                                : "本机缓存套餐（点击「云端核验」可刷新）· 点击切换「订阅时长」与「预计续费日」"
+                                ? "云端实时核验 · 点击切换「当期周期」与「到期/续费日」"
+                                : "本机缓存套餐（点击「云端核验」可刷新）· 点击切换「当期周期」与「续费状态」"
                             }
                             onClick={() => setSubShowExpire((v) => !v)}
                           >
@@ -3466,20 +3221,31 @@ export function AccountAuditPage() {
                     </label>
                     <button
                       type="button"
-                      className="guard-btn guard-btn-flat guard-btn-sm"
+                      data-testid="btn-ack-all-logs"
+                      className={logVisual.ackBtnClass}
                       onClick={async () => {
-                        if (unreadLogsCount <= 0) {
+                        if (logVisual.badgeCount <= 0) {
                           pushToast("未读角标已清零", "当前已无待核未读提醒。", "ok");
                           return;
                         }
                         const allIds = report.logFlowItems.map((i) => i.id);
-                        const ok = await useGuardStore.getState().ackAllLogIds(allIds);
+                        const ok = await useGuardStore.getState().ackAllLogIds(allIds, false);
                         if (ok) {
                           pushToast("已全部标为已读", "未读角标已同步清零。", "ok");
                         }
                       }}
                     >
-                      全部标为已读
+                      {logVisual.level !== "none" && (
+                        <span
+                          aria-hidden="true"
+                          className={logVisual.dotClass}
+                          style={{ width: 5.5, height: 5.5 }}
+                        />
+                      )}
+                      <span>全部标为已读</span>
+                      {logVisual.badgeCount > 0 && (
+                        <span aria-hidden="true">({logVisual.badgeCount})</span>
+                      )}
                     </button>
                   </div>
                 </div>

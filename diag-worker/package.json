@@ -2,6 +2,7 @@
   "name": "fd-claude-guard-diag-worker",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "description": "FD Claude Guard 脱敏诊断日志与排障工单接收服务（Cloudflare Worker + D1）",
   "scripts": {
     "dev": "wrangler dev",

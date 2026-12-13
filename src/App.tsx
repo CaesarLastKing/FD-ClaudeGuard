@@ -3,6 +3,7 @@ import { CleanConfirmModal } from "@/components/CleanConfirmModal";
 import { PlaybookDrawer } from "@/components/PlaybookDrawer";
 import { RiskModal } from "@/components/RiskModal";
 import { SettingsModal } from "@/components/SettingsModal";
+import { resolveKillSwitchToastCopy } from "@/components/settings/securityPolicies";
 import { Sidebar } from "@/components/Sidebar";
 import { SupportModal } from "@/components/SupportModal";
 import { ToastStack } from "@/components/ToastStack";
@@ -119,13 +120,9 @@ export function App() {
     register(ipc.listenStartupAuditUpdated((rep) => setStartupAudit(rep)));
     register(
       ipc.listenKillswitch((ks) => {
-        if (ks.active) {
-          pushToast(
-            "已触发 4 层紧急热熔断",
-            ks.reason || `已强制掐断 ${ks.claudeConnectionsClosed} 条连接并封死出站防回传`,
-            "danger",
-            { durationMs: 8000 }
-          );
+        const toast = resolveKillSwitchToastCopy(ks, "event");
+        if (toast) {
+          pushToast(toast.title, toast.body, toast.type, { durationMs: 8000 });
         }
       })
     );

@@ -536,6 +536,17 @@ body.hud-window-body,
   filter: brightness(0.96);
 }
 
+.guard-btn-warn-soft {
+  background: var(--warning-soft);
+  color: var(--warning-fg);
+  border: 1px solid var(--warning-border);
+  box-shadow: none;
+  font-weight: 500;
+}
+.guard-btn-warn-soft:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
 .guard-btn-secondary {
   background: var(--bg-card);
   color: var(--text-strong);
@@ -845,11 +856,11 @@ body.hud-window-body,
 .node-col-head,
 .node-row-grid {
   display: grid;
-  grid-template-columns: 196px 114px 84px 118px 118px 106px 72px;
+  grid-template-columns: 190px 116px 82px 112px 110px 98px 138px;
   justify-content: space-between;
   align-items: center;
   column-gap: 10px;
-  min-width: 900px;
+  min-width: 906px;
 }
 
 .conn-col-head,

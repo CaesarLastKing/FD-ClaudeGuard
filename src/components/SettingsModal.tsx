@@ -1,26 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import {
-  ArrowRight,
-  Check,
-  CheckCircle2,
-  Copy,
-  Download,
-  ExternalLink,
-  Globe,
-  Info,
-  LifeBuoy,
-  Loader2,
-  Monitor,
-  Play,
-  RefreshCw,
-  Shield,
-  ShieldAlert,
-  ShieldCheck,
-  SlidersHorizontal,
-  X,
+  ArrowRight, Check, CheckCircle2, Copy, Download, ExternalLink, Globe, Info, LifeBuoy, Loader2,
+  Monitor, Play, RefreshCw, Shield, ShieldAlert, ShieldCheck, SlidersHorizontal, X,
 } from "lucide-react";
 import { XBrandIcon } from "@/components/SupportModal";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
+import {
+  resolveKillSwitchToastCopy,
+  resolveKillSwitchUiCopy,
+  SECURITY_FLOW_STEPS,
+  SECURITY_POLICY_LAYERS,
+  SECURITY_POLICY_OVERVIEW_TITLE,
+} from "@/components/settings/securityPolicies";
 import { ipc } from "@/lib/ipc";
 import {
   OFFICIAL_AUTHOR_X_HANDLE,
@@ -312,7 +303,7 @@ export function SettingsModal() {
 
   const busy = busyKey !== null;
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.5.4";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.5.8";
 
   const showPopover = (el: HTMLElement, title: string, body: string) => {
     const rect = el.getBoundingClientRect();
@@ -467,7 +458,7 @@ export function SettingsModal() {
       setUploadCooldownSec(Math.ceil(MANUAL_UPLOAD_COOLDOWN_MS / 1000));
       pushToast(
         `脱敏诊断日志已上传 · 单号 ${res.ticketId}`,
-        `已脱敏上传 ${Math.max(1, Math.round(res.uploadedBytes / 1024))} KB 诊断摘要（强脱敏长期留存用于排障追踪），反馈问题时附上该单号即可精准定位。`,
+        `已脱敏上传 ${Math.max(1, Math.round(res.uploadedBytes / 1024))} KB 诊断摘要，反馈问题时附上该单号即可精准定位。`,
         "ok",
         {
           durationMs: 8000,
@@ -578,12 +569,9 @@ export function SettingsModal() {
     } else {
       setBusyKey("killswitch");
       try {
-        const ks = await ipc.triggerKillswitch("用户在系统设置安全策略页手动触发 4 层紧急防回传");
-        pushToast(
-          "已激活 4 层紧急防回传熔断",
-          `已掐断 ${ks.claudeConnectionsClosed} 条连接、强杀 ${ks.killedProcesses} 个进程并清扫 ${ks.telemetryClearedBytes} B 遥测缓存。`,
-          "danger"
-        );
+        const ks = await ipc.triggerKillswitch("用户在系统设置安全策略页手动触发紧急防回传");
+        const toast = resolveKillSwitchToastCopy(ks, "manual");
+        if (toast) pushToast(toast.title, toast.body, toast.type);
       } catch (err) {
         pushToast("触发紧急熔断失败", String(err), "danger");
       } finally {
@@ -1094,7 +1082,7 @@ export function SettingsModal() {
                       <span className="s-sec-note">上报与导出前自动全量脱敏，绝不碰对话与代码</span>
                     </div>
                     <div className="guard-card">
-                      {/* 真实脱敏诊断日志自动上传开关（Cloudflare Worker + D1，强脱敏长期留存，随时可关） */}
+                      {/* 脱敏故障诊断日志自动上传开关（仅控制诊断日志，与常驻匿名在线心跳完全解耦） */}
                       {(() => {
                         const autoUploadOn = Boolean(
                           config.telemetryToolDiagEnabled || config.telemetryClaudeSummaryEnabled
@@ -1120,21 +1108,21 @@ export function SettingsModal() {
                                 <span className="s-row-title">允许自动上传脱敏诊断日志</span>
                                 {renderInfoBtn(
                                   "允许自动上传脱敏诊断日志",
-                                  "包含两类匿名脱敏数据（云端强脱敏长期留存用于排障与统计，可随时一键关闭）：① 真实故障（如 4 层热熔断、修复失败、封号实锤报错）低频强脱敏摘要（每日上限 10 条）；② 自检全绿后/每 30 分钟/退出时的极简匿名活跃心跳（仅含 8 位匿名安装哈希、版本号、系统架构、常驻/护航时长分钟数，服务端仅保留网段脱敏 IP 与国家码）。绝不采集对话、代码、明文邮箱或 Token。"
+                                  "遇到严重异常（如 4 层热熔断、一键修复失败或封号实锤报错）时，低频自动上报经本地脱敏后的故障摘要（每日上限 10 条），用于快速定位版本缺陷与优化防护策略。绝不采集对话、代码、明文邮箱或 Token；本机 Clash 在线时强制仅经本地代理发送，绝不直连。"
                                 )}
                               </div>
                               <div className="s-row-desc">
-                                遇严重异常时低频上报强脱敏诊断及匿名活跃计数（长期留存，随时可一键关闭）
+                                遇严重异常时低频上报脱敏故障摘要，帮助快速定位并修复兼容问题
                               </div>
                             </div>
                             <div className="s-row-ctrl">
                               <span
                                 className={`guard-chip ${
-                                  autoUploadOn ? "guard-chip-pass" : "guard-chip-neutral"
+                                  autoUploadOn ? "guard-chip-pass" : "guard-chip-warn"
                                 }`}
-                                style={{ minWidth: 66 }}
+                                style={{ minWidth: 66, whiteSpace: "nowrap" }}
                               >
-                                {autoUploadOn ? "已开启" : "已关闭"}
+                                {autoUploadOn ? "已开启" : "强烈建议开启"}
                               </span>
                               <button
                                 type="button"
@@ -1151,6 +1139,12 @@ export function SettingsModal() {
                           </div>
                         );
                       })()}
+
+                      {renderBuiltinRow(
+                        "匿名版本与在线心跳",
+                        "仅统计版本号与防护运行状态，用于保障版本兼容性与更新评估",
+                        "系统内置常驻（不可关闭）：仅发送极简匿名运行心跳（含随机匿名安装哈希、版本号与防护运行时长），不包含任何账号、对话、代码或个人身份信息；本机 Clash 在线时强制仅经本地代理发送，绝不回落直连。"
+                      )}
 
                       {renderBuiltinRow(
                         "敏感信息自动脱敏处理",
@@ -1241,7 +1235,7 @@ export function SettingsModal() {
                         }}
                       >
                         <Shield size={13.5} strokeWidth={1.6} style={{ color: "var(--primary)" }} />
-                        <span>核心特色 · 4 层纵深防护与 2 秒热熔断闭环</span>
+                        <span>{SECURITY_POLICY_OVERVIEW_TITLE}</span>
                       </span>
                       <span style={{ fontSize: 11, color: "var(--text-3)" }}>
                         灰蓝开关为系统常驻 · 亮蓝开关可按需调节
@@ -1249,51 +1243,24 @@ export function SettingsModal() {
                     </div>
 
                     <div className="s-flow-steps">
-                      <div className="s-flow-step">
-                        <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, fontWeight: 500, color: "var(--text-strong)", whiteSpace: "nowrap" }}>
-                          <span className="s-flow-step-num tabular">1</span>
-                          <span>启动前拦裸奔</span>
-                        </div>
-                        <div style={{ marginTop: 3, fontSize: 10.5, color: "var(--text-2)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                          必须项未全绿禁止直连
-                        </div>
-                      </div>
-                      <div style={{ color: "var(--text-4)", display: "grid", placeItems: "center" }}>
-                        <ArrowRight size={11.5} strokeWidth={1.7} />
-                      </div>
-                      <div className="s-flow-step">
-                        <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, fontWeight: 500, color: "var(--text-strong)", whiteSpace: "nowrap" }}>
-                          <span className="s-flow-step-num tabular">2</span>
-                          <span>运行中锁链路</span>
-                        </div>
-                        <div style={{ marginTop: 3, fontSize: 10.5, color: "var(--text-2)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                          业务域入 Fixed + 查脱组
-                        </div>
-                      </div>
-                      <div style={{ color: "var(--text-4)", display: "grid", placeItems: "center" }}>
-                        <ArrowRight size={11.5} strokeWidth={1.7} />
-                      </div>
-                      <div className="s-flow-step is-accent">
-                        <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, fontWeight: 500, color: "var(--text-strong)", whiteSpace: "nowrap" }}>
-                          <span className="s-flow-step-num tabular">3</span>
-                          <span>异常断流秒热熔断</span>
-                        </div>
-                        <div style={{ marginTop: 3, fontSize: 10.5, color: "var(--text-2)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                          毫秒级熔断 + 防火墙封出站
-                        </div>
-                      </div>
-                      <div style={{ color: "var(--text-4)", display: "grid", placeItems: "center" }}>
-                        <ArrowRight size={11.5} strokeWidth={1.7} />
-                      </div>
-                      <div className="s-flow-step">
-                        <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, fontWeight: 500, color: "var(--text-strong)", whiteSpace: "nowrap" }}>
-                          <span className="s-flow-step-num tabular">4</span>
-                          <span>强杀后防回传</span>
-                        </div>
-                        <div style={{ marginTop: 3, fontSize: 10.5, color: "var(--text-2)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                          清遥测 + 250ms 盯防
-                        </div>
-                      </div>
+                      {SECURITY_FLOW_STEPS.map((step, idx) => (
+                        <Fragment key={step.num}>
+                          {idx > 0 && (
+                            <div style={{ color: "var(--text-4)", display: "grid", placeItems: "center" }}>
+                              <ArrowRight size={11.5} strokeWidth={1.7} />
+                            </div>
+                          )}
+                          <div className={`s-flow-step ${step.accent ? "is-accent" : ""}`}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11.5, fontWeight: 500, color: "var(--text-strong)", whiteSpace: "nowrap" }}>
+                              <span className="s-flow-step-num tabular">{step.num}</span>
+                              <span>{step.title}</span>
+                            </div>
+                            <div style={{ marginTop: 3, fontSize: 10.5, color: "var(--text-2)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                              {step.desc}
+                            </div>
+                          </div>
+                        </Fragment>
+                      ))}
                     </div>
                   </div>
 
@@ -1303,7 +1270,7 @@ export function SettingsModal() {
                       <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                         <span className="s-sec-title">用户紧急措施</span>
                         <span className={`guard-chip ${snapshot.killSwitchActive ? "guard-chip-fail" : "guard-chip-pass"}`}>
-                          {snapshot.killSwitchActive ? "熔断封锁中" : "自动守护待命"}
+                          {resolveKillSwitchUiCopy(snapshot.killSwitchActive, snapshot.killSwitchFirewallApplied).settingsChipLabel}
                         </span>
                       </div>
                       <span className="s-sec-note">自动检测并触发，极端异常时用户也可手动触发</span>
@@ -1334,17 +1301,15 @@ export function SettingsModal() {
                           <div className="s-row-info">
                             <div className="s-row-top">
                               <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text-strong)" }}>
-                                4 层紧急熔断控制
+                                紧急熔断控制
                               </span>
                               {renderInfoBtn(
-                                "4 层紧急熔断控制",
-                                "平时由 L3 自动策略静默检测并触发；若你在极端异常时刻需要立即手动断网，点击右侧「手动触发熔断」将毫秒级掐断全部 Claude 连接、写入 Defender 防火墙阻断规则并开启防复活盯防。确认网络安全后点「解除熔断保护」恢复。"
+                                "紧急熔断控制",
+                                "平时由 L3 自动策略静默检测并触发；若你在极端异常时刻需要立即手动断网，点击右侧「手动触发熔断」将毫秒级掐断全部 Claude 连接、尝试写入 Defender 防火墙阻断规则并开启防复活盯防。确认网络安全后点「解除熔断保护」恢复。"
                               )}
                             </div>
                             <div className="s-row-desc">
-                              {snapshot.killSwitchActive
-                                ? "防火墙已封锁 Claude 全部出站并锁定防复活，确认网络恢复后可解除"
-                                : "一键强制掐断全部 Claude 连接、防火墙封死出站并启动防复活盯防"}
+                              {resolveKillSwitchUiCopy(snapshot.killSwitchActive, snapshot.killSwitchFirewallApplied).settingsRowDesc}
                             </div>
                           </div>
                         </div>
@@ -1362,166 +1327,69 @@ export function SettingsModal() {
                     </div>
                   </div>
 
-                  {/* L1：入口防线 */}
-                  <div>
-                    <div className="s-sec-hd">
-                      <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                        <span className="s-layer-tag tabular">L1</span>
-                        <span className="s-sec-title">入口防线 · 启动前与切网拦截</span>
-                      </div>
-                      <span className="s-sec-note">先检门禁 → 再拦裸奔 → 再护唤醒切网</span>
-                    </div>
-                    <div className="guard-card">
-                      {renderBuiltinRow(
-                        "启动前必须项硬门禁",
-                        "未通过代理、TUN、Fake-IP、IPv6、出口与卫生体检前锁定安全启动",
-                        "系统内置强门禁（不可关闭）：涵盖代理端口、Claude-Fixed 策略组、TUN 虚拟网卡、Fake-IP 防 DNS 泄漏、IPv6 禁用、出口合规与封号污染排查，全部通过后才放行「安全启动 Claude」。"
-                      )}
-                      {renderBuiltinRow(
-                        "防裸奔自动接管",
-                        "代理离线、禁区直连、多号混登等致命红灯时自动拦截；普通待确认黄灯仅提醒不误杀",
-                        "系统内置入口防护（不可关闭）：检测到代理离线、禁区/直连、多账号混登或封号污染等致命红灯风险下启动 Claude 时，500ms 内自动写入防火墙拦截并唤起控制台；若仅存在单号待确认、脚本建议升级等软性黄灯提醒，则仅温和提示绝不误杀你的正常 Claude 会话。"
-                      )}
-                      {renderBuiltinRow(
-                        "休眠唤醒 / 切网 15 秒预阻断",
-                        "电脑醒来或切换网络时先暂停联网，等代理稳了自动放行",
-                        "系统内置切网防护（不可关闭）：监听笔记本合盖唤醒或切换 Wi-Fi 瞬间，先挂上最长 15 秒临时出站保护；待 Clash 命名管道、TUN 虚拟网卡与白名单节点全部复测通过后毫秒级自动放行，超时未恢复自动转入熔断。"
-                      )}
-                    </div>
-                  </div>
-
-                  {/* L2：链路防线 */}
-                  <div>
-                    <div className="s-sec-hd">
-                      <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                        <span className="s-layer-tag tabular">L2</span>
-                        <span className="s-sec-title">链路防线 · 业务域锁 Fixed 与防串线</span>
-                      </div>
-                      <span className="s-sec-note">同步业务域 → 锁盾/支付 → 实时查脱组 → 敏感期锁区</span>
-                    </div>
-                    <div className="guard-card">
-                      {renderBuiltinRow(
-                        "业务域名与桥接进程自动同步至 Claude-Fixed",
-                        "自动把 Claude 全家桶域名、KYC 域与桥接进程更新至 Fixed，并屏蔽 14 条遥测域",
-                        "系统内置规则引擎（不可关闭）：无损增量更新 Clash 覆写脚本 Script.js（保留你自定义的 AGY/Google 规则），自动将 claude.ai、api.anthropic.com、anthropic.org、clau.de、withpersona.com 及 Claude/chrome-native-host 进程锁死在手动策略组 Claude-Fixed，并在规则层 REJECT 拦截 14 条第三方纯遥测域名。"
-                      )}
-                      {renderBuiltinRow(
-                        "同步锁定人机盾与 Stripe 支付至 Claude-Fixed",
-                        "网页弹盾或升级付费时也走同一个 Claude 节点，防双 IP 串线",
-                        "系统内置同源锁（不可关闭）：将 challenges.cloudflare.com、stripe.com、stripe.network 常驻写入 Claude-Fixed 规则并即时生效，防止弹盾或绑卡付费发生双 IP 串线。"
-                      )}
-                      {renderBuiltinRow(
-                        "实时连接脱组监测与落地 IP 漂移审计",
-                        "持续盯防 Claude 实时连接流，抓出脱组直连、禁区落地与未收录新域",
-                        "系统内置实时雷达（不可关闭）：毫秒级扫描 Mihomo 活跃连接，识别走 DIRECT 或脱出 Claude-Fixed 的异常连接并标红告警，同步比对历史落地 IP 检测静默换区，并自动标出 Claude.exe 发起的未收录新域。"
-                      )}
-                      {renderSwitchRow({
-                        configKey: "calm24h",
-                        title: "新号 / 刚付费 24h 冷静保护",
-                        desc: "新号或刚付费前 24 小时禁切节点、加强 401/403 监控",
-                        fullDesc:
-                          "用于新注册账号或刚升级付费后的前 24 小时审核敏感期：开启后切换节点将弹出高危拦截确认，并提高 401/403 与高并发监控级别，助你平稳度过异步风控审核。",
-                        badge: { text: "按需开启", tone: "neutral" },
-                        checked: config.calm24h,
-                      })}
-                      {renderSwitchRow({
-                        configKey: "allowTunRouteExclude",
-                        title: "企业双 VPN 兼容（放行 TUN 排除网段）",
-                        desc: "默认关闭防公网 CIDR 旁路泄漏；仅企业内网双 VPN 共存时开启",
-                        fullDesc:
-                          "默认关闭（最安全）：强制锁定 tun.strict-route: true、any:53 DNS 劫持并剥离非私网 route-exclude-address，防止真实公网 IP 从排除路由旁路逃逸。仅当办公机同时运行企业内网 VPN 且必须保留自定义 TUN 排除网段时按需开启。",
-                        badge: { text: "兼容选项", tone: "neutral" },
-                        checked: Boolean(config.allowTunRouteExclude),
-                      })}
-                    </div>
-                  </div>
-
-                  {/* L3：断流防线 */}
-                  <div>
-                    <div className="s-sec-hd">
-                      <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                        <span className="s-layer-tag tabular">L3</span>
-                        <span className="s-sec-title">断流防线 · 实时监测与 2 秒热熔断</span>
-                      </div>
-                      <span className="s-sec-note">先监测发现 → 再 2 秒自动掐流封出站</span>
-                    </div>
-                    <div className="guard-card">
-                      {renderBuiltinRow(
-                        "事件驱动 + 15 分钟全量巡检双引擎",
-                        "断连/关 TUN/切网毫秒级响应，后台每 15 分钟自动复测外网与官方状态",
-                        "系统内置双引擎调度（不可关闭）：代理断连、网卡切换、休眠唤醒与高危日志报错均毫秒级即时响应；后台每 15 分钟静默复测一次外网出口、DNS 与 Anthropic 官方服务状态页，第一时间区分官方宕机与本地风控。"
-                      )}
-                      {renderBuiltinRow(
-                        "异常自动紧急断流（4 层热熔断）",
-                        "代理断开、关 TUN、脱组或切禁区时，2 秒内切断全部 Claude 出站",
-                        "系统内置核心熔断（不可关闭）：Claude 运行中一旦检测到代理意外离线、TUN 关闭、节点切入禁区或流量脱组，2 秒内自动触发 4 层热熔断，立刻通过 Clash 掐断现有连接，同时写入 Windows Defender 规则 FDClaudeGuard_KillSwitch_* 封死出站，100% 止损。"
-                      )}
-                    </div>
-                  </div>
-
-                  {/* L4：收口防线 */}
-                  <div>
-                    <div className="s-sec-hd">
-                      <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                        <span className="s-layer-tag tabular">L4</span>
-                        <span className="s-sec-title">收口防线 · 防回传、进程防复活与自愈留痕</span>
-                      </div>
-                      <span className="s-sec-note">清队列 → 防复活 → 事务押运 → 退出防呆 → 归因审计</span>
-                    </div>
-                    <div className="guard-card">
-                      {renderBuiltinRow(
-                        "熔断恢复前强杀并清遥测缓存",
-                        "恢复联网前先杀进程清空待发缓存，防止风险记录补发",
-                        "系统内置防回传收口（不可关闭 · 仅熔断恢复时触发）：恢复网络前先直接强杀 Claude 进程并清空 ~/.claude/telemetry/ 离线缓存，避免断网期间积攒的报错记录在重连瞬间集中补发给 Anthropic。"
-                      )}
-
-                      <div className="s-row">
-                        <div className="s-row-info">
-                          <div className="s-row-top">
-                            <span className="s-row-title">强杀防复活盯防时长（Kill-Hold）</span>
-                            {renderInfoBtn(
-                              "强杀防复活盯防时长（Kill-Hold）",
-                              "每次手动或自动强杀 Claude 后，后台以 250ms 频率盯防全部关联进程树（含 MSIX 与 Chrome 桥接宿主），冒头即强杀并自动顺延 +15 秒；点击「安全启动 Claude」前会自动优雅释放。"
-                            )}
-                          </div>
-                          <div className="s-row-desc">强杀 Claude 后持续盯防，防止后台悄悄自启复活</div>
+                  {/* L1～L4：全链路 4 层纵深防护 */}
+                  {SECURITY_POLICY_LAYERS.map((group) => (
+                    <div key={group.layer}>
+                      <div className="s-sec-hd">
+                        <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                          <span className="s-layer-tag tabular">{group.layer}</span>
+                          <span className="s-sec-title">{group.title}</span>
                         </div>
-                        <div className="in-seg" style={{ height: 27 }} data-testid="settings-kill-hold-selector">
-                          {([30, 45, 60] as const).map((secs) => (
-                            <button
-                              key={secs}
-                              type="button"
-                              className={`in-seg-btn tabular ${(config.killHoldSeconds ?? 45) === secs ? "active" : ""}`}
-                              style={{ fontSize: 11.5, padding: "0 9px" }}
-                              onClick={() =>
-                                void updateConfig({ killHoldSeconds: secs }, `防复活盯防时长 (${secs}s)`)
-                              }
-                            >
-                              {secs}s
-                            </button>
-                          ))}
-                        </div>
+                        <span className="s-sec-note">{group.note}</span>
                       </div>
-
-                      {renderBuiltinRow(
-                        "事务级押运锁与卸载 / 退出自愈",
-                        "清理备份与切节点全程防复活，正常退出与卸载自动清防火墙规则",
-                        "系统内置安全阀（不可关闭）：执行备份清理、快照还原或切节点期间自动锁死 Claude 进程防止文件占用或偷跑；正常退出确认或通过 Windows 卸载本软件时，自动清空所有 FDClaudeGuard_KillSwitch_* 防火墙规则与计划任务，绝不自锁电脑。"
-                      )}
-
-                      {renderBuiltinRow(
-                        "安全退出防呆提醒",
-                        "关闭工具或代理前，如果 Claude 仍在后台会弹窗提醒",
-                        "系统内置防呆保护（不可关闭）：准备关闭本启动器或停用代理前，若检测到 Claude 仍有后台残留进程，立即弹出防呆确认窗，支持一键先强杀再安全退出，避免工具退了但 Claude 还在后台裸连。"
-                      )}
-
-                      {renderBuiltinRow(
-                        "72h 风控日志归因审计",
-                        "实时识别 401/403/429 与跨号污染并过滤无关噪音",
-                        "系统内置本地审计（不可关闭）：只读监听 Claude 本地日志，精准识别 401/403/429 限流、封号污染残留与跨 orgId 混号竞态，自动过滤合盖休眠与第三方 503 等无关噪音。"
-                      )}
+                      <div className="guard-card">
+                        {group.items.map((item) => {
+                          if (item.kind === "builtin") {
+                            return (
+                              <Fragment key={item.title}>
+                                {renderBuiltinRow(item.title, item.desc, item.fullDesc)}
+                              </Fragment>
+                            );
+                          }
+                          if (item.kind === "switch") {
+                            return (
+                              <Fragment key={item.configKey}>
+                                {renderSwitchRow({
+                                  configKey: item.configKey,
+                                  title: item.title,
+                                  desc: item.desc,
+                                  fullDesc: item.fullDesc,
+                                  badge: { text: item.badgeText, tone: "neutral" },
+                                  checked: item.getChecked(config),
+                                })}
+                              </Fragment>
+                            );
+                          }
+                          return (
+                            <div key={item.title} className="s-row">
+                              <div className="s-row-info">
+                                <div className="s-row-top">
+                                  <span className="s-row-title">{item.title}</span>
+                                  {renderInfoBtn(item.title, item.fullDesc)}
+                                </div>
+                                <div className="s-row-desc">{item.desc}</div>
+                              </div>
+                              <div className="in-seg" style={{ height: 27 }} data-testid="settings-kill-hold-selector">
+                                {([30, 45, 60] as const).map((secs) => (
+                                  <button
+                                    key={secs}
+                                    type="button"
+                                    className={`in-seg-btn tabular ${(config.killHoldSeconds ?? 45) === secs ? "active" : ""}`}
+                                    style={{ fontSize: 11.5, padding: "0 9px" }}
+                                    onClick={() =>
+                                      void updateConfig({ killHoldSeconds: secs }, `防复活盯防时长 (${secs}s)`)
+                                    }
+                                  >
+                                    {secs}s
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
+                  ))}
                 </>
               )}
 
