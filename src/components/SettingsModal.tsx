@@ -303,7 +303,7 @@ export function SettingsModal() {
 
   const busy = busyKey !== null;
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.5.8";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.5.17";
 
   const showPopover = (el: HTMLElement, title: string, body: string) => {
     const rect = el.getBoundingClientRect();
@@ -954,7 +954,7 @@ export function SettingsModal() {
                   <div>
                     <div className="s-sec-hd">
                       <span className="s-sec-title">悬浮窗、通知与开机自启</span>
-                      <span className="s-sec-note">苔绿标建议保持开启</span>
+                      <span className="s-sec-note">建议保持以下项开启</span>
                     </div>
                     <div className="guard-card">
                       {renderSwitchRow({
@@ -963,7 +963,7 @@ export function SettingsModal() {
                         desc: "桌面常驻看节点、额度与守护状态，支持拖拽与拖至屏幕边缘自动靠边",
                         fullDesc:
                           "开启后在桌面显示轻量悬浮状态窗，实时查看实时额度、出口节点、日志与流量异常；卡片与圆形样式可在下方设置切换，两种形态均支持任意拖拽与靠边收起。",
-                        badge: config.showHud ? { text: "已开启", tone: "ok" } : { text: "建议开启", tone: "warn" },
+                        badge: config.showHud ? undefined : { text: "建议开启", tone: "warn" },
                         checked: config.showHud,
                       })}
                       <div className="s-row" data-testid="settings-hud-style-row">
@@ -1009,7 +1009,7 @@ export function SettingsModal() {
                         desc: "悬浮窗隐藏时发系统通知提醒，危急熔断不受静音影响",
                         fullDesc:
                           "当悬浮窗隐藏或贴边收起时，通过 Windows 原生通知推送预警；关闭此开关仅静音普通预警，遇到防火墙熔断或防裸奔拦截仍会强制强提醒。",
-                        badge: config.notifyEnabled ? { text: "已开启", tone: "ok" } : { text: "建议开启", tone: "warn" },
+                        badge: config.notifyEnabled ? undefined : { text: "建议开启", tone: "warn" },
                         checked: config.notifyEnabled,
                       })}
                       {renderSwitchRow({
@@ -1018,7 +1018,7 @@ export function SettingsModal() {
                         desc: "随系统开机在后台静默启动，先于 Claude 建立代理保护",
                         fullDesc:
                           "通过 Windows 高权限计划任务随开机静默启动守护引擎，确保在打开 Claude 之前就已建立防裸奔与网络监听。",
-                        badge: config.bootStart ? { text: "已开启", tone: "ok" } : { text: "建议开启", tone: "warn" },
+                        badge: config.bootStart ? undefined : { text: "建议开启", tone: "warn" },
                         checked: config.bootStart,
                       })}
                       {renderSwitchRow({
@@ -1027,7 +1027,7 @@ export function SettingsModal() {
                         desc: config.bootStart
                           ? "开机不弹出大窗口，只在桌面安静显示悬浮状态卡（依赖开机自启）"
                           : "需先开启上方「开机自动启动」后才可配置此项",
-                        badge: config.bootHudOnly ? { text: "已开启", tone: "ok" } : { text: "建议开启", tone: "warn" },
+                        badge: config.bootHudOnly ? undefined : { text: "建议开启", tone: "warn" },
                         checked: config.bootHudOnly,
                         disabled: !config.bootStart,
                       })}
@@ -1116,14 +1116,14 @@ export function SettingsModal() {
                               </div>
                             </div>
                             <div className="s-row-ctrl">
-                              <span
-                                className={`guard-chip ${
-                                  autoUploadOn ? "guard-chip-pass" : "guard-chip-warn"
-                                }`}
-                                style={{ minWidth: 66, whiteSpace: "nowrap" }}
-                              >
-                                {autoUploadOn ? "已开启" : "强烈建议开启"}
-                              </span>
+                              {!autoUploadOn && (
+                                <span
+                                  className="guard-chip guard-chip-warn"
+                                  style={{ minWidth: 66, whiteSpace: "nowrap" }}
+                                >
+                                  强烈建议开启
+                                </span>
+                              )}
                               <button
                                 type="button"
                                 role="switch"
@@ -1194,12 +1194,6 @@ export function SettingsModal() {
                                 : "一键匿名上传强脱敏诊断摘要并返回唯一排障单号"
                             }
                             className="guard-btn guard-btn-flat guard-btn-xs"
-                            style={{
-                              color: "var(--primary)",
-                              borderColor: "var(--primary-border)",
-                              background: "var(--primary-soft)",
-                              boxShadow: "none",
-                            }}
                             onClick={() => void handleManualUploadDiag()}
                           >
                             {busyKey === "upload_diag" && <Loader2 size={11} className="guard-spin" />}
@@ -1300,7 +1294,7 @@ export function SettingsModal() {
                           </div>
                           <div className="s-row-info">
                             <div className="s-row-top">
-                              <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text-strong)" }}>
+                              <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--text-strong)" }}>
                                 紧急熔断控制
                               </span>
                               {renderInfoBtn(
@@ -1466,7 +1460,7 @@ export function SettingsModal() {
                           </div>
                           <div className="s-row-info">
                             <div className="s-row-top">
-                              <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text-strong)" }}>
+                              <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--text-strong)" }}>
                                 一键恢复上网与防自锁救援
                               </span>
                               {renderInfoBtn(
@@ -1635,7 +1629,7 @@ export function SettingsModal() {
                               <div className="s-row-ctrl">
                                 <span
                                   className={`guard-chip ${
-                                    item.touchedByGuard ? "guard-chip-warn" : "guard-chip-pass"
+                                    item.touchedByGuard ? "guard-chip-neutral" : "guard-chip-pass"
                                   }`}
                                   style={{ minWidth: 52 }}
                                 >
@@ -1725,12 +1719,6 @@ export function SettingsModal() {
                             type="button"
                             disabled={busy}
                             className="guard-btn guard-btn-flat guard-btn-xs"
-                            style={{
-                              color: "var(--primary)",
-                              borderColor: "var(--primary-border)",
-                              background: "var(--primary-soft)",
-                              boxShadow: "none",
-                            }}
                             onClick={() =>
                               openCleanModal({
                                 sourceLabel: "来自系统设置 · 清理恢复",
@@ -1928,12 +1916,6 @@ export function SettingsModal() {
                             type="button"
                             data-testid="btn-settings-open-x"
                             className="guard-btn guard-btn-flat s-update-btn"
-                            style={{
-                              color: "var(--primary)",
-                              borderColor: "var(--primary-border)",
-                              background: "var(--primary-soft)",
-                              boxShadow: "none",
-                            }}
                             onClick={() => void handleOpenExternal(OFFICIAL_AUTHOR_X_URL)}
                           >
                             <span>前往 X 主页 ↗</span>
@@ -2191,7 +2173,7 @@ export function SettingsModal() {
                           </div>
                           <div className="s-row-info">
                             <div className="s-row-top">
-                              <span style={{ fontSize: 13, fontWeight: 500, color: "var(--text-strong)" }}>
+                              <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--text-strong)" }}>
                                 FD Claude 安全启动器
                               </span>
                               <span className="guard-chip guard-chip-neutral tabular">

@@ -34,7 +34,7 @@ fn fixed_now() -> DateTime<Utc> {
 }
 
 fn sample_snapshot(current_node: &str, clash_online: bool) -> GuardSnapshot {
-    serde_json::from_value(json!({
+    let mut snap: GuardSnapshot = serde_json::from_value(json!({
         "healthLevel": "danger", "statusLabel": "存在必过项未就绪",
         "currentNode": current_node, "regionCode": "JP", "exitIpMasked": "198.51.*.*",
         "latencyMs": 68, "latencyLabel": "68ms", "bgClaudeProcs": 0,
@@ -47,7 +47,14 @@ fn sample_snapshot(current_node: &str, clash_online: bool) -> GuardSnapshot {
         "unreadLogAnomalies": 0, "activeFlowAnomalies": 0, "nextFullAuditEpochMs": 0,
         "triggeredPlaybookIds": [], "hudEvents": []
     }))
-    .expect("deserialize test GuardSnapshot")
+    .expect("deserialize test GuardSnapshot");
+    snap.proxy_route_state = if clash_online {
+        crate::telemetry::direct_fallback::ProxyRouteState::Online(7897)
+    } else {
+        crate::telemetry::direct_fallback::ProxyRouteState::ConfirmedOffline
+    };
+    snap.proxy_state_observed_at_ms = crate::state::now_epoch_ms();
+    snap
 }
 
 fn real_item(id: &str, part: CheckPart, mode: &str, status: CheckStatus, summary: &str, evidence: &str) -> PreflightItem {

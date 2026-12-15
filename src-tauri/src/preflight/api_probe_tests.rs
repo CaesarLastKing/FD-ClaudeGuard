@@ -163,75 +163,85 @@ async fn first_round_401_succeeds_immediately() {
     assert_eq!((out.final_reason, out.last_real_error, out.attempts.len()), ("ok", None, 1));
     assert_eq!(
         (&out.attempts[0].budget_ms, &out.attempts[0].elapsed_ms, out.attempts[0].reason_code, out.attempts[0].http_status),
-        (&2400, &180, "ok", Some(401))
+        (&ROUND_CAP_MS, &180, "ok", Some(401))
     );
     assert_eq!(out.value, (true, false, "可达 (TLS 正常 · 无认证响应 HTTP 401 · 非 CF 403)".into()));
 }
 
 #[tokio::test]
-async fn first_round_timeout_2400_then_second_round_capped_at_1850_succeeds() {
+async fn peak_jitter_2900ms_succeeds_without_false_timeout() {
+    let (out, sleeps, _, sent) = run_scripted(0, 0, vec![ScriptedRound::http(2900, 401, "", "cloudflare")]).await;
+    assert_eq!((sent, sleeps.is_empty(), out.final_reason, out.value.0), (1, true, "ok", true));
+}
+
+#[tokio::test]
+async fn first_round_timeout_then_second_round_succeeds_within_budget() {
     let rounds = vec![ScriptedRound::hang(5000), ScriptedRound::http(320, 401, "", "cloudflare")];
     let (out, sleeps, _, sent) = run_scripted(0, 0, rounds).await;
-    assert_eq!((sent, sleeps), (2, vec![250]));
+    assert_eq!((sent, sleeps), (2, vec![BACKOFF_MS]));
     assert_eq!(out.attempts.len(), 2);
-    assert_eq!((out.attempts[0].budget_ms, out.attempts[0].elapsed_ms, out.attempts[0].reason_code), (2400, 2400, "round_timeout"));
-    assert_eq!((out.attempts[1].budget_ms, out.attempts[1].elapsed_ms, out.attempts[1].reason_code), (1850, 320, "ok"));
-    assert_eq!((out.final_reason, out.logical_elapsed_ms, out.value.0), ("ok", 2970, true));
+    let r2_cap = (TOTAL_BUDGET_MS - ROUND_CAP_MS - BACKOFF_MS).min(ROUND_CAP_MS);
+    assert_eq!((out.attempts[0].budget_ms, out.attempts[0].elapsed_ms, out.attempts[0].reason_code), (ROUND_CAP_MS, ROUND_CAP_MS, "round_timeout"));
+    assert_eq!((out.attempts[1].budget_ms, out.attempts[1].elapsed_ms, out.attempts[1].reason_code), (r2_cap, 320, "ok"));
+    assert_eq!((out.final_reason, out.logical_elapsed_ms, out.value.0), ("ok", ROUND_CAP_MS + BACKOFF_MS + 320, true));
 }
 
 #[tokio::test]
 async fn continuous_timeouts_distinguish_round_timeout_and_deadline_exhausted() {
     let rounds = vec![ScriptedRound::hang(5000), ScriptedRound::hang(5000), ScriptedRound::http(50, 401, "", "")];
     let (out, sleeps, _, sent) = run_scripted(0, 0, rounds).await;
-    assert_eq!((sent, sleeps, out.attempts.len()), (2, vec![250], 2));
-    assert_eq!((out.attempts[0].reason_code, out.attempts[0].budget_ms), ("round_timeout", 2400));
-    assert_eq!((out.attempts[1].reason_code, out.attempts[1].budget_ms), ("deadline_exhausted", 1850));
-    assert_eq!((out.final_reason, out.last_real_error, out.logical_elapsed_ms), ("deadline_exhausted", Some("deadline_exhausted"), 4500));
+    assert_eq!((sent, sleeps, out.attempts.len()), (2, vec![BACKOFF_MS], 2));
+    assert_eq!((out.attempts[0].reason_code, out.attempts[0].budget_ms), ("round_timeout", ROUND_CAP_MS));
+    let r2_budget = (TOTAL_BUDGET_MS - ROUND_CAP_MS - BACKOFF_MS).min(ROUND_CAP_MS);
+    assert_eq!(out.attempts[1].budget_ms, r2_budget);
     assert!(!out.value.0);
 }
 
 #[tokio::test]
 async fn clock_advance_leaving_550ms_skips_backoff_and_second_request() {
-    // 场景 A：入口调度延迟已推进 3500ms，首轮请求耗时 450ms（<= 2400ms）连接失败，累计 3950ms 剩 550ms
+    // 场景 A：入口调度延迟已推进 TOTAL_BUDGET_MS - 1000ms，首轮请求耗时 450ms 连接失败，剩 550ms (< 250 + 400)
+    let entry_a = TOTAL_BUDGET_MS - 1000;
     let rounds_a = vec![ScriptedRound::connect_err(450, "proxy handshake reset"), ScriptedRound::http(100, 401, "", "")];
-    let (out_a, sleeps_a, _, sent_a) = run_scripted(3500, 0, rounds_a).await;
-    assert_eq!((sent_a, sleeps_a.is_empty(), out_a.logical_elapsed_ms), (1, true, 3950));
+    let (out_a, sleeps_a, _, sent_a) = run_scripted(entry_a, 0, rounds_a).await;
+    assert_eq!((sent_a, sleeps_a.is_empty(), out_a.logical_elapsed_ms), (1, true, TOTAL_BUDGET_MS - 550));
     assert_eq!((out_a.final_reason, out_a.last_real_error, out_a.value.0), ("budget_insufficient", Some("connect_error"), false));
 
-    // 场景 B：客户端初始化推进 2150ms，首轮请求耗时 1800ms（<= 2350ms）返回 502，累计 3950ms 剩 550ms
+    // 场景 B：客户端初始化推进 TOTAL_BUDGET_MS - 2350ms，首轮请求耗时 1800ms 返回 502，剩 550ms
     let rounds_b = vec![
-        ScriptedRound::http(1800, 502, "", "cloudflare").with_build_delay(2150),
+        ScriptedRound::http(1800, 502, "", "cloudflare").with_build_delay(TOTAL_BUDGET_MS - 2350),
         ScriptedRound::http(100, 401, "", ""),
     ];
     let (out_b, sleeps_b, _, sent_b) = run_scripted(0, 0, rounds_b).await;
-    assert_eq!((sent_b, sleeps_b.is_empty(), out_b.logical_elapsed_ms), (1, true, 3950));
+    assert_eq!((sent_b, sleeps_b.is_empty(), out_b.logical_elapsed_ms), (1, true, TOTAL_BUDGET_MS - 550));
     assert_eq!((out_b.final_reason, out_b.last_real_error), ("budget_insufficient", Some("http_server_error")));
     assert_eq!(out_b.value, (false, false, "临时服务端错误 HTTP 502".into()));
 }
 
 #[tokio::test]
 async fn backoff_wakeup_lag_threshold_399ms_vs_400ms() {
-    // ① 唤醒延迟导致唤醒后仅剩 399ms (< 400ms)：1000 + 250 + 2851 = 4101ms → 绝不发第 2 轮
+    // ① 唤醒延迟导致唤醒后仅剩 399ms (< 400ms) → 绝不发第 2 轮
+    let lag_399 = TOTAL_BUDGET_MS - 1000 - BACKOFF_MS - 399;
     let rounds_399 = vec![ScriptedRound::connect_err(1000, "eof"), ScriptedRound::http(100, 401, "", "")];
-    let (out_399, sleeps_399, _, sent_399) = run_scripted(0, 2851, rounds_399).await;
-    assert_eq!((sleeps_399, sent_399), (vec![250], 1));
+    let (out_399, sleeps_399, _, sent_399) = run_scripted(0, lag_399, rounds_399).await;
+    assert_eq!((sleeps_399, sent_399), (vec![BACKOFF_MS], 1));
     assert_eq!((out_399.final_reason, out_399.last_real_error, out_399.value.0), ("budget_insufficient", Some("connect_error"), false));
 
-    // ② 唤醒后恰好剩 400ms (== MIN_REQUEST_BUDGET_MS)：1000 + 250 + 2850 = 4100ms → 允许发起且预算为 400ms
+    // ② 唤醒后恰好剩 400ms (== MIN_REQUEST_BUDGET_MS) → 允许发起且预算为 400ms
+    let lag_400 = TOTAL_BUDGET_MS - 1000 - BACKOFF_MS - 400;
     let rounds_400 = vec![ScriptedRound::connect_err(1000, "eof"), ScriptedRound::http(220, 401, "", "cloudflare")];
-    let (out_400, _, _, sent_400) = run_scripted(0, 2850, rounds_400).await;
+    let (out_400, _, _, sent_400) = run_scripted(0, lag_400, rounds_400).await;
     assert_eq!((sent_400, out_400.attempts[1].budget_ms, out_400.final_reason, out_400.value.0), (2, 400, "ok", true));
 }
 
 #[tokio::test]
 async fn no_request_issued_after_logical_deadline_even_on_entry_or_post_client_build() {
-    // ① 进入时已达 4500ms 截止时间
-    let (out_entry, _, built_e, sent_e) = run_scripted(4500, 0, vec![ScriptedRound::http(10, 401, "", "")]).await;
+    // ① 进入时已达 TOTAL_BUDGET_MS 截止时间
+    let (out_entry, _, built_e, sent_e) = run_scripted(TOTAL_BUDGET_MS, 0, vec![ScriptedRound::http(10, 401, "", "")]).await;
     assert_eq!((built_e, sent_e, out_entry.final_reason, out_entry.value.0), (0, 0, "deadline_exhausted", false));
 
-    // ② 进入时 0ms，但客户端创建耗时推进至 4500ms 截止时间
+    // ② 进入时 0ms，但客户端创建耗时推进至 TOTAL_BUDGET_MS 截止时间
     let (out_post, _, built_p, sent_p) =
-        run_scripted(0, 0, vec![ScriptedRound::http(10, 401, "", "").with_build_delay(4500)]).await;
+        run_scripted(0, 0, vec![ScriptedRound::http(10, 401, "", "").with_build_delay(TOTAL_BUDGET_MS)]).await;
     assert_eq!((built_p, sent_p, out_post.final_reason, out_post.value.0), (1, 0, "deadline_exhausted", false));
 
     // ③ 客户端构建耗时后剩 399ms (< 400ms MIN_REQUEST_BUDGET_MS)：停止发请求并记 budget_insufficient

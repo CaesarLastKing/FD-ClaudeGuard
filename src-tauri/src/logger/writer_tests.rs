@@ -45,7 +45,17 @@ fn dedup_uses_monotonic_instant_preserves_cross_dir_summaries_and_flushes_on_exp
     let wall_now = chrono::Local::now();
     // 1. 同目录 10s 内重复 WARN 被折叠计数，且墙钟大幅倒拨 1 小时后仍按单调 Instant 正确过期
     assert!(matches!(
-        st.check_and_flush_dedup(dir_a.path(), "WARN", "m", "dup-msg", wall_now, t0),
+        st.check_and_flush_dedup(
+            dir_a.path(),
+            DedupKeyRef {
+                level: "WARN",
+                module: "m",
+                event: "evt_a",
+                msg: "dup-msg",
+            },
+            wall_now,
+            t0
+        ),
         DedupDecision::Proceed {
             inserted_key: Some(_)
         }
@@ -53,9 +63,12 @@ fn dedup_uses_monotonic_instant_preserves_cross_dir_summaries_and_flushes_on_exp
     assert!(matches!(
         st.check_and_flush_dedup(
             dir_a.path(),
-            "WARN",
-            "m",
-            "dup-msg",
+            DedupKeyRef {
+                level: "WARN",
+                module: "m",
+                event: "evt_a",
+                msg: "dup-msg",
+            },
             wall_now - chrono::Duration::hours(1),
             t0 + Duration::from_secs(2)
         ),
@@ -65,7 +78,17 @@ fn dedup_uses_monotonic_instant_preserves_cross_dir_summaries_and_flushes_on_exp
     let t_expired = t0 + Duration::from_secs(DEDUP_WINDOW_SECS as u64 + 1);
     assert!(
         matches!(
-            st.check_and_flush_dedup(dir_b.path(), "WARN", "m", "other-dir", wall_now, t_expired),
+            st.check_and_flush_dedup(
+                dir_b.path(),
+                DedupKeyRef {
+                    level: "WARN",
+                    module: "m",
+                    event: "evt_b",
+                    msg: "other-dir",
+                },
+                wall_now,
+                t_expired
+            ),
             DedupDecision::Proceed {
                 inserted_key: Some(_)
             }
@@ -105,9 +128,12 @@ fn p2_02_evicting_64_saturated_dedup_buckets_preserves_all_summaries_zero_loss()
         assert!(matches!(
             st.check_and_flush_dedup(
                 d,
-                "WARN",
-                "sat",
-                &msg,
+                DedupKeyRef {
+                    level: "WARN",
+                    module: "sat",
+                    event: "sat_evt",
+                    msg: &msg,
+                },
                 wall_now,
                 t0 + Duration::from_millis(idx as u64)
             ),
@@ -122,9 +148,12 @@ fn p2_02_evicting_64_saturated_dedup_buckets_preserves_all_summaries_zero_loss()
         assert!(matches!(
             st.check_and_flush_dedup(
                 d,
-                "WARN",
-                "sat",
-                &msg,
+                DedupKeyRef {
+                    level: "WARN",
+                    module: "sat",
+                    event: "sat_evt",
+                    msg: &msg,
+                },
                 wall_now,
                 t0 + Duration::from_millis(100 + idx as u64)
             ),
@@ -140,9 +169,12 @@ fn p2_02_evicting_64_saturated_dedup_buckets_preserves_all_summaries_zero_loss()
     assert!(matches!(
         st.check_and_flush_dedup(
             &dir_65,
-            "WARN",
-            "sat",
-            "warn-bucket-64",
+            DedupKeyRef {
+                level: "WARN",
+                module: "sat",
+                event: "sat_evt",
+                msg: "warn-bucket-64",
+            },
             wall_now,
             t0 + Duration::from_millis(500)
         ),
@@ -151,9 +183,12 @@ fn p2_02_evicting_64_saturated_dedup_buckets_preserves_all_summaries_zero_loss()
     assert!(matches!(
         st.check_and_flush_dedup(
             &dir_65,
-            "WARN",
-            "sat",
-            "warn-bucket-64",
+            DedupKeyRef {
+                level: "WARN",
+                module: "sat",
+                event: "sat_evt",
+                msg: "warn-bucket-64",
+            },
             wall_now,
             t0 + Duration::from_millis(510)
         ),
@@ -399,4 +434,173 @@ fn fix01_evicted_unwritable_dirs_never_pollute_unrelated_healthy_dir_and_recover
             .any(|l| l.contains("\"event\":\"log_writer_recovery\"")),
         "被淘汰目录自身恢复可写重开时应补写自身的 log_writer_recovery: {recovered_lines:?}"
     );
+}
+
+#[test]
+fn dedup_distinguishes_distinct_events_with_same_message_and_preserves_orig_event_in_summary() {
+    let dir = tempdir().unwrap();
+    let mut st = LogWriterState::new();
+
+    // 1. 10 秒内同 module 同 message 但不同 event 的两条 WARN 均必须正常落盘，不被错误折叠
+    st.write_record(LogRecordPayload {
+        dir: dir.path().to_path_buf(),
+        level: "WARN".into(),
+        module: "preflight".into(),
+        event: "dns_probe_timeout".into(),
+        duration_ms: Some(100),
+        message: "probe timeout".into(),
+        meta: None,
+    })
+    .unwrap();
+    st.write_record(LogRecordPayload {
+        dir: dir.path().to_path_buf(),
+        level: "WARN".into(),
+        module: "preflight".into(),
+        event: "tcp_probe_timeout".into(),
+        duration_ms: Some(120),
+        message: "probe timeout".into(),
+        meta: None,
+    })
+    .unwrap();
+
+    // 2. 同 event 同 message 连续重复仍按原逻辑节流，并在汇总 meta 中保留 origEvent 等字段
+    for _ in 0..2 {
+        st.write_record(LogRecordPayload {
+            dir: dir.path().to_path_buf(),
+            level: "WARN".into(),
+            module: "preflight".into(),
+            event: "tcp_probe_timeout".into(),
+            duration_ms: Some(130),
+            message: "probe timeout".into(),
+            meta: None,
+        })
+        .unwrap();
+    }
+
+    st.flush_pending_dedup_summaries();
+    st.flush_active().unwrap();
+
+    let lines = read_recent_logs_in(dir.path(), 10);
+    assert_eq!(
+        lines.len(),
+        3,
+        "两条不同 event 的 WARN 与 1 条同 event 汇总应全部落盘: {lines:?}"
+    );
+    let parsed: Vec<Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(parsed[0]["event"], "dns_probe_timeout");
+    assert_eq!(parsed[1]["event"], "tcp_probe_timeout");
+    assert_eq!(parsed[2]["event"], "log_dedup_summary");
+    assert_eq!(parsed[2]["meta"]["suppressed"], 2);
+    assert_eq!(parsed[2]["meta"]["origLevel"], "WARN");
+    assert_eq!(parsed[2]["meta"]["origEvent"], "tcp_probe_timeout");
+    assert_eq!(parsed[2]["meta"]["origMessage"], "probe timeout");
+}
+
+#[test]
+fn p1_1_logger_writer_end_to_end_sanitizes_nested_secrets_proxy_uri_and_space_path() {
+    let dir = tempdir().unwrap();
+    let mut st = LogWriterState::new();
+    let safe_upper_url = format!("{}://example.com/Users/Public", "https");
+    st.write_record(LogRecordPayload {
+        dir: dir.path().to_path_buf(),
+        level: "INFO".into(),
+        module: "privacy".into(),
+        event: "p1_1_contract".into(),
+        duration_ms: Some(5),
+        message: format!("share=vless://alice@198.51.100.12:1234?test=sample#office path=/Users/Demo Person (Work)/config list=/Users/Demo Person, next url=https://api.github.com/users/octocat upper={safe_upper_url}"),
+        meta: Some(json!({
+            "password": "plain-password-1",
+            "cookie": "sid=plain-cookie-val",
+            "privateKey": "plain-private-key-val",
+            "tokens": ["demoA", "demoB"],
+            "passwords": [123456],
+            "tokenCode": "demoE",
+            "secret": { "value": 123456, "nested": ["demoD"], "count": 2, "ok": true },
+            "tokenCount": 42,
+            "hasToken": true,
+            "authCode": 200,
+            "emptyToken": "",
+            "share": "vless://alice@198.51.100.12:1234?test=sample#office",
+            "spacePath": "/Users/Demo Person/config",
+            "bareSpacePath": "/Users/Demo Person",
+            "parenSpacePath": "/Users/Demo Person (Work)/config",
+            "commaSpacePath": "/Users/Demo Person, next",
+            "safeUrl": "https://api.github.com/users/octocat",
+            "safeUpperUrl": &safe_upper_url
+        })),
+    })
+    .unwrap();
+    st.flush_active().unwrap();
+
+    let lines = read_recent_logs_in(dir.path(), 5);
+    assert_eq!(lines.len(), 1);
+    let raw_line = &lines[0];
+    for leak in [
+        "plain-password-1",
+        "plain-cookie-val",
+        "plain-private-key-val",
+        "demoA",
+        "demoB",
+        "demoD",
+        "demoE",
+        "123456",
+        "alice",
+        "198.51.100.12",
+        "1234",
+        "test=sample",
+        "office",
+        "Demo Person",
+        "Person",
+        "(Work)",
+    ] {
+        assert!(!raw_line.contains(leak), "logger 落盘链路泄露 {leak}: {raw_line}");
+    }
+    let parsed: Value = serde_json::from_str(raw_line).unwrap();
+    let meta = &parsed["meta"];
+    assert_eq!(meta["tokenCount"], 42);
+    assert_eq!(meta["hasToken"], true);
+    assert_eq!(meta["authCode"], 200);
+    assert_eq!(meta["emptyToken"], "");
+    assert_eq!(meta["tokenCode"], crate::protocol::REDACT_PLACEHOLDER);
+    assert_eq!(meta["passwords"], json!([crate::protocol::REDACT_PLACEHOLDER]));
+    assert_eq!(meta["secret"]["value"], crate::protocol::REDACT_PLACEHOLDER);
+    assert_eq!(meta["secret"]["count"], 2);
+    assert_eq!(meta["secret"]["ok"], true);
+    assert_eq!(meta["safeUrl"], "https://api.github.com/users/octocat");
+    assert_eq!(meta["safeUpperUrl"], safe_upper_url.as_str());
+    assert_eq!(
+        meta["spacePath"],
+        format!("/Users/{}/config", crate::protocol::REDACT_PLACEHOLDER)
+    );
+    assert_eq!(
+        meta["bareSpacePath"],
+        format!("/Users/{}", crate::protocol::REDACT_PLACEHOLDER)
+    );
+    assert_eq!(
+        meta["parenSpacePath"],
+        format!("/Users/{}/config", crate::protocol::REDACT_PLACEHOLDER)
+    );
+    assert_eq!(
+        meta["commaSpacePath"],
+        format!("/Users/{}, next", crate::protocol::REDACT_PLACEHOLDER)
+    );
+    assert!(parsed["message"]
+        .as_str()
+        .unwrap()
+        .contains("https://api.github.com/users/octocat"));
+    assert!(parsed["message"]
+        .as_str()
+        .unwrap()
+        .contains(&safe_upper_url));
+    assert!(parsed["message"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("/Users/{}/config", crate::protocol::REDACT_PLACEHOLDER)));
+    assert!(parsed["message"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("/Users/{}, next", crate::protocol::REDACT_PLACEHOLDER)));
 }

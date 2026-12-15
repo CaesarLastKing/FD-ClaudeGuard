@@ -171,7 +171,7 @@ export function WindowChrome() {
                 color: "var(--tooltip-fg)",
                 fontSize: 11,
                 fontWeight: 400,
-                boxShadow: "0 10px 26px rgba(0, 0, 0, 0.32)",
+                boxShadow: "var(--shadow-toast)",
                 pointerEvents: "none",
                 zIndex: 300,
               }}
@@ -202,21 +202,21 @@ export function WindowChrome() {
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 5,
-                height: 22,
-                padding: "0 9px",
+                height: 21,
+                padding: "0 7.5px",
                 marginLeft: 2,
-                borderRadius: 999,
+                borderRadius: "var(--r-chip)",
                 border: isSec ? "1px solid var(--bad-border)" : "1px solid var(--primary-border)",
                 background: isSec ? "var(--bad-bg)" : "var(--primary-soft)",
                 color: isSec ? "var(--bad-fg)" : "var(--primary)",
                 fontSize: 11,
-                fontWeight: 500,
+                fontWeight: 400,
                 cursor: "pointer",
                 lineHeight: 1,
                 whiteSpace: "nowrap",
               }}
             >
-              <span>{isSec ? "🛡️ 安全更新发布！！" : "✨ 新版本发布！！"}</span>
+              <span>{isSec ? "安全更新" : "新版本发布"}</span>
               {updateHover && (
                 <span
                   role="tooltip"
@@ -233,7 +233,7 @@ export function WindowChrome() {
                     color: "var(--tooltip-fg)",
                     fontSize: 11,
                     fontWeight: 400,
-                    boxShadow: "0 10px 26px rgba(0, 0, 0, 0.32)",
+                    boxShadow: "var(--shadow-toast)",
                     pointerEvents: "none",
                     zIndex: 300,
                   }}
@@ -262,7 +262,7 @@ export function WindowChrome() {
             title="联系作者 · X (Twitter)"
             onClick={() => setSupportModalOpen(true)}
             className="chrome-btn"
-            style={quickIcoBtnStyle(true)}
+            style={quickActionBtnStyle}
           >
             <Headphones size={14} strokeWidth={1.45} />
           </button>
@@ -327,7 +327,7 @@ export function WindowChrome() {
             title={theme === "dark" ? "切换至浅色模式" : "切换至深色模式"}
             onClick={handleToggleTheme}
             className="chrome-btn"
-            style={quickIcoBtnStyle(false)}
+            style={quickActionBtnStyle}
           >
             {theme === "dark" ? (
               <Sun size={13.5} strokeWidth={1.45} />
@@ -383,6 +383,14 @@ export function WindowChrome() {
     </header>
   );
 }
+
+const quickActionBtnStyle: React.CSSProperties = {
+  position: "relative",
+  width: 28,
+  height: 25,
+  borderRadius: 6,
+  color: "var(--text-2)",
+};
 
 function quickIcoBtnStyle(isOn: boolean): React.CSSProperties {
   return {

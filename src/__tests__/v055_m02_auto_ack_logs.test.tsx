@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG, FALLBACK_SNAPSHOT, ipc } from "@/lib/ipc";
 import { AccountAuditPage } from "@/pages/AccountAuditPage";
+import { LogAnalysisPage } from "@/pages/LogAnalysisPage";
 import { useGuardStore } from "@/stores/guardStore";
 import type { AccountAuditReport, GuardSnapshot } from "@/types/guard";
 
@@ -39,6 +40,7 @@ describe("M-02 日志自动已读隔离高危与前置空态门禁", () => {
       accountAuditLoading: false,
       accountAuditError: null,
       ackedLogIds: [],
+      ackedFlowIds: [],
       config: { ...DEFAULT_CONFIG },
       snapshot: {
         ...FALLBACK_SNAPSHOT,
@@ -219,15 +221,230 @@ describe("M-02 日志自动已读隔离高危与前置空态门禁", () => {
     expect(useGuardStore.getState().snapshot.unreadLogCritical).toBe(2);
     expect(useGuardStore.getState().snapshot.unreadLogWarnings).toBe(2);
 
-    // 3) 自动确认 ackAllLogIds(excludeCritical=true) 失败：恢复 warnings/anomalies 且保持 critical=2 不变
+    // 3) 自动确认 ackAllLogIds(excludeCritical=true) 失败：恢复 warnings/anomalies 且保持 critical=2 不变，并精准回滚乐观合并的 w-1
     vi.spyOn(ipc, "ackAllLogEvents").mockRejectedValueOnce(new Error("disk busy"));
     let okAuto = false;
     await act(async () => {
       okAuto = await useGuardStore.getState().ackAllLogIds(["w-1"], true);
     });
     expect(okAuto).toBe(false);
+    expect(useGuardStore.getState().ackedLogIds).toEqual(["existing-1"]);
     expect(useGuardStore.getState().snapshot.unreadLogCritical).toBe(2);
     expect(useGuardStore.getState().snapshot.unreadLogWarnings).toBe(2);
     expect(useGuardStore.getState().snapshot.unreadLogAnomalies).toBe(4);
+  });
+
+  it("⑥ BUG-06 并发 ackLogIds / ackAllFlowIds：先发 A 再发 B，B 先成功 A 后失败时精确保留 B、精准移除 A", async () => {
+    // 1) ackLogIds 并发乱序：B 先成功，A 后失败
+    let rejectLogA!: (err: Error) => void;
+    let resolveLogB!: (snap: GuardSnapshot) => void;
+    vi.spyOn(ipc, "ackLogEvents")
+      .mockImplementationOnce(
+        () =>
+          new Promise<GuardSnapshot>((_, rej) => {
+            rejectLogA = rej;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<GuardSnapshot>((res) => {
+            resolveLogB = res;
+          })
+      );
+
+    useGuardStore.setState({
+      ackedLogIds: ["existing-log"],
+      snapshot: { ...FALLBACK_SNAPSHOT, rev: 30, unreadLogAnomalies: 2 },
+    });
+
+    const pLogA = useGuardStore.getState().ackLogIds(["log-a", "log-shared"]);
+    const pLogB = useGuardStore.getState().ackLogIds(["log-b", "log-shared"]);
+    expect(useGuardStore.getState().ackedLogIds).toEqual([
+      "existing-log",
+      "log-a",
+      "log-shared",
+      "log-b",
+    ]);
+
+    resolveLogB({ ...FALLBACK_SNAPSHOT, rev: 31, unreadLogAnomalies: 1 });
+    expect(await pLogB).toBe(true);
+    expect(useGuardStore.getState().snapshot.rev).toBe(31);
+
+    rejectLogA(new Error("log A write failed"));
+    expect(await pLogA).toBe(false);
+    expect(useGuardStore.getState().ackedLogIds).toEqual([
+      "existing-log",
+      "log-shared",
+      "log-b",
+    ]);
+    expect(useGuardStore.getState().ackedLogIds).not.toContain("log-a");
+    expect(useGuardStore.getState().snapshot.rev).toBe(31);
+
+    // 2) ackAllFlowIds 并发乱序：先发 A 再发 B，B 先成功 A 后失败
+    let rejectFlowA!: (err: Error) => void;
+    let resolveFlowB!: (snap: GuardSnapshot) => void;
+    vi.spyOn(ipc, "ackFlowAnomalies")
+      .mockImplementationOnce(
+        () =>
+          new Promise<GuardSnapshot>((_, rej) => {
+            rejectFlowA = rej;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<GuardSnapshot>((res) => {
+            resolveFlowB = res;
+          })
+      );
+
+    useGuardStore.setState({
+      ackedFlowIds: ["flow-existing"],
+      snapshot: { ...FALLBACK_SNAPSHOT, rev: 40 },
+    });
+
+    const pFlowA = useGuardStore.getState().ackAllFlowIds(["flow-a"]);
+    const pFlowB = useGuardStore.getState().ackAllFlowIds(["flow-b"]);
+    expect(useGuardStore.getState().ackedFlowIds).toEqual([
+      "flow-existing",
+      "flow-a",
+      "flow-b",
+    ]);
+
+    resolveFlowB({ ...FALLBACK_SNAPSHOT, rev: 41 });
+    expect(await pFlowB).toBe(true);
+    expect(useGuardStore.getState().snapshot.rev).toBe(41);
+
+    rejectFlowA(new Error("flow A failed"));
+    expect(await pFlowA).toBe(false);
+    expect(useGuardStore.getState().ackedFlowIds).toEqual(["flow-existing", "flow-b"]);
+    expect(useGuardStore.getState().ackedFlowIds).not.toContain("flow-a");
+    expect(useGuardStore.getState().snapshot.rev).toBe(41);
+  });
+
+  it("⑦ BUG-06 ackAllLogIds(nonCritIds, true) 乐观合并并在失败时精准回滚；audit-sample-* 外部已读同步刷新 LogAnalysisPage", async () => {
+    // 1) excludeCritical=true 乐观阶段立即合并 nonCritIds，成功保留
+    let resolveAck!: (snap: GuardSnapshot) => void;
+    vi.spyOn(ipc, "ackAllLogEvents").mockImplementationOnce(
+      () =>
+        new Promise<GuardSnapshot>((res) => {
+          resolveAck = res;
+        })
+    );
+
+    useGuardStore.setState({
+      ackedLogIds: ["existing-1"],
+      snapshot: {
+        ...FALLBACK_SNAPSHOT,
+        rev: 50,
+        unreadLogAnomalies: 2,
+        unreadLogCritical: 1,
+        unreadLogWarnings: 1,
+      },
+    });
+
+    const pOk = useGuardStore
+      .getState()
+      .ackAllLogIds(["audit-sample-disconnect-main.log", "log-warn-1"], true);
+    expect(useGuardStore.getState().ackedLogIds).toEqual([
+      "existing-1",
+      "audit-sample-disconnect-main.log",
+      "log-warn-1",
+    ]);
+    expect(useGuardStore.getState().snapshot.unreadLogCritical).toBe(1);
+    expect(useGuardStore.getState().snapshot.unreadLogWarnings).toBe(0);
+
+    resolveAck({
+      ...FALLBACK_SNAPSHOT,
+      rev: 51,
+      unreadLogAnomalies: 1,
+      unreadLogCritical: 1,
+      unreadLogWarnings: 0,
+    });
+    expect(await pOk).toBe(true);
+    expect(useGuardStore.getState().ackedLogIds).toContain("audit-sample-disconnect-main.log");
+
+    // 2) 失败时精准回滚本次新增，保留既有 ID
+    vi.spyOn(ipc, "ackAllLogEvents").mockRejectedValueOnce(new Error("write err"));
+    vi.spyOn(ipc, "getSnapshot").mockResolvedValueOnce({
+      ...FALLBACK_SNAPSHOT,
+      rev: 51,
+      unreadLogAnomalies: 1,
+      unreadLogCritical: 1,
+      unreadLogWarnings: 0,
+    });
+    expect(await useGuardStore.getState().ackAllLogIds(["log-warn-2"], true)).toBe(false);
+    expect(useGuardStore.getState().ackedLogIds).not.toContain("log-warn-2");
+    expect(useGuardStore.getState().ackedLogIds).toContain("existing-1");
+
+    // 3) LogAnalysisPage 渲染 log-* 未读事件，外部用 audit-sample-* 推进已读并清零快照后，页面自动重扫对齐已读态
+    const warnEvent = {
+      id: "log-main.log-0001",
+      time: "12:00:00",
+      file: "main.log",
+      line: 12,
+      tag: "网络断连",
+      level: "warn" as const,
+      title: "代理长连接断开",
+      cause: "瞬时波动",
+      context: "ETIMEDOUT",
+      ruleId: null,
+      anomaly: true,
+      acked: false,
+    };
+    const getLogSpy = vi
+      .spyOn(ipc, "getLogAnalysis")
+      .mockResolvedValueOnce({
+        events: [warnEvent],
+        stats: {
+          totalAnomalies: 1,
+          regionOrRateCount: 0,
+          disconnectCount: 1,
+          telemetryOrDeviceCount: 0,
+          watchingFiles: ["main.log"],
+        },
+      })
+      .mockResolvedValueOnce({
+        events: [{ ...warnEvent, acked: true }],
+        stats: {
+          totalAnomalies: 1,
+          regionOrRateCount: 0,
+          disconnectCount: 1,
+          telemetryOrDeviceCount: 0,
+          watchingFiles: ["main.log"],
+        },
+      });
+    vi.spyOn(ipc, "ackAllLogEvents").mockResolvedValueOnce({
+      ...FALLBACK_SNAPSHOT,
+      rev: 61,
+      unreadLogAnomalies: 0,
+      unreadLogCritical: 0,
+      unreadLogWarnings: 0,
+    });
+
+    useGuardStore.setState({
+      ackedLogIds: [],
+      snapshot: {
+        ...FALLBACK_SNAPSHOT,
+        rev: 60,
+        unreadLogAnomalies: 1,
+        unreadLogCritical: 0,
+        unreadLogWarnings: 1,
+      },
+    });
+
+    render(<LogAnalysisPage />);
+    expect(await screen.findByText("代理长连接断开")).toBeInTheDocument();
+    expect(screen.getByTestId("log-stat-unread")).toHaveTextContent("风险 1");
+
+    await act(async () => {
+      await useGuardStore
+        .getState()
+        .ackAllLogIds(["audit-sample-disconnect-main.log"], true);
+    });
+
+    await waitFor(() => {
+      expect(getLogSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("log-stat-unread")).toHaveTextContent("已清零");
+    });
   });
 });

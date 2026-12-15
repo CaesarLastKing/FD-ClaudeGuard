@@ -8,6 +8,7 @@
 use crate::killswitch::safety::{read_rwlock_recover, write_rwlock_recover};
 use crate::killswitch::KillSwitchState;
 use crate::state::GuardSnapshot;
+use crate::telemetry::direct_fallback::{resolve_effective_proxy_route_state, ProxyRouteState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LockResult, RwLock, RwLockReadGuard, TryLockResult};
 use tauri::{AppHandle, Emitter};
@@ -27,14 +28,20 @@ pub fn clear_quota_fields(s: &mut GuardSnapshot) {
 pub struct SnapshotStore {
     inner: RwLock<GuardSnapshot>,
     rev: AtomicU64,
+    proc_obs_seq: AtomicU64,
+    proxy_obs_seq: AtomicU64,
 }
 
 impl SnapshotStore {
     pub fn new(initial: GuardSnapshot) -> Self {
         let start_rev = initial.rev;
+        let start_proc_seq = initial.proc_obs_seq;
+        let start_proxy_seq = initial.proxy_obs_seq;
         Self {
             inner: RwLock::new(initial),
             rev: AtomicU64::new(start_rev),
+            proc_obs_seq: AtomicU64::new(start_proc_seq),
+            proxy_obs_seq: AtomicU64::new(start_proxy_seq),
         }
     }
 
@@ -58,13 +65,68 @@ impl SnapshotStore {
         self.rev.load(Ordering::SeqCst)
     }
 
+    /// 返回当前最新进程计数单调观察序号
+    pub fn current_proc_obs_seq(&self) -> u64 {
+        self.proc_obs_seq.load(Ordering::SeqCst)
+    }
+
+    /// 递增并返回新的进程计数单调观察序号
+    pub fn bump_proc_obs_seq(&self) -> u64 {
+        self.proc_obs_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 返回当前最新代理路由单调观察序号
+    pub fn current_proxy_obs_seq(&self) -> u64 {
+        self.proxy_obs_seq.load(Ordering::SeqCst)
+    }
+
+    /// 递增并返回新的代理路由单调观察序号
+    pub fn bump_proxy_obs_seq(&self) -> u64 {
+        self.proxy_obs_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 当前内存快照是否处于 ConfirmedOffline 态
+    pub fn is_confirmed_offline(&self) -> bool {
+        let guard = read_rwlock_recover(&self.inner, "snapshot_store", "AppState.snapshot");
+        guard.proxy_route_state == ProxyRouteState::ConfirmedOffline
+    }
+
+    /// 雷达观测到代理恢复上线时立即失效旧 ConfirmedOffline 凭证并推进 `proxy_obs_seq`：
+    /// 1) 异步全量预检完成前（或抢锁跳过时）立即阻断直连泄露；
+    /// 2) 阻止恢复前启动的慢离线预检快照晚到倒灌。
+    pub fn mark_proxy_online_observed(&self) -> u64 {
+        let mut guard = write_rwlock_recover(&self.inner, "snapshot_store", "AppState.snapshot");
+        let next_seq = self.bump_proxy_obs_seq();
+        guard.proxy_obs_seq = next_seq;
+        if guard.proxy_route_state == ProxyRouteState::ConfirmedOffline {
+            guard.proxy_route_state = ProxyRouteState::Unknown;
+            guard.proxy_state_observed_at_ms = 0;
+        }
+        next_seq
+    }
+
     /// 在写锁临界区内执行变更并严格单调自增 `rev`，返回最新快照副本（锁中毒自动恢复写入）
     pub fn mutate<F>(&self, f: F) -> GuardSnapshot
     where
         F: FnOnce(&mut GuardSnapshot),
     {
         let mut guard = write_rwlock_recover(&self.inner, "snapshot_store", "AppState.snapshot");
+        let before_procs = (
+            guard.bg_claude_procs,
+            guard.bg_claude_orca_procs,
+            guard.bg_claude_desktop_procs,
+            guard.bg_claude_cli_procs,
+        );
         f(&mut guard);
+        let after_procs = (
+            guard.bg_claude_procs,
+            guard.bg_claude_orca_procs,
+            guard.bg_claude_desktop_procs,
+            guard.bg_claude_cli_procs,
+        );
+        if after_procs != before_procs {
+            guard.proc_obs_seq = self.bump_proc_obs_seq();
+        }
         let next_rev = self.rev.fetch_add(1, Ordering::SeqCst) + 1;
         guard.rev = next_rev;
         guard.clone()
@@ -112,6 +174,68 @@ impl SnapshotStore {
                     .active_flow_anomalies
                     .max(incoming.live_flow_anomalies.saturating_add(node_issue));
             }
+        }
+        // P1-2：防耗时预检提交旧进程计数覆盖预检期间后台雷达/强杀/熔断发布的最新进程观察
+        let latest_proc_seq = self.proc_obs_seq.load(Ordering::SeqCst);
+        if incoming.proc_obs_seq < latest_proc_seq {
+            incoming.bg_claude_procs = guard.bg_claude_procs;
+            incoming.bg_claude_orca_procs = guard.bg_claude_orca_procs;
+            incoming.bg_claude_desktop_procs = guard.bg_claude_desktop_procs;
+            incoming.bg_claude_cli_procs = guard.bg_claude_cli_procs;
+            incoming.proc_obs_seq = latest_proc_seq;
+        } else {
+            let incoming_procs = (
+                incoming.bg_claude_procs,
+                incoming.bg_claude_orca_procs,
+                incoming.bg_claude_desktop_procs,
+                incoming.bg_claude_cli_procs,
+            );
+            let guard_procs = (
+                guard.bg_claude_procs,
+                guard.bg_claude_orca_procs,
+                guard.bg_claude_desktop_procs,
+                guard.bg_claude_cli_procs,
+            );
+            incoming.proc_obs_seq = if incoming_procs != guard_procs {
+                self.bump_proc_obs_seq()
+            } else {
+                latest_proc_seq
+            };
+        }
+        // P1-1（TELEM-01 时序守卫）：
+        // 1) 若 incoming.proxy_obs_seq < latest_proxy_seq：仅阻止旧离线/未决快照倒灌覆盖；
+        //    若 incoming 已实测证实为有效 Online(p > 0)（例如一键修复拉起 Clash 后复检期间被雷达先推进了 proxy_obs_seq），
+        //    保留 Online(p) 绝不误抹回 Unknown（Online 仅走代理，零直连风险）；
+        // 2) 禁止将已过期/时钟回拨的离线快照入库。
+        let latest_proxy_seq = self.proxy_obs_seq.load(Ordering::SeqCst);
+        let now_ms = crate::state::now_epoch_ms();
+        if incoming.proxy_obs_seq < latest_proxy_seq {
+            if !matches!(incoming.proxy_route_state, ProxyRouteState::Online(p) if p > 0) {
+                incoming.proxy_route_state = resolve_effective_proxy_route_state(
+                    guard.proxy_route_state,
+                    guard.proxy_state_observed_at_ms,
+                    now_ms,
+                );
+                incoming.proxy_state_observed_at_ms =
+                    if incoming.proxy_route_state == ProxyRouteState::Unknown {
+                        0
+                    } else {
+                        guard.proxy_state_observed_at_ms
+                    };
+            }
+            incoming.proxy_obs_seq = latest_proxy_seq;
+        } else {
+            if incoming.proxy_route_state == ProxyRouteState::ConfirmedOffline
+                && resolve_effective_proxy_route_state(
+                    incoming.proxy_route_state,
+                    incoming.proxy_state_observed_at_ms,
+                    now_ms,
+                ) != ProxyRouteState::ConfirmedOffline
+            {
+                incoming.proxy_route_state = ProxyRouteState::Unknown;
+                incoming.proxy_state_observed_at_ms = 0;
+            }
+            incoming.proxy_obs_seq = latest_proxy_seq;
         }
         overlay(&mut incoming);
         let next_rev = self.rev.fetch_add(1, Ordering::SeqCst) + 1;
@@ -322,5 +446,113 @@ mod tests {
         let cleared = store.commit_replaced(evaluated_zero, |_| {});
         assert_eq!(cleared.live_flow_anomalies, 0);
         assert_eq!(cleared.active_flow_anomalies, 0);
+    }
+
+    #[test]
+    fn commit_replaced_preserves_newer_radar_proc_counts_when_preflight_seq_is_stale() {
+        let store = SnapshotStore::new(build_initial_snapshot(&AppConfig::default()));
+        assert_eq!(store.current_proc_obs_seq(), 0);
+
+        // 预检在 seq=0 启动，采样到 bg_claude_procs = 0
+        let started_seq = store.current_proc_obs_seq();
+        let mut stale_preflight = build_initial_snapshot(&AppConfig::default());
+        stale_preflight.proc_obs_seq = started_seq;
+        stale_preflight.sync_claude_proc_counts(0, None);
+        stale_preflight.must_passed = 12;
+
+        // 预检耗时期间，后台雷达通过 mutate 发布了最新进程计数：1（Orca=1）
+        let radar_snap = store.mutate(|s| {
+            s.sync_claude_proc_counts(
+                1,
+                Some(crate::process::ClaudeProcHostBreakdown {
+                    total: 1,
+                    orca_cli: 1,
+                    desktop: 0,
+                    standalone_cli: 0,
+                }),
+            );
+        });
+        assert_eq!(radar_snap.bg_claude_procs, 1);
+        assert_eq!(radar_snap.bg_claude_orca_procs, 1);
+        assert_eq!(radar_snap.proc_obs_seq, 1);
+        assert_eq!(store.current_proc_obs_seq(), 1);
+
+        // 预检结束提交旧快照：必须继承最新雷达计数，绝不回滚为 0
+        let committed = store.commit_replaced(stale_preflight, |_| {});
+        assert_eq!(committed.bg_claude_procs, 1);
+        assert_eq!(committed.bg_claude_orca_procs, 1);
+        assert_eq!(committed.bg_claude_desktop_procs, 0);
+        assert_eq!(committed.bg_claude_cli_procs, 0);
+        assert_eq!(committed.proc_obs_seq, 1);
+        assert_eq!(committed.must_passed, 12);
+
+        // 后续在 seq=1 启动且期间无并发雷达变更的新预检，允许正常推进进程观察
+        let mut fresh_preflight = build_initial_snapshot(&AppConfig::default());
+        fresh_preflight.proc_obs_seq = store.current_proc_obs_seq();
+        fresh_preflight.sync_claude_proc_counts(
+            2,
+            Some(crate::process::ClaudeProcHostBreakdown {
+                total: 2,
+                orca_cli: 0,
+                desktop: 0,
+                standalone_cli: 2,
+            }),
+        );
+        let committed_fresh = store.commit_replaced(fresh_preflight, |_| {});
+        assert_eq!(committed_fresh.bg_claude_procs, 2);
+        assert_eq!(committed_fresh.bg_claude_cli_procs, 2);
+        assert_eq!(committed_fresh.bg_claude_orca_procs, 0);
+        assert_eq!(committed_fresh.proc_obs_seq, 2);
+        assert_eq!(store.current_proc_obs_seq(), 2);
+    }
+
+    #[test]
+    fn proxy_recovery_invalidates_offline_and_blocks_late_stale_offline_snapshot() {
+        let store = SnapshotStore::new(build_initial_snapshot(&AppConfig::default()));
+        let now_ms = crate::state::now_epoch_ms();
+
+        // 1. 有效离线提交成功
+        let seq0 = store.current_proxy_obs_seq();
+        let mut off_snap = build_initial_snapshot(&AppConfig::default());
+        off_snap.proxy_obs_seq = seq0;
+        off_snap.proxy_route_state = ProxyRouteState::ConfirmedOffline;
+        off_snap.proxy_state_observed_at_ms = now_ms.saturating_sub(5_000);
+        let c1 = store.commit_replaced(off_snap, |_| {});
+        assert_eq!(c1.proxy_route_state, ProxyRouteState::ConfirmedOffline);
+        assert!(store.is_confirmed_offline());
+
+        // 2. 离线后雷达观测到代理恢复上线：立即失效旧离线凭证并推进 proxy_obs_seq
+        let seq1 = store.mark_proxy_online_observed();
+        assert_eq!(seq1, seq0 + 1);
+        assert!(!store.is_confirmed_offline());
+        assert_eq!(store.snapshot_clone().proxy_route_state, ProxyRouteState::Unknown);
+
+        // 3. 恢复前启动的旧离线预检快照（seq0）晚到提交：绝不倒灌 ConfirmedOffline
+        let mut stale_off = build_initial_snapshot(&AppConfig::default());
+        stale_off.proxy_obs_seq = seq0;
+        stale_off.proxy_route_state = ProxyRouteState::ConfirmedOffline;
+        stale_off.proxy_state_observed_at_ms = now_ms;
+        let c2 = store.commit_replaced(stale_off, |_| {});
+        assert_eq!(c2.proxy_route_state, ProxyRouteState::Unknown);
+        assert_eq!(c2.proxy_obs_seq, seq1);
+
+        // 4. 修复/并发恢复后晚到提交的有效 Online(7897)（即使携修复前旧序号 seq0）：绝不被抹回 Unknown，且同步推进到 seq1
+        let mut recovered_online = build_initial_snapshot(&AppConfig::default());
+        recovered_online.proxy_obs_seq = seq0;
+        recovered_online.proxy_route_state = ProxyRouteState::Online(7897);
+        recovered_online.proxy_state_observed_at_ms = now_ms;
+        let c_on = store.commit_replaced(recovered_online, |_| {});
+        assert_eq!(c_on.proxy_route_state, ProxyRouteState::Online(7897));
+        assert_eq!(c_on.proxy_obs_seq, seq1);
+
+        // 5. 探测时刻已超 5 分钟过期边界的离线快照（即使 seq 最新）：入库时自动归一化为 Unknown
+        let mut expired_off = build_initial_snapshot(&AppConfig::default());
+        expired_off.proxy_obs_seq = store.current_proxy_obs_seq();
+        expired_off.proxy_route_state = ProxyRouteState::ConfirmedOffline;
+        expired_off.proxy_state_observed_at_ms =
+            now_ms.saturating_sub(crate::telemetry::direct_fallback::OFFLINE_STATE_FRESHNESS_MS + 1);
+        let c3 = store.commit_replaced(expired_off, |_| {});
+        assert_eq!(c3.proxy_route_state, ProxyRouteState::Unknown);
+        assert_eq!(c3.proxy_state_observed_at_ms, 0);
     }
 }

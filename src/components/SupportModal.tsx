@@ -121,7 +121,7 @@ export function SupportModal() {
         position: "fixed",
         inset: 0,
         background: "var(--modal-backdrop)",
-        backdropFilter: "blur(4px)",
+        backdropFilter: "blur(3px)",
         zIndex: 170,
         display: "flex",
         alignItems: "center",
@@ -170,7 +170,7 @@ export function SupportModal() {
             </div>
             <div style={{ minWidth: 0 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                <span style={{ fontSize: 14.5, fontWeight: 500, color: "var(--text-strong)" }}>
+                <span style={{ fontSize: 15, fontWeight: 500, color: "var(--text-strong)" }}>
                   联系作者
                 </span>
                 <span className="guard-chip guard-chip-pass">免费开源</span>
@@ -211,7 +211,7 @@ export function SupportModal() {
                   }
                 }}
                 style={{
-                  fontSize: 14.5,
+                  fontSize: 15,
                   fontWeight: 500,
                   color: "var(--text-strong)",
                   letterSpacing: "-0.01em",

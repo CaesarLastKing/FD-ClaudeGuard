@@ -1,7 +1,9 @@
 mod agy_probe;
+pub(crate) mod endpoint_probe;
 mod log_throttle;
-mod pipe_client;
-pub use log_throttle::{discover_endpoint, mihomo_request};
+pub(crate) mod pipe_client;
+pub use endpoint_probe::EndpointDiscoveryResult;
+pub use log_throttle::{discover_endpoint, discover_endpoint_detailed, mihomo_request};
 #[cfg(all(windows, test))]
 pub use pipe_client::named_pipe_pool_stats;
 #[cfg(windows)]
@@ -1332,7 +1334,7 @@ fn mask_ip_and_fingerprint(raw_ip: &str) -> (String, String) {
 /// DRIFT-01b：供 Claude 运行期每 90 秒调用的超轻量出口 IP / 国家漂移快检（经本地代理请求已置顶锁入 `Claude-Fixed` 的 `claude.ai/cdn-cgi/trace` 纯边缘静态文本，零 Cookie 零限流且绝不跨组误报）
 /// 返回 `(脱敏展示 IP, 内存比对用 8 位哈希指纹, 大写两字国家码)`。
 pub async fn probe_exit_trace_lightweight(mixed_port: u16) -> Option<(String, String, String)> {
-    let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+    let (t0, proxy_url) = (Instant::now(), format!("http://127.0.0.1:{mixed_port}"));
     let proxy = reqwest::Proxy::all(&proxy_url).ok()?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
@@ -1340,19 +1342,16 @@ pub async fn probe_exit_trace_lightweight(mixed_port: u16) -> Option<(String, St
         .pool_max_idle_per_host(0)
         .user_agent(NEUTRAL_PROBE_USER_AGENT)
         .build()
-        .inspect_err(|e| log_throttle::swallow("exit_trace_client_build_failed", "io_error", e))
+        .inspect_err(|e| log_throttle::swallow_timed("exit_trace_client_build_failed", "io_error", e, t0.elapsed().as_millis() as u64))
         .ok()?;
-    let resp = client
-        .get("https://claude.ai/cdn-cgi/trace")
-        .header("Connection", "close")
-        .send()
-        .await
-        .inspect_err(|e| log_throttle::swallow_classified("exit_trace_failed", e))
+    let t0 = Instant::now();
+    let resp = client.get("https://claude.ai/cdn-cgi/trace").header("Connection", "close").send().await
+        .inspect_err(|e| log_throttle::swallow_reqwest("exit_trace_failed", e, Some(t0.elapsed().as_millis() as u64)))
         .ok()?;
     if !resp.status().is_success() {
-        return log_throttle::status_none("exit_trace_failed", resp.status().as_u16());
+        return log_throttle::status_none_timed("exit_trace_failed", resp.status().as_u16(), t0.elapsed().as_millis() as u64);
     }
-    let text = resp.text().await.inspect_err(|e| log_throttle::swallow("exit_trace_body_failed", "io_error", e)).ok()?;
+    let text = resp.text().await.inspect_err(|e| log_throttle::swallow_reqwest("exit_trace_body_failed", e, Some(t0.elapsed().as_millis() as u64))).ok()?;
     let (ip, loc) = parse_cloudflare_trace_ip_and_loc(&text).or_else(|| log_throttle::parse_none("exit_trace_parse_failed"))?;
     let (masked, fp) = mask_ip_and_fingerprint(&ip);
     Some((masked, fp, loc))
@@ -1454,17 +1453,14 @@ pub async fn collect_claude_trace_samples(
             else {
                 return None;
             };
-            let resp = client
-                .get("https://claude.ai/cdn-cgi/trace")
-                .header("Connection", "close")
-                .send()
-                .await
-                .inspect_err(|e| log_throttle::swallow_classified("exit_trace_failed", e))
+            let t0 = Instant::now();
+            let resp = client.get("https://claude.ai/cdn-cgi/trace").header("Connection", "close").send().await
+                .inspect_err(|e| log_throttle::swallow_reqwest("exit_trace_failed", e, Some(t0.elapsed().as_millis() as u64)))
                 .ok()?;
             if !resp.status().is_success() {
-                return log_throttle::status_none("exit_trace_failed", resp.status().as_u16());
+                return log_throttle::status_none_timed("exit_trace_failed", resp.status().as_u16(), t0.elapsed().as_millis() as u64);
             }
-            let text = resp.text().await.inspect_err(|e| log_throttle::swallow("exit_trace_body_failed", "io_error", e)).ok()?;
+            let text = resp.text().await.inspect_err(|e| log_throttle::swallow_reqwest("exit_trace_body_failed", e, Some(t0.elapsed().as_millis() as u64))).ok()?;
             parse_cloudflare_trace_ip_and_loc(&text).or_else(|| log_throttle::parse_none("exit_trace_parse_failed"))
         });
     }
@@ -1987,7 +1983,7 @@ pub fn is_blocked_country(code: &str) -> bool {
 }
 
 /// Mihomo 连接方式：优先 Windows 命名管道，其次 External Controller HTTP
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MihomoEndpoint {
     NamedPipe(String),
     Http(String),
@@ -2450,53 +2446,9 @@ fn read_clash_external_controller_and_secret() -> (Option<String>, Option<String
     parsed
 }
 
-/// 自动发现可用的 Mihomo 端点（优先命名管道，其次并发短超时探测 clash-verge.yaml 配置的 external-controller 与常见 9097/9090）
-/// 并发 + 350ms 单路超时彻底避免 Windows Loopback TCP SYN 重传对已关闭端口串行硬卡 4.2s~6.3s
-async fn discover_endpoint_inner() -> Option<MihomoEndpoint> {
-    for pipe in discover_mihomo_pipes() {
-        let ep = MihomoEndpoint::NamedPipe(pipe);
-        if fetch_version(&ep).await.is_ok() {
-            return Some(ep);
-        }
-    }
-
-    let mut http_candidates: Vec<String> = Vec::new();
-    if let (Some(ctrl), _) = read_clash_external_controller_and_secret() {
-        http_candidates.push(ctrl);
-    }
-    for fallback in ["http://127.0.0.1:9097", "http://127.0.0.1:9090"] {
-        if !http_candidates.iter().any(|c| c == fallback) {
-            http_candidates.push(fallback.to_string());
-        }
-    }
-
-    let mut set = tokio::task::JoinSet::new();
-    for (idx, url) in http_candidates.into_iter().enumerate() {
-        set.spawn(async move {
-            let ep = MihomoEndpoint::Http(url);
-            let ok = tokio::time::timeout(Duration::from_millis(350), fetch_version(&ep))
-                .await
-                .map(|r| r.is_ok())
-                .unwrap_or(false);
-            (idx, ok.then_some(ep))
-        });
-    }
-
-    // 尽量保持配置优先级（idx 越小优先级越高），同时总耗时封顶 ~350ms
-    let mut best: Option<(usize, MihomoEndpoint)> = None;
-    while let Some(res) = set.join_next().await {
-        if let Ok((idx, Some(ep))) = res {
-            if idx == 0 {
-                set.abort_all();
-                return Some(ep);
-            }
-            if best.as_ref().map(|(b_idx, _)| idx < *b_idx).unwrap_or(true) {
-                best = Some((idx, ep));
-            }
-        }
-    }
-
-    best.map(|(_, ep)| ep)
+/// 自动发现可用的 Mihomo 端点（委托 `endpoint_probe::discover_endpoint_detailed_inner` 保留失败原因）
+pub(super) async fn discover_endpoint_detailed_inner() -> EndpointDiscoveryResult {
+    endpoint_probe::discover_endpoint_detailed_inner().await
 }
 
 fn mihomo_http_client() -> &'static reqwest::Client {
@@ -3371,12 +3323,7 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
         });
     }
 
-    nodes.sort_by(|a, b| {
-        b.is_current
-            .cmp(&a.is_current)
-            .then_with(|| b.score.cmp(&a.score))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    sort_nodes_by_region_speed_score(&mut nodes, &display_current_node);
 
     // 为顶部第 1 张卡片生成紧凑的当前出口摘要（优先读持久化核验缓存，零额外横条占位）
     let current_exit_summary = get_fresh_verified_record(&display_current_node)
@@ -3418,6 +3365,41 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
         nodes,
         current_exit_summary,
     }
+}
+
+/// 节点列表统一排序：当前锁定置顶 → 同区优先 → 速度（延迟升序）→ 综合评分（降序）→ 名称
+fn sort_nodes_by_region_speed_score(nodes: &mut [NodeItem], current_node_name: &str) {
+    let cur_region = nodes
+        .iter()
+        .find(|n| n.is_current)
+        .map(|n| n.region_code.to_uppercase())
+        .filter(|cc| !cc.is_empty() && cc != "GL")
+        .unwrap_or_else(|| extract_region_code(current_node_name).to_uppercase());
+
+    let is_same_region = |n: &NodeItem| -> bool {
+        if cur_region.is_empty() || cur_region == "GL" {
+            return false;
+        }
+        let target = if !n.region_code.is_empty() && n.region_code != "GL" {
+            n.region_code.to_uppercase()
+        } else {
+            extract_region_code(&n.name).to_uppercase()
+        };
+        !target.is_empty() && target != "GL" && target == cur_region
+    };
+
+    let effective_delay = |n: &NodeItem| -> u32 {
+        n.delay_ms.filter(|&d| d > 0).unwrap_or(u32::MAX)
+    };
+
+    nodes.sort_by(|a, b| {
+        b.is_current
+            .cmp(&a.is_current)
+            .then_with(|| is_same_region(b).cmp(&is_same_region(a)))
+            .then_with(|| effective_delay(a).cmp(&effective_delay(b)))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 /// 四维安全锚定节点评分拆解明细（供前端质量评分悬浮提示透明展示加减分构成）

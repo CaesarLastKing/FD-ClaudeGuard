@@ -188,7 +188,7 @@ export function CleanConfirmModal() {
         position: "fixed",
         inset: 0,
         background: "var(--modal-backdrop)",
-        backdropFilter: "blur(4px)",
+        backdropFilter: "blur(3px)",
         zIndex: 160,
         display: "flex",
         alignItems: "center",
@@ -202,8 +202,8 @@ export function CleanConfirmModal() {
           maxWidth: "96vw",
           maxHeight: "90vh",
           background: "var(--bg-card)",
-          border: "1px solid var(--border-card)",
-          borderRadius: 13,
+          border: "1px solid var(--divider-strong)",
+          borderRadius: "var(--r-hud)",
           boxShadow: "var(--shadow-modal)",
           display: "flex",
           flexDirection: "column",
@@ -259,7 +259,7 @@ export function CleanConfirmModal() {
               <div style={{ fontSize: 12, color: skipBackup ? "var(--bad-fg)" : "var(--text-2)", marginTop: 3, lineHeight: 1.48 }}>
                 {skipBackup ? (
                   <>
-                    已启用<span style={{ fontWeight: 600 }}>无痕换号清理</span>：将跳过凭据明文 ZIP 备份，所选旧号凭据与缓存将<span style={{ fontWeight: 600 }}>直接彻底删除且不可一键还原</span>；如需保留某端账号，请先取消勾选对应项。
+                    已启用<span style={{ fontWeight: 500 }}>无痕换号清理</span>：将跳过凭据明文 ZIP 备份，所选旧号凭据与缓存将<span style={{ fontWeight: 500 }}>直接彻底删除且不可一键还原</span>；如需保留某端账号，请先取消勾选对应项。
                   </>
                 ) : (
                   <>
@@ -536,7 +536,7 @@ export function CleanConfirmModal() {
                       gap: 10,
                       alignItems: "flex-start",
                       padding: "10px 13px",
-                      background: "var(--ok-bg)",
+                      background: "var(--bg-card-band)",
                     }}
                   >
                     <div
@@ -618,16 +618,16 @@ export function CleanConfirmModal() {
                 >
                   <input
                     type="checkbox"
+                    className="guard-checkbox"
                     checked={skipBackup}
                     disabled={executing}
                     onChange={(e) => setSkipBackup(e.target.checked)}
-                    style={{ margin: 0, width: 14, height: 14, flexShrink: 0, accentColor: skipBackup ? "var(--bad-solid)" : undefined }}
                   />
                   <div style={{ minWidth: 0 }}>
                     <div
                       style={{
                         fontSize: 12,
-                        fontWeight: 600,
+                        fontWeight: 500,
                         color: skipBackup ? "var(--bad-fg)" : "var(--text-1)",
                       }}
                     >

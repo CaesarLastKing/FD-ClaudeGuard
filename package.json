@@ -1,7 +1,7 @@
 {
   "name": "fd-claude-guard",
   "private": true,
-  "version": "0.5.8",
+  "version": "0.5.17",
   "license": "GPL-3.0",
   "description": "FD Claude 安全启动器 (FD Claude Guard) - Windows Claude Desktop & CLI 安全护航与防封启动器",
   "type": "module",
@@ -15,6 +15,7 @@
     "check:swallow": "node scripts/swallow-guard.mjs && node --test tests/swallow-guard.test.mjs",
     "check:realmachine": "node scripts/check-realmachine.mjs",
     "test:security": "node --test tests/check-contracts-security.test.mjs",
+    "test:dashboard": "node --test tests/dashboard-auto-sync/*.test.mjs",
     "check:docs": "node --test tests/docs-guard.test.mjs",
     "tauri": "tauri"
   },

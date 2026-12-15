@@ -15,7 +15,7 @@ export function ToastStack() {
       style={{
         position: "fixed",
         right: 18,
-        top: 66,
+        bottom: 18,
         zIndex: 180,
         display: "flex",
         flexDirection: "column",
@@ -43,7 +43,9 @@ export function ToastStack() {
           }}
         >
           <span
-            className={`guard-dot ${t.type === "danger" ? "danger" : t.type === "ok" ? "" : "warn"}`}
+            className={`guard-dot ${
+              t.type === "danger" ? "danger" : t.type === "ok" ? "" : "hold"
+            }`}
             style={{ marginTop: 5 }}
           />
           <div style={{ flex: 1, minWidth: 0 }}>
@@ -54,7 +56,13 @@ export function ToastStack() {
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                 {t.badge && (
                   <span
-                    className={`guard-chip ${t.type === "danger" ? "guard-chip-fail" : "guard-chip-warn"}`}
+                    className={`guard-chip ${
+                      t.type === "danger"
+                        ? "guard-chip-fail"
+                        : t.type === "ok"
+                        ? "guard-chip-ok"
+                        : "guard-chip-neutral"
+                    }`}
                     style={{ height: 18, fontSize: 10, padding: "0 6px" }}
                   >
                     {t.badge}

@@ -5,6 +5,7 @@
 //! 禁止放 Token、邮箱、订阅 URL、含用户名的绝对路径。
 
 use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::fmt::Display;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -67,7 +68,10 @@ pub(super) fn classify_reason(msg: &str) -> &'static str {
         "permission"
     } else if lower.contains("timed out") || lower.contains("deadline has elapsed") || lower.contains("timeout") || msg.contains("超时") {
         "timeout"
-    } else if lower.contains("parse") || lower.contains("expected") || msg.contains("解析") {
+    } else if lower.contains("parse")
+        || (lower.contains("expected") && !lower.contains("unexpected eof"))
+        || msg.contains("解析")
+    {
         "parse_error"
     } else {
         "io_error"
@@ -208,6 +212,142 @@ pub(super) fn wait_timeout(event: &str, waited_ms: u64, last_state: &str) {
     );
 }
 
+/// 纯函数：按 reqwest 结构化标志位与文本回退归类错误原因码
+fn classify_reqwest_flags(
+    is_timeout: bool,
+    is_decode_or_body: bool,
+    is_connect: bool,
+    msg: &str,
+) -> &'static str {
+    if is_timeout {
+        "timeout"
+    } else if is_decode_or_body {
+        "body_error"
+    } else if is_connect {
+        "connect_error"
+    } else {
+        classify_reason(msg)
+    }
+}
+
+fn classify_reqwest_reason(err: &reqwest::Error) -> &'static str {
+    classify_reqwest_flags(
+        err.is_timeout(),
+        err.is_decode() || err.is_body(),
+        err.is_connect(),
+        &err.to_string(),
+    )
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_none() {
+        head
+    } else {
+        let kept: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{kept}…")
+    }
+}
+
+/// 纯函数：提取错误及最多 `max_depth` 层 `source()` 原因链，去重并限制总字符数
+fn format_error_chain(err: &dyn StdError, max_depth: usize, max_chars: usize) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(max_depth + 1);
+    let root = err.to_string().trim().to_string();
+    if !root.is_empty() {
+        parts.push(root);
+    }
+    let mut cur = err.source();
+    let mut depth = 0;
+    while let Some(src) = cur {
+        if depth >= max_depth {
+            break;
+        }
+        let text = src.to_string().trim().to_string();
+        if !text.is_empty() && !parts.iter().any(|p| p == &text || p.contains(&text)) {
+            parts.push(text);
+        }
+        cur = src.source();
+        depth += 1;
+    }
+    truncate_chars(&parts.join(" | cause: "), max_chars)
+}
+
+/// 带耗时、结构化分类与底层原因链的 reqwest 失败节流日志
+pub(super) fn swallow_reqwest(event: &str, err: &reqwest::Error, ms: u64) {
+    fail(
+        event,
+        classify_reqwest_reason(err),
+        Some(ms),
+        format_error_chain(err, 2, 240),
+        None,
+    );
+}
+
+/// 纯函数：按字节上限向 `buf` 追加 chunk，返回 `true` 表示已达上限可停止读取
+fn append_bounded(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
+    if buf.len() >= max_bytes {
+        return true;
+    }
+    let remain = max_bytes - buf.len();
+    let take = chunk.len().min(remain);
+    buf.extend_from_slice(&chunk[..take]);
+    buf.len() >= max_bytes
+}
+
+/// 有界读取 HTTP 响应体前缀（至多累计 `max_bytes` 字节即停），避免整页下载触发超时或解码失败。
+///
+/// 仅在首个 chunk 之前即报错（`buf.is_empty()`）时记录带 `durationMs`、`status`、`content-encoding`
+/// 及底层 `source` 原因链的失败日志；若已拿到部分字节后流中断，则直接返回已读前缀不误报。
+pub(super) async fn read_snippet_bounded(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+    event: &str,
+    t0: Instant,
+) -> String {
+    let status = resp.status().as_u16();
+    let content_encoding = match resp.headers().get(reqwest::header::CONTENT_ENCODING) {
+        Some(v) => match v.to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => "non-utf8".to_string(),
+        },
+        None => "none".to_string(),
+    };
+    let mut buf: Vec<u8> = Vec::with_capacity(max_bytes.min(8192));
+    while buf.len() < max_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if append_bounded(&mut buf, &chunk, max_bytes) {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if buf.is_empty() {
+                    let ms = t0.elapsed().as_millis() as u64;
+                    let reason = classify_reqwest_reason(&e);
+                    let detail = format_error_chain(&e, 2, 240);
+                    fail(
+                        event,
+                        reason,
+                        Some(ms),
+                        format!("HTTP {status} ce={content_encoding} {detail}"),
+                        Some(json!({
+                            "status": status,
+                            "contentEncoding": content_encoding,
+                            "isTimeout": e.is_timeout(),
+                            "isDecode": e.is_decode(),
+                            "isBody": e.is_body(),
+                        })),
+                    );
+                }
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +388,58 @@ mod tests {
         let nf = Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         assert_eq!(read_opt("t_nf", nf), None);
         assert_eq!(read_opt("t_ok", Ok("x".to_string())), Some("x".to_string()));
+    }
+
+    #[derive(Debug)]
+    struct TestObsErr {
+        msg: String,
+        src: Option<Box<TestObsErr>>,
+    }
+
+    impl Display for TestObsErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.msg)
+        }
+    }
+
+    impl StdError for TestObsErr {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            self.src.as_deref().map(|e| e as &(dyn StdError + 'static))
+        }
+    }
+
+    #[test]
+    fn classify_reqwest_flags_maps_variants_and_fallback() {
+        assert_eq!(classify_reqwest_flags(true, false, false, "x"), "timeout");
+        assert_eq!(classify_reqwest_flags(false, true, false, "x"), "body_error");
+        assert_eq!(classify_reqwest_flags(false, false, true, "x"), "connect_error");
+        assert_eq!(classify_reqwest_flags(false, false, false, "deadline has elapsed"), "timeout");
+        assert_eq!(classify_reqwest_flags(false, false, false, "unexpected eof"), "io_error");
+    }
+
+    #[test]
+    fn format_error_chain_joins_dedups_and_truncates() {
+        let s2 = TestObsErr { msg: "unexpected eof".into(), src: None };
+        let s1 = TestObsErr { msg: "body read failed".into(), src: Some(Box::new(s2)) };
+        let root = TestObsErr { msg: "error decoding response body".into(), src: Some(Box::new(s1)) };
+        assert_eq!(
+            format_error_chain(&root, 2, 240),
+            "error decoding response body | cause: body read failed | cause: unexpected eof"
+        );
+        let long_err = TestObsErr { msg: "解码失败".repeat(90), src: None };
+        let truncated = format_error_chain(&long_err, 2, 240);
+        assert_eq!(truncated.chars().count(), 240);
+        assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn append_bounded_caps_at_max_bytes() {
+        let mut buf = Vec::new();
+        assert!(!append_bounded(&mut buf, b"hello ", 10));
+        assert_eq!(buf, b"hello ");
+        assert!(append_bounded(&mut buf, b"world!!!", 10));
+        assert_eq!(buf, b"hello worl");
+        assert!(append_bounded(&mut buf, b"more", 10));
+        assert_eq!(buf.len(), 10);
     }
 }

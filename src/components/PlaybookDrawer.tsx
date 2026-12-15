@@ -70,7 +70,7 @@ export function PlaybookDrawer() {
         position: "fixed",
         inset: 0,
         background: "var(--drawer-backdrop)",
-        backdropFilter: "blur(2px)",
+        backdropFilter: "blur(3px)",
         zIndex: 140,
         display: "flex",
         justifyContent: "flex-end",
@@ -108,7 +108,7 @@ export function PlaybookDrawer() {
                 display: "flex",
                 alignItems: "center",
                 gap: 7,
-                fontSize: 14.5,
+                fontSize: 13.5,
                 fontWeight: 500,
                 color: "var(--text-strong)",
                 lineHeight: 1.3,
@@ -160,7 +160,7 @@ export function PlaybookDrawer() {
                 <div key={rule.id} id={`pb-card-${rule.id}`} className={cardCls}>
                   <h3
                     style={{
-                      fontSize: 13,
+                      fontSize: 12.5,
                       fontWeight: 500,
                       color: "var(--text-strong)",
                       margin: "0 0 5px 0",

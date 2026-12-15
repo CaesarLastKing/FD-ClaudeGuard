@@ -1,7 +1,6 @@
 use crate::config::AppConfig;
 use crate::killswitch::KillSwitchState;
 use crate::process::KillHoldController;
-use crate::protocol::FULL_AUDIT_INTERVAL_MS;
 use crate::snapshot_store::SnapshotStore;
 use crate::watchdog::LogEvent;
 use serde::{Deserialize, Serialize};
@@ -90,6 +89,16 @@ pub struct GuardSnapshot {
     pub latency_ms: Option<u32>,
     pub latency_label: String,
     pub bg_claude_procs: u32,
+    /// 按宿主细分的存活 Claude 进程计数（向后兼容默认 0）
+    #[serde(default)]
+    pub bg_claude_orca_procs: u32,
+    #[serde(default)]
+    pub bg_claude_desktop_procs: u32,
+    #[serde(default)]
+    pub bg_claude_cli_procs: u32,
+    /// 进程计数单调观察序号（非序列化字段；防止耗时预检提交旧进程计数覆盖后台雷达最新观察）
+    #[serde(skip)]
+    pub proc_obs_seq: u64,
     pub kill_switch_active: bool,
     #[serde(default)]
     pub kill_switch_firewall_applied: Option<bool>,
@@ -108,6 +117,15 @@ pub struct GuardSnapshot {
     pub clash_version: String,
     pub clash_port: u16,
     pub clash_online: bool,
+    /// 代理三态路由观测值（非序列化字段；默认 Unknown，仅真实探针确认离线才进入 ConfirmedOffline）
+    #[serde(skip)]
+    pub(crate) proxy_route_state: crate::telemetry::direct_fallback::ProxyRouteState,
+    /// 最近一次代理三态路由观测时间戳（epoch ms，非序列化字段；用于校验 ConfirmedOffline 新鲜度窗口）
+    #[serde(skip)]
+    pub(crate) proxy_state_observed_at_ms: u64,
+    /// 代理状态单调观察代际序号（非序列化字段；防离线恢复上线后旧离线预检快照晚到倒灌）
+    #[serde(skip)]
+    pub proxy_obs_seq: u64,
     #[serde(default)]
     pub clash_installed: bool,
     pub anthropic_status_indicator: String, // "none" | "minor" | "major" | "critical" | "unknown"
@@ -145,6 +163,41 @@ pub struct GuardSnapshot {
     pub quota_stamp_short: String,
     #[serde(default)]
     pub quota_stamp_tooltip: String,
+}
+
+impl GuardSnapshot {
+    /// 单一同步原语：原子更新存活 Claude 进程总数与宿主拆解计数，杜绝熔断/强杀清零后分项计数残留假阳性
+    pub fn sync_claude_proc_counts(
+        &mut self,
+        total: u32,
+        breakdown: Option<crate::process::ClaudeProcHostBreakdown>,
+    ) {
+        self.bg_claude_procs = total;
+        if total == 0 {
+            self.bg_claude_orca_procs = 0;
+            self.bg_claude_desktop_procs = 0;
+            self.bg_claude_cli_procs = 0;
+            return;
+        }
+        if let Some(bd) = breakdown {
+            self.bg_claude_orca_procs = bd.orca_cli.min(total);
+            let rem_after_orca = total.saturating_sub(self.bg_claude_orca_procs);
+            self.bg_claude_desktop_procs = bd.desktop.min(rem_after_orca);
+            let rem_after_desktop = rem_after_orca.saturating_sub(self.bg_claude_desktop_procs);
+            self.bg_claude_cli_procs = bd.standalone_cli.min(rem_after_desktop);
+            return;
+        }
+        // 未传入最新拆解时按上限钳位校验：若原三项之和大于 total（失真残留）则归零，避免假阳性
+        let prev_sum = self
+            .bg_claude_orca_procs
+            .saturating_add(self.bg_claude_desktop_procs)
+            .saturating_add(self.bg_claude_cli_procs);
+        if prev_sum > total {
+            self.bg_claude_orca_procs = 0;
+            self.bg_claude_desktop_procs = 0;
+            self.bg_claude_cli_procs = 0;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +290,10 @@ pub fn build_initial_snapshot(cfg: &AppConfig) -> GuardSnapshot {
         latency_ms: None,
         latency_label: "待测".to_string(),
         bg_claude_procs: 0,
+        bg_claude_orca_procs: 0,
+        bg_claude_desktop_procs: 0,
+        bg_claude_cli_procs: 0,
+        proc_obs_seq: 0,
         kill_switch_active: false,
         kill_switch_firewall_applied: None,
         kill_hold_active: false,
@@ -253,6 +310,9 @@ pub fn build_initial_snapshot(cfg: &AppConfig) -> GuardSnapshot {
         clash_version: "正在探测".to_string(),
         clash_port: 7890,
         clash_online: false,
+        proxy_route_state: crate::telemetry::direct_fallback::ProxyRouteState::Unknown,
+        proxy_state_observed_at_ms: 0,
+        proxy_obs_seq: 0,
         clash_installed: false,
         anthropic_status_indicator: "unknown".to_string(),
         anthropic_status_desc: "检测官方状态中".to_string(),
@@ -262,7 +322,8 @@ pub fn build_initial_snapshot(cfg: &AppConfig) -> GuardSnapshot {
         active_flow_anomalies: 0,
         live_flow_anomalies: 0,
         flow_anomalies_evaluated: false,
-        next_full_audit_epoch_ms: now_epoch_ms() + FULL_AUDIT_INTERVAL_MS,
+        next_full_audit_epoch_ms: now_epoch_ms()
+            + crate::engines::preflight_policy::SCHEDULED_FULL_AUDIT_INTERVAL_MS,
         triggered_playbook_ids: triggered,
         hud_events: vec![HudEventLine {
             message: "正在执行两级三防线真实探针实测...".to_string(),
@@ -633,5 +694,42 @@ mod tests {
         assert!(must_items.iter().any(|i| i.id == "sys_env"));
         assert!(must_items.iter().any(|i| i.id == "sys_location"));
         assert!(must_items.iter().all(|i| i.status != CheckStatus::Ok));
+    }
+
+    #[test]
+    fn sync_claude_proc_counts_clears_on_zero_applies_breakdown_and_guards_stale_none() {
+        let mut snap = build_initial_snapshot(&AppConfig::default());
+        let bd = crate::process::ClaudeProcHostBreakdown {
+            total: 4,
+            orca_cli: 2,
+            desktop: 1,
+            standalone_cli: 1,
+        };
+        snap.sync_claude_proc_counts(4, Some(bd));
+        assert_eq!(snap.bg_claude_procs, 4);
+        assert_eq!(snap.bg_claude_orca_procs, 2);
+        assert_eq!(snap.bg_claude_desktop_procs, 1);
+        assert_eq!(snap.bg_claude_cli_procs, 1);
+
+        // 熔断后部分存活（total 降至 1）但未传 breakdown：原分项之和 4 > 1 视为失真，立即归零防假阳性
+        snap.sync_claude_proc_counts(1, None);
+        assert_eq!(snap.bg_claude_procs, 1);
+        assert_eq!(snap.bg_claude_orca_procs, 0);
+        assert_eq!(snap.bg_claude_desktop_procs, 0);
+        assert_eq!(snap.bg_claude_cli_procs, 0);
+
+        // 再次写入拆解后，强杀归零（total == 0）必须 100% 清零全部三项拆分计数
+        snap.sync_claude_proc_counts(2, Some(crate::process::ClaudeProcHostBreakdown {
+            total: 2,
+            orca_cli: 2,
+            desktop: 0,
+            standalone_cli: 0,
+        }));
+        assert_eq!(snap.bg_claude_orca_procs, 2);
+        snap.sync_claude_proc_counts(0, None);
+        assert_eq!(snap.bg_claude_procs, 0);
+        assert_eq!(snap.bg_claude_orca_procs, 0);
+        assert_eq!(snap.bg_claude_desktop_procs, 0);
+        assert_eq!(snap.bg_claude_cli_procs, 0);
     }
 }

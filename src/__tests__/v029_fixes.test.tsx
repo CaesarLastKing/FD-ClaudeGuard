@@ -334,7 +334,7 @@ describe("v0.2.9 真机回归：熔断与盯防联动、无锁文案清理与出
     });
 
     const { unmount } = render(<WindowChrome />);
-    expect(screen.getByTestId("topbar-new-version-badge")).toHaveTextContent("✨ 新版本发布！！");
+    expect(screen.getByTestId("topbar-new-version-badge")).toHaveTextContent("新版本发布");
     const subtitleEl = screen.getByTestId("brand-subtitle");
     expect(subtitleEl).not.toHaveAttribute("title");
     fireEvent.mouseEnter(subtitleEl);

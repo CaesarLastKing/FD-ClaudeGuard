@@ -73,6 +73,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const prevUnreadRef = useRef<number | null>(null);
+  const unreadAnomaliesLenRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -116,19 +117,14 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
     }
   }, [pushToast]);
 
-  // 仅在首次挂载时扫描一次；后续仅当未读数严格增大（出现新日志触发）时才自动重扫，标为已读/归零不再重复扫盘
+  // 首次挂载扫描一次；未读数增大时自动重扫；外部页（如 audit-sample-* 已读）使快照未读数下降且本页未读数失步时同步重扫
   useEffect(() => {
-    if (prevUnreadRef.current === null) {
-      prevUnreadRef.current = snapshot.unreadLogAnomalies;
+    const cur = snapshot.unreadLogAnomalies;
+    const prev = prevUnreadRef.current;
+    prevUnreadRef.current = cur;
+    if (prev === null || cur > prev || (cur < prev && unreadAnomaliesLenRef.current > cur)) {
       void loadLogs();
-      return;
     }
-    if (snapshot.unreadLogAnomalies > prevUnreadRef.current) {
-      prevUnreadRef.current = snapshot.unreadLogAnomalies;
-      void loadLogs();
-      return;
-    }
-    prevUnreadRef.current = snapshot.unreadLogAnomalies;
   }, [snapshot.unreadLogAnomalies, loadLogs]);
 
   const handleSimulate = async () => {
@@ -205,6 +201,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
   };
 
   const unreadAnomalies = report.events.filter((e) => e.anomaly && !isEventAcked(e));
+  unreadAnomaliesLenRef.current = unreadAnomalies.length;
   const unreadCritCount = unreadAnomalies.filter((e) => e.level === "fail").length;
   const unreadWarnCount = unreadAnomalies.filter((e) => e.level === "warn").length;
   const regionRateCritCount = report.events.filter(
@@ -469,7 +466,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
               }}
             >
               {unreadAnomalies.length === 0 ? (
-                <span style={{ color: "var(--ok-fg)" }}>
+                <span style={{ color: "var(--text-strong)" }}>
                   0<span style={statUnitStyle}>已清零</span>
                 </span>
               ) : (
@@ -517,7 +514,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
                     ? regionRateCritCount > 0
                       ? "var(--bad-fg)"
                       : "var(--warning-fg)"
-                    : "var(--ok-fg)",
+                    : "var(--text-strong)",
               }}
             >
               {report.stats.regionOrRateCount}
@@ -546,7 +543,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
                 letterSpacing: "-0.01em",
                 marginTop: 5,
                 lineHeight: 1.25,
-                color: report.stats.disconnectCount > 0 ? "var(--warning-fg)" : "var(--ok-fg)",
+                color: report.stats.disconnectCount > 0 ? "var(--warning-fg)" : "var(--text-strong)",
               }}
             >
               {report.stats.disconnectCount}
@@ -595,7 +592,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <Database size={15} strokeWidth={1.8} />
-                <span style={{ fontSize: 14, fontWeight: 600 }}>本地遥测数据与设备采集详情（脱敏只读）</span>
+                <span style={{ fontSize: 13.5, fontWeight: 500 }}>本地遥测数据与设备采集详情（脱敏只读）</span>
                 {telemetryInfo && (
                   <span className="guard-chip guard-chip-neutral tabular">
                     {telemetryInfo.totalFiles} 个缓存文件 · {telemetryInfo.totalSizeLabel}
@@ -644,7 +641,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
                   borderRadius: "var(--r-btn)",
                   background: "var(--bg-subtle)",
                   fontSize: 12,
-                  color: "var(--success)",
+                  color: "var(--text-2)",
                 }}
               >
                 当前 ~/.claude/telemetry/ 目录为空（0 B），无待上传的离线遥测缓存文件；下方列表展示的是日志中记录的历史遥测/设备采集行为。
@@ -683,8 +680,6 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
                         color: "var(--text-2)",
                         whiteSpace: "pre-wrap",
                         wordBreak: "break-all",
-                        maxHeight: 120,
-                        overflowY: "auto",
                       }}
                     >
                       {f.previewText}
@@ -704,7 +699,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 14, fontWeight: 600 }}>已过滤无关噪音明细（只读）</span>
+                <span style={{ fontSize: 13.5, fontWeight: 500 }}>已过滤无关噪音明细（只读）</span>
                 <span className="guard-chip guard-chip-neutral tabular">
                   共 {report.stats.ignoredNoiseCount} 条
                 </span>
@@ -762,18 +757,8 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
           <div
             style={{
               padding: "10px 14px",
-              background:
-                filter === "anomaly" && unreadCritCount > 0
-                  ? "var(--danger-soft)"
-                  : filter === "anomaly" && unreadWarnCount > 0
-                  ? "var(--warning-soft)"
-                  : "var(--bg-subtle)",
-              color:
-                filter === "anomaly" && unreadCritCount > 0
-                  ? "var(--danger-bright)"
-                  : filter === "anomaly" && unreadWarnCount > 0
-                  ? "var(--warning)"
-                  : "var(--text-1)",
+              background: "var(--bg-card-band)",
+              color: "var(--text-1)",
               fontSize: 12.5,
               fontWeight: 500,
               display: "flex",
@@ -783,7 +768,12 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
               borderBottom: "1px solid var(--divider)",
             }}
           >
-            <span>{filterTitleMap[filter]}（点击条目展开原文上下文与安全守则联动）</span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+              {filter === "anomaly" && (unreadCritCount > 0 || unreadWarnCount > 0) && (
+                <span className={`guard-dot ${unreadCritCount > 0 ? "danger" : "warn"}`} style={{ flexShrink: 0 }} />
+              )}
+              <span>{filterTitleMap[filter]}（点击条目展开原文上下文与安全守则联动）</span>
+            </span>
             <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
               {(report.stats.ignoredNoiseCount ?? 0) > 0 && (
                 <button
@@ -806,7 +796,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
               当前筛选模式下暂无记录（监听文件数：{report.stats.watchingFiles.length}；可点击「全部行为」或上方其他统计卡切换查看）。
             </div>
           ) : (
-            shown.map((ev) => {
+            shown.map((ev, idx) => {
               const isOpen = expandedId === ev.id;
               const isAcked = isEventAcked(ev);
               const isPollute =
@@ -822,7 +812,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
                   onClick={() => setExpandedId(isOpen ? null : ev.id)}
                   style={{
                     padding: "12px 14px",
-                    borderBottom: "1px solid var(--border)",
+                    borderBottom: idx < shown.length - 1 ? "1px solid var(--divider)" : "none",
                     cursor: "pointer",
                   }}
                 >
@@ -866,7 +856,7 @@ export function LogAnalysisPage({ embedded = false }: { embedded?: boolean } = {
                             模拟演示
                           </span>
                         )}
-                        <span style={{ fontSize: 13, fontWeight: 500 }}>{ev.title}</span>
+                        <span style={{ fontSize: 12.5, fontWeight: 500 }}>{ev.title}</span>
                       </div>
                       <div style={{ fontSize: 12, color: "var(--text-2)", marginTop: 3 }}>
                         {ev.cause}

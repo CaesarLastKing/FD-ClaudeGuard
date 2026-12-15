@@ -11,9 +11,16 @@ import {
   IDLE_DEEP_AUDIT,
   resolveUpdateInfoAfterInstall,
 } from "@/stores/guardHelpers";
+import {
+  AckConcurrencyTracker,
+  applyOptimisticAckAllSnapshot,
+  restoreAckAllSnapshotIfSameRev,
+  UpdateCheckCoordinator,
+} from "@/stores/ackConcurrency";
 import { resolveNextSnapshotByRev } from "@/stores/snapshotRev";
 import { DEFAULT_CONFIG, FALLBACK_PREFLIGHT, FALLBACK_SNAPSHOT, FALLBACK_STARTUP_AUDIT, ipc, isTauriRuntime } from "@/lib/ipc";
 import type { CleanModalState, GuardStore } from "@/stores/guardStoreTypes";
+import type { AppUpdateInfo } from "@/types/guard";
 
 export type { CleanModalState };
 
@@ -27,8 +34,11 @@ let preflightReqSeq = 0;
 let preflightInFlightCount = 0;
 let preflightEventGen = 0;
 let nodesReqSeq = 0;
-let ackLogReqSeq = 0;
-let ackFlowReqSeq = 0;
+// 日志与流量并发已读精准追踪器 + 更新检查在途协调器
+const logAckTracker = new AckConcurrencyTracker();
+const flowAckTracker = new AckConcurrencyTracker();
+const updateCheckCoord = new UpdateCheckCoordinator<AppUpdateInfo>();
+let ackAllLogSnapSeq = 0;
 let accountAuditReqSeq = 0;
 let accountAuditInFlightCount = 0;
 let configReqSeq = 0;
@@ -92,7 +102,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const startCfgEventGen = configEventGen;
     const startStartupEventGen = startupAuditEventGen;
     const startSelectedGen = selectedCheckTouchedGen;
-    const startAckLogSeq = ackLogReqSeq;
+    const startAckLogSeq = logAckTracker.getSeq();
     const beforeAuditEvSeq = deepAuditEventSeq;
     preflightInFlightCount += 1;
     accountAuditInFlightCount += 1;
@@ -152,7 +162,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
               : null
             : state.accountAuditError,
         ackedLogIds:
-          cfgRes.status === "fulfilled" && cfgUnchanged && ackLogReqSeq === startAckLogSeq
+          cfgRes.status === "fulfilled" && cfgUnchanged && logAckTracker.getSeq() === startAckLogSeq
             ? Array.isArray(cfgRes.value.ackedLogIds)
               ? cfgRes.value.ackedLogIds
               : []
@@ -684,73 +694,52 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   async ackLogIds(ids) {
     const uniq = Array.from(new Set(ids.filter(Boolean)));
     if (uniq.length === 0) return true;
-    const seq = ++ackLogReqSeq;
-    const prevAcked = get().ackedLogIds;
-    set((state) => ({
-      ackedLogIds: Array.from(new Set([...state.ackedLogIds, ...uniq])),
-    }));
+    let seq = 0;
+    set((state) => {
+      const begun = logAckTracker.begin(uniq, state.ackedLogIds);
+      seq = begun.seq;
+      return { ackedLogIds: begun.nextAckedIds };
+    });
     try {
       const snap = await ipc.ackLogEvents(uniq);
-      if (seq === ackLogReqSeq) {
-        set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
-      }
+      logAckTracker.confirm(seq);
+      set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
       return true;
     } catch (err) {
-      if (seq === ackLogReqSeq) {
-        set({ ackedLogIds: prevAcked });
-      }
+      set((state) => ({ ackedLogIds: logAckTracker.rollback(seq, state.ackedLogIds) }));
       get().pushToast("同步已读游标失败", String(err), "danger");
       return false;
     }
   },
 
   async ackAllLogIds(ids, excludeCritical = false) {
-    const uniq = Array.from(new Set(ids.filter(Boolean)));
-    const seq = ++ackLogReqSeq;
-    const prevAcked = get().ackedLogIds;
     const prevSnap = get().snapshot;
     const prevRev = prevSnap.rev ?? 0;
+    const allSeq = ++ackAllLogSnapSeq;
+    let seq = 0;
     set((state) => {
-      const keepCrit = state.snapshot.unreadLogCritical ?? 0;
+      const begun = logAckTracker.begin(ids, state.ackedLogIds);
+      seq = begun.seq;
       return {
-        ackedLogIds: excludeCritical
-          ? state.ackedLogIds
-          : Array.from(new Set([...state.ackedLogIds, ...uniq])),
-        snapshot: excludeCritical
-          ? {
-              ...state.snapshot,
-              unreadLogWarnings: 0,
-              unreadLogAnomalies: keepCrit,
-            }
-          : {
-              ...state.snapshot,
-              unreadLogAnomalies: 0,
-              unreadLogCritical: 0,
-              unreadLogWarnings: 0,
-            },
+        ackedLogIds: begun.nextAckedIds,
+        snapshot: applyOptimisticAckAllSnapshot(state.snapshot, excludeCritical),
       };
     });
     try {
       const snap = await ipc.ackAllLogEvents(excludeCritical);
-      if (seq === ackLogReqSeq) {
-        set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
-      }
+      logAckTracker.confirm(seq);
+      set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
       return true;
     } catch (err) {
-      if (seq === ackLogReqSeq) {
-        set((state) => ({
-          ackedLogIds: excludeCritical ? state.ackedLogIds : prevAcked,
-          snapshot:
-            (state.snapshot.rev ?? 0) === prevRev
-              ? {
-                  ...state.snapshot,
-                  unreadLogAnomalies: prevSnap.unreadLogAnomalies,
-                  unreadLogCritical: prevSnap.unreadLogCritical,
-                  unreadLogWarnings: prevSnap.unreadLogWarnings,
-                }
-              : state.snapshot,
-        }));
-        // 异步向后端拉取权威快照校准（避免中途收到更高 rev 却含旧乐观归零字段）
+      set((state) => ({
+        ackedLogIds: logAckTracker.rollback(seq, state.ackedLogIds),
+        snapshot:
+          allSeq === ackAllLogSnapSeq
+            ? restoreAckAllSnapshotIfSameRev(state.snapshot, prevSnap, prevRev)
+            : state.snapshot,
+      }));
+      if (allSeq === ackAllLogSnapSeq) {
+        // 异步向后端拉取权威快照校准（最佳努力，失败不覆盖已展示的错误 Toast）
         void ipc.getSnapshot().then((fresh) => {
           set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, fresh) }));
         }).catch(() => {});
@@ -761,22 +750,21 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   async ackAllFlowIds(ids) {
-    const uniq = Array.from(new Set(ids.filter(Boolean)));
-    const seq = ++ackFlowReqSeq;
-    const prevAcked = get().ackedFlowIds;
-    set((state) => ({
-      ackedFlowIds: Array.from(new Set([...state.ackedFlowIds, ...uniq])),
-    }));
+    let seq = 0;
+    let uniq: string[] = [];
+    set((state) => {
+      const begun = flowAckTracker.begin(ids, state.ackedFlowIds);
+      seq = begun.seq;
+      uniq = begun.uniq;
+      return { ackedFlowIds: begun.nextAckedIds };
+    });
     try {
       const snap = await ipc.ackFlowAnomalies(uniq);
-      if (seq === ackFlowReqSeq) {
-        set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
-      }
+      flowAckTracker.confirm(seq);
+      set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
       return true;
     } catch (err) {
-      if (seq === ackFlowReqSeq) {
-        set({ ackedFlowIds: prevAcked });
-      }
+      set((state) => ({ ackedFlowIds: flowAckTracker.rollback(seq, state.ackedFlowIds) }));
       get().pushToast("同步流量已处理状态失败", String(err), "danger");
       return false;
     }
@@ -904,29 +892,37 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   async checkForAppUpdate(silent = false) {
-    if (get().updateChecking || get().updateInstalling) return get().updateInfo;
-    set({ updateChecking: true, updateError: null });
-    try {
-      const info = await ipc.checkAppUpdate(!silent);
-      set({ updateInfo: info, updateInfoFromLive: true });
-      if (!silent) {
-        get().pushToast(
-          info.available ? `发现新版本 v${info.latestVersion ?? ""}` : "当前已是最新版本",
-          info.message,
-          info.available ? "info" : "ok"
-        );
-      }
-      return info;
-    } catch (err) {
-      const msg = String(err);
-      if (!silent) {
-        set({ updateError: msg });
-        get().pushToast("检查更新失败", msg, "danger");
-      }
-      return null;
-    } finally {
-      set({ updateChecking: false });
-    }
+    if (get().updateInstalling) return get().updateInfo;
+    return updateCheckCoord.run(
+      silent,
+      get().updateChecking,
+      () => get().updateInfo,
+      async (isLatest) => {
+        set({ updateChecking: true, updateError: null });
+        try {
+          const info = await ipc.checkAppUpdate(!silent);
+          if (!isLatest()) return get().updateInfo ?? info;
+          set({ updateInfo: info, updateInfoFromLive: true });
+          if (!silent) {
+            get().pushToast(
+              info.available ? `发现新版本 v${info.latestVersion ?? ""}` : "当前已是最新版本",
+              info.message,
+              info.available ? "info" : "ok"
+            );
+          }
+          return info;
+        } catch (err) {
+          if (!isLatest()) return null;
+          const msg = String(err);
+          if (!silent) {
+            set({ updateError: msg });
+            get().pushToast("检查更新失败", msg, "danger");
+          }
+          return null;
+        }
+      },
+      () => set({ updateChecking: false })
+    );
   },
 
   setUpdateProgress(progress) {
@@ -937,7 +933,8 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().updateInstalling) return;
     const prevInfo = get().updateInfo;
     const expectedVer = prevInfo?.available ? (prevInfo.latestVersion ?? null) : null;
-    set({ updateInstalling: true, updateProgress: null, updateError: null });
+    updateCheckCoord.invalidate();
+    set({ updateChecking: false, updateInstalling: true, updateProgress: null, updateError: null });
     try {
       const outcome = await ipc.installAppUpdate(expectedVer);
       const nextInfo = resolveUpdateInfoAfterInstall(prevInfo, outcome);

@@ -121,11 +121,104 @@ fn is_cli_or_ide_process_name(proc_name: &str, lower_path: &str) -> bool {
     false
 }
 
-/// 区分单条实时连接的来源端：浏览器网页端 / 桌面客户端 / CLI 终端 / 未识别
+/// 判断进程名是否为 Orca 宿主或 sidecar / 终端托管进程
+pub fn is_orca_process_name(proc_name: &str) -> bool {
+    let lower = proc_name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "orca.exe"
+            | "orca"
+            | "orca-sidecar.exe"
+            | "orca-sidecar"
+            | "orca-terminal-host.exe"
+            | "orca-terminal-host"
+            | "orca-ide.exe"
+            | "orca-dev.exe"
+    )
+}
+
+/// 纯函数：依据进程名、映像路径与父进程名细分 Claude 进程宿主类型：
+/// `"orca_cli"`（Orca 托管 CLI）| `"desktop"`（官方桌面端）| `"cli"`（独立 CLI）
+pub fn classify_claude_process_host_kind(
+    exe_name: &str,
+    image_path: Option<&str>,
+    parent_exe_name: Option<&str>,
+) -> &'static str {
+    if let Some(parent) = parent_exe_name {
+        if is_orca_process_name(parent)
+            && !image_path
+                .map(is_desktop_embedded_claude_code_path)
+                .unwrap_or(false)
+        {
+            return "orca_cli";
+        }
+    }
+    classify_claude_process_surface(exe_name, image_path)
+}
+
+/// 纯函数：依据本机存活 Claude 进程宿主拆解，判断 `claude.exe` 连接是否可无歧义归属 Orca CLI（防多端并发串标）：
+/// - 独立 CLI 路径（`is_cli_path`）：仅当存在 Orca 托管 CLI 且无独立 CLI 并发（`orca_cli > 0 && standalone_cli == 0`）时归为 Orca CLI；
+/// - 路径缺失（`path_empty`）：仅当仅存在 Orca 托管 CLI 且无桌面端与独立 CLI 并发（`orca_cli > 0 && desktop == 0 && standalone_cli == 0`）时归为 Orca CLI；
+/// - 其他场景（含多端并发或明确桌面端路径）绝不盲目强标为 Orca CLI。
+pub fn should_attribute_claude_conn_to_orca(
+    bd: ClaudeProcHostBreakdown,
+    is_cli_path: bool,
+    path_empty: bool,
+) -> bool {
+    if bd.orca_cli == 0 {
+        return false;
+    }
+    if is_cli_path {
+        return bd.standalone_cli == 0;
+    }
+    if path_empty {
+        return bd.desktop == 0 && bd.standalone_cli == 0;
+    }
+    false
+}
+
+/// 区分单条实时连接的来源端：浏览器网页端 / Orca / 桌面客户端 / 独立 CLI / 未识别
 pub fn classify_connection_client_surface(
     raw_proc: &str,
     resolved_proc: Option<&str>,
     process_path: &str,
+) -> (&'static str, &'static str) {
+    classify_connection_client_surface_with_hosts(
+        raw_proc,
+        resolved_proc,
+        process_path,
+        ClaudeProcHostBreakdown::default(),
+    )
+}
+
+/// 支持感知本机 Orca 托管 CLI 态的连接来源分类（兼容布尔入参，等价于仅存在 Orca 托管 CLI）
+pub fn classify_connection_client_surface_with_orca(
+    raw_proc: &str,
+    resolved_proc: Option<&str>,
+    process_path: &str,
+    orca_hosted_cli_active: bool,
+) -> (&'static str, &'static str) {
+    let hosts = if orca_hosted_cli_active {
+        ClaudeProcHostBreakdown {
+            total: 1,
+            orca_cli: 1,
+            desktop: 0,
+            standalone_cli: 0,
+        }
+    } else {
+        ClaudeProcHostBreakdown::default()
+    };
+    classify_connection_client_surface_with_hosts(raw_proc, resolved_proc, process_path, hosts)
+}
+
+/// 高精度多端并发感知连接来源分类：
+/// - `Orca.exe` / `orca-sidecar.exe` / `orca-terminal-host.exe` 直接归类为 `("orca", "Orca")`；
+/// - `claude.exe` 连接结合 `hosts` 拆解严格防串标，避免 Orca + 独立 CLI 或 Orca + 桌面端并发时误标。
+pub fn classify_connection_client_surface_with_hosts(
+    raw_proc: &str,
+    resolved_proc: Option<&str>,
+    process_path: &str,
+    hosts: ClaudeProcHostBreakdown,
 ) -> (&'static str, &'static str) {
     let chosen = if raw_proc.trim().is_empty() {
         resolved_proc.unwrap_or("").trim()
@@ -138,10 +231,18 @@ pub fn classify_connection_client_surface(
     if lower_proc.is_empty() {
         return ("unknown", "未识别");
     }
+    if is_orca_process_name(&lower_proc) {
+        return ("orca", "Orca");
+    }
     if is_browser_process_name(&lower_proc) {
         return ("web", "网页端");
     }
     if is_cli_or_ide_process_name(&lower_proc, &lower_path) {
+        if matches!(lower_proc.as_str(), "claude.exe" | "claude")
+            && should_attribute_claude_conn_to_orca(hosts, true, false)
+        {
+            return ("orca", "Orca CLI");
+        }
         return ("cli", "CLI");
     }
     if lower_proc.contains("claude")
@@ -150,9 +251,82 @@ pub fn classify_connection_client_surface(
         || lower_path.contains("anthropicclaude")
         || lower_path.contains("windowsapps\\claude")
     {
+        if matches!(lower_proc.as_str(), "claude.exe" | "claude")
+            && should_attribute_claude_conn_to_orca(hosts, false, lower_path.is_empty())
+        {
+            return ("orca", "Orca CLI");
+        }
         return ("desktop", "客户端");
     }
     ("unknown", "未识别")
+}
+
+/// 本地存活 Claude 进程的宿主来源细分计数（Orca CLI / 桌面客户端 / 独立 CLI）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClaudeProcHostBreakdown {
+    pub total: u32,
+    pub orca_cli: u32,
+    pub desktop: u32,
+    pub standalone_cli: u32,
+}
+
+/// 统计当前存活 Claude 进程的宿主拆解（复用短缓存进程快照，3 层祖先追踪识别 Orca 托管 CLI）
+pub fn summarize_claude_process_hosts() -> ClaudeProcHostBreakdown {
+    let procs = super::list_claude_processes();
+    if procs.is_empty() {
+        return ClaudeProcHostBreakdown::default();
+    }
+    #[cfg(windows)]
+    let (ppid_map, name_map) = {
+        let raw = super::snapshot_all_processes_win32_cached(false);
+        let mut p_map = std::collections::HashMap::<u32, u32>::with_capacity(raw.len());
+        let mut n_map = std::collections::HashMap::<u32, String>::with_capacity(raw.len());
+        for (pid, ppid, name) in raw {
+            p_map.insert(pid, ppid);
+            n_map.insert(pid, name);
+        }
+        (p_map, n_map)
+    };
+    let mut out = ClaudeProcHostBreakdown {
+        total: procs.len() as u32,
+        ..Default::default()
+    };
+    for proc_info in procs {
+        #[cfg(windows)]
+        let (img, parent_name) = {
+            let img = super::query_process_image_path_win32(proc_info.pid);
+            let mut ancestor = ppid_map.get(&proc_info.pid).copied();
+            let mut found_parent: Option<String> = None;
+            for _ in 0..3 {
+                let Some(cur_pid) = ancestor else { break };
+                if let Some(nm) = name_map.get(&cur_pid) {
+                    if is_orca_process_name(nm) {
+                        found_parent = Some(nm.clone());
+                        break;
+                    }
+                    if found_parent.is_none() {
+                        found_parent = Some(nm.clone());
+                    }
+                }
+                ancestor = ppid_map.get(&cur_pid).copied().filter(|&p| p != cur_pid && p != 0);
+            }
+            (img, found_parent)
+        };
+        #[cfg(not(windows))]
+        let (img, parent_name): (Option<String>, Option<String>) = (None, None);
+
+        match classify_claude_process_host_kind(&proc_info.name, img.as_deref(), parent_name.as_deref()) {
+            "orca_cli" => out.orca_cli = out.orca_cli.saturating_add(1),
+            "cli" => out.standalone_cli = out.standalone_cli.saturating_add(1),
+            _ => out.desktop = out.desktop.saturating_add(1),
+        }
+    }
+    out
+}
+
+/// 快速判断当前是否存在由 Orca 托管运行的 Claude CLI 进程（供连接层识别 Orca CLI 流量）
+pub fn has_active_orca_hosted_claude_cli() -> bool {
+    summarize_claude_process_hosts().orca_cli > 0
 }
 
 /// 网页端真实对话活跃域名白名单：仅认 `claude.ai`（排除文档站/官网/Console/OAuth 回调误算）
@@ -334,6 +508,63 @@ mod tests {
             "desktop"
         );
         assert_eq!(classify_connection_client_surface("chrome.exe", None, "").0, "web");
+    }
+
+    #[test]
+    fn orca_terminal_host_and_multi_surface_concurrency_prevent_cross_attribution() {
+        assert!(is_orca_process_name("orca-terminal-host.exe"));
+        assert!(is_orca_process_name("orca-terminal-host"));
+        assert_eq!(
+            classify_connection_client_surface("orca-terminal-host.exe", None, ""),
+            ("orca", "Orca")
+        );
+
+        let cli_path = r"C:\Users\demo\.local\bin\claude.exe";
+        let only_orca = ClaudeProcHostBreakdown {
+            total: 1,
+            orca_cli: 1,
+            desktop: 0,
+            standalone_cli: 0,
+        };
+        assert_eq!(
+            classify_connection_client_surface_with_hosts("claude.exe", None, cli_path, only_orca),
+            ("orca", "Orca CLI")
+        );
+        assert_eq!(
+            classify_connection_client_surface_with_hosts("claude.exe", None, "", only_orca),
+            ("orca", "Orca CLI")
+        );
+
+        // 负例 1：Orca CLI 与独立 CLI 并发运行 -> CLI 路径不盲目强标 Orca CLI，保持 CLI
+        let orca_plus_cli = ClaudeProcHostBreakdown {
+            total: 2,
+            orca_cli: 1,
+            desktop: 0,
+            standalone_cli: 1,
+        };
+        assert!(!should_attribute_claude_conn_to_orca(orca_plus_cli, true, false));
+        assert_eq!(
+            classify_connection_client_surface_with_hosts("claude.exe", None, cli_path, orca_plus_cli),
+            ("cli", "CLI")
+        );
+
+        // 负例 2：Orca CLI 与桌面端并发运行且路径为空 -> 不盲目把桌面端空路径连接强标为 Orca CLI
+        let orca_plus_desktop = ClaudeProcHostBreakdown {
+            total: 2,
+            orca_cli: 1,
+            desktop: 1,
+            standalone_cli: 0,
+        };
+        assert!(!should_attribute_claude_conn_to_orca(orca_plus_desktop, false, true));
+        assert_eq!(
+            classify_connection_client_surface_with_hosts("claude.exe", None, "", orca_plus_desktop),
+            ("desktop", "客户端")
+        );
+        // 但明确的 CLI 路径在无独立 CLI 并发时仍可准确归属 Orca CLI
+        assert_eq!(
+            classify_connection_client_surface_with_hosts("claude.exe", None, cli_path, orca_plus_desktop),
+            ("orca", "Orca CLI")
+        );
     }
 
     /// 真机只读：打印本机当前 Claude 进程的来源端识别结果（不断言，人工核对）

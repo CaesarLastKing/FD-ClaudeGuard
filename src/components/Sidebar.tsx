@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronRight, Globe, Home, Loader2, Settings, Shield, ShieldCheck, Sparkles } from "lucide-react";
+import {
+  buildClaudeProcCountsPatch,
+  buildOrcaKillHoldModal,
+  ClaudeProcHostChips,
+  resolveClaudeProcBreakdown,
+  resolveSidebarProcCopy,
+} from "@/components/ClaudeProcHostChips";
 import { ipc, isTauriRuntime } from "@/lib/ipc";
 import { useGuardStore } from "@/stores/guardStore";
 import type { NavTab } from "@/types/guard";
@@ -79,6 +86,14 @@ export function Sidebar() {
   const holdTx = Boolean(snapshot.killHoldTxLocked);
   const ksLinkedHold = Boolean(snapshot.killSwitchActive) && holdActive;
   const defaultHoldSecs = config.killHoldSeconds ?? 45;
+  const procBreakdown = resolveClaudeProcBreakdown(snapshot);
+  const procCopy = resolveSidebarProcCopy({
+    holdActive,
+    ksLinkedHold,
+    holdBlocked,
+    bgClaudeProcs: snapshot.bgClaudeProcs,
+    hasOrca: procBreakdown.hasOrca,
+  });
 
   const mustAll = preflight.items.filter((x) => x.part === "must");
   const mustPending = mustAll.filter((x) => x.status !== "ok").length;
@@ -187,7 +202,7 @@ export function Sidebar() {
   }, []);
 
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.5.8";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.5.17";
 
   return (
     <aside
@@ -213,7 +228,7 @@ export function Sidebar() {
               className={`c-nav-item ${isActive ? "active" : ""}`}
               onClick={() => setActiveTab(item.id)}
             >
-              <span style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span style={{ display: "flex", alignItems: "center", gap: 9 }}>
                 {item.renderIcon(isActive)}
                 <span>{item.label}</span>
               </span>
@@ -228,13 +243,13 @@ export function Sidebar() {
                         ? "var(--bad-bg)"
                         : mustPending > 0
                         ? "var(--warning-soft)"
-                        : "var(--ok-bg)",
+                        : "transparent",
                     color:
                       mustHardFail > 0
                         ? "var(--bad-fg)"
                         : mustPending > 0
                         ? "var(--warning-fg)"
-                        : "var(--ok-fg)",
+                        : "var(--text-3)",
                   }}
                 >
                   {mustPending > 0 ? mustPending : "OK"}
@@ -252,12 +267,12 @@ export function Sidebar() {
                       ? "var(--bad-bg)"
                       : hasNodeIssue
                       ? "var(--warning-soft)"
-                      : "var(--ok-bg)",
+                      : "transparent",
                     color: hasNodeFail
                       ? "var(--bad-fg)"
                       : hasNodeIssue
                       ? "var(--warning-fg)"
-                      : "var(--ok-fg)",
+                      : "var(--text-3)",
                   }}
                 >
                   {hasNodeIssue ? nodeIssueCount : "OK"}
@@ -285,8 +300,8 @@ export function Sidebar() {
                         className="tabular"
                         style={{
                           ...navBadgeStyle,
-                          background: "var(--ok-bg)",
-                          color: "var(--ok-fg)",
+                          background: "transparent",
+                          color: "var(--text-3)",
                         }}
                       >
                         OK
@@ -341,9 +356,8 @@ export function Sidebar() {
               }}
             >
               <span
-                className={`guard-dot ${
-                  holdActive ? "hold" : snapshot.bgClaudeProcs > 0 ? "warn" : ""
-                }`}
+                className={`guard-dot ${holdActive ? "hold" : ""}`}
+                style={!holdActive && snapshot.bgClaudeProcs > 0 ? { background: "var(--text-3)" } : undefined}
               />
               <span>Claude 进程</span>
             </span>
@@ -356,7 +370,7 @@ export function Sidebar() {
                 color: holdActive
                   ? "var(--primary)"
                   : snapshot.bgClaudeProcs > 0
-                  ? "var(--warning-fg)"
+                  ? "var(--text-2)"
                   : "var(--text-3)",
               }}
             >
@@ -380,19 +394,7 @@ export function Sidebar() {
             }}
           >
             <span
-              title={
-                holdActive
-                  ? ksLinkedHold
-                    ? holdBlocked > 0
-                      ? `防火墙已封锁 · 已拦截 ${holdBlocked} 次复活`
-                      : "随防火墙熔断联动 · 250ms 防复活"
-                    : holdBlocked > 0
-                    ? `已拦截 ${holdBlocked} 次 Claude 非安全启动`
-                    : "250ms 防复活盯防中"
-                  : snapshot.bgClaudeProcs > 0
-                  ? "运行中 · 切代理前建议清退并盯防"
-                  : "已彻底退出，可安全操作"
-              }
+              title={procCopy.title}
               style={{
                 fontSize: 11,
                 color: "var(--text-3)",
@@ -402,16 +404,9 @@ export function Sidebar() {
                 minWidth: 0,
               }}
             >
-              {holdActive
-                ? holdBlocked > 0
-                  ? `防复活生效中 · 已拦截 ${holdBlocked} 次`
-                  : ksLinkedHold
-                  ? "随防火墙熔断联动护航中"
-                  : "250ms 防复活盯防中"
-                : snapshot.bgClaudeProcs > 0
-                ? "运行中 · 切代理前建议清退"
-                : "已彻底退出，可安全操作"}
+              {procCopy.subtitle}
             </span>
+            {!holdActive && <ClaudeProcHostChips snapshot={snapshot} />}
 
             {holdActive ? (
               <button
@@ -419,7 +414,7 @@ export function Sidebar() {
                 data-testid="btn-release-kill-hold"
                 disabled={busyKill}
                 className={ksLinkedHold ? "guard-btn guard-btn-danger-soft guard-btn-xs" : "guard-btn guard-btn-flat guard-btn-xs"}
-                style={{ width: "100%", height: 28, justifyContent: "center" }}
+                style={{ width: "100%", justifyContent: "center" }}
                 title={ksLinkedHold ? "解除防火墙熔断并释放防复活盯防锁" : "解除当前防复活盯防锁"}
                 onClick={async () => {
                   if (ksLinkedHold) {
@@ -495,34 +490,33 @@ export function Sidebar() {
                 type="button"
                 data-testid="btn-kill-and-hold"
                 disabled={busyKill}
-                className="guard-btn guard-btn-xs"
-                style={{
-                  width: "100%",
-                  height: 28,
-                  justifyContent: "center",
-                  background: "var(--hold-btn-bg)",
-                  border: "1px solid var(--hold-btn-border)",
-                  color: "var(--hold-btn-fg)",
-                  boxShadow: "none",
-                }}
+                className="guard-btn guard-btn-flat guard-btn-xs"
+                style={{ width: "100%", justifyContent: "center" }}
                 title={`强杀全部 Claude 进程并开启 ${defaultHoldSecs}s 防复活盯防`}
                 onClick={async () => {
-                  setBusyKill(true);
-                  try {
-                    const rep = await ipc.killClaudeProcesses(true);
-                    const latest = useGuardStore.getState().snapshot;
-                    setSnapshot({
-                      ...latest,
-                      bgClaudeProcs: rep.afterCount,
-                      killHoldActive: rep.killHoldActive ?? true,
-                      killHoldRemainingSecs: rep.killHoldRemainingSecs ?? defaultHoldSecs,
-                    });
-                    pushToast("已强杀 Claude 并启动防复活盯防", rep.message, "ok");
-                  } catch (err) {
-                    pushToast("强杀 Claude 进程失败", String(err), "danger");
-                  } finally {
-                    setBusyKill(false);
+                  const runKillHold = async () => {
+                    setBusyKill(true);
+                    try {
+                      const rep = await ipc.killClaudeProcesses(true);
+                      const latest = useGuardStore.getState().snapshot;
+                      setSnapshot({
+                        ...latest,
+                        ...buildClaudeProcCountsPatch(latest, rep.afterCount),
+                        killHoldActive: rep.killHoldActive ?? true,
+                        killHoldRemainingSecs: rep.killHoldRemainingSecs ?? defaultHoldSecs,
+                      });
+                      pushToast("已强杀 Claude 并启动防复活盯防", rep.message, "ok");
+                    } catch (err) {
+                      pushToast("强杀 Claude 进程失败", String(err), "danger");
+                    } finally {
+                      setBusyKill(false);
+                    }
+                  };
+                  if (procBreakdown.hasOrca) {
+                    openRiskModal(buildOrcaKillHoldModal(procBreakdown, defaultHoldSecs, runKillHold));
+                    return;
                   }
+                  await runKillHold();
                 }}
               >
                 {busyKill ? (
@@ -537,16 +531,8 @@ export function Sidebar() {
                 type="button"
                 data-testid="btn-start-kill-hold"
                 disabled={busyKill}
-                className="guard-btn guard-btn-xs"
-                style={{
-                  width: "100%",
-                  height: 28,
-                  justifyContent: "center",
-                  background: "var(--hold-btn-bg)",
-                  border: "1px solid var(--hold-btn-border)",
-                  color: "var(--hold-btn-fg)",
-                  boxShadow: "none",
-                }}
+                className="guard-btn guard-btn-flat guard-btn-xs"
+                style={{ width: "100%", justifyContent: "center" }}
                 title={`开启 ${defaultHoldSecs}s 防复活盯防锁，防止切代理期间 Claude 后台自启`}
                 onClick={async () => {
                   setBusyKill(true);
@@ -555,7 +541,7 @@ export function Sidebar() {
                     const latest = useGuardStore.getState().snapshot;
                     setSnapshot({
                       ...latest,
-                      bgClaudeProcs: 0,
+                      ...buildClaudeProcCountsPatch(latest, 0),
                       killHoldActive: hs.active,
                       killHoldRemainingSecs: hs.remainingSecs,
                       killHoldBlockedCount: hs.blockedCount,
@@ -615,7 +601,7 @@ export function Sidebar() {
             <span
               style={{
                 fontSize: 11,
-                color: snapshot.clashOnline ? "var(--ok-fg)" : "var(--bad-fg)",
+                color: snapshot.clashOnline ? "var(--text-2)" : "var(--bad-fg)",
                 flexShrink: 0,
                 display: "inline-flex",
                 alignItems: "center",

@@ -13,6 +13,7 @@ import {
   formatChainSummary,
   formatConnDuration,
   formatDisplayHost,
+  formatEndedAgo,
   formatRuleSummary,
   isConnRejected,
   isCurrentLockedNodeUnavailable,
@@ -20,6 +21,8 @@ import {
   isVerifiedFixedSingleIpNode,
   isVerifiedPureFixedNode,
   resolveConnClientSurface,
+  resolveConnDomainKind,
+  sortNodesForDisplay,
   type FlowFilterTab,
   type NodeFilterTab,
 } from "@/pages/nodes/nodesTrafficHelpers";
@@ -34,6 +37,8 @@ export function NodesTrafficPage() {
   const nodeFilter: NodeFilterTab = useGuardStore((s) => s.nodesQualityFilter);
   const setNodeFilter = useGuardStore((s) => s.setNodesQualityFilter);
   const [flowFilter, setFlowFilter] = useState<FlowFilterTab>("all");
+  const [showAuxDomains, setShowAuxDomains] = useState(true);
+  const [showRecentHistory, setShowRecentHistory] = useState(true);
   const [conns, setConns] = useState<ClaudeConn[]>([]);
   const [connsError, setConnsError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -231,7 +236,9 @@ export function NodesTrafficPage() {
         {
           label: "当前状态",
           value: hasProcs
-            ? `检测到 ${snapshot.bgClaudeProcs} 个 Claude 后台进程运行中；防火墙守护中`
+            ? (snapshot.bgClaudeOrcaProcs ?? 0) > 0
+              ? `检测到 ${snapshot.bgClaudeProcs} 个 Claude 进程（含 Orca CLI ×${snapshot.bgClaudeOrcaProcs}）；清退仅杀 Claude 子进程，不关闭 Orca`
+              : `检测到 ${snapshot.bgClaudeProcs} 个 Claude 后台进程运行中；防火墙守护中`
             : "Claude 后台进程为 0（安全）；防火墙守护中",
           tone: hasProcs ? "danger" : "ok",
         },
@@ -321,7 +328,7 @@ export function NodesTrafficPage() {
       : nodeReport.nodes.length + nameBlockedCount;
 
   // 当「当前锁定节点」处于不可用/隔离态时，在默认「可用节点」Tab 首行仍置顶展示以便第一时间原地重测（顶部可用数统计保持诚实不变）
-  const displayedNodes: NodeItem[] =
+  const rawDisplayedNodes: NodeItem[] =
     nodeFilter === "usable"
       ? curNodeItem && curNodeUnavailable && !usableNodes.some((n) => n.name === curNodeItem.name)
         ? [curNodeItem, ...usableNodes]
@@ -331,6 +338,11 @@ export function NodesTrafficPage() {
       : nodeFilter === "same"
       ? sameRegionUsableNodes
       : unusableNodes;
+  const displayedNodes: NodeItem[] = sortNodesForDisplay(
+    rawDisplayedNodes,
+    curNodeItem,
+    nodeReport.currentNode
+  );
 
   const scopeRetestLabel =
     nodeFilter === "usable"
@@ -341,52 +353,74 @@ export function NodesTrafficPage() {
       ? "重测同区热备"
       : "重测隔离区";
 
-  // ---- 实时流量统计 ----
-  const activeAnomCount = conns.filter((c) => c.anomaly && !c.acked && !ackedFlowIds.includes(c.id)).length;
-  const totalAnomCount = conns.filter((c) => c.anomaly).length;
-  const rejectedCount = conns.filter(isConnRejected).length;
-  const safeCount = conns.filter((c) => !c.anomaly && !isConnRejected(c)).length;
-  const unlistedDomainCount = conns.filter((c) => c.isUnlistedDomain).length;
+  // ---- 实时流量统计（支持 15m 短连接历史 + 核心/附属域开关 + Orca/桌面/CLI/网页四端拆分） ----
+  const visiblePool = conns.filter((c) => {
+    const isEnded = Boolean(c.endedAtMs);
+    if (!showRecentHistory && isEnded) return false;
+    if (!showAuxDomains && resolveConnDomainKind(c) === "aux" && !isConnRejected(c) && !c.anomaly) {
+      return false;
+    }
+    return true;
+  });
+  const liveConnsOnly = visiblePool.filter((c) => !c.endedAtMs);
+  const endedConnsCount = visiblePool.length - liveConnsOnly.length;
+  const activeAnomCount = liveConnsOnly.filter(
+    (c) => c.anomaly && !c.acked && !ackedFlowIds.includes(c.id)
+  ).length;
+  const totalAnomCount = visiblePool.filter((c) => c.anomaly).length;
+  const rejectedCount = visiblePool.filter(isConnRejected).length;
+  const unlistedDomainCount = visiblePool.filter((c) => c.isUnlistedDomain).length;
+
+  const orcaConnsCount = visiblePool.filter((c) => resolveConnClientSurface(c).kind === "orca").length;
+  const desktopConnsCount = visiblePool.filter((c) => resolveConnClientSurface(c).kind === "desktop").length;
+  const cliConnsCount = visiblePool.filter((c) => resolveConnClientSurface(c).kind === "cli").length;
+  const clientConnsCount = desktopConnsCount + cliConnsCount + orcaConnsCount;
+  const webConnsCount = visiblePool.filter((c) => resolveConnClientSurface(c).kind === "web").length;
+  const hasOrcaPresence = orcaConnsCount > 0 || (snapshot.bgClaudeOrcaProcs ?? 0) > 0;
 
   useEffect(() => {
-    // 处理完最后一条未收录新域后 Tab 会自动隐藏，及时回退至「全部」避免界面卡在空视图
     if (flowFilter === "unlisted" && unlistedDomainCount === 0) {
       setFlowFilter("all");
+    } else if (flowFilter === "orca" && !hasOrcaPresence) {
+      setFlowFilter("all");
+    } else if (flowFilter === "cli" && cliConnsCount === 0) {
+      setFlowFilter("all");
     }
-  }, [flowFilter, unlistedDomainCount]);
+  }, [flowFilter, unlistedDomainCount, hasOrcaPresence, cliConnsCount]);
   const customClaudeDomains = config.customClaudeDomains ?? [];
   const customRejectDomains = config.customRejectDomains ?? [];
   const customDomainTotal = customClaudeDomains.length + customRejectDomains.length;
 
-  // 客户端（桌面客户端 + CLI）与网页端实时拆分统计
-  const desktopConnsCount = conns.filter((c) => resolveConnClientSurface(c).kind === "desktop").length;
-  const cliConnsCount = conns.filter((c) => resolveConnClientSurface(c).kind === "cli").length;
-  const clientConnsCount = desktopConnsCount + cliConnsCount;
-  const webConnsCount = conns.filter((c) => resolveConnClientSurface(c).kind === "web").length;
+  const hasSplitClientSurfaces = hasOrcaPresence || cliConnsCount > 0;
   const surfaceBreakdownText =
-    conns.length === 0
-      ? "等待捕获桌面端、CLI 与网页端实时连接"
+    visiblePool.length === 0
+      ? "等待捕获桌面端、CLI 与网页端连接"
       : [
-          `客户端 ${desktopConnsCount}`,
+          ...(hasOrcaPresence ? [`Orca ${orcaConnsCount}`] : []),
+          `${hasSplitClientSurfaces ? "桌面客户端" : "客户端"} ${desktopConnsCount}`,
           ...(cliConnsCount > 0 ? [`CLI ${cliConnsCount}`] : []),
           `网页端 ${webConnsCount}`,
         ].join(" · ");
 
   const shownConns =
-    flowFilter === "client"
-      ? conns.filter((c) => {
+    flowFilter === "orca"
+      ? visiblePool.filter((c) => resolveConnClientSurface(c).kind === "orca")
+      : flowFilter === "client"
+      ? visiblePool.filter((c) => {
           const k = resolveConnClientSurface(c).kind;
-          return k === "desktop" || k === "cli";
+          return k === "desktop" || k === "cli" || k === "orca";
         })
+      : flowFilter === "cli"
+      ? visiblePool.filter((c) => resolveConnClientSurface(c).kind === "cli")
       : flowFilter === "web"
-      ? conns.filter((c) => resolveConnClientSurface(c).kind === "web")
+      ? visiblePool.filter((c) => resolveConnClientSurface(c).kind === "web")
       : flowFilter === "anomaly"
-      ? conns.filter((c) => c.anomaly)
+      ? visiblePool.filter((c) => c.anomaly)
       : flowFilter === "rejected"
-      ? conns.filter(isConnRejected)
+      ? visiblePool.filter(isConnRejected)
       : flowFilter === "unlisted"
-      ? conns.filter((c) => c.isUnlistedDomain)
-      : conns;
+      ? visiblePool.filter((c) => c.isUnlistedDomain)
+      : visiblePool;
 
   const renderNodeRow = (n: NodeItem) => (
     <NodeQualityRow
@@ -477,11 +511,6 @@ export function NodesTrafficPage() {
             </span>
           </button>
 
-          <span
-            aria-hidden="true"
-            style={{ width: 1, height: 16, background: "var(--divider-strong)", margin: "0 2px" }}
-          />
-
           {subTab === "quality" &&
             (deepAudit.running ? (
               <button
@@ -510,6 +539,11 @@ export function NodesTrafficPage() {
                 <span>重新核验</span>
               </button>
             ))}
+
+          <span
+            aria-hidden="true"
+            style={{ width: 1, height: 16, background: "var(--divider-strong)", margin: "0 2px" }}
+          />
 
           <div className="in-seg" role="tablist">
             <button
@@ -687,7 +721,7 @@ export function NodesTrafficPage() {
                       style={{
                         fontSize: 13.5,
                         fontWeight: 500,
-                        color: nodeReport.connected ? "var(--ok-fg)" : "var(--bad-fg)",
+                        color: nodeReport.connected ? "var(--text-strong)" : "var(--bad-fg)",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
@@ -861,7 +895,7 @@ export function NodesTrafficPage() {
                     <span
                       style={{
                         ...metricValStyle,
-                        color: activeAnomCount > 0 ? "var(--bad-fg)" : "var(--ok-fg)",
+                        color: activeAnomCount > 0 ? "var(--bad-fg)" : "var(--text-strong)",
                       }}
                     >
                       {activeAnomCount}
@@ -872,18 +906,25 @@ export function NodesTrafficPage() {
                 </div>
 
                 <div className="metric-cell">
-                  <div style={metricLblStyle}>活跃安全连接</div>
-                  <div style={{ marginTop: 4, display: "flex", alignItems: "baseline", gap: 4 }}>
-                    <span style={{ ...metricValStyle, color: "var(--ok-fg)" }}>{safeCount}</span>
-                    <span style={{ fontSize: 11, color: "var(--text-3)" }}>条</span>
+                  <div style={metricLblStyle}>活跃 / 15m 历史</div>
+                  <div style={{ marginTop: 4, display: "flex", alignItems: "baseline", gap: 5 }}>
+                    <span style={{ ...metricValStyle, color: "var(--text-strong)" }}>
+                      {liveConnsOnly.length}
+                    </span>
+                    <span style={{ fontSize: 11, color: "var(--text-3)" }}>活跃</span>
+                    <span style={{ color: "var(--text-4)" }}>·</span>
+                    <span style={{ ...metricValStyle, color: "var(--text-2)" }}>
+                      {endedConnsCount}
+                    </span>
+                    <span style={{ fontSize: 11, color: "var(--text-3)" }}>近期</span>
                   </div>
-                  <div style={metricSubStyle}>均经锁定出口稳定放行</div>
+                  <div style={metricSubStyle}>短连接结束后保留 15 分钟</div>
                 </div>
 
                 <div className="metric-cell">
                   <div style={metricLblStyle}>Claude 总连接</div>
                   <div style={{ marginTop: 4, display: "flex", alignItems: "baseline", gap: 4 }}>
-                    <span style={metricValStyle}>{conns.length}</span>
+                    <span style={metricValStyle}>{visiblePool.length}</span>
                     <span style={{ fontSize: 11, color: "var(--text-3)" }}>条</span>
                   </div>
                   <div data-testid="flow-surface-breakdown" style={metricSubStyle}>
@@ -928,20 +969,51 @@ export function NodesTrafficPage() {
                   >
                     <span>全部连接</span>
                     <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
-                      {conns.length}
+                      {visiblePool.length}
                     </span>
                   </button>
+                  {hasOrcaPresence && (
+                    <button
+                      type="button"
+                      data-testid="btn-filter-orca-conns"
+                      className={`filter-tab ${flowFilter === "orca" ? "active" : ""}`}
+                      onClick={() => setFlowFilter("orca")}
+                    >
+                      <span>Orca</span>
+                      <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
+                        {orcaConnsCount}
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     data-testid="btn-filter-client-conns"
                     className={`filter-tab ${flowFilter === "client" ? "active" : ""}`}
+                    title={
+                      hasSplitClientSurfaces
+                        ? "包含桌面客户端、独立 CLI 与 Orca 的全部非网页客户端连接"
+                        : "仅查看客户端连接"
+                    }
                     onClick={() => setFlowFilter("client")}
                   >
-                    <span>客户端</span>
+                    <span>{hasSplitClientSurfaces ? "全部客户端" : "客户端"}</span>
                     <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
                       {clientConnsCount}
                     </span>
                   </button>
+                  {cliConnsCount > 0 && (
+                    <button
+                      type="button"
+                      data-testid="btn-filter-cli-conns"
+                      className={`filter-tab ${flowFilter === "cli" ? "active" : ""}`}
+                      onClick={() => setFlowFilter("cli")}
+                    >
+                      <span>独立 CLI</span>
+                      <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
+                        {cliConnsCount}
+                      </span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     data-testid="btn-filter-web-conns"
@@ -988,37 +1060,45 @@ export function NodesTrafficPage() {
                   )}
                 </div>
 
-                {customDomainTotal > 0 ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                   <button
                     type="button"
-                    data-testid="btn-toggle-custom-domains"
-                    className={`custom-dom-pill ${customDrawerOpen ? "is-open" : ""}`}
-                    onClick={() => setCustomDrawerOpen((v) => !v)}
-                    title={`查看或移出已收编的自定义域名（监控桌面端、CLI 与网页端 · 默认省略 :443 与 ${nodeReport.groupName}）`}
+                    data-testid="btn-toggle-aux-domains"
+                    className={`flow-toggle-chip ${showAuxDomains ? "is-on" : ""}`}
+                    onClick={() => setShowAuxDomains((v) => !v)}
+                    title="显示或隐藏 Claude 进程访问的 GitHub 等附属工具域"
                   >
-                    <span>已收编域</span>
-                    <span className="tabular" style={{ color: "var(--text-3)" }}>
-                      {customDomainTotal}
-                    </span>
-                    <span className="chev" aria-hidden="true">
-                      ▾
-                    </span>
+                    <span className="dot" />
+                    <span>附属域</span>
                   </button>
-                ) : (
-                  <span
-                    style={{
-                      fontSize: 11,
-                      color: "var(--text-3)",
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      minWidth: 0,
-                    }}
-                    title={`监控桌面端、CLI 与浏览器网页端全部 Claude 流量 · 默认省略 :443 与 ${nodeReport.groupName}`}
+                  <button
+                    type="button"
+                    data-testid="btn-toggle-recent-history"
+                    className={`flow-toggle-chip ${showRecentHistory ? "is-on" : ""}`}
+                    onClick={() => setShowRecentHistory((v) => !v)}
+                    title="保留最近 15 分钟已结束的短连接留痕，解决 CLI 闲置显示 0 条的问题"
                   >
-                    默认省略 :443 与 {nodeReport.groupName}
-                  </span>
-                )}
+                    <span className="dot" />
+                    <span>15m 历史</span>
+                  </button>
+                  {customDomainTotal > 0 && (
+                    <button
+                      type="button"
+                      data-testid="btn-toggle-custom-domains"
+                      className={`custom-dom-pill ${customDrawerOpen ? "is-open" : ""}`}
+                      onClick={() => setCustomDrawerOpen((v) => !v)}
+                      title={`查看或移出已收编的自定义域名（默认省略 :443 与 ${nodeReport.groupName}）`}
+                    >
+                      <span>已收编域</span>
+                      <span className="tabular" style={{ color: "var(--text-3)" }}>
+                        {customDomainTotal}
+                      </span>
+                      <span className="chev" aria-hidden="true">
+                        ▾
+                      </span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* 7 列实宽紧贴 + space-between 绝对均分实时连接表 */}
@@ -1136,18 +1216,24 @@ export function NodesTrafficPage() {
                       {shownConns.map((c) => {
                         const acked = Boolean(c.acked) || ackedFlowIds.includes(c.id);
                         const isRejected = isConnRejected(c);
+                        const isEnded = Boolean(c.endedAtMs);
                         const cleanHost = formatDisplayHost(c.host);
                         const surface = resolveConnClientSurface(c);
+                        const domainKind = resolveConnDomainKind(c);
                         const hostTip = `完整目标：${c.host}\n连接来源：${surface.tipDesc}`;
                         const ruleInfo = formatRuleSummary(c.rule, isRejected, c.anomaly);
                         const chainInfo = formatChainSummary(c, nodeReport.groupName, isRejected);
-                        const durText = formatConnDuration(c, nowMs, isRejected);
+                        const refEndMs = c.endedAtMs ?? nowMs;
+                        const durText = formatConnDuration(c, refEndMs, isRejected);
+                        const endedLabel = c.endedAtMs ? formatEndedAgo(c.endedAtMs, nowMs) : null;
                         const durTip = isRejected
                           ? `触发时刻：${c.time}\n该连接已被规则即时阻断，未建立实际传输。`
+                          : isEnded
+                          ? `建连时刻：${c.time}（已结束 · ${endedLabel}）\n本次持续 ${durText}，累计流量 ${c.bytesLabel}。`
                           : `建连时刻：${c.time}\n当前持续时长 ${durText}，累计流量 ${c.bytesLabel}。`;
                         const purposeLabel = c.purposeLabel || "业务连接";
                         const purposeDetail = c.purposeDetail || c.action;
-                        const purposeTip = `${purposeLabel}\n${purposeDetail}`;
+                        const purposeTip = `${domainKind === "core" ? "核心域" : "附属域"} · ${purposeLabel}\n${purposeDetail}`;
 
                         const pillCls = c.anomaly
                           ? acked
@@ -1165,7 +1251,7 @@ export function NodesTrafficPage() {
                           : "安全放行";
 
                         return (
-                          <div key={c.id} className="conn-row-grid tabular">
+                          <div key={c.id} className={`conn-row-grid tabular ${isEnded ? "is-ended" : ""}`.trim()}>
                             {/* 列 1：目标 / 端来源与进程 */}
                             <div style={{ minWidth: 0 }}>
                               <div
@@ -1204,7 +1290,7 @@ export function NodesTrafficPage() {
                               </div>
                             </div>
 
-                            {/* 列 2：链路意图 */}
+                            {/* 列 2：链路意图（第 1 行核心/附属域+分类，第 2 行完整用途） */}
                             <div style={{ minWidth: 0 }}>
                               <div
                                 data-testid={`conn-purpose-${c.id}`}
@@ -1213,19 +1299,31 @@ export function NodesTrafficPage() {
                                 onMouseLeave={hideTip}
                               >
                                 <div
-                                  className="row-main"
                                   style={{
-                                    color: c.isUnlistedDomain
-                                      ? "var(--warning-fg)"
-                                      : isRejected
-                                      ? "var(--text-2)"
-                                      : "var(--text-1)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    minWidth: 0,
                                   }}
                                 >
-                                  {purposeLabel}
+                                  <span className={`conn-domain-badge is-${domainKind}`}>
+                                    {domainKind === "core" ? "核心域" : "附属域"}
+                                  </span>
+                                  <span
+                                    className="row-main"
+                                    style={{
+                                      color: c.isUnlistedDomain
+                                        ? "var(--warning-fg)"
+                                        : isRejected
+                                        ? "var(--text-2)"
+                                        : "var(--text-1)",
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {purposeLabel}
+                                  </span>
                                 </div>
                                 {!c.isUnlistedDomain && (
                                   <div
@@ -1337,7 +1435,7 @@ export function NodesTrafficPage() {
                               </div>
                             </div>
 
-                            {/* 列 6：时长 / 流量（左对齐与表头齐平） */}
+                            {/* 列 6：时长 / 流量（区分实时活跃与 15m 已结束留痕） */}
                             <div style={{ minWidth: 0 }}>
                               <div
                                 style={{ display: "inline-block", maxWidth: "100%", cursor: "help" }}
@@ -1347,13 +1445,17 @@ export function NodesTrafficPage() {
                                 <div
                                   className="row-main"
                                   style={{
-                                    color: isRejected ? "var(--text-3)" : "var(--text-1)",
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 5,
+                                    color: isRejected || isEnded ? "var(--text-2)" : "var(--text-1)",
                                     overflow: "hidden",
                                     textOverflow: "ellipsis",
                                     whiteSpace: "nowrap",
                                   }}
                                 >
-                                  {durText}
+                                  {!isEnded && !isRejected && <span className="guard-dot" />}
+                                  <span>{isEnded ? endedLabel : durText}</span>
                                 </div>
                                 <div
                                   className="row-sub"
@@ -1363,23 +1465,27 @@ export function NodesTrafficPage() {
                                     whiteSpace: "nowrap",
                                   }}
                                 >
-                                  {c.bytesLabel}
+                                  {isEnded ? `${durText} · ${c.bytesLabel}` : c.bytesLabel}
                                 </div>
                               </div>
                             </div>
 
-                            {/* 列 7：操作（右对齐贴边） */}
+                            {/* 列 7：操作（右对齐贴边；已结束短连接显示中性态不放假按钮） */}
                             <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
-                              <button
-                                type="button"
-                                disabled={closingConnId !== null}
-                                className={`guard-btn ${
-                                  c.anomaly && !acked ? "guard-btn-danger-soft" : "guard-btn-flat"
-                                } guard-btn-xs`}
-                                onClick={() => void handleCloseConn(c.id)}
-                              >
-                                {closingConnId === c.id ? "掐断中..." : "掐断"}
-                              </button>
+                              {isEnded ? (
+                                <span style={{ fontSize: 11, color: "var(--text-3)" }}>已结束</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={closingConnId !== null}
+                                  className={`guard-btn ${
+                                    c.anomaly && !acked ? "guard-btn-danger-soft" : "guard-btn-flat"
+                                  } guard-btn-xs`}
+                                  onClick={() => void handleCloseConn(c.id)}
+                                >
+                                  {closingConnId === c.id ? "掐断中..." : "掐断"}
+                                </button>
+                              )}
                             </div>
                           </div>
                         );

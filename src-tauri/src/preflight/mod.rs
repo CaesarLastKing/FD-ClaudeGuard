@@ -15,7 +15,6 @@ use crate::mihomo::{
 };
 use crate::protocol::{
     FD_ERR_IPV6_LEAK, FD_ERR_LOG_POLLUTE, FD_ERR_PROXY_OFFLINE, FD_ERR_RULE_DRIFT,
-    FULL_AUDIT_INTERVAL_MS,
 };
 use crate::startup_audit::audit_windows_startup_items;
 use crate::state::{
@@ -31,7 +30,7 @@ use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod dns_probe;
 mod clash_ctl;
@@ -341,10 +340,13 @@ pub async fn fetch_anthropic_official_status(mixed_port: Option<u16>) -> Anthrop
 }
 
 /// 并行执行全部两级三大纯粹操作边界真实探针（12 项必须 + 7 项建议，共 19 项）
-pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> PreflightBundle {
+pub async fn run_all_preflight_checks(cfg: &AppConfig, _bg_claude_procs: u32) -> PreflightBundle {
     let total_start = std::time::Instant::now();
+    // TELEM-01：观测时间戳以真实控制端探测开始时刻起算，确保预检自身耗时严格计入 5 分钟离线新鲜度窗口
+    let proxy_state_observed_at_ms = now_epoch_ms();
     let t_discover = std::time::Instant::now();
-    let endpoint = discover_endpoint().await;
+    let endpoint_discovery = crate::mihomo::discover_endpoint_detailed().await;
+    let endpoint = endpoint_discovery.as_endpoint().cloned();
     let discover_endpoint_ms = t_discover.elapsed().as_millis() as u64;
     // 精简端点类型标签（不记录完整命名管道路径，并入 preflight_done 消除独立 preflight_start 行）
     let endpoint_kind = match &endpoint {
@@ -384,8 +386,13 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         .unwrap_or_else(|_| "未在线".into());
 
     let t_proxy = std::time::Instant::now();
-    let (item_proxy, clash_online) =
-        probe_proxy_and_ports(endpoint.as_ref(), &clash_version, mixed_port).await;
+    let (item_proxy, clash_online, proxy_route_state) = probe_proxy_and_ports(
+        endpoint.as_ref(),
+        endpoint_discovery.to_controller_probe(),
+        &clash_version,
+        mixed_port,
+    )
+    .await;
     let probe_proxy_ms = t_proxy.elapsed().as_millis() as u64;
 
     let t_group = std::time::Instant::now();
@@ -705,7 +712,10 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         (0, true)
     };
     let live_flow_ms = t_live_flow.elapsed().as_millis() as u64;
-    let snapshot = GuardSnapshot {
+    let host_bd = tokio::task::spawn_blocking(crate::process::summarize_claude_process_hosts)
+        .await
+        .unwrap_or_default();
+    let mut snapshot = GuardSnapshot {
         rev: 0, health_level,
         status_label,
         current_node,
@@ -713,7 +723,11 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         exit_ip_masked,
         latency_ms: exit_latency_ms,
         latency_label: exit_latency_label,
-        bg_claude_procs,
+        bg_claude_procs: 0,
+        bg_claude_orca_procs: 0,
+        bg_claude_desktop_procs: 0,
+        bg_claude_cli_procs: 0,
+        proc_obs_seq: 0,
         kill_switch_active: false, kill_switch_firewall_applied: None,
         kill_hold_active: false,
         kill_hold_remaining_secs: 0,
@@ -729,6 +743,9 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         clash_version,
         clash_port: mixed_port,
         clash_online,
+        proxy_route_state,
+        proxy_state_observed_at_ms,
+        proxy_obs_seq: 0,
         clash_installed: clash_online || is_clash_verge_installed(),
         anthropic_status_indicator: anthropic_status.indicator,
         anthropic_status_desc: anthropic_status.description,
@@ -738,7 +755,8 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         active_flow_anomalies: live_flow_anomalies + usize::from(node_has_issue),
         live_flow_anomalies,
         flow_anomalies_evaluated,
-        next_full_audit_epoch_ms: now_epoch_ms() + FULL_AUDIT_INTERVAL_MS,
+        next_full_audit_epoch_ms: now_epoch_ms()
+            + crate::engines::preflight_policy::SCHEDULED_FULL_AUDIT_INTERVAL_MS,
         triggered_playbook_ids,
         hud_events,
         quota_five_hour_pct: None,
@@ -750,6 +768,7 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, bg_claude_procs: u32) -> 
         quota_stamp_short: String::new(),
         quota_stamp_tooltip: String::new(),
     };
+    snapshot.sync_claude_proc_counts(host_bd.total, Some(host_bd));
 
     let report = PreflightReport {
         checked_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -825,18 +844,27 @@ pub fn get_latest_rule_audit() -> ClaudeRuleAuditReport {
 
 async fn probe_proxy_and_ports(
     endpoint: Option<&MihomoEndpoint>,
+    controller_probe: crate::telemetry::direct_fallback::ControllerProbe,
     clash_version: &str,
     mixed_port: u16,
-) -> (PreflightItem, bool) {
+) -> (PreflightItem, bool, crate::telemetry::direct_fallback::ProxyRouteState) {
     // 并发探测本机 mixed_port 与 4 个常见冲突端口，消除 4×200ms 串行前置等待
-    let port_open_fut = async move {
-        tokio::time::timeout(
+    let port_probe_fut = async move {
+        if mixed_port == 0 {
+            return crate::telemetry::direct_fallback::LocalPortProbe::Indeterminate;
+        }
+        match tokio::time::timeout(
             Duration::from_millis(450),
             tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], mixed_port))),
         )
         .await
-        .map(|r| r.is_ok())
-        .unwrap_or(false)
+        {
+            Ok(Ok(_)) => crate::telemetry::direct_fallback::LocalPortProbe::Open,
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                crate::telemetry::direct_fallback::LocalPortProbe::Refused
+            }
+            _ => crate::telemetry::direct_fallback::LocalPortProbe::Indeterminate,
+        }
     };
     let conflict_ports_fut = async move {
         let candidates = [12334u16, 10808, 10809, 7897];
@@ -865,7 +893,13 @@ async fn probe_proxy_and_ports(
         hits.sort_by_key(|(idx, _)| *idx);
         hits.into_iter().map(|(_, p)| p).collect::<Vec<u16>>()
     };
-    let (port_open, conflict_ports) = tokio::join!(port_open_fut, conflict_ports_fut);
+    let (port_probe, conflict_ports) = tokio::join!(port_probe_fut, conflict_ports_fut);
+    let port_open = port_probe == crate::telemetry::direct_fallback::LocalPortProbe::Open;
+    let route_state = crate::telemetry::direct_fallback::classify_proxy_probe_route_state(
+        controller_probe,
+        port_probe,
+        mixed_port,
+    );
 
     let ep_str = endpoint
         .map(|e| e.display_label())
@@ -920,7 +954,7 @@ async fn probe_proxy_and_ports(
         is_failover: false,
     };
 
-    (item, online)
+    (item, online, route_state)
 }
 
 fn probe_group_and_rules(
@@ -2174,33 +2208,30 @@ pub fn classify_ip_purity_and_risk(
 
 /// 无状态真实探测 claude.ai/login 是否触发 Cloudflare 人机弹盾（用于节点表标注黄色风险盾）
 async fn probe_claude_web_cf_challenge(proxy_url: &str) -> bool {
-    let Ok(proxy) = reqwest::Proxy::all(proxy_url) else {
-        return false;
-    };
+    let Ok(proxy) = reqwest::Proxy::all(proxy_url) else { return false };
     let Ok(client) = reqwest::Client::builder()
         .proxy(proxy)
         .timeout(Duration::from_millis(3000))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
         .build()
-    else {
-        return false;
-    };
-
-    match client.get("https://claude.ai/login").send().await {
-        Ok(resp) => {
+    else { return false };
+    let t0 = Instant::now();
+    match client.get("https://claude.ai/login").header("Accept-Encoding", "identity").send().await {
+        Ok(mut resp) => {
             let status = resp.status().as_u16();
-            let cf_mitigated = resp
-                .headers()
-                .get("cf-mitigated")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let body = resp.text().await.log_default("probe_cf_body_read_failed");
-            let snippet: String = body.chars().take(1200).collect();
+            let cf_mitigated = match resp.headers().get("cf-mitigated") {
+                Some(v) => match v.to_str() { Ok(s) => s.to_string(), Err(_) => String::new() },
+                None => String::new(),
+            };
+            let snippet: String = if !cf_mitigated.is_empty() {
+                String::new()
+            } else {
+                obs::read_snippet_bounded(&mut resp, 8192, "probe_cf_body_read_failed", t0).await.chars().take(1200).collect()
+            };
             crate::mihomo::is_claude_web_cf_challenge(status, &cf_mitigated, &snippet)
         }
         Err(e) => {
-            obs::swallow_err("probe_cf_challenge_request_failed", &e);
+            obs::swallow_reqwest("probe_cf_challenge_request_failed", &e, t0.elapsed().as_millis() as u64);
             false
         }
     }

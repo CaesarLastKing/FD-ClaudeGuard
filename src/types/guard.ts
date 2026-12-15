@@ -136,6 +136,9 @@ export interface GuardSnapshot {
   latencyMs: number | null;
   latencyLabel: string;
   bgClaudeProcs: number;
+  bgClaudeOrcaProcs?: number;
+  bgClaudeDesktopProcs?: number;
+  bgClaudeCliProcs?: number;
   killSwitchActive: boolean;
   killSwitchFirewallApplied?: boolean | null;
   killHoldActive?: boolean;
@@ -333,13 +336,17 @@ export interface ClaudeConn {
   startedAtMs?: number | null;
   bytesLabel: string;
   domainCategory?: string;
+  /** 域大类：core（Claude 核心域/OAuth/KYC/已收编）| aux（GitHub 等附属工具域或第三方遥测） */
+  domainKind?: "core" | "aux";
   purposeLabel?: string;
   purposeDetail?: string;
   isUnlistedDomain?: boolean;
-  /** 连接来源端类型：desktop（桌面客户端）/ cli（CLI 终端）/ web（浏览器网页端）/ unknown（未识别） */
-  clientSurface?: "desktop" | "cli" | "web" | "unknown";
-  /** 连接来源端紧凑中文标签：客户端 / CLI / 网页端 / 未识别 */
+  /** 连接来源端类型：desktop（桌面客户端）/ orca（Orca 或 Orca CLI）/ cli（独立 CLI）/ web（浏览器网页端）/ unknown（未识别） */
+  clientSurface?: "desktop" | "orca" | "cli" | "web" | "unknown";
+  /** 连接来源端紧凑中文标签：客户端 / Orca / Orca CLI / CLI / 网页端 / 未识别 */
   clientSurfaceLabel?: string;
+  /** 若为 15 分钟短连接历史留痕记录，保存连接结束的 Unix 毫秒时间戳；缺省/null 表示实时活跃 */
+  endedAtMs?: number | null;
   /** 是否属于高危直连/禁区泄漏（命中 DIRECT 或禁区节点且未被 REJECT） */
   severeLeak?: boolean;
 }

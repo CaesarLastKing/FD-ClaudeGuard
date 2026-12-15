@@ -11,7 +11,7 @@
 | :--- | :--- |
 | **无边框顶栏** | 高 `38px`，`--bg-chrome`，底 `1px --divider`；左：`17×17px` 图标 + `FD Claude 安全启动器`（`12.5px/400/--text-1`）+ `Fuck Dario！！！`（`11px/--text-3`）+ 新版微标；右：纯图标组 `28×25px`（圆角 `6px`、线宽 `1.45`、禁压线彩点）按序 `联系作者(🎧 Headphones→X弹窗)` / `悬浮窗开关` / `消息铃铛` / `主题切换` + `1×13px` 竖线 + 窗控三键（`─ □ ✕`，宽 `38px` 满高，关闭悬停 `#DC2626` 白字）。 |
 | **左侧导航栏** | 宽 `clamp(220px, 16.5vw, 248px)`，`--bg-sidebar`，右 `1px --divider`；主导航 4 项（高 `33px`，激活 `--bg-nav-active` / `--text-strong 500`）：`控制台 → 账户审计 → 节点流量 → AI 工具箱`（原「环境维护」「守卫配置」收纳进设置弹窗）。<br>**左下角收口**：① 可选精选节点淡边卡；② **Claude 进程卡**（退出/运行 & Kill-Hold `45s` 蓝态点击切换）；③ **Clash Verge 引擎卡**（版本/端口/在线态，整卡可点击遵循 `<button>` 防塌陷规范，悬停 `--border-card-hover` + `›`，直达「系统设置→版本更新」）；④ `1px` 分割线 + **「系统设置」**（常态右侧版本号如 `v0.3.7`；死 DNS `127.0.0.1` 或残留防火墙规则显柔丹红点 + `需急救` 直达「清理恢复」；快捷键 `Ctrl+,`/`Cmd+,`）。 |
-| **页头 `.page-hd`** | 高 `58px`，水平内边距 `24px`，`--bg-header`，底 `1px --divider`；标题/副标单行横排；按钮 `white-space: nowrap; flex-shrink: 0`。 |
+| **页头 `.page-hd`** | 高 `58px`，水平内边距 `12px`（与 `--space-pane-x` 及 `.audit-page-hd` 对齐），`--bg-header`，底 `1px --divider`；标题/副标单行横排；按钮 `white-space: nowrap; flex-shrink: 0`。 |
 | **HUD 悬浮窗 v2.2** | 逻辑 `360×306`（展开）/ `360×166`（折叠），圆角 `14px`；`ResizeObserver` + 后端取 `scale_factor()` 与 `TextScaleFactor` 有效最大值换算 `PhysicalSize`，双击顶栏折叠；顶栏高 `42px` 纯图标（`贴边 \| 置顶 \| 折叠 \| 分隔线 \| 回主窗口 \| 隐藏`，激活仅纯图标亮色/实心禁彩底/下划线）；极简三段（出口 Hero + 3 等分微卡严限 2 行 + ≤2 条动态与主 CTA）；整卡 `5px` 死区拖拽 + `400ms` 防抖；贴边切换 `Δx=0px, Δy=0px`；收起态右侧 `20×84px` 耳标，外容器 `pointer-events: none` 防右缘 `>20px` 误触。 |
 
 ---

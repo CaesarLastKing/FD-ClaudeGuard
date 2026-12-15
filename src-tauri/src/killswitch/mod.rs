@@ -1,6 +1,7 @@
 mod conn_parse;
 mod conn_close;
 mod live_conns;
+pub mod recent_history;
 pub use live_conns::*;
 mod snap_sync;
 pub use snap_sync::*;
@@ -120,6 +121,9 @@ pub struct ClaudeConn {
     /// 域名业务分类（core_api / web_chat / feature_flag / asset_cdn / kyc_verify / cf_shield / payment / telemetry / update_status / oauth / local_ip / unknown_new）
     #[serde(default)]
     pub domain_category: String,
+    /// 域大类："core"（Claude 核心域/OAuth/KYC/已收编业务）| "aux"（GitHub 等附属工具域或第三方遥测）
+    #[serde(default)]
+    pub domain_kind: String,
     /// 紧凑中文用途徽标（如 "核心 API" / "主站与会话" / "功能开关" / "遥测 · 行为监控" / "未收录新域"）
     #[serde(default)]
     pub purpose_label: String,
@@ -129,12 +133,15 @@ pub struct ClaudeConn {
     /// 是否为仅靠 PROCESS-NAME 兜底发现的未收录新域名（方案 B 纯自动只读雷达，零用户配置）
     #[serde(default)]
     pub is_unlisted_domain: bool,
-    /// 连接来源端类型："desktop"（桌面客户端）| "cli"（CLI/终端）| "web"（浏览器网页端）| "unknown"（未识别）
+    /// 连接来源端类型："desktop"（桌面客户端）| "orca"（Orca/Orca CLI）| "cli"（独立 CLI/终端）| "web"（浏览器网页端）| "unknown"（未识别）
     #[serde(default)]
     pub client_surface: String,
-    /// 连接来源端紧凑中文标签："客户端" | "CLI" | "网页端" | "未识别"
+    /// 连接来源端紧凑中文标签："客户端" | "Orca" | "Orca CLI" | "CLI" | "网页端" | "未识别"
     #[serde(default)]
     pub client_surface_label: String,
+    /// 若为 15 分钟短连接历史留痕记录，保存连接结束时的 Unix 毫秒时间戳；`None` 表示当前仍在活跃
+    #[serde(default)]
+    pub ended_at_ms: Option<i64>,
     /// 是否已被用户确认处理（与后端 state.acked_flow_ids 严格同步）
     #[serde(default)]
     pub acked: bool,
@@ -809,7 +816,8 @@ pub async fn auto_cut_severe_leaks_on(
             .any(|&d| host_matches_suffix(&host_only, d))
             || host_matches_suffix(&host_only, "withpersona.com")
             || host_matches_suffix(&host_only, "persona.co");
-        is_core_or_kyc || c.client_surface == "desktop" || c.client_surface == "cli"
+        is_core_or_kyc
+            || matches!(c.client_surface.as_str(), "desktop" | "cli" | "orca")
     });
     let mut cut_summaries = Vec::new();
     let mut cut_ids = std::collections::HashSet::new();
@@ -822,7 +830,7 @@ pub async fn auto_cut_severe_leaks_on(
         let is_shared_infra = crate::mihomo::CF_STRIPE_OPTIONAL_DOMAINS
             .iter()
             .any(|&d| host_matches_suffix(&host_only, d));
-        let is_claude_client = c.client_surface == "desktop" || c.client_surface == "cli";
+        let is_claude_client = matches!(c.client_surface.as_str(), "desktop" | "cli" | "orca");
         if is_shared_infra && !is_claude_client && !has_active_claude_session {
             continue;
         }

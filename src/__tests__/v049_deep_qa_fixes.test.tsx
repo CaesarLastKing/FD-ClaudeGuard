@@ -202,7 +202,7 @@ describe("v0.4.9 深度实体验收待修复清单（QA-01 ~ QA-09 + ENG-03）�
     const { rerender } = render(<Sidebar />);
     const badge = screen.getByTestId("nav-badge-nodes");
     expect(badge).toHaveTextContent("OK");
-    expect(badge.style.background).toBe("var(--ok-bg)");
+    expect(badge.style.background).toBe("transparent");
 
     // 2. 仅存在实时异常连接 -> 橙色计数（非 OK）
     act(() => {

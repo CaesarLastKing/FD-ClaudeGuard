@@ -146,7 +146,7 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
     // P1-C5：保留 key 与 value 周围的原始引号/转义引号（不破坏 JSON 语法），且对带引号值完整匹配到闭合引号（覆盖含空格与多值 Cookie）
     let re_kv = RE_KV_SECRET.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b(sessionKey|oauth_token|oauthToken|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|cookie|set-cookie|cf_clearance|__cf_bm|cf_chl_2|ant-did|lastActiveOrg|activitySessionId|_cfuvid|__Secure-next-auth\.session-token|ajs_user_id|x-api-key|anthropic-api-key|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|api_key|apiKey|authorization|client_secret|secret)(\\?["']?\s*[:=]\s*)(?:(\\")([^"\\\r\n]*)(\\")|(")([^"\\\r\n]*)(")|(')([^'\\\r\n]*)(')|([^\s"',;}{\\]+))"#,
+            r#"(?i)\b(sessionKey|oauth_token|oauthToken|access_token|accessToken|refresh_token|refreshToken|id_token|idToken|cookie|set-cookie|cf_clearance|__cf_bm|cf_chl_2|ant-did|lastActiveOrg|activitySessionId|_cfuvid|__Secure-next-auth\.session-token|ajs_user_id|x-api-key|anthropic-api-key|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|api_key|apiKey|authorization|client_secret|secret|password|passwd|pwd|sub_token|auth_token|private_key|privateKey)(\\?["']?\s*[:=]\s*)(?:(\\")([^"\\\r\n]*)(\\")|(")([^"\\\r\n]*)(")|(')([^'\\\r\n]*)(')|([^\s"',;}{\\]+))"#,
         )
         .unwrap()
     });
@@ -154,16 +154,16 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
     let re_url_userinfo = RE_URL_USERINFO.get_or_init(|| {
         Regex::new(r#"(?i)((?:https?|socks5h?)://)([^/\s@?"'#,;{}\[\]\\]+)(@)"#).unwrap()
     });
-    // 同时覆盖普通路径 C:\Users\name、带空格用户名 C:\Users\John Doe\AppData、引号尾无斜杠路径及 JSON 双反斜杠，严禁跨盘符吞噬
+    // 同时覆盖普通路径、含空格/括号用户名、行尾/逗号/分号前多词用户名、引号尾无斜杠路径及 JSON 双反斜杠，线性零回溯
     let re_user_path = RE_USER_PATH.get_or_init(|| {
         Regex::new(
-            r#"(?i)([A-Z]:[/\\]+Users[/\\]+)(?:[^/\\\x22'\x7d\r\n:<>|?*,;()\[\]，；]+[/\\]|[^/\\\x22'\x7d\r\n:<>|?*,;()\[\]，；]+["'\x7d\r\n]|[^/\\\s\x22'\x7d:<>|?*,;()\[\]，；]+)"#,
+            r#"(?i)([A-Z]:[/\\]+Users[/\\]+)(?:[^/\\\s\x22'\x7d\r\n:=<>|?*,;，；](?:[^/\\\x22'\x7d\r\n:=<>|?*,;，；]*[^/\\\s\x22'\x7d\r\n:=<>|?*,;，；])?(?:[/\\]|["'\x7d\r\n])|[^/\\\s\x22'\x7d\r\n:=<>|?*,;，；]+(?:[ \t]+[^/\\\s\x22'\x7d\r\n:=<>|?*,;，；]+){1,3}(?:[,;\r\n]|$)|[^/\\\s\x22'\x7d\r\n:=<>|?*,;()\[\]，；]+)"#,
         )
         .unwrap()
     });
     static RE_UNIX_USER_PATH: OnceLock<Regex> = OnceLock::new();
     let re_unix_user_path = RE_UNIX_USER_PATH.get_or_init(|| {
-        Regex::new(r#"(?i)(/(?:mnt/[a-z]|[a-z])/Users/|/home/)([^/\s\x22'\x7d\r\n,;()\[\]]+)"#).unwrap()
+        Regex::new(r#"(^|[^A-Za-z0-9._-])(/(?:mnt/[a-zA-Z]|[a-zA-Z])/[Uu]sers/|/Users/|/home/)(?:[^/\\\s\x22'\x7d\r\n:=<>|?*,;，；](?:[^/\\\x22'\x7d\r\n:=<>|?*,;，；]*[^/\\\s\x22'\x7d\r\n:=<>|?*,;，；])?(?:/|["'\x7d\r\n])|[^/\\\s\x22'\x7d\r\n:=<>|?*,;，；]+(?:[ \t]+[^/\\\s\x22'\x7d\r\n:=<>|?*,;，；]+){1,3}(?:[,;\r\n]|$)|[^/\\\s\x22'\x7d\r\n:=<>|?*,;()\[\]，；]+)"#).unwrap()
     });
     // ACC-P0-6 + P1-C5 + TELEM-02：强制前导非字母数字边界 (^|[^0-9a-z])（不含 `_`），既完整保留 `node:`/`interface:` 单词前缀，又精准脱敏 `host_2408:...` 下划线紧邻公网 IPv6
     let re_ipv6 = RE_IPV6.get_or_init(|| {
@@ -185,9 +185,11 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
         Regex::new(r"(?i)(/(?:api/v1/client/)?(?:subscribe|sub|link)/)([A-Za-z0-9._~-]{8,})").unwrap()
     });
 
+    // 必须先脱敏代理节点分享 URI，避免邮箱/IP 替换产生的 `<REDACTED:2W>` 里的 `>` 截断分享 URI 尾部端口/查询/备注
+    let mut out = crate::logger::sanitize_ext::redact_proxy_uris(input);
     // 已脱敏邮箱（含 *** 如 demo***88@example.com）保留可读后缀，仅对未脱敏明文邮箱打码（含 %40 URL 编码邮箱）
-    let mut out = re_email
-        .replace_all(input, |caps: &Captures| {
+    out = re_email
+        .replace_all(&out, |caps: &Captures| {
             let matched = &caps[0];
             if matched.contains("***") {
                 matched.to_string()
@@ -282,7 +284,7 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
             let suffix = full
                 .chars()
                 .last()
-                .filter(|&c| matches!(c, '/' | '\\' | '"' | '\'' | '}' | '\r' | '\n'));
+                .filter(|&c| matches!(c, '/' | '\\' | '"' | '\'' | '}' | ',' | ';' | '\r' | '\n'));
             match suffix {
                 Some(sep) => format!("{prefix}{REDACT_PLACEHOLDER}{sep}"),
                 None => format!("{prefix}{REDACT_PLACEHOLDER}"),
@@ -291,7 +293,14 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
         .to_string();
     out = re_unix_user_path
         .replace_all(&out, |caps: &Captures| {
-            format!("{}{REDACT_PLACEHOLDER}", &caps[1])
+            let suffix = caps[0]
+                .chars()
+                .last()
+                .filter(|&c| matches!(c, '/' | '"' | '\'' | '}' | ',' | ';' | '\r' | '\n'));
+            match suffix {
+                Some(sep) => format!("{}{}{REDACT_PLACEHOLDER}{sep}", &caps[1], &caps[2]),
+                None => format!("{}{}{REDACT_PLACEHOLDER}", &caps[1], &caps[2]),
+            }
         })
         .to_string();
     out = re_ipv6
@@ -412,29 +421,8 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
             format!("{}{REDACT_PLACEHOLDER}", &caps[1])
         })
         .to_string();
-    // TELEM-02：若用户配置了自定义 CLAUDE_CONFIG_DIR（复用唯一安全目录解析原语），先归一化分隔符并以大小写不敏感正则脱敏全部斜杠/JSON 转义变体
-    if let Some(custom_dir) = crate::config::resolve_claude_cli_dir() {
-        let norm_dir = custom_dir
-            .to_string_lossy()
-            .trim()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_string();
-        if norm_dir.len() >= 4 && !norm_dir.eq_ignore_ascii_case(REDACT_PLACEHOLDER) {
-            let escaped_parts: Vec<String> = norm_dir
-                .split('\\')
-                .filter(|s| !s.is_empty())
-                .map(regex::escape)
-                .collect();
-            if escaped_parts.len() >= 2 {
-                let pat = format!("(?i){}", escaped_parts.join(r"(?:\\\\|\\|/)"));
-                if let Ok(re_custom) = Regex::new(&pat) {
-                    out = re_custom.replace_all(&out, REDACT_PLACEHOLDER).to_string();
-                }
-            }
-        }
-    }
-    out
+    // 委托脱敏已缓存的自定义 CLAUDE_CONFIG_DIR 路径（代理节点分享 URI 已在首步完成脱敏）
+    crate::logger::sanitize_ext::redact_custom_claude_dir(&out)
 }
 
 /// T-302/T-303 + ACC-P0-6：面向云端遥测与匿名排障上报的强脱敏函数（额外剥离完整 UUID、半脱敏邮箱与 32 位 hex 指纹）
@@ -456,22 +444,9 @@ pub fn sanitize_for_telemetry(input: &str) -> String {
     re_hex32.replace_all(&step2, REDACT_PLACEHOLDER).to_string()
 }
 
-/// 递归强脱敏任意 JSON 值中的所有字符串字段（所有出站遥测 Payload 统一经过此兜底）
+/// 递归强脱敏任意 JSON 值中的所有键名与字符串字段（所有出站遥测 Payload 统一经过此兜底）
 pub fn sanitize_json_value_for_telemetry(v: serde_json::Value) -> serde_json::Value {
-    match v {
-        serde_json::Value::String(s) => serde_json::Value::String(sanitize_for_telemetry(&s)),
-        serde_json::Value::Array(arr) => serde_json::Value::Array(
-            arr.into_iter()
-                .map(sanitize_json_value_for_telemetry)
-                .collect(),
-        ),
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.into_iter()
-                .map(|(k, val)| (k, sanitize_json_value_for_telemetry(val)))
-                .collect(),
-        ),
-        other => other,
-    }
+    crate::logger::sanitize_ext::sanitize_json_value_with(v, sanitize_for_telemetry)
 }
 
 pub fn backups_dir() -> PathBuf {
@@ -2144,6 +2119,17 @@ fn purge_claude_win32_generic_credentials() -> usize {
     0
 }
 
+/// BUG-07：目录清理后置缓存与封号闩锁失效（与 `lib` 共享同一原语，确保仅清桌面端时绝不误删 CLI 封号组织）
+pub(crate) fn post_cleanup_invalidate_audit_cache(
+    cache_path: &Path, touches_desktop_auth: bool, touches_cli_auth: bool, remaining_cli_org: Option<&str>,
+) {
+    if touches_desktop_auth || touches_cli_auth {
+        crate::account_audit::invalidate_audit_cache_after_cleanup(
+            cache_path, "default", touches_desktop_auth, touches_cli_auth, remaining_cli_org,
+        );
+    }
+}
+
 /// 拍板 4：支持无痕模式（`skip_backup=true` 时跳过凭据明文 ZIP 备份，直接按勾选项彻底清洗）
 pub fn backup_and_clean_claude_dirs_selected_with_options(
     selected_categories: Option<&[String]>,
@@ -2197,18 +2183,18 @@ pub fn backup_and_clean_claude_dirs_selected_with_options(
         if let Some(local_dir) = dirs::data_local_dir() {
             crate::cmd_obs::swallow_io("maintenance", "backup_and_clean_claude_dirs_selected_with_options", "FDClaudeGuard", fs::remove_file(local_dir.join("FDClaudeGuard").join("statusline-quota.json")));
         }
-        // 仅当桌面端登录态（或全选）真正被清洗时，才清除本地封号组织锁存；仅清 CLI 凭据时只失效 default 槽位，保留桌面端封号闩锁
-        if touches_desktop_auth {
-            crate::account_audit::invalidate_profile_cloud_cache(
-                &crate::account_audit::default_audit_cache_path(),
-                "default",
-            );
-        } else if touches_cli_auth {
-            crate::account_audit::invalidate_profile_cloud_cache_preserve_ban_latch(
-                &crate::account_audit::default_audit_cache_path(),
-                "default",
-            );
-        }
+        // BUG-07：统一委托给单一原语，仅清桌面端时透传剩余 CLI org，严禁先全量清空导致 CLI 封号闩锁丢失
+        let remaining_cli_org = if touches_desktop_auth && !touches_cli_auth {
+            crate::account_audit::peek_local_cli_org_prefix8()
+        } else {
+            None
+        };
+        post_cleanup_invalidate_audit_cache(
+            &crate::account_audit::default_audit_cache_path(),
+            touches_desktop_auth,
+            touches_cli_auth,
+            remaining_cli_org.as_deref(),
+        );
     }
     crate::logger::log_event(
         "INFO",
@@ -4454,8 +4440,64 @@ mod tests {
         assert!(!edge_clean.contains("demo***88"), "%40 半脱敏邮箱未脱敏: {edge_clean}");
         assert!(!edge_clean.contains("2408:8207"), "句尾省略号 IPv6 未脱敏: {edge_clean}");
     }
+
+    #[test]
+    fn sanitizer_redacts_unix_and_wsl_user_paths_without_corrupting_lowercase_api_urls() {
+        let raw = "api=https://api.github.com/users/alice mac=/Users/Alice/file wsl=/mnt/c/Users/Bob/.claude lin=/home/charlie/work";
+        let clean = sanitize_sensitive_text(raw);
+        assert!(
+            clean.contains("https://api.github.com/users/alice"),
+            "URL 小写 /users/alice 绝不可误脱敏: {clean}"
+        );
+        assert!(!clean.contains("/Users/Alice/"), "macOS /Users/Alice 必须脱敏: {clean}");
+        assert!(clean.contains(&format!("/Users/{REDACT_PLACEHOLDER}/file")), "{clean}");
+        assert!(!clean.contains("Bob"), "WSL /mnt/c/Users/Bob 必须脱敏: {clean}");
+        assert!(!clean.contains("charlie"), "Linux /home/charlie 必须脱敏: {clean}");
+    }
+
+    #[test]
+    fn p1_1_telemetry_json_sanitizer_end_to_end_contract() {
+        let input = serde_json::json!({
+            "password": "plain-password-1", "cookie": "sid=plain-cookie-val", "privateKey": "plain-private-key-val",
+            "tokens": ["demoA", "demoB"], "passwords": [123456], "tokenCode": "demoE",
+            "secret": { "value": 123456, "nested": ["demoD"], "count": 2, "ok": true },
+            "tokenCount": 42, "hasToken": true, "authCode": 200, "emptyToken": "",
+            "share": "vless://alice@198.51.100.12:1234?test=sample#office",
+            "spacePath": "/Users/Demo Person/config", "bareSpace": "/Users/Demo Person",
+            "parenSpace": "/Users/Demo Person (Work)/config", "commaSpace": "/Users/Demo Person, next",
+            "safeUrl": "https://api.github.com/users/octocat", "safeUpperUrl": "https://example.com/Users/Public"
+        });
+        let out = sanitize_json_value_for_telemetry(input);
+        let dumped = serde_json::to_string(&out).unwrap();
+        for leak in [
+            "plain-password-1", "plain-cookie-val", "plain-private-key-val",
+            "demoA", "demoB", "demoD", "demoE", "123456",
+            "alice", "198.51.100.12", "1234", "test=sample", "office", "Demo Person", "Person", "(Work)",
+        ] {
+            assert!(!dumped.contains(leak), "遥测 JSON 脱敏链路泄露 {leak}: {dumped}");
+        }
+        assert_eq!(out["tokenCount"], 42);
+        assert_eq!(out["hasToken"], true);
+        assert_eq!(out["authCode"], 200);
+        assert_eq!(out["emptyToken"], "");
+        assert_eq!(out["tokenCode"], REDACT_PLACEHOLDER);
+        assert_eq!(out["passwords"], serde_json::json!([REDACT_PLACEHOLDER]));
+        assert_eq!(out["secret"]["value"], REDACT_PLACEHOLDER);
+        assert_eq!(out["secret"]["count"], 2);
+        assert_eq!(out["secret"]["ok"], true);
+        assert_eq!(out["safeUrl"], "https://api.github.com/users/octocat");
+        assert_eq!(out["safeUpperUrl"], "https://example.com/Users/Public");
+        assert_eq!(out["spacePath"], format!("/Users/{REDACT_PLACEHOLDER}/config"));
+        assert_eq!(out["bareSpace"], format!("/Users/{REDACT_PLACEHOLDER}"));
+        assert_eq!(out["parenSpace"], format!("/Users/{REDACT_PLACEHOLDER}/config"));
+        assert_eq!(out["commaSpace"], format!("/Users/{REDACT_PLACEHOLDER}, next"));
+    }
 }
 
 #[cfg(test)]
 #[path = "s6_classify_tests.rs"]
 mod s6_classify_tests;
+
+#[cfg(test)]
+#[path = "cleanup_latch_tests.rs"]
+mod cleanup_latch_tests;

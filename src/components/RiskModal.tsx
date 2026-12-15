@@ -105,7 +105,7 @@ export function RiskModal() {
         position: "fixed",
         inset: 0,
         background: "var(--modal-backdrop)",
-        backdropFilter: "blur(4px)",
+        backdropFilter: "blur(3px)",
         zIndex: 150,
         display: "flex",
         alignItems: "center",
@@ -162,7 +162,7 @@ export function RiskModal() {
             <div style={{ minWidth: 0 }}>
               <h3
                 style={{
-                  fontSize: 14.5,
+                  fontSize: 15,
                   fontWeight: 500,
                   color: "var(--text-strong)",
                   letterSpacing: "-0.01em",

@@ -4,6 +4,7 @@
 //! 本模块只加日志，不改变任何业务判定；日志文本经 logger 现有脱敏链路，调用方不得拼接 secret / 订阅 URL。
 
 use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::fmt::Display;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -69,15 +70,98 @@ pub(super) fn swallow_classified(event: &str, err: &dyn Display) {
     failure(event, error_reason(&msg), "", None, msg);
 }
 
+/// 带耗时的节流版吞错日志。
+pub(super) fn swallow_timed(event: &str, reason: &str, err: &dyn Display, duration_ms: u64) {
+    failure(event, reason, "", Some(duration_ms), err.to_string());
+}
+
+/// 纯函数：按 reqwest 结构化标志位与文本回退归类错误原因码。
+fn classify_reqwest_flags(
+    is_timeout: bool,
+    is_decode_or_body: bool,
+    is_connect: bool,
+    msg: &str,
+) -> &'static str {
+    if is_timeout {
+        "timeout"
+    } else if is_decode_or_body {
+        "body_error"
+    } else if is_connect {
+        "connect_error"
+    } else {
+        error_reason(msg)
+    }
+}
+
+/// 基于 `reqwest::Error` 结构化状态分类失败原因码。
+pub(super) fn classify_reqwest_reason(err: &reqwest::Error) -> &'static str {
+    classify_reqwest_flags(
+        err.is_timeout(),
+        err.is_decode() || err.is_body(),
+        err.is_connect(),
+        &err.to_string(),
+    )
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_none() {
+        head
+    } else {
+        let kept: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{kept}…")
+    }
+}
+
+/// 纯函数：提取错误及最多 `max_depth` 层 `source()` 原因链，去重并限制总字符数。
+pub(super) fn format_error_chain(err: &dyn StdError, max_depth: usize, max_chars: usize) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(max_depth + 1);
+    let root = err.to_string().trim().to_string();
+    if !root.is_empty() {
+        parts.push(root);
+    }
+    let mut cur = err.source();
+    let mut depth = 0;
+    while let Some(src) = cur {
+        if depth >= max_depth {
+            break;
+        }
+        let text = src.to_string().trim().to_string();
+        if !text.is_empty() && !parts.iter().any(|p| p == &text || p.contains(&text)) {
+            parts.push(text);
+        }
+        cur = src.source();
+        depth += 1;
+    }
+    truncate_chars(&parts.join(" | cause: "), max_chars)
+}
+
+/// 提取 `reqwest::Error` 及最多 2 层底层 `source()` 摘要（≤ 240 字符），避免只剩泛化的 `error sending request`。
+pub(super) fn format_reqwest_error_detail(err: &reqwest::Error) -> String {
+    format_error_chain(err, 2, 240)
+}
+
+/// 基于 `reqwest::Error` 的带耗时、结构化分类与底层原因链节流日志。
+pub(super) fn swallow_reqwest(event: &str, err: &reqwest::Error, duration_ms: Option<u64>) {
+    failure(
+        event,
+        classify_reqwest_reason(err),
+        "",
+        duration_ms,
+        format_reqwest_error_detail(err),
+    );
+}
+
 /// 读响应体失败：记录后返回空串（与原 `unwrap_or_default()` 语义一致）。
 pub(super) fn body_read_failed(event: &str, err: &dyn Display) -> String {
     swallow(event, "io_error", err);
     String::new()
 }
 
-/// 无 HTTP 成功码时记录并返回 `None`（供 `Option` 链路的 `return` 使用）。
-pub(super) fn status_none<T>(event: &str, status: u16) -> Option<T> {
-    failure(event, "http_status", "", None, format!("HTTP {status}"));
+/// 无 HTTP 成功码时带耗时记录并返回 `None`（供 `Option` 链路的 `return` 使用）。
+pub(super) fn status_none_timed<T>(event: &str, status: u16, duration_ms: u64) -> Option<T> {
+    failure(event, "http_status", "", Some(duration_ms), format!("HTTP {status}"));
     None
 }
 
@@ -135,20 +219,39 @@ pub async fn mihomo_request(
     res
 }
 
-/// `discover_endpoint` 的统一观测包装：全部候选均不可用时记 not_ready。
-pub async fn discover_endpoint() -> Option<MihomoEndpoint> {
+/// `discover_endpoint_detailed` 的统一观测包装：保留明确缺失与未决原因，失败记结构化原因码。
+pub async fn discover_endpoint_detailed() -> super::EndpointDiscoveryResult {
     let t0 = Instant::now();
-    let ep = super::discover_endpoint_inner().await;
-    if ep.is_none() {
-        failure(
-            "endpoint_discovery_failed",
-            "not_ready",
-            "",
-            Some(t0.elapsed().as_millis() as u64),
-            "未发现可用的 Mihomo 端点（命名管道与 External Controller 均不可达）",
-        );
+    let res = super::discover_endpoint_detailed_inner().await;
+    let ms = t0.elapsed().as_millis() as u64;
+    match &res {
+        super::EndpointDiscoveryResult::Found(_) => {}
+        super::EndpointDiscoveryResult::ConfirmedAbsent => {
+            failure(
+                "endpoint_discovery_failed",
+                "not_ready",
+                "",
+                Some(ms),
+                "未发现可用的 Mihomo 端点（管道与控制端口均明确不可达）",
+            );
+        }
+        super::EndpointDiscoveryResult::Indeterminate(reason) => {
+            let code = if reason.contains("timeout") { "timeout" } else { "not_ready" };
+            failure(
+                "endpoint_discovery_failed",
+                code,
+                reason,
+                Some(ms),
+                format!("Mihomo 端点探测未决（原因: {reason}，按 TELEM-01 不判为确认离线）"),
+            );
+        }
     }
-    ep
+    res
+}
+
+/// `discover_endpoint` 兼容包装：返回已发现端点（如需区分明确缺失与未决请调用 `discover_endpoint_detailed`）。
+pub async fn discover_endpoint() -> Option<MihomoEndpoint> {
+    discover_endpoint_detailed().await.into_option()
 }
 
 #[cfg(test)]
@@ -214,8 +317,63 @@ mod tests {
     #[test]
     fn helpers_preserve_return_semantics() {
         assert_eq!(body_read_failed("t_body", &"boom"), "");
-        assert!(status_none::<u8>("t_status", 502).is_none());
+        assert!(status_none_timed::<u8>("t_status", 502, 120).is_none());
+        swallow_timed("t_swallow_timed", "io_error", &"boom", 45);
         assert!(parse_none::<u8>("t_parse").is_none());
         assert_eq!(parse_err("t_perr", "/x", "bad"), "解析 /x 失败: bad");
+    }
+
+    #[derive(Debug)]
+    struct TestChainErr {
+        msg: String,
+        src: Option<Box<TestChainErr>>,
+    }
+
+    impl Display for TestChainErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.msg)
+        }
+    }
+
+    impl StdError for TestChainErr {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            self.src.as_deref().map(|e| e as &(dyn StdError + 'static))
+        }
+    }
+
+    #[test]
+    fn classify_reqwest_flags_prioritizes_structured_variants() {
+        assert_eq!(classify_reqwest_flags(true, true, true, "other"), "timeout");
+        assert_eq!(classify_reqwest_flags(false, true, true, "other"), "body_error");
+        assert_eq!(classify_reqwest_flags(false, false, true, "other"), "connect_error");
+        assert_eq!(classify_reqwest_flags(false, false, false, "operation timed out"), "timeout");
+        assert_eq!(classify_reqwest_flags(false, false, false, "TLS handshake failed"), "io_error");
+    }
+
+    #[test]
+    fn format_error_chain_joins_up_to_two_sources_and_dedups() {
+        let leaf = TestChainErr { msg: "ignored depth 3".into(), src: None };
+        let mid2 = TestChainErr { msg: "connection reset by peer".into(), src: Some(Box::new(leaf)) };
+        let mid1 = TestChainErr { msg: "client error (Connect)".into(), src: Some(Box::new(mid2)) };
+        let root = TestChainErr { msg: "error sending request for url (https://claude.ai/cdn-cgi/trace)".into(), src: Some(Box::new(mid1)) };
+        let out = format_error_chain(&root, 2, 240);
+        assert_eq!(
+            out,
+            "error sending request for url (https://claude.ai/cdn-cgi/trace) | cause: client error (Connect) | cause: connection reset by peer"
+        );
+        assert!(!out.contains("ignored depth 3"));
+
+        // 去重：内层描述已被外层包含时跳过
+        let dup_inner = TestChainErr { msg: "timed out".into(), src: None };
+        let dup_root = TestChainErr { msg: "request timed out".into(), src: Some(Box::new(dup_inner)) };
+        assert_eq!(format_error_chain(&dup_root, 2, 240), "request timed out");
+    }
+
+    #[test]
+    fn format_error_chain_truncates_utf8_safely_at_240_chars() {
+        let long_zh = TestChainErr { msg: "连接失败".repeat(90), src: None };
+        let out = format_error_chain(&long_zh, 2, 240);
+        assert_eq!(out.chars().count(), 240);
+        assert!(out.ends_with('…'));
     }
 }

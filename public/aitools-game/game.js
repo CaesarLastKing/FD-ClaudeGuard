@@ -7907,6 +7907,16 @@
 // 生产 CSP 免疫白名单事件委托 + 宿主桥接（零 eval / 零内联 handler）
 // =========================================================================
 (function setupProductionRuntime() {
+  // 跨 iframe 文档重载唯一实例标识，彻底杜绝重载前后 reqSeq 重置导致的回执串单
+  const wishDocNonce = (() => {
+    try {
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+        return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+      }
+    } catch {}
+    return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+  })();
+
   const CLICK_DISPATCH = {
     "cancelHubWishModal()": () => cancelHubWishModal(),
     "chooseAct3Ending('agree')": () => chooseAct3Ending("agree"),
@@ -8151,42 +8161,267 @@
       ? window.location.origin
       : "*";
 
-  // 严格按用户交互规则：仅当点击「提交祈愿」生效时上报本次唯一的 1 条祈愿（绝不在选中/取消/切页时偷跑上报）
-  function emitSingleWishToHost(selectedItems, customWishes) {
+  // 祈愿回执事务态：在宿主 iframe 内严格以父窗口 fd-wishlist-ack (ok === true) 作为落盘与扣额真源
+  const WISH_SUBMIT_TIMEOUT_MS = 12000;
+  const WISH_FAIL_HINT = "提交失败，未扣减今日次数，请检查代理或网络后重试";
+  const WISH_PENDING_LABEL = "正在提交祈愿…";
+  let pendingWish = null;
+  const settledWishRequestIds = new Set();
+  let wishFeedbackMsg = "";
+
+  function isHostedInParent() {
     try {
-      if (selectedItems.length === 0 && customWishes.length === 0) return;
-      const requestId = "wish-" + (++reqSeq);
-      window.parent?.postMessage({
-        type: "fd-wishlist-submit",
-        requestId,
-        selectedItems,
-        customWishes,
-      }, hostOrigin);
-    } catch {}
+      return Boolean(window.parent && window.parent !== window);
+    } catch {
+      return false;
+    }
+  }
+
+  function applyWishOverlayFeedback() {
+    const btn = document.getElementById("btn-hub-wish-submit");
+    const inputEl = document.getElementById("hub-custom-wish-input");
+    const ftInfo = document.getElementById("hub-wish-ft-info");
+    if (pendingWish) {
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = WISH_PENDING_LABEL;
+      }
+      if (inputEl) {
+        inputEl.disabled = true;
+      }
+      if (ftInfo) {
+        ftInfo.textContent = WISH_PENDING_LABEL;
+      }
+      return;
+    }
+    if (btn) {
+      btn.textContent = "提交祈愿";
+    }
+    if (ftInfo && wishFeedbackMsg) {
+      ftInfo.textContent = wishFeedbackMsg;
+    }
+  }
+
+  function settlePendingWish(requestId, ok) {
+    if (!requestId || typeof requestId !== "string") return false;
+    if (!pendingWish || pendingWish.requestId !== requestId) return false;
+    if (settledWishRequestIds.has(requestId)) return false;
+
+    const tx = pendingWish;
+    pendingWish = null;
+    if (tx.timerId) {
+      clearTimeout(tx.timerId);
+    }
+    settledWishRequestIds.add(requestId);
+
+    if (ok === true) {
+      wishFeedbackMsg = "";
+      if (tx.kind === "preset" && tx.presetId) {
+        wishVotes.add(tx.presetId);
+        clearHubWishDraft();
+        setDialogOverlayOpen("hub-wish-overlay", false);
+        renderHubWishGrid();
+        updatePreviewBarState();
+        savePersistentState();
+        showHubToast("已提交祈愿 · " + tx.presetName);
+      } else if (tx.kind === "custom" && tx.customText) {
+        wishCustomQuotaUsed = Math.min(
+          3,
+          (typeof wishCustomQuotaUsed === "number" ? wishCustomQuotaUsed : 0) + 1
+        );
+        if (!customWishList.includes(tx.customText)) {
+          customWishList.push(tx.customText);
+        }
+        clearHubWishDraft();
+        setDialogOverlayOpen("hub-wish-overlay", false);
+        renderHubWishGrid();
+        updatePreviewBarState();
+        savePersistentState();
+        showHubToast("已提交祈愿 · " + tx.customText);
+      }
+      applyWishOverlayFeedback();
+      return true;
+    }
+
+    // 云端拒绝或超时：绝不扣额、绝不落盘、保留当前预设选中与输入框草稿并恢复按钮可重试
+    wishFeedbackMsg = WISH_FAIL_HINT;
+    if (typeof syncHubCardsUi === "function") {
+      syncHubCardsUi();
+    } else {
+      if (typeof syncHubCustomInputState === "function") syncHubCustomInputState();
+      if (typeof syncHubWishSubmitBtn === "function") syncHubWishSubmitBtn();
+      applyWishOverlayFeedback();
+    }
+    showHubToast(WISH_FAIL_HINT);
+    return false;
+  }
+
+  if (typeof syncHubWishSubmitBtn === "function") {
+    const origSyncSubmitBtn = syncHubWishSubmitBtn;
+    syncHubWishSubmitBtn = function patchedSyncHubWishSubmitBtn() {
+      origSyncSubmitBtn.apply(this, arguments);
+      applyWishOverlayFeedback();
+    };
+    window.syncHubWishSubmitBtn = syncHubWishSubmitBtn;
+  }
+
+  if (typeof syncHubCardsUi === "function") {
+    const origSyncHubCardsUi = syncHubCardsUi;
+    syncHubCardsUi = function patchedSyncHubCardsUi() {
+      origSyncHubCardsUi.apply(this, arguments);
+      applyWishOverlayFeedback();
+    };
+    window.syncHubCardsUi = syncHubCardsUi;
+  }
+
+  if (typeof selectHubWishService === "function") {
+    const origSelectWish = selectHubWishService;
+    selectHubWishService = function patchedSelectHubWishService() {
+      if (pendingWish) return;
+      wishFeedbackMsg = "";
+      return origSelectWish.apply(this, arguments);
+    };
+    window.selectHubWishService = selectHubWishService;
+  }
+
+  if (typeof onHubCustomFocus === "function") {
+    const origCustomFocus = onHubCustomFocus;
+    onHubCustomFocus = function patchedOnHubCustomFocus() {
+      if (pendingWish) return;
+      wishFeedbackMsg = "";
+      return origCustomFocus.apply(this, arguments);
+    };
+    window.onHubCustomFocus = onHubCustomFocus;
+  }
+
+  if (typeof onHubCustomInput === "function") {
+    const origCustomInput = onHubCustomInput;
+    onHubCustomInput = function patchedOnHubCustomInput() {
+      if (pendingWish) return;
+      wishFeedbackMsg = "";
+      return origCustomInput.apply(this, arguments);
+    };
+    window.onHubCustomInput = onHubCustomInput;
   }
 
   if (typeof openHubWishModal === "function") {
     const origOpenWishModal = openHubWishModal;
     openHubWishModal = function patchedOpenHubWishModal() {
       ensureDailyWishQuotaFresh();
-      return origOpenWishModal.apply(this, arguments);
+      if (!pendingWish) {
+        wishFeedbackMsg = "";
+      }
+      const res = origOpenWishModal.apply(this, arguments);
+      applyWishOverlayFeedback();
+      return res;
     };
     window.openHubWishModal = openHubWishModal;
+  }
+
+  if (typeof cancelHubWishModal === "function") {
+    const origCancelWishModal = cancelHubWishModal;
+    cancelHubWishModal = function patchedCancelHubWishModal() {
+      if (pendingWish) return;
+      wishFeedbackMsg = "";
+      return origCancelWishModal.apply(this, arguments);
+    };
+    window.cancelHubWishModal = cancelHubWishModal;
   }
 
   if (typeof submitHubWishSelection === "function") {
     const origSubmitSelection = submitHubWishSelection;
     submitHubWishSelection = function patchedSubmitHubWishSelection() {
       ensureDailyWishQuotaFresh();
-      const result = origSubmitSelection();
-      if (!result) return null;
-      savePersistentState();
-      if (result.kind === "preset" && result.name) {
-        emitSingleWishToHost([result.name], []);
-      } else if (result.kind === "custom" && result.text) {
-        emitSingleWishToHost([], [result.text]);
+      if (pendingWish) return null;
+
+      // 非父窗口（独立离线预览）保持原本地直写逻辑
+      if (!isHostedInParent()) {
+        const result = origSubmitSelection();
+        if (!result) return null;
+        savePersistentState();
+        return result;
       }
-      return result;
+
+      // 宿主 iframe 事务路径：校验输入与配额，绝不提前改状态或落盘，等待 fd-wishlist-ack
+      const inputEl = document.getElementById("hub-custom-wish-input");
+      const customText = inputEl ? sanitizeCustomWish(inputEl.value).trim() : "";
+
+      let kind = "";
+      let presetId = null;
+      let presetName = "";
+      let selectedItems = [];
+      let customWishes = [];
+
+      if (pendingHubWishId) {
+        const picked = HUB_WISH_SERVICES.find((s) => s.id === pendingHubWishId);
+        if (!picked) return null;
+        kind = "preset";
+        presetId = picked.id;
+        presetName = picked.name;
+        selectedItems = [picked.name];
+      } else if (customText) {
+        if (wishCustomQuotaUsed >= 3) {
+          syncHubCustomInputState();
+          showHubToast("今日自定义名额已满（3/3）");
+          return null;
+        }
+        kind = "custom";
+        customWishes = [customText];
+      } else {
+        return null;
+      }
+
+      const requestId = "wish-" + wishDocNonce + "-" + (++reqSeq);
+      const timeoutMs =
+        typeof window.__FD_WISH_TIMEOUT_MS === "number" && window.__FD_WISH_TIMEOUT_MS > 0
+          ? window.__FD_WISH_TIMEOUT_MS
+          : WISH_SUBMIT_TIMEOUT_MS;
+      wishFeedbackMsg = "";
+      const timerId = setTimeout(() => {
+        settlePendingWish(requestId, false);
+      }, timeoutMs);
+
+      pendingWish = {
+        requestId,
+        kind,
+        presetId,
+        presetName,
+        customText,
+        timerId,
+      };
+      applyWishOverlayFeedback();
+
+      function emitSingleWishToHost(reqId, selItems, custWishes) {
+        if (selItems.length === 0 && custWishes.length === 0) return false;
+        try {
+          window.parent.postMessage(
+            {
+              type: "fd-wishlist-submit",
+              requestId: reqId,
+              selectedItems: selItems,
+              customWishes: custWishes,
+            },
+            hostOrigin
+          );
+          return true;
+        } catch {
+          return false;
+        }
+      }
+
+      if (!emitSingleWishToHost(requestId, selectedItems, customWishes)) {
+        settlePendingWish(requestId, false);
+        return null;
+      }
+
+      return {
+        kind,
+        id: presetId,
+        name: presetName,
+        text: customText,
+        requestId,
+        pending: true,
+      };
     };
     window.submitHubWishSelection = submitHubWishSelection;
   }
@@ -8217,7 +8452,8 @@
       }
       savePersistentState();
     } else if (msg.type === "fd-wishlist-ack") {
-      // 保留回执通道（失败日志已由主应用与 Rust 侧记录）
+      const ackRequestId = typeof msg.requestId === "string" ? msg.requestId : "";
+      settlePendingWish(ackRequestId, msg.ok === true);
     }
   });
 

@@ -15,7 +15,7 @@
 
 .audit-page-hd {
   height: 58px;
-  padding: 0 24px;
+  padding: 0 12px;
   background: var(--bg-header);
   border-bottom: 1px solid var(--divider);
   display: flex;
@@ -518,9 +518,9 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 19px;
-  padding: 0 6px;
-  border-radius: 4.5px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: var(--r-chip);
   background: var(--bg-subtle);
   border: 1px solid var(--divider);
   color: var(--text-2);
@@ -529,9 +529,9 @@
 }
 
 .audit-geo-pill.is-verified {
-  color: var(--geo-fg);
-  border-color: var(--geo-border);
-  background: var(--geo-bg);
+  color: var(--text-2);
+  border-color: var(--divider);
+  background: var(--bg-subtle);
 }
 
 .audit-profile-actions {
@@ -768,11 +768,10 @@
   color: var(--text-3);
 }
 
-/* 展开态核心：默认即设透明四周边框 + 禁用 border-color 过渡与 focus 黑框，彻底根除展开瞬间闪黑边 */
+/* 展开态核心：通栏微抬升 + 上下分割线 + 左侧冷灰短竖条，零嵌套边框 */
 .audit-group {
   position: relative;
-  border: 1px solid transparent;
-  border-bottom-color: var(--divider);
+  border-bottom: 1px solid var(--divider);
   transition: background-color 130ms var(--ease);
 }
 
@@ -785,29 +784,30 @@
 }
 
 .audit-group.is-open {
-  margin: 4px;
-  border: 1px solid var(--border-row-open);
-  border-radius: 8px;
   background: var(--bg-row-open);
-  overflow: hidden;
+  border-top: 1px solid var(--divider);
+  border-bottom: 1px solid var(--divider);
+}
+
+.audit-group.is-open::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--text-3);
+  opacity: 0.55;
+  pointer-events: none;
 }
 
 .audit-group:first-child.is-open {
-  border-top-color: var(--border-row-open);
+  border-top-color: transparent;
 }
 
 .audit-group:last-child.is-open {
-  border-bottom-color: var(--border-row-open);
-}
-
-.audit-group.is-open .audit-row {
-  padding-left: 12px;
-  padding-right: 12px;
-}
-
-.audit-group.is-open .audit-detail {
-  padding-left: 52px;
-  padding-right: 12px;
+  border-bottom-color: transparent;
 }
 
 .audit-group.is-open .guard-icon-box:not(.is-warn):not(.is-fail) {
@@ -836,7 +836,7 @@
 }
 
 .audit-group:not(.is-open) .audit-row:hover {
-  background: var(--bg-row-open);
+  background: var(--bg-row-hover);
 }
 
 .audit-chev {
@@ -1177,10 +1177,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 8px 11px;
-  border-radius: 7px;
-  background: var(--bg-subcard);
-  border: 1px solid var(--divider);
+  padding: 8px 0 0;
+  margin-top: 2px;
+  border-top: 1px solid var(--divider);
   font-size: 11.5px;
   color: var(--text-2);
   line-height: 1.55;
@@ -1195,7 +1194,7 @@
 .audit-drawer-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 65;
+  z-index: 140;
   background: var(--drawer-backdrop);
   backdrop-filter: blur(2px);
   display: flex;

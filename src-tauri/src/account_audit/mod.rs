@@ -12,6 +12,7 @@ pub mod disambiguate;
 pub mod local_scan;
 pub mod log_line_classifier;
 mod obs;
+pub mod orca_quota;
 pub mod score;
 pub mod statusline_bridge;
 pub mod subscription_label;
@@ -525,6 +526,23 @@ pub fn invalidate_profile_cloud_cache_preserve_ban_latch(path: &Path, profile_id
         let removed = store.profiles.remove(profile_id).is_some();
         (removed, ())
     });
+}
+
+/// BUG-07 统一原语：按实际双端清理范围幂等失效云端缓存与封号闩锁（双端全清全解；仅清桌面端保留剩余 CLI org；仅清 CLI/日志保留全部闩锁）
+pub fn invalidate_audit_cache_after_cleanup(
+    path: &Path,
+    profile_id: &str,
+    touches_desktop_auth: bool,
+    touches_cli_auth: bool,
+    remaining_cli_org: Option<&str>,
+) {
+    if touches_desktop_auth && touches_cli_auth {
+        invalidate_profile_cloud_cache(path, profile_id);
+    } else if touches_desktop_auth {
+        invalidate_profile_cloud_cache_scoped(path, profile_id, true, false, remaining_cli_org);
+    } else {
+        invalidate_profile_cloud_cache_preserve_ban_latch(path, profile_id);
+    }
 }
 
 /// BAN-02b：只读核查审计缓存中是否存在针对当前备份目录活跃组织（或全局未归因）的封号实证，防止删 `.log` 或云端检出封号后借 `manual`/`clean`/`pre-restore` 备份绕过污染拦截
@@ -3494,6 +3512,17 @@ struct QuotaCandidate {
     action_verb: &'static str,
 }
 
+/// 第三方源（Orca）强归属校验：必须携带非空 `org_prefix8`，且存在主号 `active_org_prefix` 时必须精确匹配
+fn orca_org_strictly_matches(active_org_prefix: Option<&str>, cand_org: Option<&str>) -> bool {
+    let Some(got) = cand_org.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match active_org_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(want) => want.eq_ignore_ascii_case(got),
+        None => true,
+    }
+}
+
 /// 4 路零风控官方真值源按「同账号过滤 + 最新时间戳」择优，叠加跨端活跃联判防误归零
 #[allow(clippy::too_many_arguments)]
 fn build_quota_summary(
@@ -3571,45 +3600,23 @@ fn build_quota_summary(
         }
     }
 
-    // 源 2：Claude Desktop 官方本地缓存 plan-usage-history.json
-    if let Some(ref dp) = local.desktop.cached_usage {
-        if (dp.five_hour_pct.is_some() || dp.seven_day_pct.is_some())
-            && org_matches(dp.org_prefix8.as_deref())
-        {
-            candidates.push(QuotaCandidate {
-                priority_rank: 2,
-                fetched_at_ms: dp.fetched_at_ms.unwrap_or(0),
-                five_hour_pct: dp.five_hour_pct,
-                five_hour_resets_at: dp.five_hour_resets_at.clone(),
-                seven_day_pct: dp.seven_day_pct,
-                seven_day_resets_at: dp.seven_day_resets_at.clone(),
-                source: DataSource::LocalConfig,
-                source_label: "桌面端缓存",
-                action_verb: "采样",
-            });
-        }
-    }
-
-    // 源 3：Claude Code CLI ~/.claude.json cachedUsageUtilization（仅同号付费允许参与）
-    if allow_cli_usage_fallback {
-        if let Some(ref cj) = local.claude_json.cached_usage {
-            if (cj.five_hour_pct.is_some() || cj.seven_day_pct.is_some())
-                && org_matches(cj.org_prefix8.as_deref())
-            {
+    // 源 1B & 源 2 & 源 3：Orca 会话（强制 org_prefix8 精准绑定）/ Claude Desktop 缓存 / CLI 缓存
+    let mut push_cached_src = |opt: Option<&local_scan::CachedUsageSummary>, rank: u8, label: &'static str, verb: &'static str, strict_org: bool| {
+        if let Some(u) = opt {
+            let org_ok = if strict_org { orca_org_strictly_matches(active_org_prefix, u.org_prefix8.as_deref()) } else { org_matches(u.org_prefix8.as_deref()) };
+            if (u.five_hour_pct.is_some() || u.seven_day_pct.is_some()) && org_ok {
                 candidates.push(QuotaCandidate {
-                    priority_rank: 1,
-                    fetched_at_ms: cj.fetched_at_ms.unwrap_or(0),
-                    five_hour_pct: cj.five_hour_pct,
-                    five_hour_resets_at: cj.five_hour_resets_at.clone(),
-                    seven_day_pct: cj.seven_day_pct,
-                    seven_day_resets_at: cj.seven_day_resets_at.clone(),
-                    source: DataSource::LocalConfig,
-                    source_label: "CLI 缓存",
-                    action_verb: "采样",
+                    priority_rank: rank, fetched_at_ms: u.fetched_at_ms.unwrap_or(0),
+                    five_hour_pct: u.five_hour_pct, five_hour_resets_at: u.five_hour_resets_at.clone(),
+                    seven_day_pct: u.seven_day_pct, seven_day_resets_at: u.seven_day_resets_at.clone(),
+                    source: DataSource::LocalConfig, source_label: label, action_verb: verb,
                 });
             }
         }
-    }
+    };
+    push_cached_src(local.orca_usage.as_ref(), 3, "Orca 会话", "同步", true);
+    push_cached_src(local.desktop.cached_usage.as_ref(), 2, "桌面端缓存", "采样", false);
+    if allow_cli_usage_fallback { push_cached_src(local.claude_json.cached_usage.as_ref(), 1, "CLI 缓存", "采样", false); }
 
     // 源 4：历史手动云端核验快照（不再无条件霸占更新的本地缓存，严格按 org_matches 与时间戳竞争）
     if let (Some(snap), Some(v_ms)) = (cloud_snap, last_verified_ms) {
@@ -7931,6 +7938,40 @@ mod tests {
             topo_orphan.hygiene_state,
             AccountHygieneState::SingleSurfaceStaleOrPolluted
         );
+    }
+
+    #[test]
+    fn orca_usage_without_or_mismatched_org_prefix8_never_pollutes_primary_quota() {
+        let now_ms = 1_797_290_000_000i64;
+        let make_local = |org: Option<&str>| {
+            let mut local = LocalAccountAudit { scanned_at_ms: now_ms, ..Default::default() };
+            local.orca_usage = Some(local_scan::CachedUsageSummary {
+                fetched_at_ms: Some(now_ms - 60_000),
+                org_prefix8: org.map(str::to_string),
+                five_hour_pct: Some(28.0),
+                seven_day_pct: Some(45.0),
+                ..Default::default()
+            });
+            local
+        };
+
+        // 1. 缺失 org_prefix8：即使无跨端冲突且有/无主号 org，绝不混入
+        let q_untagged = build_quota_summary(&make_local(None), None, None, false, now_ms, true, false, Some("a4722ea6"));
+        assert_eq!(q_untagged.five_hour_pct, None);
+        assert_eq!(q_untagged.source_label, "暂无");
+        let q_untagged_no_active = build_quota_summary(&make_local(Some("   ")), None, None, false, now_ms, true, false, None);
+        assert_eq!(q_untagged_no_active.five_hour_pct, None);
+
+        // 2. org_prefix8 不匹配主号：严格拒绝
+        let q_mismatch = build_quota_summary(&make_local(Some("bbbb2222")), None, None, false, now_ms, true, false, Some("a4722ea6"));
+        assert_eq!(q_mismatch.five_hour_pct, None);
+        assert_eq!(q_mismatch.source_label, "暂无");
+
+        // 3. org_prefix8 精确匹配（忽略大小写）：正常采纳
+        let q_match = build_quota_summary(&make_local(Some("A4722EA6")), None, None, false, now_ms, true, false, Some("a4722ea6"));
+        assert_eq!(q_match.five_hour_pct, Some(28));
+        assert_eq!(q_match.seven_day_pct, Some(45));
+        assert_eq!(q_match.source_label, "Orca 会话");
     }
 }
 

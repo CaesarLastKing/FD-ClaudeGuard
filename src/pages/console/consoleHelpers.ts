@@ -354,7 +354,7 @@ export function buildConsoleGuardStatusPill(opts: {
   return {
     dotClass: "guard-dot",
     label: "守护正常",
-    color: "var(--ok-fg)",
+    color: "var(--text-1)",
     cursor: "default",
     title: `${opts.mustTotalCount} 项必须项均已实测通过，与悬浮窗守护状态一致`,
   };

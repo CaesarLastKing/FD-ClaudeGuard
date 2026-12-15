@@ -366,7 +366,7 @@ fn is_protected_shell_or_ide_exe(exe_name: &str) -> bool {
             | "clash-verge-service.exe"
             | "verge-mihomo.exe"
             | "mihomo.exe"
-    )
+    ) || surface::is_orca_process_name(&lower)
 }
 
 /// 包装层命令行壳（允许穿透其子进程以捕获 Claude → cmd.exe /c npx → node.exe 的 MCP 后代，但不强杀壳本身）
@@ -955,7 +955,12 @@ pub fn list_claude_processes_fresh() -> Vec<ClaudeProcessInfo> {
 }
 
 pub(crate) mod surface;
-pub use surface::classify_claude_process_surface;
+pub use surface::{
+    classify_claude_process_host_kind, classify_claude_process_surface,
+    classify_connection_client_surface_with_hosts, classify_connection_client_surface_with_orca,
+    has_active_orca_hosted_claude_cli, is_orca_process_name, should_attribute_claude_conn_to_orca,
+    summarize_claude_process_hosts, ClaudeProcHostBreakdown,
+};
 
 /// 轻量识别当前存活本地 Claude 进程的来源端，返回 `(desktop_running, cli_running)`
 pub fn detect_local_claude_process_surfaces() -> (bool, bool) {
@@ -2846,5 +2851,28 @@ mod tests {
             "desktop"
         );
         assert_eq!(classify_claude_process_surface("claude.exe", None), "desktop");
+    }
+
+    #[test]
+    fn orca_host_processes_are_protected_and_never_enter_kill_set() {
+        for exe in ["orca.exe", "Orca.exe", "orca-sidecar.exe", "orca-terminal-host.exe"] {
+            assert!(is_protected_shell_or_ide_exe(exe), "{exe} 必须受保护不可强杀");
+        }
+        let entries = vec![
+            (100, 1, "orca.exe".to_string()),
+            (101, 100, "orca-sidecar.exe".to_string()),
+            (102, 101, "orca-terminal-host.exe".to_string()),
+            (103, 102, "claude.exe".to_string()),
+            (104, 103, "orca-terminal-host.exe".to_string()),
+            (105, 103, "mcp-helper.exe".to_string()),
+        ];
+        let pids: HashSet<u32> = filter_claude_process_tree_for_kill(&entries, &HashSet::new())
+            .into_iter()
+            .map(|p| p.pid)
+            .collect();
+        assert!(pids.contains(&103) && pids.contains(&105));
+        for protected_pid in [100, 101, 102, 104] {
+            assert!(!pids.contains(&protected_pid), "Orca 进程 PID={protected_pid} 永不得进入强杀集");
+        }
     }
 }

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, ChevronRight, Copy, ExternalLink, Loader2, Lock, Play, Power, RefreshCw, ShieldAlert, Trash2, User } from "lucide-react";
 import { CheckIcon } from "@/components/CheckIcon";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
+import { buildOrcaKillHoldModal, resolveClaudeProcBreakdown } from "@/components/ClaudeProcHostChips";
 import { resolveKillSwitchUiCopy } from "@/components/settings/securityPolicies";
 import { ipc, isTauriRuntime } from "@/lib/ipc";
 import { evaluateConsolePreflightGate } from "@/lib/preflightGate";
@@ -33,6 +34,24 @@ export {
   parseEvidenceKv,
   type EvidenceKvRow,
 };
+
+/**
+ * 格式化控制台巡检状态倒计时文案，严格区分「复核执行中 / 倒计时等待 / 深检顺延 / 到达截止待触发」
+ */
+export function formatAuditCountdownLabel(params: {
+  remainSec: number;
+  refreshing: boolean;
+  deepAuditRunning: boolean;
+}): string {
+  if (params.refreshing) return "复核中...";
+  if (params.remainSec > 0) {
+    const mm = String(Math.floor(params.remainSec / 60)).padStart(2, "0");
+    const ss = String(params.remainSec % 60).padStart(2, "0");
+    return `巡检 ${mm}:${ss}`;
+  }
+  if (params.deepAuditRunning) return "深检中已顺延";
+  return "即将复核";
+}
 
 export function ConsolePage() {
   const preflight = useGuardStore((s) => s.preflight);
@@ -79,7 +98,7 @@ export function ConsolePage() {
   const setNodesQualityFilter = useGuardStore((s) => s.setNodesQualityFilter);
 
   const [remainSec, setRemainSec] = useState<number>(() =>
-    Math.max(1, Math.round(FULL_AUDIT_INTERVAL_MS / 1000))
+    Math.max(1, Math.round((FULL_AUDIT_INTERVAL_MS * 2) / 1000))
   );
 
   useEffect(() => {
@@ -97,9 +116,11 @@ export function ConsolePage() {
     return () => window.clearInterval(timer);
   }, [snapshot.nextFullAuditEpochMs]);
 
-  const mm = String(Math.floor(remainSec / 60)).padStart(2, "0");
-  const ss = String(remainSec % 60).padStart(2, "0");
-  const auditCountdownLabel = remainSec > 0 ? `巡检 ${mm}:${ss}` : "自动巡检中...";
+  const auditCountdownLabel = formatAuditCountdownLabel({
+    remainSec,
+    refreshing: checking,
+    deepAuditRunning: deepAudit.running,
+  });
 
   const items = preflight.items;
   const gate = evaluateConsolePreflightGate(preflight, snapshot);
@@ -144,6 +165,16 @@ export function ConsolePage() {
   });
 
   const selectedItem = items.find((x) => x.id === selectedId) ?? items[0];
+  const procBreakdown = resolveClaudeProcBreakdown(snapshot);
+  const requestSafeExitClaude = () => {
+    if (procBreakdown.hasOrca) {
+      openRiskModal(
+        buildOrcaKillHoldModal(procBreakdown, config.killHoldSeconds ?? 45, () => safeExitClaude())
+      );
+      return;
+    }
+    void safeExitClaude();
+  };
 
   const handleExportDiag = async (itemId: string) => {
     setExportingDiag(true);
@@ -434,7 +465,11 @@ export function ConsolePage() {
       <div className="page-hd">
         <div className="page-hd-left">
           <h1 className="page-title">控制台</h1>
-          <span className="page-sub tabular">{`启动前体检 · 实时监听 · ${auditCountdownLabel}`}</span>
+          <span className="page-sub tabular" data-testid="console-audit-countdown">
+            {snapshot.bgClaudeProcs > 0
+              ? `事件守护 · 30m 漂移复核 · ${auditCountdownLabel}`
+              : "事件守护 · 0 进程待机省流"}
+          </span>
           {config.calm24h && (
             <button
               type="button"
@@ -547,7 +582,7 @@ export function ConsolePage() {
               data-testid="btn-safe-exit-claude"
               className="guard-btn guard-btn-danger-soft"
               disabled={exitingClaude || checking || fixing}
-              onClick={() => void safeExitClaude()}
+              onClick={requestSafeExitClaude}
             >
               {exitingClaude ? (
                 <Loader2 size={13} strokeWidth={1.85} className="guard-spin" />
@@ -557,6 +592,8 @@ export function ConsolePage() {
               <span>
                 {exitingClaude
                   ? "正在安全退出..."
+                  : procBreakdown.hasOrca
+                  ? `安全退出 Claude（节点异常 · ${procBreakdown.compactSummary}）`
                   : `安全退出 Claude（节点异常 · ${snapshot.bgClaudeProcs} 进程）`}
               </span>
             </button>
@@ -590,7 +627,7 @@ export function ConsolePage() {
               data-testid="btn-safe-exit-claude"
               className="guard-btn guard-btn-danger-soft"
               disabled={exitingClaude || checking || fixing}
-              onClick={() => void safeExitClaude()}
+              onClick={requestSafeExitClaude}
             >
               {exitingClaude ? (
                 <Loader2 size={13} strokeWidth={1.85} className="guard-spin" />
@@ -600,6 +637,8 @@ export function ConsolePage() {
               <span>
                 {exitingClaude
                   ? "正在安全退出..."
+                  : procBreakdown.hasOrca
+                  ? `安全退出 Claude（${procBreakdown.compactSummary}）`
                   : `安全退出 Claude（${snapshot.bgClaudeProcs} 进程运行中）`}
               </span>
             </button>
@@ -729,10 +768,10 @@ export function ConsolePage() {
                 <button
                   type="button"
                   data-testid="btn-banner-safe-exit-claude"
-                  className="guard-btn guard-btn-danger-soft"
-                  style={{ height: 28, padding: "0 11px", fontSize: 11.5, flexShrink: 0 }}
+                  className="guard-btn guard-btn-danger-soft guard-btn-xs"
+                  style={{ flexShrink: 0 }}
                   disabled={exitingClaude || checking || fixing}
-                  onClick={() => void safeExitClaude()}
+                  onClick={requestSafeExitClaude}
                 >
                   {exitingClaude && <Loader2 size={12} strokeWidth={1.85} className="guard-spin" />}
                   <span>{exitingClaude ? "正在清退..." : "清退并盯防"}</span>
@@ -1000,8 +1039,6 @@ export function ConsolePage() {
                             className="font-mono-code tabular"
                             style={{
                               marginTop: 8,
-                              maxHeight: 180,
-                              overflowY: "auto",
                               background: "var(--code-bg)",
                               border: "1px solid var(--divider)",
                               borderRadius: 6,
@@ -1044,21 +1081,19 @@ export function ConsolePage() {
                 {/* 详情卡 4：行动与排障区（核心处理恒主蓝，排障包全态统一边框按钮） */}
                 <div
                   className="guard-card"
-                  style={{
-                    padding: "12px 14px",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                  }}
+                  style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 8 }}
                 >
                   {selectedItem.status === "ok" ? (
                     <>
-                      <div style={{ fontSize: 11.5, color: "var(--ok-fg)", lineHeight: 1.5 }}>
-                        {selectedItem.id === "claude_ban" && selectedItem.fixLabel?.includes("节点流量")
-                          ? "本地封号与认证记录已清理通过（不阻断启动；可按需顺手更换节点）。"
-                          : selectedItem.id === "claude_acct" && confirmedAccount
-                          ? `已确认沿用 ${confirmedAccount.displayName}；若准备登录其他账号，请先清理当前登录态。`
-                          : "该项已通过真实探针验收，无需额外操作。"}
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.5 }}>
+                        <span className="guard-dot" style={{ width: 5, height: 5, marginTop: 6 }} />
+                        <span>
+                          {selectedItem.id === "claude_ban" && selectedItem.fixLabel?.includes("节点流量")
+                            ? "本地封号与认证记录已清理通过（不阻断启动；可按需顺手更换节点）。"
+                            : selectedItem.id === "claude_acct" && confirmedAccount
+                            ? `已确认沿用 ${confirmedAccount.displayName}；若准备登录其他账号，请先清理当前登录态。`
+                            : "该项已通过真实探针验收，无需额外操作。"}
+                        </span>
                       </div>
                       {selectedItem.id === "claude_ban" &&
                         selectedItem.fixLabel?.includes("节点流量") && (
@@ -1082,7 +1117,7 @@ export function ConsolePage() {
                           data-testid="btn-acct-ok-switch-clean"
                           className="guard-btn guard-btn-flat"
                           disabled={fixing || checking || launching || exitingClaude}
-                          style={{ width: "100%", height: 31, color: "var(--text-strong)" }}
+                          style={{ width: "100%" }}
                           onClick={() =>
                             openCleanModal({
                               sourceLabel: "来自控制台 · 单号卫生锁（换号清理登录状态）",
@@ -1134,7 +1169,7 @@ export function ConsolePage() {
                             data-testid="btn-reset-drift-baseline"
                             disabled={resettingDrift || checking || fixing}
                             className="guard-btn guard-btn-primary"
-                            style={{ width: "100%", height: 32 }}
+                            style={{ width: "100%" }}
                             onClick={async () => {
                               setResettingDrift(true);
                               try {
@@ -1181,7 +1216,7 @@ export function ConsolePage() {
                                 data-testid="btn-ban-clean-records"
                                 className="guard-btn guard-btn-primary"
                                 disabled={fixing || checking}
-                                style={{ width: "100%", height: 32 }}
+                                style={{ width: "100%" }}
                                 onClick={() =>
                                   openCleanModal({
                                     sourceLabel: "来自控制台 · 本地封号与身份认证审查",
@@ -1211,7 +1246,7 @@ export function ConsolePage() {
                                 data-testid="btn-ban-switch-node"
                                 className="guard-btn guard-btn-primary"
                                 disabled={fixing || checking || ackingBanWarn}
-                                style={{ width: "100%", height: 32 }}
+                                style={{ width: "100%" }}
                                 onClick={() => {
                                   setActiveTab("nodes");
                                   setNodesSubTab("quality");
@@ -1246,7 +1281,7 @@ export function ConsolePage() {
                                 data-testid="btn-acct-confirm-current"
                                 className="guard-btn guard-btn-primary"
                                 disabled={confirmingAcct || fixing || checking}
-                                style={{ width: "100%", height: 32 }}
+                                style={{ width: "100%" }}
                                 onClick={() => void handleConfirmCurrentAccount()}
                               >
                                 {confirmingAcct && (
@@ -1277,7 +1312,7 @@ export function ConsolePage() {
                               data-testid="btn-acct-clean-state"
                               className="guard-btn guard-btn-primary"
                               disabled={fixing || checking}
-                              style={{ width: "100%", height: 32 }}
+                              style={{ width: "100%" }}
                               onClick={() =>
                                 openCleanModal({
                                   sourceLabel: "来自控制台 · 单号卫生锁（清理登录状态）",
@@ -1305,7 +1340,7 @@ export function ConsolePage() {
                             data-testid="btn-opt-exit-goto-nodes"
                             className="guard-btn guard-btn-primary"
                             disabled={fixing || checking || ackingExitNode}
-                            style={{ width: "100%", height: 32 }}
+                            style={{ width: "100%" }}
                             onClick={() => handleFixItemClick(selectedItem)}
                           >
                             <span>{selectedItem.fixLabel}</span>
@@ -1364,7 +1399,7 @@ export function ConsolePage() {
                           type="button"
                           className="guard-btn guard-btn-primary"
                           disabled={fixing || checking}
-                          style={{ width: "100%", height: 32 }}
+                          style={{ width: "100%" }}
                           onClick={() => handleFixItemClick(selectedItem)}
                         >
                           {fixing && fixingItemId === selectedItem.id && (
@@ -1448,7 +1483,7 @@ const partHdStyle: React.CSSProperties = {
   height: 20,
   lineHeight: "20px",
   marginBottom: 8,
-  padding: "0 16px 0 2px",
+  padding: "0 2px",
 };
 
 const partTitleStyle: React.CSSProperties = {

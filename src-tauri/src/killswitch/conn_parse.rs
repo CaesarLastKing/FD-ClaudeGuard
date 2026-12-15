@@ -1,5 +1,5 @@
 use super::{
-    classify_claude_domain_purpose, classify_connection_client_surface, extract_host_without_port,
+    classify_claude_domain_purpose, extract_host_without_port,
     format_bytes, format_resolved_connection_process, host_matches_suffix, is_loopback_host,
     parse_rfc3339_start_ms, ClaudeConn,
 };
@@ -124,6 +124,7 @@ fn build_claude_conn_from_item(
     via_claude_fixed: bool,
     custom_claude_domains: &[String],
     custom_reject_domains: &[String],
+    claude_hosts: crate::process::ClaudeProcHostBreakdown,
 ) -> ClaudeConn {
     let id = item
         .get("id")
@@ -169,11 +170,20 @@ fn build_claude_conn_from_item(
             is_unlisted_domain = false;
         }
     }
-    let (client_surface, client_surface_label) = classify_connection_client_surface(
-        view.raw_process,
-        view.resolved_proc,
-        view.raw_process_path,
-    );
+    let (client_surface, client_surface_label) =
+        crate::process::classify_connection_client_surface_with_hosts(
+            view.raw_process,
+            view.resolved_proc,
+            view.raw_process_path,
+            claude_hosts,
+        );
+    let domain_kind = if is_unlisted_domain
+        || matches!(domain_category, "telemetry" | "unknown_new" | "local_ip")
+    {
+        "aux"
+    } else {
+        "core"
+    };
 
     let upload = item.get("upload").and_then(|v| v.as_u64()).unwrap_or(0);
     let download = item.get("download").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -208,17 +218,19 @@ fn build_claude_conn_from_item(
         bytes_label,
         total_bytes,
         domain_category: domain_category.into(),
+        domain_kind: domain_kind.into(),
         purpose_label: purpose_label.into(),
         purpose_detail: purpose_detail.into(),
         is_unlisted_domain,
         client_surface: client_surface.into(),
         client_surface_label: client_surface_label.into(),
+        ended_at_ms: None,
         acked: false,
         severe_leak,
     }
 }
 
-/// 全参数 Mihomo 连接解析器（直接复用已解析的 JSON Value，避免对同一 `/connections` 报文二次 `serde_json::from_str`）
+/// 全参数 Mihomo 连接解析器（纯函数确定性版本，供离线单测与默认入口调用）
 pub fn parse_claude_connections_value_with_options(
     val: &Value,
     tcp_port_procs: &HashMap<u16, String>,
@@ -226,6 +238,58 @@ pub fn parse_claude_connections_value_with_options(
     custom_claude_domains: &[String],
     custom_reject_domains: &[String],
     lock_cf_and_stripe: bool,
+) -> Vec<ClaudeConn> {
+    parse_claude_connections_value_with_orca(
+        val,
+        tcp_port_procs,
+        udp_port_procs,
+        custom_claude_domains,
+        custom_reject_domains,
+        lock_cf_and_stripe,
+        false,
+    )
+}
+
+/// 生产实时路径连接解析器（兼容旧布尔入参）
+pub fn parse_claude_connections_value_with_orca(
+    val: &Value,
+    tcp_port_procs: &HashMap<u16, String>,
+    udp_port_procs: &HashMap<u16, String>,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+    lock_cf_and_stripe: bool,
+    orca_hosted_cli_active: bool,
+) -> Vec<ClaudeConn> {
+    let claude_hosts = if orca_hosted_cli_active {
+        crate::process::ClaudeProcHostBreakdown {
+            total: 1,
+            orca_cli: 1,
+            desktop: 0,
+            standalone_cli: 0,
+        }
+    } else {
+        crate::process::ClaudeProcHostBreakdown::default()
+    };
+    parse_claude_connections_value_with_hosts(
+        val,
+        tcp_port_procs,
+        udp_port_procs,
+        custom_claude_domains,
+        custom_reject_domains,
+        lock_cf_and_stripe,
+        claude_hosts,
+    )
+}
+
+/// 生产实时路径高精度连接解析器：接收完整 `ClaudeProcHostBreakdown`，防止多端并发串标
+pub fn parse_claude_connections_value_with_hosts(
+    val: &Value,
+    tcp_port_procs: &HashMap<u16, String>,
+    udp_port_procs: &HashMap<u16, String>,
+    custom_claude_domains: &[String],
+    custom_reject_domains: &[String],
+    lock_cf_and_stripe: bool,
+    claude_hosts: crate::process::ClaudeProcHostBreakdown,
 ) -> Vec<ClaudeConn> {
     let Some(arr) = val.get("connections").and_then(|c| c.as_array()) else {
         return Vec::new();
@@ -264,11 +328,31 @@ pub fn parse_claude_connections_value_with_options(
             via_claude_fixed,
             custom_claude_domains,
             custom_reject_domains,
+            claude_hosts,
         ));
     }
 
     out.sort_by_key(|a| std::cmp::Reverse(a.anomaly));
     out
+}
+
+/// 惰性扫描预判：检查 `/connections` 中是否存在需要宿主拆解消歧的 `claude.exe`/`claude` 连接，纯浏览器场景零 Win32 扫描开销
+pub fn mihomo_connections_value_need_claude_host_scan(
+    val: &Value,
+    tcp_port_procs: &HashMap<u16, String>,
+    udp_port_procs: &HashMap<u16, String>,
+) -> bool {
+    let Some(arr) = val.get("connections").and_then(|c| c.as_array()) else {
+        return false;
+    };
+    arr.iter().any(|item| {
+        let meta = item.get("metadata").unwrap_or(&Value::Null);
+        let Some(view) = extract_conn_meta_view(meta, tcp_port_procs, udp_port_procs) else {
+            return false;
+        };
+        let eff = view.resolved_proc.unwrap_or(view.raw_process).trim();
+        eff.eq_ignore_ascii_case("claude.exe") || eff.eq_ignore_ascii_case("claude")
+    })
 }
 
 /// 全参数 Mihomo 连接解析器：覆盖桌面端（含 `cowork-svc.exe`）、CLI 与网页端，并在开启 `lock_cf_and_stripe` 时捕获逃逸的 CF/hCaptcha/Stripe 连接

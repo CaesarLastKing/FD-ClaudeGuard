@@ -14,6 +14,7 @@ const GITHUB_REPO = "CaesarLastKing/FD-ClaudeGuard";
 const GITHUB_API_URL = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=10`;
 const GITHUB_LATEST_JSON_URL = `https://github.com/${GITHUB_REPO}/releases/latest/download/latest.json`;
 const TRUSTED_DOWNLOAD_PREFIX = `https://github.com/${GITHUB_REPO}/releases/download/`;
+const SAFE_INSTALLER_FILENAME_RE = /^[A-Za-z0-9._ -]+-setup\.exe$/i;
 
 const CACHE_TTL_SECONDS = 600;
 const FALLBACK_CACHE_TTL_SECONDS = 300;
@@ -65,7 +66,7 @@ export function isTrustedReleaseDownloadUrl(url) {
     if (segments[0] === "." || segments[0] === ".." || segments[1] === "." || segments[1] === "..") {
       return false;
     }
-    return segments[1].toLowerCase().endsWith("-setup.exe");
+    return SAFE_INSTALLER_FILENAME_RE.test(decodeURIComponent(segments[1]));
   } catch {
     return false;
   }
@@ -80,7 +81,7 @@ export function normalizeReleases(rawList) {
     if (!rel || rel.draft || rel.prerelease) continue;
     const assets = Array.isArray(rel.assets) ? rel.assets : [];
     const exeAsset = assets.find(
-      (a) => a && typeof a.name === "string" && a.name.toLowerCase().endsWith("-setup.exe")
+      (a) => a && typeof a.name === "string" && SAFE_INSTALLER_FILENAME_RE.test(a.name)
     );
     if (!exeAsset || !exeAsset.browser_download_url) continue;
     if (!isTrustedReleaseDownloadUrl(exeAsset.browser_download_url)) continue;

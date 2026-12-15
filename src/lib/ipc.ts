@@ -113,7 +113,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
   unreadLogWarnings: 0,
   activeFlowAnomalies: 0,
   liveFlowAnomalies: 0,
-  nextFullAuditEpochMs: Date.now() + FULL_AUDIT_INTERVAL_MS,
+  nextFullAuditEpochMs: Date.now() + FULL_AUDIT_INTERVAL_MS * 2,
   triggeredPlaybookIds: [],
   hudEvents: [
     {
@@ -126,7 +126,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
 };
 export const FALLBACK_PREFLIGHT: PreflightReport = {
   checkedAt: "",
-  stage: "v0.5.8",
+  stage: "v0.5.17",
   items: [
     // 1. 代理与节点（改 Clash 配置 · 5 项）
     {
@@ -722,13 +722,13 @@ export const ipc = {
               regionCode: "US",
               regionLabel: "美国洛杉矶 · 同区热备",
               nodeType: "Vless",
-              delayMs: 46,
-              jitterMs: 4,
+              delayMs: 226,
+              jitterMs: 68,
               dropRatePct: 0.1,
               blocked: false,
               isCurrent: false,
-              score: 94,
-              recommendation: "同区热备",
+              score: 65,
+              recommendation: "合规动态池",
               asnPurity: "ISP 住宅/静态",
               asnShort: "ISP",
               anthropicProbe: "Claude ✓",
@@ -737,7 +737,7 @@ export const ipc = {
               claudeLabel: "Claude ✓",
               geminiStatus: "ok",
               geminiLabel: "Gemini ✓",
-              dualAiOk: true,
+              dualAiOk: true, multiIpPool: true, driftCount24h: 0,
             },
             {
               name: "JP-Tokyo-02",
@@ -759,14 +759,14 @@ export const ipc = {
               claudeLabel: "Claude ✓",
               geminiStatus: "restricted",
               geminiLabel: "Gemini ✗",
-              dualAiOk: false,
+              dualAiOk: false, driftCount24h: 2,
             },
             {
               name: "TW-Taipei-04",
               regionCode: "TW",
               regionLabel: "中国台湾 · 备选",
               nodeType: "Vless",
-              delayMs: 72,
+              delayMs: 342,
               jitterMs: 11,
               dropRatePct: 0.3,
               blocked: false,

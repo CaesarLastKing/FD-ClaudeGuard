@@ -1,7 +1,7 @@
 # 活跃 Bug 与待验收缺陷追踪表（Bug Tracker · 仅保留未发布关闭）
 
-> **更新日期**：2026-12-13（`v0.5.8` 全部待验收缺陷已通过 Gate 0~5 与 Windows 真机验收并随 `v0.5.8` 正式发版关闭移出；历史闭环明细见 [`v0.5.8-delivery-and-verification-report.md`](../plans/v0.5.8-delivery-and-verification-report.md)）
-> **当前主线基线**：以 [`package.json`](../../package.json)（`0.5.8`）为准
+> **更新日期**：2026-12-14（`v0.5.8` 正式版及 `v0.5.9~v0.5.14` 候选复审发现项、历史 P2 `BUG-06`/`BUG-07` 与 `local_read_failed` 均已收口，随 `v0.5.17` 发布前验收）
+> **当前主线基线**：以 [`package.json`](../../package.json)（`0.5.17`）为准
 > **规则**：本表**只记录尚未发布关闭的 Bug 与待验收缺陷**（新需求请走 [feature-backlog.md](./feature-backlog.md)）。一旦随正式包发布并通过真机验收，立即移出归档。
 
 ## 1. 发布运维备忘

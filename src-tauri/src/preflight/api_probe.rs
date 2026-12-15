@@ -1,4 +1,4 @@
-//! Anthropic API 可达性只读探针（统一 4500 ms 单调时钟总预算 + 精细原因码归因）。
+//! Anthropic API 可达性只读探针（统一 7500 ms 单调时钟总预算 + 精细原因码归因）。
 //!
 //! - 单一单调时钟起点在入口首行启动，统一覆盖代理校验、每轮客户端创建、请求等待与退避；
 //! - 严格经本地代理发起无认证只读请求，代理配置非法时直接失败关闭（Fail-Closed），严禁回退直连；
@@ -10,8 +10,8 @@ use serde_json::json;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-pub(crate) const TOTAL_BUDGET_MS: u64 = 4500;
-pub(crate) const ROUND_CAP_MS: u64 = 2400;
+pub(crate) const TOTAL_BUDGET_MS: u64 = 7500;
+pub(crate) const ROUND_CAP_MS: u64 = 3500;
 pub(crate) const BACKOFF_MS: u64 = 250;
 
 /// 发起新一轮请求的最小有效预算阈值（400 ms）。

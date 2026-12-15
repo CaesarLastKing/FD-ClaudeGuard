@@ -2,8 +2,7 @@
 //! 严格区分「采集成功（含真实空列表）」与「端点未发现 / 请求失败 / HTTP 非 200 / JSON 解析失败」。
 
 use super::{
-    build_local_port_process_map, mihomo_connections_value_need_local_port_lookup, obs,
-    parse_claude_connections_value_with_options, ClaudeConn,
+    build_local_port_process_map, mihomo_connections_value_need_local_port_lookup, obs, ClaudeConn,
 };
 use crate::mihomo::{discover_endpoint, mihomo_request, MihomoEndpoint};
 use serde_json::Value;
@@ -110,13 +109,23 @@ pub fn parse_live_connections_http_response(
             std::collections::HashMap::new(),
         )
     };
-    Ok(parse_claude_connections_value_with_options(
+    let claude_hosts = if cfg!(test)
+        || !super::conn_parse::mihomo_connections_value_need_claude_host_scan(
+            &val, &tcp_map, &udp_map,
+        )
+    {
+        crate::process::ClaudeProcHostBreakdown::default()
+    } else {
+        crate::process::summarize_claude_process_hosts()
+    };
+    Ok(super::conn_parse::parse_claude_connections_value_with_hosts(
         &val,
         &tcp_map,
         &udp_map,
         custom_claude,
         custom_reject,
         lock_cf,
+        claude_hosts,
     ))
 }
 

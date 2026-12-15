@@ -60,8 +60,8 @@ jobs:
       - name: Run frontend Vitest suite
         run: npm test
 
-      - name: Run website, release-source, diag-worker, and swallow-guard Node tests
-        run: node --test tests/website-worker.test.mjs tests/website-release-source.test.mjs tests/diag-worker.test.mjs tests/swallow-guard.test.mjs
+      - name: Run website, release-source, diag-worker, swallow-guard, and aitools-wishlist Node tests
+        run: node --test tests/website-worker.test.mjs tests/website-release-source.test.mjs tests/diag-worker.test.mjs tests/swallow-guard.test.mjs tests/aitools-wishlist-ack.test.mjs
 
       - name: Run quota-bridge Clippy zero-warning gate
         run: cargo clippy --manifest-path src-tauri/quota-bridge/Cargo.toml --all-targets -- -D warnings

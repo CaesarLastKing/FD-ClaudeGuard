@@ -116,9 +116,11 @@ function resolveNodeRowViewModel(
   const { riskLevel, asnShort, riskDetail } = resolveNodeRiskBadge(n, isQ);
   const exitAttr = resolveNodeExitAttribute(n, isQ);
   const driftCount = n.driftCount24h ?? 0;
+  const delayWarn = !isQ && n.delayMs !== null && n.delayMs > 300;
+  const delayTimeout = !isQ && n.delayMs === null;
   const dropFail = n.dropRatePct >= DROP_RATE_REDLINE;
   const dropWarn = !isQ && !dropFail && n.dropRatePct > 0.5;
-  const stabWarn = !isQ && (driftCount > 0 || n.jitterMs >= 25);
+  const driftWarn = !isQ && driftCount > 0;
   const stabilityTip =
     driftCount > 0
       ? `最近 24 小时检测到该节点落地 IP 切换 ${driftCount} 次（抖动 ±${n.jitterMs} ms）。`
@@ -134,7 +136,7 @@ function resolveNodeRowViewModel(
       ? "is-warn"
       : "";
   const scoreBad = isBlockedLeak || isCurUnavailable;
-  const scoreWarn = !isQ && !scoreBad && (n.score < 76 || claudeIsWarn || isTypeWarn);
+  const scoreWarn = !isQ && !scoreBad && (claudeIsWarn || isTypeWarn);
   const scoreColor = isQ
     ? "var(--text-3)"
     : scoreBad
@@ -181,9 +183,11 @@ function resolveNodeRowViewModel(
     isTypeWarn,
     exitAttr,
     driftCount,
+    delayWarn,
+    delayTimeout,
     dropFail,
     dropWarn,
-    stabWarn,
+    driftWarn,
     stabilityTip,
     boxCls,
     scoreBad,
@@ -381,7 +385,9 @@ export function NodeQualityRow(props: NodeQualityRowProps) {
 
       <div style={{ minWidth: 0 }}>
         <div className="row-main" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: vm.isQ ? "var(--text-2)" : "var(--text-1)" }}>
-          <span>{n.delayMs !== null ? `${n.delayMs} ms` : "超时"}</span>
+          <span style={{ color: vm.isQ ? "var(--text-2)" : vm.delayWarn || vm.delayTimeout ? "var(--warning-fg)" : "var(--text-1)" }}>
+            {n.delayMs !== null ? `${n.delayMs} ms` : "超时"}
+          </span>
           <span style={{ margin: "0 4px", color: "var(--text-4)" }}>·</span>
           <span style={{ color: vm.dropFail ? "var(--bad-fg)" : vm.dropWarn ? "var(--warning-fg)" : "var(--text-2)" }}>
             {n.dropRatePct.toFixed(1)}%
@@ -389,11 +395,19 @@ export function NodeQualityRow(props: NodeQualityRowProps) {
         </div>
         <div
           className="row-sub"
-          style={{ display: "inline-block", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", cursor: "help", color: vm.stabWarn ? "var(--warning-fg)" : "var(--text-3)" }}
+          style={{ display: "inline-block", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", cursor: "help", color: "var(--text-3)" }}
           onMouseEnter={(e) => showTip(e, vm.stabilityTip)}
           onMouseLeave={hideTip}
         >
-          {`抖动 ±${n.jitterMs} ms · ${vm.driftCount > 0 ? `${vm.driftCount} 漂移` : "0 漂移"}`}
+          {vm.driftWarn ? (
+            <>
+              <span>{`抖动 ±${n.jitterMs} ms`}</span>
+              <span style={{ margin: "0 4px", color: "var(--text-4)" }}>·</span>
+              <span style={{ color: "var(--warning-fg)" }}>{`${vm.driftCount} 漂移`}</span>
+            </>
+          ) : (
+            `抖动 ±${n.jitterMs} ms · ${vm.driftCount > 0 ? `${vm.driftCount} 漂移` : "0 漂移"}`
+          )}
         </div>
       </div>
 

@@ -16,6 +16,11 @@ import {
   Trash2,
   Users,
 } from "lucide-react";
+import {
+  buildClaudeProcCountsPatch,
+  buildOrcaKillHoldModal,
+  resolveClaudeProcBreakdown,
+} from "@/components/ClaudeProcHostChips";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
 import { ipc } from "@/lib/ipc";
 import {
@@ -458,8 +463,8 @@ export function AccountAuditPage() {
     }
   };
 
-  const handleEnableHold = async () => {
-    if (busyKey) return;
+  const executeEnableHold = async () => {
+    if (busyKeyRef.current) return;
     setBusyKey("enable_hold");
     try {
       const defaultSecs = config.killHoldSeconds ?? 45;
@@ -467,7 +472,7 @@ export function AccountAuditPage() {
       const latest = useGuardStore.getState().snapshot;
       setSnapshot({
         ...latest,
-        bgClaudeProcs: rep.afterCount,
+        ...buildClaudeProcCountsPatch(latest, rep.afterCount),
         killHoldActive: rep.killHoldActive ?? true,
         killHoldRemainingSecs: rep.killHoldRemainingSecs ?? defaultSecs,
       });
@@ -478,6 +483,16 @@ export function AccountAuditPage() {
     } finally {
       setBusyKey(null);
     }
+  };
+
+  const handleEnableHold = () => {
+    if (busyKey) return;
+    const bd = resolveClaudeProcBreakdown(useGuardStore.getState().snapshot);
+    if (bd.hasOrca) {
+      openRiskModal(buildOrcaKillHoldModal(bd, config.killHoldSeconds ?? 45, executeEnableHold));
+      return;
+    }
+    void executeEnableHold();
   };
 
   const unreadLogsCount = snapshot.unreadLogAnomalies ?? 0;
@@ -1662,7 +1677,7 @@ export function AccountAuditPage() {
                     <span className="font-mono-code" style={{ color: "var(--text-1)" }}>
                       Copy as cURL
                     </span>{" "}
-                    整段粘贴（工具会自动提取同源 <span className="font-mono-code">cf_clearance</span> 伴生凭证并以单线程温和节律请求，用完即焚）。
+                    整段粘贴（工具会自动提取配套 <span className="font-mono-code">cf_clearance</span> 伴生凭证并以单线程温和节律请求，用完即焚）。
                   </div>
                   {showHowSk && (
                     <div className="audit-sk-how" data-testid="audit-sk-how-panel">
@@ -1724,29 +1739,29 @@ export function AccountAuditPage() {
                         <text x="76" y="18" fontSize="10.5" fill="var(--text-3)">Console</text>
                         <text x="132" y="18" fontSize="10.5" fill="var(--text-3)">Network</text>
                         <rect x="188" y="4" width="112" height="20" rx="5" fill="var(--primary)" fillOpacity="0.16" stroke="var(--primary)" />
-                        <text x="197" y="18" fontSize="10.5" fontWeight="600" fill="var(--primary)">① Application / 应用</text>
+                        <text x="197" y="18" fontSize="10.5" fontWeight="500" fill="var(--primary)">① Application / 应用</text>
 
                         {/* 左侧 Storage 树 */}
                         <rect x="0" y="28" width="186" height="130" fill="var(--bg-subtle)" fillOpacity="0.45" />
                         <line x1="186" y1="28" x2="186" y2="158" stroke="var(--border)" />
-                        <text x="14" y="48" fontSize="10" fontWeight="600" fill="var(--text-2)">Storage（存储）</text>
+                        <text x="14" y="48" fontSize="10" fontWeight="500" fill="var(--text-2)">Storage（存储）</text>
                         <text x="22" y="68" fontSize="10" fill="var(--text-3)">▸ Local Storage</text>
                         <text x="22" y="86" fontSize="10" fill="var(--text-3)">▸ Session Storage</text>
-                        <text x="22" y="104" fontSize="10" fontWeight="600" fill="var(--text-1)">▾ ② Cookies</text>
+                        <text x="22" y="104" fontSize="10" fontWeight="500" fill="var(--text-1)">▾ ② Cookies</text>
                         <rect x="26" y="112" width="148" height="22" rx="5" fill="var(--primary)" fillOpacity="0.18" stroke="var(--primary)" />
-                        <text x="34" y="127" fontSize="10.5" fontWeight="600" fill="var(--primary)">https://claude.ai</text>
+                        <text x="34" y="127" fontSize="10.5" fontWeight="500" fill="var(--primary)">https://claude.ai</text>
 
                         {/* 右侧 Cookie 表 */}
-                        <text x="202" y="47" fontSize="10" fontWeight="600" fill="var(--text-3)">Name</text>
-                        <text x="336" y="47" fontSize="10" fontWeight="600" fill="var(--text-3)">Value（双击此格复制）</text>
+                        <text x="202" y="47" fontSize="10" fontWeight="500" fill="var(--text-3)">Name</text>
+                        <text x="336" y="47" fontSize="10" fontWeight="500" fill="var(--text-3)">Value（双击此格复制）</text>
                         <line x1="186" y1="54" x2="620" y2="54" stroke="var(--border)" />
                         <text x="202" y="72" fontSize="10" fill="var(--text-3)">lastActiveOrg</text>
                         <text x="336" y="72" fontSize="10" fill="var(--text-3)">a4722ea6-xxxx-xxxx...</text>
 
                         {/* 高亮 sessionKey 行 */}
                         <rect x="194" y="82" width="416" height="28" rx="6" fill="var(--success)" fillOpacity="0.14" stroke="var(--success)" />
-                        <text x="202" y="100" fontSize="11" fontWeight="700" fill="var(--text-1)">③ sessionKey</text>
-                        <text x="336" y="100" fontSize="11" fontWeight="600" fill="var(--success)" fontFamily="monospace">sk-ant-sid01-••••••••••••</text>
+                        <text x="202" y="100" fontSize="11" fontWeight="500" fill="var(--text-1)">③ sessionKey</text>
+                        <text x="336" y="100" fontSize="11" fontWeight="500" fill="var(--success)" fontFamily="monospace">sk-ant-sid01-••••••••••••</text>
 
                         <text x="202" y="130" fontSize="10" fill="var(--text-3)">cf_clearance</text>
                         <text x="336" y="130" fontSize="10" fill="var(--text-3)">无需复制</text>
@@ -2188,7 +2203,7 @@ export function AccountAuditPage() {
               alignItems: "flex-start",
             }}
           >
-            <div style={{ fontSize: 15, fontWeight: 600, color: "var(--danger-bright)" }}>
+            <div style={{ fontSize: 15, fontWeight: 500, color: "var(--danger-bright)" }}>
               本地账户审计加载失败
             </div>
             <div style={{ fontSize: 12.5, color: "var(--text-2)", lineHeight: 1.55 }}>
@@ -2465,7 +2480,7 @@ export function AccountAuditPage() {
                               <span>
                                 5h 额度
                                 {q5Countdown && (
-                                  <span style={{ color: "var(--text-4)", marginLeft: 4, fontSize: 10 }}>
+                                  <span style={{ color: "var(--text-3)", marginLeft: 4, fontSize: 10 }}>
                                     {q5Countdown}
                                   </span>
                                 )}
@@ -2499,7 +2514,7 @@ export function AccountAuditPage() {
                               <span>
                                 7d 额度
                                 {q7Countdown && (
-                                  <span style={{ color: "var(--text-4)", marginLeft: 4, fontSize: 10 }}>
+                                  <span style={{ color: "var(--text-3)", marginLeft: 4, fontSize: 10 }}>
                                     {q7Countdown}
                                   </span>
                                 )}
@@ -2885,7 +2900,7 @@ export function AccountAuditPage() {
                       <div className="audit-profile-id-line">
                         <span className="audit-profile-email">{viewReport.emailMasked}</span>
                         {isViewingHistory ? (
-                          <span className="guard-chip guard-chip-mode" style={{ padding: "0 7px" }}>
+                          <span className="guard-chip guard-chip-mode" style={{ height: 21, padding: "0 7px" }}>
                             历史归档快照
                           </span>
                         ) : (
@@ -2897,7 +2912,7 @@ export function AccountAuditPage() {
                                   ? "guard-chip-warn"
                                   : "guard-chip-mode"
                               }`}
-                              style={{ padding: "0 7px" }}
+                              style={{ height: 21, padding: "0 7px" }}
                               title="当前顶部主档案的识别来源"
                             >
                               {viewReport.primarySource === "desktop_web"
@@ -2961,7 +2976,7 @@ export function AccountAuditPage() {
                             data-testid="btn-sub-toggle"
                             className="audit-sub-toggle"
                             style={{
-                              height: 20,
+                              height: 21,
                               padding: "0 6px",
                               fontSize: 11,
                               ...(isExpired
@@ -3290,7 +3305,7 @@ export function AccountAuditPage() {
                                 display: "flex",
                                 alignItems: "center",
                                 gap: 8,
-                                fontSize: 13,
+                                fontSize: 12.5,
                                 fontWeight: 500,
                               }}
                             >
@@ -3343,7 +3358,7 @@ export function AccountAuditPage() {
             <div className="audit-drawer-hd">
               <div
                 style={{
-                  fontSize: 14.5,
+                  fontSize: 15,
                   fontWeight: 500,
                   color: "var(--text-strong)",
                   display: "flex",
@@ -3392,7 +3407,7 @@ export function AccountAuditPage() {
                           fontSize: 22,
                           fontWeight: 500,
                           lineHeight: 1,
-                          color: barColor,
+                          color: "var(--text-strong)",
                         }}
                       >
                         {scoreResult.score}

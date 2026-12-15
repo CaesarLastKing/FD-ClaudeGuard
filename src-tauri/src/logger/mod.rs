@@ -1,3 +1,4 @@
+pub(crate) mod sanitize_ext;
 mod writer;
 pub use writer::flush_logger;
 
@@ -42,18 +43,9 @@ pub fn today_log_file_in(dir: &Path) -> PathBuf {
     dir.join(format!("guard-runtime-{date}.jsonl"))
 }
 
-/// 递归脱敏 JSON Value 中的全部字符串字段
+/// 递归脱敏 JSON Value 中的全部键名与字符串字段（含敏感键名强制兜底）
 fn sanitize_json_value(v: Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(sanitize_sensitive_text(&s)),
-        Value::Array(arr) => Value::Array(arr.into_iter().map(sanitize_json_value).collect()),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, val)| (k, sanitize_json_value(val)))
-                .collect(),
-        ),
-        other => other,
-    }
+    sanitize_ext::sanitize_json_value_with(v, sanitize_sensitive_text)
 }
 
 /// 写入一条结构化运行事件日志（非阻塞投递至专用写线程，带事件名、耗时与扩展字段，自动全量脱敏）

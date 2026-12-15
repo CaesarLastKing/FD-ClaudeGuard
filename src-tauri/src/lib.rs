@@ -5,6 +5,7 @@ pub mod cmd_obs;
 pub mod config;
 pub mod engines;
 mod fix_telemetry;
+pub mod hud_window;
 pub mod killswitch;
 pub mod logger;
 pub mod maintenance;
@@ -61,7 +62,7 @@ use crate::process::{
     KillHoldSnapshot, KillReport, KILL_HOLD_POLL_INTERVAL_MS,
 };
 use crate::protocol::{
-    EVENT_DEDUP_WINDOW_MS, FD_ERR_KILL_SWITCH, FULL_AUDIT_INTERVAL_MS,
+    EVENT_DEDUP_WINDOW_MS, FD_ERR_KILL_SWITCH,
 };
 use crate::rollback::{
     inspect_rollback_status_cached, rollback_all_changes, rollback_single_item,
@@ -659,18 +660,19 @@ fn spawn_preflight_hot_killswitch_telemetry(
 async fn commit_preflight_with_risk_and_telemetry(
     app: &AppHandle,
     state: &AppState,
-    (report, snapshot, mark_initial_done, bg_claude_procs): (
-        &PreflightReport,
-        GuardSnapshot,
-        bool,
-        u32,
-    ),
+    (report, snapshot, mark_initial_done): (&PreflightReport, GuardSnapshot, bool),
     source: crate::telemetry::incidents::ResolutionTriggerSource,
     extra_tool_events: Vec<serde_json::Value>,
 ) -> GuardSnapshot {
     let committed = commit_preflight_bundle(app, state, report, snapshot, mark_initial_done);
-    apply_post_preflight_runtime_risk(app, state, report, committed.clash_online, bg_claude_procs)
-        .await;
+    apply_post_preflight_runtime_risk(
+        app,
+        state,
+        report,
+        committed.clash_online,
+        committed.bg_claude_procs,
+    )
+    .await;
     let latest = state.snapshot.snapshot_clone();
     let latest_cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
     crate::telemetry::spawn_post_preflight_diag_and_resolution_telemetry(
@@ -735,7 +737,7 @@ async fn apply_post_preflight_runtime_risk(
             *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
             let snap_after_ks = state.snapshot.mutate_and_emit_with_killswitch(app, &ks, |snap| {
                 apply_killswitch_activated_to_snapshot(snap, &ks);
-                snap.bg_claude_procs = live_procs_after_ks;
+                snap.sync_claude_proc_counts(live_procs_after_ks, None);
                 snap.kill_hold_active = true;
                 snap.kill_hold_tx_locked = true;
                 snap.hud_events.insert(
@@ -1107,7 +1109,7 @@ fn apply_committed_config_effects(
                 } else {
                     apply_hud_fold_size(app, updated.hud_folded);
                 }
-                crate::cmd_obs::swallow("lib", "apply_committed_config_effects", "show", hud.show());
+                crate::hud_window::show_hud_window(&hud, "apply_committed_config_effects");
             } else {
                 crate::cmd_obs::swallow("lib", "apply_committed_config_effects", "hide", hud.hide());
             }
@@ -1986,9 +1988,21 @@ fn show_main_window(
     open_playbook: Option<bool>,
 ) -> Result<(), String> {
     let win = ensure_main_window(&app)?;
+    let was_hidden = !win.is_visible().unwrap_or(true);
     crate::cmd_obs::swallow("lib", "show_main_window", "unminimize", win.unminimize());
     win.show().map_err(|e| crate::cmd_obs::err("show_main_window", format!("显示主窗口失败: {e}")))?;
     crate::cmd_obs::swallow("lib", "show_main_window", "set_focus", win.set_focus());
+    if was_hidden && !is_deep_audit_running() && !is_within_safe_launch_guard_window() {
+        if let Some(state) = app.try_state::<AppState>() {
+            let last_elapsed = state.last_preflight_at.read().ok().and_then(|g| g.map(|ts| ts.elapsed()));
+            if engines::preflight_policy::should_refresh_preflight_on_window_show(last_elapsed) {
+                spawn_background_preflight_refresh(
+                    app.clone(),
+                    "主控制台自托盘恢复且体检快照已过期，异步执行即时复检",
+                );
+            }
+        }
+    }
     let payload = NavigatePayload {
         tab: tab.unwrap_or_else(|| "console".to_string()),
         sub_tab,
@@ -2061,14 +2075,9 @@ fn fast_hide_and_exit(app: &AppHandle, should_cleanup_fw: bool, log_msg: &str) {
     }
     let _ = app.remove_tray_by_id("fd-claude-guard-tray"); // swallow-ok: 托盘已不存在属正常，返回 Option
     if let Some(st) = app.try_state::<AppState>() {
-        let clash_port = st
-            .snapshot
-            .read()
-            .ok()
-            .filter(|s| s.clash_online && s.clash_port > 0)
-            .map(|s| s.clash_port);
+        let route_state = read_proxy_route_state(&st);
         // 匿名在线心跳独立于诊断日志开关，常驻发送 stop 收口
-        crate::telemetry::send_shutdown_heartbeat_blocking(true, clash_port);
+        crate::telemetry::send_shutdown_heartbeat_blocking(true, route_state);
     }
     logger::log_info("lifecycle", log_msg);
     crate::app_exit::flush_and_exit(app);
@@ -2123,14 +2132,9 @@ fn quit_app(
         }
         let _ = app_clone.remove_tray_by_id("fd-claude-guard-tray"); // swallow-ok: 托盘已不存在属正常，返回 Option
         if let Some(st) = app_clone.try_state::<AppState>() {
-            let clash_port = st
-                .snapshot
-                .read()
-                .ok()
-                .filter(|s| s.clash_online && s.clash_port > 0)
-                .map(|s| s.clash_port);
+            let route_state = read_proxy_route_state(&st);
             // 匿名在线心跳独立于诊断日志开关，常驻发送 stop 收口
-            crate::telemetry::send_shutdown_heartbeat_blocking(true, clash_port);
+            crate::telemetry::send_shutdown_heartbeat_blocking(true, route_state);
         }
         logger::log_info(
             "lifecycle",
@@ -2185,10 +2189,11 @@ async fn run_preflight_checks(
         .read()
         .map_err(|_| crate::cmd_obs::err("run_preflight_checks", "读取配置锁失败"))?
         .clone();
-    mark_preflight_started(&state);
+    let started_proc_seq = mark_preflight_started(&state);
     let bg_procs = list_claude_processes_fresh().len() as u32;
 
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
+    started_proc_seq.apply_to(&mut bundle.snapshot);
     persist_baseline_if_needed(
         &state,
         &bundle.snapshot.current_node,
@@ -2198,8 +2203,14 @@ async fn run_preflight_checks(
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
     let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
     spawn_preflight_resolution_telemetry(&state, &bundle.report, &committed, true);
-    apply_post_preflight_runtime_risk(&app, &state, &bundle.report, committed.clash_online, bg_procs)
-        .await;
+    apply_post_preflight_runtime_risk(
+        &app,
+        &state,
+        &bundle.report,
+        committed.clash_online,
+        committed.bg_claude_procs,
+    )
+    .await;
     Ok(bundle.report)
 }
 
@@ -2217,7 +2228,7 @@ async fn fix_preflight_item(
     }
     logger::log_info("fix", format!("开始执行单项修复: item_id={item_id}"));
     let cfg = state.config.read().map_err(|_| "读取配置锁失败".to_string())?.clone();
-    mark_preflight_started(&state);
+    let started_proc_seq = mark_preflight_started(&state);
     let bg_procs = list_claude_processes_fresh().len() as u32;
 
     let _fix_tx = crate::engines::node_lock::begin_fix_node_switch_tx();
@@ -2227,6 +2238,7 @@ async fn fix_preflight_item(
     )
     .await;
     let mut result = exec_res?;
+    started_proc_seq.apply_to(&mut result.snapshot);
     crate::engines::node_lock::commit_intentional_lock_if_recent(Some(&app), &state, &result.snapshot.current_node);
     merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
     let mut fix_tevs = Vec::new();
@@ -2240,7 +2252,7 @@ async fn fix_preflight_item(
     result.snapshot = commit_preflight_with_risk_and_telemetry(
         &app,
         &state,
-        (&result.report, result.snapshot, true, bg_procs),
+        (&result.report, result.snapshot, true),
         crate::telemetry::incidents::ResolutionTriggerSource::AutoFix,
         fix_tevs,
     )
@@ -2263,7 +2275,7 @@ async fn one_click_fix_all(
         .read()
         .map_err(|_| crate::cmd_obs::err("one_click_fix_all", "读取配置锁失败"))?
         .clone();
-    mark_preflight_started(&state);
+    let started_proc_seq = mark_preflight_started(&state);
     let bg_procs = list_claude_processes_fresh().len() as u32;
 
     let _fix_tx = crate::engines::node_lock::begin_fix_node_switch_tx();
@@ -2273,6 +2285,7 @@ async fn one_click_fix_all(
     )
     .await;
     let mut result = exec_res?;
+    started_proc_seq.apply_to(&mut result.snapshot);
     crate::engines::node_lock::commit_intentional_lock_if_recent(Some(&app), &state, &result.snapshot.current_node);
     merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
     let mut batch_tevs = Vec::new();
@@ -2286,7 +2299,7 @@ async fn one_click_fix_all(
     result.snapshot = commit_preflight_with_risk_and_telemetry(
         &app,
         &state,
-        (&result.report, result.snapshot, true, bg_procs),
+        (&result.report, result.snapshot, true),
         crate::telemetry::incidents::ResolutionTriggerSource::OneClickFix,
         batch_tevs,
     )
@@ -2350,12 +2363,13 @@ async fn safe_launch_claude(
         .read()
         .map_err(|_| crate::cmd_obs::err("safe_launch_claude", "读取配置锁失败"))?
         .clone();
-    mark_preflight_started(&state);
+    let started_proc_seq = mark_preflight_started(&state);
     let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes_fresh().len() as u32)
         .await
         .unwrap_or(0);
 
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
+    started_proc_seq.apply_to(&mut bundle.snapshot);
     persist_baseline_if_needed(
         &state,
         &bundle.snapshot.current_node,
@@ -2365,8 +2379,14 @@ async fn safe_launch_claude(
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
     let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
     spawn_preflight_resolution_telemetry(&state, &bundle.report, &committed, true);
-    apply_post_preflight_runtime_risk(&app, &state, &bundle.report, committed.clash_online, bg_procs)
-        .await;
+    apply_post_preflight_runtime_risk(
+        &app,
+        &state,
+        &bundle.report,
+        committed.clash_online,
+        committed.bg_claude_procs,
+    )
+    .await;
 
     // 二次复核后再次确认未在复核期间转入熔断
     if state.snapshot.snapshot_clone().kill_switch_active
@@ -2557,9 +2577,10 @@ async fn switch_locked_node(
     let mixed_port = fetch_configs(&ep).await.map(|c| c.mixed_port).unwrap_or(7890);
     tokio::time::sleep(Duration::from_millis(220)).await;
     let _ = probe_single_node_deep_via_proxy_with_integrity(&name, mixed_port, true).await; // swallow-ok: 返回探测记录，失败已由探测模块留痕
-    mark_preflight_started(&state);
+    let started_proc_seq = mark_preflight_started(&state);
     let cur_procs = list_claude_processes().len() as u32;
     let mut bundle = run_all_preflight_checks(&cfg_updated, cur_procs).await;
+    started_proc_seq.apply_to(&mut bundle.snapshot);
     if use_kill_hold {
         release_kill_hold_tx(&app, &state, Some(cfg.kill_hold_seconds));
     }
@@ -2573,7 +2594,7 @@ async fn switch_locked_node(
     let committed = commit_preflight_with_risk_and_telemetry(
         &app,
         &state,
-        (&bundle.report, bundle.snapshot, true, cur_procs),
+        (&bundle.report, bundle.snapshot, true),
         crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight,
         Vec::new(),
     )
@@ -3050,8 +3071,9 @@ fn spawn_deep_node_audit_task(
                     tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
                         .await
                         .unwrap_or(0);
-                mark_preflight_started(&st);
+                let started_proc_seq = mark_preflight_started(&st);
                 let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
+                started_proc_seq.apply_to(&mut bundle.snapshot);
                 persist_baseline_if_needed(
                     &st,
                     &bundle.snapshot.current_node,
@@ -3062,7 +3084,7 @@ fn spawn_deep_node_audit_task(
                 commit_preflight_with_risk_and_telemetry(
                     &app_bg,
                     &st,
-                    (&bundle.report, bundle.snapshot, false, cur_procs),
+                    (&bundle.report, bundle.snapshot, false),
                     crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight,
                     Vec::new(),
                 )
@@ -3112,8 +3134,9 @@ async fn retest_current_locked_node(
     let cur_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
         .await
         .unwrap_or(0);
-    mark_preflight_started(&state);
+    let started_proc_seq = mark_preflight_started(&state);
     let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
+    started_proc_seq.apply_to(&mut bundle.snapshot);
     persist_baseline_if_needed(
         &state,
         &bundle.snapshot.current_node,
@@ -3123,7 +3146,14 @@ async fn retest_current_locked_node(
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
     let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, false);
     spawn_preflight_resolution_telemetry(&state, &bundle.report, &committed, true);
-    apply_post_preflight_runtime_risk(&app, &state, &bundle.report, committed.clash_online, cur_procs).await;
+    apply_post_preflight_runtime_risk(
+        &app,
+        &state,
+        &bundle.report,
+        committed.clash_online,
+        committed.bg_claude_procs,
+    )
+    .await;
     // 原地探测已刷新当前锁定节点的 VerifiedNodeRecord，此处 force=false 避免第 3 次重复外网探测造成口径分裂
     Ok(build_node_report_with_options(false).await)
 }
@@ -3176,9 +3206,10 @@ async fn reset_node_drift_baseline(
         ),
     );
     let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
-    mark_preflight_started(&state);
+    let started_proc_seq = mark_preflight_started(&state);
     let bg_procs = list_claude_processes_fresh().len() as u32;
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
+    started_proc_seq.apply_to(&mut bundle.snapshot);
     persist_baseline_if_needed(
         &state,
         &bundle.snapshot.current_node,
@@ -3188,7 +3219,14 @@ async fn reset_node_drift_baseline(
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
     let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
     spawn_preflight_resolution_telemetry(&state, &bundle.report, &committed, true);
-    apply_post_preflight_runtime_risk(&app, &state, &bundle.report, committed.clash_online, bg_procs).await;
+    apply_post_preflight_runtime_risk(
+        &app,
+        &state,
+        &bundle.report,
+        committed.clash_online,
+        committed.bg_claude_procs,
+    )
+    .await;
     Ok(format!("已重置节点「{cur_node}」的漂移基准并完成复测验收。"))
 }
 
@@ -3220,7 +3258,7 @@ async fn get_live_connections(
             snap.active_flow_anomalies = live_anom + node_issue;
         });
     }
-    Ok(conns)
+    Ok(killswitch::recent_history::merge_live_with_recent_history(conns, &acked))
 }
 
 /// BUG-P1-20 + M-03：登记用户确认已处理的实时异常连接 ID；若连接采集失败则保留已登记 ID 并跳过快照重算
@@ -3315,7 +3353,7 @@ async fn kill_claude_processes(
         );
     }
     let _ = state.snapshot.mutate_and_emit(&app, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
-        snap.bg_claude_procs = report.after_count;
+        snap.sync_claude_proc_counts(report.after_count, None);
         apply_kill_hold_to_snapshot(snap, &hold);
     });
     Ok(report)
@@ -3410,7 +3448,7 @@ async fn trigger_killswitch(
         .snapshot_and_sweep(Instant::now());
     let _ = state.snapshot.mutate_and_emit_with_killswitch(&app, &ks, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
         apply_killswitch_activated_to_snapshot(snap, &ks);
-        snap.bg_claude_procs = bg_after;
+        snap.sync_claude_proc_counts(bg_after, None);
         apply_kill_hold_to_snapshot(snap, &hs_now);
         snap.hud_events.insert(
             0,
@@ -3468,11 +3506,12 @@ async fn force_release_killswitch(
         let st = app_recheck.state::<AppState>();
         if let Ok(_gate) = st.preflight_gate.try_lock() {
             let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
-            mark_preflight_started(&st);
+            let started_proc_seq = mark_preflight_started(&st);
             let cur_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
                 .await
                 .unwrap_or(0);
             let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
+            started_proc_seq.apply_to(&mut bundle.snapshot);
             merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
             // 显式豁免 apply_post_preflight_runtime_risk：用户刚二次确认强制解除熔断，异步复检仅刷新快照与恢复回执，禁止当场重锁死循环
             let committed = commit_preflight_bundle(&app_recheck, &st, &bundle.report, bundle.snapshot, false);
@@ -3804,10 +3843,11 @@ async fn inspect_telemetry_data() -> Result<TelemetryInspection, String> {
 }
 
 /// 提交「AI 工具箱 · 功能祈愿池」投票与自定义心愿至 diag-worker D1 数据库
-/// 优先直连提交，直连失败或非 2xx 时自动通过本机 Clash 混合端口代理兜底重发，全程写入结构化诊断日志
+/// 遵循 TELEM-01：本机 Clash 在线时仅经本地代理提交（失败不回退直连，防暴露住宅真 IP）；Clash 离线时直连提交
 #[tauri::command]
 async fn submit_wishlist_vote(
     window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
     selected_items: Vec<String>,
     custom_wishes: Vec<String>,
     device_info: Option<String>,
@@ -3821,6 +3861,7 @@ async fn submit_wishlist_vote(
         return Ok(false);
     };
     let started = Instant::now();
+    let route_state = read_proxy_route_state(&state);
     let url = format!("{}/api/v1/wishlist", base_url.trim_end_matches('/'));
     let install_short = anonymous_install_short_id();
     let os_desc = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
@@ -3828,146 +3869,66 @@ async fn submit_wishlist_vote(
         Some(extra) if !extra.trim().is_empty() => format!("{os_desc} | {}", extra.trim()),
         _ => os_desc,
     };
-    let safe_dev_str = crate::maintenance::sanitize_for_telemetry(&dev_str);
-    let safe_selected_items: Vec<String> = selected_items
-        .iter()
-        .map(|s| crate::maintenance::sanitize_for_telemetry(s))
-        .collect();
-    let safe_custom_wishes: Vec<String> = custom_wishes
-        .iter()
-        .map(|s| crate::maintenance::sanitize_for_telemetry(s))
-        .collect();
-
     let payload = serde_json::json!({
         "install_id_hash": install_short,
-        "device_info": safe_dev_str,
+        "device_info": crate::maintenance::sanitize_for_telemetry(&dev_str),
         "app_version": env!("CARGO_PKG_VERSION"),
-        "selected_items": safe_selected_items,
-        "custom_wishes": safe_custom_wishes,
+        "selected_items": selected_items.iter().map(|s| crate::maintenance::sanitize_for_telemetry(s)).collect::<Vec<_>>(),
+        "custom_wishes": custom_wishes.iter().map(|s| crate::maintenance::sanitize_for_telemetry(s)).collect::<Vec<_>>(),
     });
 
-    // 1) 优先直连提交
-    let direct_res = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
-    {
-        Ok(client) => client.post(&url).json(&payload).send().await,
-        Err(e) => {
-            logger::log_warn("wishlist", format!("构建祈愿直连客户端失败: {e}"));
-            return Err(format!("构建祈愿上报客户端失败: {e}")); // 上一行已落 wishlist 日志
-        }
-    };
-
-    let direct_err = match direct_res {
-        Ok(resp) if resp.status().is_success() => {
-            logger::log_event(
-                "INFO",
-                "wishlist",
-                "wishlist_submitted",
-                Some(started.elapsed().as_millis() as u64),
-                format!(
-                    "祈愿提交成功（直连 HTTP {} | 选项 {} 项 | 自定义 {} 条）",
-                    resp.status().as_u16(),
-                    selected_items.len(),
-                    custom_wishes.len()
-                ),
-                Some(serde_json::json!({
-                    "viaProxy": false,
-                    "status": resp.status().as_u16(),
-                    "selectedCount": selected_items.len(),
-                    "customCount": custom_wishes.len(),
-                })),
-            );
-            return Ok(true);
-        }
-        Ok(resp) => format!("HTTP {}", resp.status().as_u16()),
-        Err(e) => e.to_string(),
-    };
-
-    // 2) 直连失败或非 2xx 时，自动经本机 Clash 混合端口兜底重试（防国内直连 Workers 偶发丢单）
-    let mixed_port = crate::preflight::resolve_active_mixed_port().await;
-    let proxy_url = format!("http://127.0.0.1:{mixed_port}");
-    if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-        if let Ok(proxy_client) = reqwest::Client::builder()
-            .proxy(proxy)
-            .timeout(std::time::Duration::from_secs(8))
-            .build()
-        {
-            match proxy_client.post(&url).json(&payload).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    logger::log_event(
-                        "INFO",
-                        "wishlist",
-                        "wishlist_submitted",
-                        Some(started.elapsed().as_millis() as u64),
-                        format!(
-                            "祈愿提交成功（本地代理 :{mixed_port} 兜底 HTTP {} | 选项 {} 项 | 自定义 {} 条）",
-                            resp.status().as_u16(),
-                            selected_items.len(),
-                            custom_wishes.len()
-                        ),
-                        Some(serde_json::json!({
-                            "viaProxy": true,
-                            "proxyPort": mixed_port,
-                            "status": resp.status().as_u16(),
-                            "selectedCount": selected_items.len(),
-                            "customCount": custom_wishes.len(),
-                            "directErr": direct_err,
-                        })),
-                    );
-                    return Ok(true);
-                }
-                Ok(resp) => {
-                    let msg = format!(
-                        "祈愿提交失败：直连({direct_err}) 与 代理:{mixed_port}(HTTP {}) 均未成功",
-                        resp.status().as_u16()
-                    );
-                    logger::log_event(
-                        "WARN",
-                        "wishlist",
-                        "wishlist_submit_failed",
-                        Some(started.elapsed().as_millis() as u64),
-                        &msg,
-                        Some(serde_json::json!({
-                            "directErr": direct_err,
-                            "proxyPort": mixed_port,
-                            "proxyStatus": resp.status().as_u16(),
-                        })),
-                    );
-                    return Ok(false);
-                }
-                Err(e) => {
-                    let msg = format!(
-                        "祈愿提交失败：直连({direct_err}) 与 代理:{mixed_port}({e}) 均网络异常"
-                    );
-                    logger::log_event(
-                        "WARN",
-                        "wishlist",
-                        "wishlist_submit_failed",
-                        Some(started.elapsed().as_millis() as u64),
-                        &msg,
-                        Some(serde_json::json!({
-                            "directErr": direct_err,
-                            "proxyPort": mixed_port,
-                            "proxyErr": e.to_string(),
-                        })),
-                    );
-                    return Err(msg); // 上方 wishlist_submit_failed 已落日志
-                }
-            }
-        }
+    let outcome = crate::telemetry::direct_fallback::post_json_with_privacy_state(
+        &url,
+        &payload,
+        route_state,
+        std::time::Duration::from_secs(8),
+        None,
+        std::time::Duration::from_secs(6),
+    )
+    .await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if outcome.accepted {
+        let status = outcome.status.unwrap_or(200);
+        let route = if outcome.via_proxy {
+            format!("本地代理 :{}", outcome.proxy_port.unwrap_or(0))
+        } else {
+            "直连".to_string()
+        };
+        logger::log_event(
+            "INFO",
+            "wishlist",
+            "wishlist_submitted",
+            Some(elapsed_ms),
+            format!(
+                "祈愿提交成功（{route} HTTP {status} | 选项 {} 项 | 自定义 {} 条）",
+                selected_items.len(),
+                custom_wishes.len()
+            ),
+            Some(serde_json::json!({
+                "viaProxy": outcome.via_proxy,
+                "proxyPort": outcome.proxy_port,
+                "status": status,
+                "selectedCount": selected_items.len(),
+                "customCount": custom_wishes.len(),
+            })),
+        );
+        return Ok(true);
     }
-
-    let msg = format!("祈愿上报网络失败: {direct_err}");
-    logger::log_event(
-        "WARN",
+    let detail = outcome.error_detail.unwrap_or_else(|| "未知错误".to_string());
+    logger::log_failure(
         "wishlist",
         "wishlist_submit_failed",
-        Some(started.elapsed().as_millis() as u64),
-        &msg,
-        None,
+        outcome.reason,
+        Some(elapsed_ms),
+        format!("祈愿提交失败：{detail}"),
+        Some(serde_json::json!({
+            "viaProxy": outcome.via_proxy,
+            "proxyPort": outcome.proxy_port,
+            "status": outcome.status,
+            "clashOnline": matches!(route_state, crate::telemetry::direct_fallback::ProxyRouteState::Online(_)),
+        })),
     );
-    Err(msg)
+    Ok(false)
 }
 
 #[tauri::command]
@@ -4038,15 +3999,16 @@ async fn confirm_primary_org_binding(
         format!("用户二次确认更新单号卫生锁绑定主号: {}", org_id.trim()),
         None,
     );
-    mark_preflight_started(&state);
+    let started_proc_seq = mark_preflight_started(&state);
     let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
         .await
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&updated_cfg, bg_procs).await;
+    started_proc_seq.apply_to(&mut bundle.snapshot);
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
     let cfg_emit = updated_cfg.clone();
     crate::cmd_obs::swallow("lib", "confirm_primary_org_binding", "guard://config-changed", app.emit("guard://config-changed", cfg_emit));
-    commit_preflight_with_risk_and_telemetry(&app, &state, (&bundle.report, bundle.snapshot, true, bg_procs), crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight, Vec::new()).await;
+    commit_preflight_with_risk_and_telemetry(&app, &state, (&bundle.report, bundle.snapshot, true), crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight, Vec::new()).await;
     Ok(bundle.report)
 }
 
@@ -4077,13 +4039,14 @@ async fn confirm_current_account(
         .read()
         .map_err(|_| crate::cmd_obs::err("confirm_current_account", "读取配置锁失败"))?
         .clone();
-    mark_preflight_started(&state);
+    let started_proc_seq = mark_preflight_started(&state);
     let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
         .await
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
+    started_proc_seq.apply_to(&mut bundle.snapshot);
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-    commit_preflight_with_risk_and_telemetry(&app, &state, (&bundle.report, bundle.snapshot, true, bg_procs), crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight, Vec::new()).await;
+    commit_preflight_with_risk_and_telemetry(&app, &state, (&bundle.report, bundle.snapshot, true), crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight, Vec::new()).await;
     Ok(bundle.report)
 }
 
@@ -4109,13 +4072,14 @@ async fn acknowledge_ban_warn_session(
         .read()
         .map_err(|_| crate::cmd_obs::err("acknowledge_ban_warn_session", "读取配置锁失败"))?
         .clone();
-    mark_preflight_started(&state);
+    let started_proc_seq = mark_preflight_started(&state);
     let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes().len() as u32)
         .await
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
+    started_proc_seq.apply_to(&mut bundle.snapshot);
     merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
-    commit_preflight_with_risk_and_telemetry(&app, &state, (&bundle.report, bundle.snapshot, true, bg_procs), crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight, Vec::new()).await;
+    commit_preflight_with_risk_and_telemetry(&app, &state, (&bundle.report, bundle.snapshot, true), crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight, Vec::new()).await;
     Ok(bundle.report)
 }
 
@@ -4164,6 +4128,13 @@ async fn clear_all_backups(window: tauri::WebviewWindow) -> Result<usize, String
     tokio::task::spawn_blocking(|| clear_all_backups_in(&backups_dir()))
         .await
         .map_err(|e| crate::cmd_obs::err("clear_all_backups", format!("清空备份调度失败: {e}")))?
+}
+
+/// BUG-07：`backup_and_clean_claude` 后置缓存/封号闩锁失效（与 `maintenance` 共享同一原语，确保两阶段顺序调用幂等）
+pub(crate) fn post_command_cleanup_invalidate_audit_cache(
+    cache_path: &std::path::Path, touches_desktop_auth: bool, touches_cli_auth: bool, remaining_cli_org: Option<&str>,
+) {
+    crate::account_audit::invalidate_audit_cache_after_cleanup(cache_path, "default", touches_desktop_auth, touches_cli_auth, remaining_cli_org);
 }
 
 #[tauri::command]
@@ -4220,24 +4191,17 @@ async fn backup_and_clean_claude(
     // T-046 + FIX-06 S6：按实际清理范围精准失效云端缓存与封号闩锁（仅清桌面端时保留仍残留在 CLI 的被封 org 闩锁）
     if should_reset_primary_org {
         crate::preflight::reset_console_session_on_cleanup();
-        let audit_cache_path = crate::account_audit::default_audit_cache_path();
-        if touches_desktop_auth && touches_cli_auth {
-            crate::account_audit::invalidate_profile_cloud_cache(&audit_cache_path, "default");
-        } else if touches_desktop_auth {
-            let remaining_cli_org = crate::account_audit::peek_local_cli_org_prefix8();
-            crate::account_audit::invalidate_profile_cloud_cache_scoped(
-                &audit_cache_path,
-                "default",
-                true,
-                false,
-                remaining_cli_org.as_deref(),
-            );
+        let remaining_cli_org = if touches_desktop_auth && !touches_cli_auth {
+            crate::account_audit::peek_local_cli_org_prefix8()
         } else {
-            crate::account_audit::invalidate_profile_cloud_cache_preserve_ban_latch(
-                &audit_cache_path,
-                "default",
-            );
-        }
+            None
+        };
+        post_command_cleanup_invalidate_audit_cache(
+            &crate::account_audit::default_audit_cache_path(),
+            touches_desktop_auth,
+            touches_cli_auth,
+            remaining_cli_org.as_deref(),
+        );
         if let Ok((Some(saved_cfg), ())) = crate::config::tx::mutate_config_and_save(
             &state.config,
             &state.config_path,
@@ -4816,9 +4780,44 @@ async fn sync_logs_into_snapshot_in_place(app: &AppHandle, state: &AppState) {
     });
 }
 
-fn mark_preflight_started(state: &AppState) {
+#[derive(Debug, Clone, Copy)]
+struct PreflightObsSeq {
+    proc_obs_seq: u64,
+    proxy_obs_seq: u64,
+}
+
+impl PreflightObsSeq {
+    fn apply_to(self, snap: &mut GuardSnapshot) {
+        snap.proc_obs_seq = self.proc_obs_seq;
+        snap.proxy_obs_seq = self.proxy_obs_seq;
+    }
+}
+
+fn mark_preflight_started(state: &AppState) -> PreflightObsSeq {
     if let Ok(mut ts) = state.last_preflight_started_at.write() {
         *ts = Some(Instant::now());
+    }
+    PreflightObsSeq {
+        proc_obs_seq: state.snapshot.current_proc_obs_seq(),
+        proxy_obs_seq: state.snapshot.current_proxy_obs_seq(),
+    }
+}
+
+/// 读取当前三态代理路由状态：首检未完成、快照锁异常、探测未决/矛盾或离线观测过期一律返回 `Unknown`（绝不盲猜离线走直连）
+fn read_proxy_route_state(state: &AppState) -> crate::telemetry::direct_fallback::ProxyRouteState {
+    if !state.initial_preflight_done.load(Ordering::Acquire) {
+        return crate::telemetry::direct_fallback::ProxyRouteState::Unknown;
+    }
+    match state.snapshot.read() {
+        Ok(snap) => crate::telemetry::direct_fallback::resolve_effective_proxy_route_state(
+            snap.proxy_route_state,
+            snap.proxy_state_observed_at_ms,
+            crate::state::now_epoch_ms(),
+        ),
+        Err(e) => {
+            crate::cmd_obs::note("telemetry", "read_proxy_route_state", "lock_poisoned", &e.to_string());
+            crate::telemetry::direct_fallback::ProxyRouteState::Unknown
+        }
     }
 }
 
@@ -4889,14 +4888,22 @@ fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot)
         }
     }
     // 唯一事件驱动收口：每次自检/修复/巡检完成且必须项全绿（12/12）时，若尚未送达 start 心跳则常驻触发一次（与诊断日志开关解耦）
-    let clash_port = if snap.clash_online && snap.clash_port > 0 {
-        Some(snap.clash_port)
+    // 仅拦截旧序号的 ConfirmedOffline 防止倒灌直连；已实测确认的 Online(p > 0) 不因修复期间哨兵递增 proxy_obs_seq 被误抹为 Unknown
+    let route_state = if snap.proxy_route_state
+        == crate::telemetry::direct_fallback::ProxyRouteState::ConfirmedOffline
+        && snap.proxy_obs_seq < state.snapshot.current_proxy_obs_seq()
+    {
+        crate::telemetry::direct_fallback::ProxyRouteState::Unknown
     } else {
-        None
+        crate::telemetry::direct_fallback::resolve_effective_proxy_route_state(
+            snap.proxy_route_state,
+            snap.proxy_state_observed_at_ms,
+            crate::state::now_epoch_ms(),
+        )
     };
     crate::telemetry::trigger_start_heartbeat_if_preflight_passed(
         true,
-        clash_port,
+        route_state,
         snap.must_passed,
         snap.must_total,
     );
@@ -4955,32 +4962,26 @@ fn position_hud_on_startup(app: &AppHandle, cfg: &AppConfig) {
         return;
     };
 
+    crate::hud_window::apply_hud_toolwindow_style(&hud, "position_hud_on_startup");
     crate::cmd_obs::swallow("lib", "position_hud_on_startup", "set_shadow", hud.set_shadow(false));
     crate::cmd_obs::swallow("lib", "position_hud_on_startup", "set_always_on_top", hud.set_always_on_top(cfg.hud_pinned));
-    if !cfg.show_hud {
-        crate::cmd_obs::swallow("lib", "position_hud_on_startup", "hide", hud.hide());
-    }
 
     if cfg.hud_edge_docked {
         apply_hud_edge_dock(app, cfg, true, false, false, false);
+        crate::hud_window::sync_hud_visibility_on_startup(&hud, cfg.show_hud);
         return;
     }
 
     apply_hud_fold_size(app, cfg.hud_folded);
 
     let scale = effective_hud_scale(&hud, None);
-    let hud_w = ((if cfg.hud_folded {
-        HUD_FOLDED_WIDTH
+    let (logical_w, logical_h) = if cfg.hud_folded {
+        (HUD_FOLDED_WIDTH, HUD_FOLDED_HEIGHT)
     } else {
-        HUD_WIDTH
-    }) * scale)
-        .ceil() as i32;
-    let hud_h = ((if cfg.hud_folded {
-        HUD_FOLDED_HEIGHT
-    } else {
-        HUD_EXPANDED_HEIGHT
-    }) * scale)
-        .ceil() as i32;
+        (HUD_WIDTH, HUD_EXPANDED_HEIGHT)
+    };
+    let hud_w = (logical_w * scale).ceil() as i32;
+    let hud_h = (logical_h * scale).ceil() as i32;
     let monitor_rects: Vec<(i32, i32, u32, u32)> = hud
         .available_monitors()
         .unwrap_or_default()
@@ -4988,33 +4989,33 @@ fn position_hud_on_startup(app: &AppHandle, cfg: &AppConfig) {
         .map(|m| (m.position().x, m.position().y, m.size().width, m.size().height))
         .collect();
 
+    let mut positioned = false;
     if let Some(pos) = cfg.hud_position {
         if let Some(valid_pos) = validate_hud_position(pos, hud_w, hud_h, &monitor_rects) {
             crate::cmd_obs::swallow("lib", "position_hud_on_startup", "set_position", hud.set_position(PhysicalPosition::new(valid_pos.x, valid_pos.y)));
-            logger::log_info(
+            logger::log_info("hud", format!("恢复上次悬浮窗坐标: ({}, {})", valid_pos.x, valid_pos.y));
+            positioned = true;
+        } else {
+            logger::log_warn(
                 "hud",
-                format!("恢复上次悬浮窗坐标: ({}, {})", valid_pos.x, valid_pos.y),
+                format!("历史悬浮窗坐标 ({}, {}) 已超出当前显示器集合，已自动归位主屏右上角", pos.x, pos.y),
             );
-            return;
         }
-        logger::log_warn(
-            "hud",
-            format!(
-                "历史悬浮窗坐标 ({}, {}) 已超出当前显示器集合，已自动归位主屏右上角",
-                pos.x, pos.y
-            ),
-        );
     }
 
-    if let Ok(Some(monitor)) = hud.primary_monitor() {
-        let size = monitor.size();
-        let origin = monitor.position();
-        let margin = (HUD_RIGHT_MARGIN * scale).ceil() as i32;
-        let top = origin.y + (64.0 * scale).ceil() as i32;
-        let x = origin.x + (size.width as i32 - hud_w - margin).max(16);
-        crate::cmd_obs::swallow("lib", "position_hud_on_startup", "set_position", hud.set_position(PhysicalPosition::new(x, top)));
-        logger::log_info("hud", format!("首次定位悬浮窗至主屏右上角: ({x}, {top}) effective_scale={scale:.2}"));
+    if !positioned {
+        if let Ok(Some(monitor)) = hud.primary_monitor() {
+            let size = monitor.size();
+            let origin = monitor.position();
+            let margin = (HUD_RIGHT_MARGIN * scale).ceil() as i32;
+            let top = origin.y + (64.0 * scale).ceil() as i32;
+            let x = origin.x + (size.width as i32 - hud_w - margin).max(16);
+            crate::cmd_obs::swallow("lib", "position_hud_on_startup", "set_position", hud.set_position(PhysicalPosition::new(x, top)));
+            logger::log_info("hud", format!("首次定位悬浮窗至主屏右上角: ({x}, {top}) effective_scale={scale:.2}"));
+        }
     }
+
+    crate::hud_window::sync_hud_visibility_on_startup(&hud, cfg.show_hud);
 }
 
 fn handle_tray_quit(app: &AppHandle) {
@@ -5065,28 +5066,12 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
     let open_main = MenuItem::with_id(app, "open_main", "打开控制台", true, None::<&str>)?;
     let toggle_hud = MenuItem::with_id(app, "toggle_hud", "显示 / 隐藏悬浮窗", true, None::<&str>)?;
-    let (init_cpu, init_mem) = engines::tray_perf::sample_self_cpu_and_memory_raw();
-    let perf_sampler = std::sync::Arc::new(std::sync::Mutex::new(
-        engines::tray_perf::TrayResourceSampler::new(Instant::now(), init_cpu),
-    ));
-    let perf_status = MenuItem::with_id(
-        app,
-        "perf_status",
-        engines::tray_perf::format_tray_resource_label(0.0, init_mem),
-        false,
-        None::<&str>,
-    )?;
     let open_logs = MenuItem::with_id(app, "open_logs", "打开日志目录", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "退出 FD Claude Guard", true, None::<&str>)?;
 
-    let menu = Menu::with_items(
-        app,
-        &[&open_main, &toggle_hud, &perf_status, &open_logs, &sep, &quit],
-    )?;
+    let menu = Menu::with_items(app, &[&open_main, &toggle_hud, &open_logs, &sep, &quit])?;
 
-    let perf_status_for_event = perf_status.clone();
-    let perf_sampler_for_event = perf_sampler.clone();
     let mut builder = TrayIconBuilder::with_id("fd-claude-guard-tray")
         .tooltip("FD Claude 安全启动器 (FD Claude Guard)")
         .menu(&menu)
@@ -5112,7 +5097,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                                     apply_hud_fold_size(app, cfg.hud_folded);
                                 }
                             }
-                            crate::cmd_obs::swallow("lib", "setup_tray", "show", hud.show());
+                            crate::hud_window::show_hud_window(&hud, "setup_tray");
                         } else {
                             crate::cmd_obs::swallow("lib", "setup_tray", "hide", hud.hide());
                         }
@@ -5125,28 +5110,16 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
             "quit" => handle_tray_quit(app),
             _ => {}
         })
-        .on_tray_icon_event(move |tray, event| match event {
-            TrayIconEvent::Enter { .. }
-            | TrayIconEvent::Click {
-                button: MouseButton::Right,
-                button_state: MouseButtonState::Down,
-                ..
-            } => {
-                let (cpu_100ns, mem_bytes) = engines::tray_perf::sample_self_cpu_and_memory_raw();
-                if let Ok(mut sampler) = perf_sampler_for_event.lock() {
-                    let label = sampler.update(Instant::now(), cpu_100ns, mem_bytes);
-                    crate::cmd_obs::swallow("lib", "setup_tray", "set_text", perf_status_for_event.set_text(label));
-                }
-            }
-            TrayIconEvent::Click {
+        .on_tray_icon_event(move |tray, event| {
+            if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } => {
+            } = event
+            {
                 let app = tray.app_handle().clone();
                 crate::cmd_obs::swallow("lib", "setup_tray", "console", show_main_window(app, Some("console".into()), None, None, None));
             }
-            _ => {}
         });
 
     if let Ok(tray_img) = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")) {
@@ -5268,7 +5241,7 @@ fn spawn_background_engines(app: AppHandle) {
                 let _ = state.snapshot.mutate_and_emit(&app_kh, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
                     apply_kill_hold_to_snapshot(snap, &cur_snap);
                     if let Some(real_procs) = real_procs_opt {
-                        snap.bg_claude_procs = real_procs;
+                        snap.sync_claude_proc_counts(real_procs, None);
                     }
                 });
                 last_emitted = cur_snap;
@@ -5756,7 +5729,7 @@ fn spawn_background_engines(app: AppHandle) {
                                                 &ks,
                                                 |snap| {
                                                     apply_killswitch_activated_to_snapshot(snap, &ks);
-                                                    snap.bg_claude_procs = live_procs_after_ks;
+                                                    snap.sync_claude_proc_counts(live_procs_after_ks, None);
                                                     snap.kill_hold_active = true;
                                                     snap.kill_hold_tx_locked = true;
                                                     snap.hud_events.insert(
@@ -5861,7 +5834,12 @@ fn spawn_background_engines(app: AppHandle) {
                             "gen": my_gen
                         })),
                     );
-                    if let Some(st_tel) = app_wake.try_state::<AppState>() {
+                    let should_report_l2 = crate::telemetry::direct_fallback::should_report_wake_preblock_exit_telemetry(
+                        recovered,
+                        released_ok,
+                        killswitch_triggered,
+                    );
+                    if let Some(st_tel) = should_report_l2.then(|| app_wake.try_state::<AppState>()).flatten() {
                         let cfg_tel = st_tel.config.read().map(|c| c.clone()).unwrap_or_default();
                         let snap_tel = st_tel.snapshot.read().map(|s| s.clone()).ok();
                         if let Some(snap_tel) = snap_tel {
@@ -5985,7 +5963,7 @@ fn spawn_background_engines(app: AppHandle) {
                                 };
                                 // 排队等待当前进行中的体检结束，确保高危日志事件必定完成一次完整体检与风控评估，且单飞标志防协程堆积
                                 let _gate = st.preflight_gate.lock().await;
-                                mark_preflight_started(&st);
+                                let started_proc_seq = mark_preflight_started(&st);
                                 let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
                                 let cur_procs = tokio::task::spawn_blocking(|| {
                                     list_claude_processes_fresh().len() as u32
@@ -5993,6 +5971,7 @@ fn spawn_background_engines(app: AppHandle) {
                                 .await
                                 .unwrap_or(0);
                                 let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
+                                started_proc_seq.apply_to(&mut bundle.snapshot);
                                 persist_baseline_if_needed(
                                     &st,
                                     &bundle.snapshot.current_node,
@@ -6013,7 +5992,7 @@ fn spawn_background_engines(app: AppHandle) {
                                     &st,
                                     &bundle.report,
                                     committed.clash_online,
-                                    cur_procs,
+                                    committed.bg_claude_procs,
                                 )
                                 .await;
                             });
@@ -6225,12 +6204,18 @@ fn spawn_background_engines(app: AppHandle) {
                     false
                 };
 
+                let mut discovery_indeterminate = false;
                 let mut ep_opt = if short_circuit_offline {
                     None
                 } else if let Some(existing_ep) = cached_mihomo_ep.clone() {
                     Some(existing_ep)
                 } else {
-                    let discovered = discover_endpoint().await;
+                    let discovery = crate::mihomo::discover_endpoint_detailed().await;
+                    discovery_indeterminate = matches!(
+                        discovery,
+                        crate::mihomo::EndpointDiscoveryResult::Indeterminate(_)
+                    );
+                    let discovered = discovery.into_option();
                     cached_mihomo_ep = discovered.clone();
                     discovered
                 };
@@ -6321,6 +6306,14 @@ fn spawn_background_engines(app: AppHandle) {
                 };
                 // PERF-01a：仅在首次上线或从离线恢复上线（或之前未检测到已知内核时每慢拍低频探测）才刷新内核存活基线，正常在线期间 0 进程快照
                 let now_is_online = cur_sig_opt.as_ref().map(|s| s.0).unwrap_or(false);
+                // TELEM-01：代理从离线恢复上线（或发现控制端但 /configs 超时未决，或离线态探测遇到未决 401/超时）时
+                // 立即失效旧 ConfirmedOffline 并推进 proxy_obs_seq，防止异步预检完成前直连泄露或旧离线快照晚到倒灌
+                let snap_confirmed_offline = state.snapshot.is_confirmed_offline();
+                if ((now_is_online || ep_opt.is_some()) && (!was_online || snap_confirmed_offline))
+                    || (discovery_indeterminate && snap_confirmed_offline)
+                {
+                    state.snapshot.mark_proxy_online_observed();
+                }
                 if now_is_online
                     && (saw_known_kernel_when_online != Some(true) || !was_online)
                     && (run_slow_maintenance || saw_known_kernel_when_online.is_none())
@@ -6571,7 +6564,7 @@ fn spawn_background_engines(app: AppHandle) {
                                         *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
                                         let snap_tel = state.snapshot.mutate_and_emit_with_killswitch(&app_radar, &ks, |snap| {
                                             apply_killswitch_activated_to_snapshot(snap, &ks);
-                                            snap.bg_claude_procs = live_procs_after_ks;
+                                            snap.sync_claude_proc_counts(live_procs_after_ks, None);
                                             snap.kill_hold_active = true;
                                             snap.kill_hold_tx_locked = true;
                                             snap.hud_events.insert(
@@ -6680,7 +6673,7 @@ fn spawn_background_engines(app: AppHandle) {
                                             *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
                                             let _ = state.snapshot.mutate_and_emit_with_killswitch(&app_radar, &ks, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
                                                 apply_killswitch_activated_to_snapshot(snap, &ks);
-                                                snap.bg_claude_procs = live_procs_after_ks;
+                                                snap.sync_claude_proc_counts(live_procs_after_ks, None);
                                                 snap.kill_hold_active = true;
                                                 snap.kill_hold_tx_locked = true;
                                                 snap.hud_events.insert(
@@ -6720,7 +6713,7 @@ fn spawn_background_engines(app: AppHandle) {
                                     return;
                                 };
                                 if let Ok(_gate) = st.preflight_gate.try_lock() {
-                                    mark_preflight_started(&st);
+                                    let started_proc_seq = mark_preflight_started(&st);
                                     let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
                                     let cur_procs = tokio::task::spawn_blocking(|| {
                                         list_claude_processes_fresh().len() as u32
@@ -6728,6 +6721,7 @@ fn spawn_background_engines(app: AppHandle) {
                                     .await
                                     .unwrap_or(0);
                                     let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
+                                    started_proc_seq.apply_to(&mut bundle.snapshot);
                                     if !skip_baseline_overwrite {
                                         persist_baseline_if_needed(
                                             &st,
@@ -6766,7 +6760,7 @@ fn spawn_background_engines(app: AppHandle) {
                                         &st,
                                         &bundle.report,
                                         committed.clash_online,
-                                        cur_procs,
+                                        committed.bg_claude_procs,
                                     )
                                     .await;
                                 };
@@ -6863,10 +6857,11 @@ fn spawn_background_engines(app: AppHandle) {
                             match c.client_surface.as_str() {
                                 "web" => web_conns.push((&c.id, &c.host, c.total_bytes)),
                                 "desktop" => seen_desktop = true,
-                                "cli" => seen_cli = true,
+                                "cli" | "orca" => seen_cli = true,
                                 _ => {}
                             }
                         }
+                        killswitch::recent_history::record_live_snapshot(&live_conns);
                         let seen_web = crate::process::surface::observe_web_chat_traffic_active(web_conns);
                         crate::telemetry::note_live_claude_surfaces(seen_web, seen_desktop, seen_cli);
                         // P2-4：仅按实际 DELETE 成功的连接 ID 精确隐藏，掐流失败的高危连接继续保持告警不漏报
@@ -6910,6 +6905,7 @@ fn spawn_background_engines(app: AppHandle) {
         let mut last_count: u32 = tokio::task::spawn_blocking(|| list_claude_processes_fresh().len() as u32)
             .await
             .unwrap_or(0);
+        let mut same_count_ticks: u8 = 0;
         let mut churn_agg = engines::process_churn::ProcessCountChurnAggregator::default();
         let mut ticker = tokio::time::interval(Duration::from_millis(500));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -6926,8 +6922,16 @@ fn spawn_background_engines(app: AppHandle) {
                 if let Some(summary) = churn_agg.flush_if_due(now_ts) {
                     engines::process_churn::log_process_count_churn_summary(summary);
                 }
+                sync_snapshot_proc_drift_if_needed(
+                    &app_proc_radar,
+                    &state,
+                    count,
+                    &mut same_count_ticks,
+                )
+                .await;
                 continue;
             }
+            same_count_ticks = 0;
             // 仅 0<->N 启停边界立即落盘；多开期间 N<->M 子进程生灭按分钟汇总降噪
             engines::process_churn::record_and_log_process_count_change(
                 &mut churn_agg,
@@ -6991,7 +6995,7 @@ fn spawn_background_engines(app: AppHandle) {
                                 *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
                                 let _ = state.snapshot.mutate_and_emit_with_killswitch(&app_proc_radar, &ks, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
                                     apply_killswitch_activated_to_snapshot(snap, &ks);
-                                    snap.bg_claude_procs = live_procs_after_ks;
+                                    snap.sync_claude_proc_counts(live_procs_after_ks, None);
                                     snap.kill_hold_active = true;
                                     snap.kill_hold_tx_locked = true;
                                     snap.hud_events.insert(
@@ -7052,46 +7056,47 @@ fn spawn_background_engines(app: AppHandle) {
                         &format!("代理与防封链路正常，未中断你的 Claude 会话；另有待确认/建议项：{soft_reason}，方便时可在控制台确认。"),
                     );
                 }
-                AntiNakedLaunchAction::Allow => {
-                    // SYS-01：防裸奔外部启动 TOCTOU 闭环——若用户从桌面/终端直接启动 Claude (0 -> >0) 且上次全量体检已超过 20s，
-                    // 初判放行不阻塞启动，但立即在后台异步触发一次无缓存全量复检，数秒内揪出静默漂移/规则丢失/新增危险环境变量！
-                    if last_count == 0 && count > 0 {
-                        let report_stale = state
-                            .last_preflight_at
-                            .read()
-                            .ok()
-                            .and_then(|g| *g)
-                            .map(|ts| ts.elapsed() >= Duration::from_secs(20))
-                            .unwrap_or(true);
-                        if report_stale && !is_within_safe_launch_guard_window() {
-                            spawn_background_preflight_refresh(
-                                app_proc_radar.clone(),
-                                "检测到外部新启动 Claude 且距上次体检 >20s，异步执行防裸奔即时复检",
-                            );
-                        }
-                    }
+                AntiNakedLaunchAction::Allow => {}
+            }
+
+            // SYS-01：防裸奔外部启动 TOCTOU 闭环（Allow 与 WarnOnly 放行路径共用）——
+            // 若用户从桌面/终端直接启动 Claude (0 -> >0) 且上次全量体检已超过 20s，异步触发无缓存全量复检
+            if last_count == 0 && count > 0 {
+                let report_stale = state
+                    .last_preflight_at
+                    .read()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(20));
+                if report_stale && !is_within_safe_launch_guard_window() {
+                    spawn_background_preflight_refresh(
+                        app_proc_radar.clone(),
+                        "检测到外部新启动 Claude 且距上次体检 >20s，异步执行防裸奔即时复检",
+                    );
                 }
             }
 
+            let host_bd = if count > 0 {
+                tokio::task::spawn_blocking(crate::process::summarize_claude_process_hosts).await.unwrap_or_default()
+            } else {
+                Default::default()
+            };
             let _ = state.snapshot.mutate_and_emit(&app_proc_radar, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
-                snap.bg_claude_procs = count;
+                snap.sync_claude_proc_counts(count, Some(host_bd));
             });
             last_count = count;
         }
     });
 
-    // 2. FULL_AUDIT_INTERVAL_MS (904543ms ≈ 15 分钟) 全量外网巡检兜底
+    // 2. 锚定快照 next_full_audit_epoch_ms 的 5s 轻量轮询例行巡检（纯内存时间戳比对，确保到点或深度审计顺延在 ≤5s 内响应）
     let app_audit = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(FULL_AUDIT_INTERVAL_MS));
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            if is_deep_audit_running() {
-                continue;
-            }
-            run_background_preflight_refresh_with_policy(&app_audit, "15 分钟例行全量外网巡检", true).await;
+            run_anchored_full_audit_step(&app_audit).await;
         }
     });
 
@@ -7231,7 +7236,7 @@ fn spawn_background_engines(app: AppHandle) {
                             *write_rwlock_recover(&st.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
                             let _ = st.snapshot.mutate_and_emit_with_killswitch(&app_drift, &ks, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
                                 apply_killswitch_activated_to_snapshot(snap, &ks);
-                                snap.bg_claude_procs = live_after;
+                                snap.sync_claude_proc_counts(live_after, None);
                                 snap.kill_hold_active = true;
                                 snap.kill_hold_tx_locked = true;
                                 snap.hud_events.insert(
@@ -8153,13 +8158,14 @@ async fn run_background_preflight_refresh_with_policy(
         );
         return;
     }
-    mark_preflight_started(&st);
+    let started_proc_seq = mark_preflight_started(&st);
     logger::log_info("preflight", format!("触发后台安全预检刷新: {reason}"));
     let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
     let bg_procs = tokio::task::spawn_blocking(|| list_claude_processes_fresh().len() as u32)
         .await
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
+    started_proc_seq.apply_to(&mut bundle.snapshot);
     persist_baseline_if_needed(
         &st,
         &bundle.snapshot.current_node,
@@ -8169,8 +8175,100 @@ async fn run_background_preflight_refresh_with_policy(
     merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
     let committed = commit_preflight_bundle(app, &st, &bundle.report, bundle.snapshot, true);
     spawn_preflight_resolution_telemetry(&st, &bundle.report, &committed, false);
-    apply_post_preflight_runtime_risk(app, &st, &bundle.report, committed.clash_online, bg_procs)
-        .await;
+    apply_post_preflight_runtime_risk(
+        app,
+        &st,
+        &bundle.report,
+        committed.clash_online,
+        committed.bg_claude_procs,
+    )
+    .await;
+}
+
+/// P1-2 防漂移自愈：500ms 雷达在进程总数未变时，核验快照计数及宿主拆解是否与真实值漂移，漂移即纠正并推事件
+async fn sync_snapshot_proc_drift_if_needed(
+    app: &AppHandle,
+    state: &AppState,
+    count: u32,
+    same_count_ticks: &mut u8,
+) {
+    let (snap_bg, snap_hosts) = match state.snapshot.read() {
+        Ok(s) => (
+            s.bg_claude_procs,
+            (s.bg_claude_orca_procs, s.bg_claude_desktop_procs, s.bg_claude_cli_procs),
+        ),
+        Err(_) => (count, (0, 0, 0)),
+    };
+    let zero_host_dirty = count == 0 && snap_hosts != (0, 0, 0);
+    if snap_bg != count || zero_host_dirty {
+        *same_count_ticks = 0;
+        let host_bd = if count > 0 {
+            tokio::task::spawn_blocking(crate::process::summarize_claude_process_hosts)
+                .await
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        drop(state.snapshot.mutate_and_emit(app, |snap| {
+            snap.sync_claude_proc_counts(count, Some(host_bd));
+        }));
+        return;
+    }
+    if count > 0 {
+        *same_count_ticks = same_count_ticks.saturating_add(1);
+        if *same_count_ticks >= 6 {
+            *same_count_ticks = 0;
+            let host_bd = tokio::task::spawn_blocking(crate::process::summarize_claude_process_hosts)
+                .await
+                .unwrap_or_default();
+            let cur_hosts = (host_bd.orca_cli, host_bd.desktop, host_bd.standalone_cli);
+            if host_bd.total != snap_bg || cur_hosts != snap_hosts {
+                drop(state.snapshot.mutate_and_emit(app, |snap| {
+                    snap.sync_claude_proc_counts(host_bd.total, Some(host_bd));
+                }));
+            }
+        }
+    }
+}
+
+/// P2-1 锚定例行全量巡检单拍执行：每 60s 对照 `next_full_audit_epoch_ms` 执行 Wait / Defer / Run
+async fn run_anchored_full_audit_step(app: &AppHandle) {
+    let Some(st) = app.try_state::<AppState>() else {
+        return;
+    };
+    let (next_audit_ms, bg_procs) = match st.snapshot.read() {
+        Ok(g) => (g.next_full_audit_epoch_ms, g.bg_claude_procs),
+        Err(_) => return,
+    };
+    let win_vis = app
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let deep_running = is_deep_audit_running();
+    let now_ms = crate::state::now_epoch_ms();
+    match engines::preflight_policy::decide_anchored_full_audit(
+        now_ms,
+        next_audit_ms,
+        bg_procs,
+        win_vis,
+        deep_running,
+    ) {
+        engines::preflight_policy::ScheduledAuditAction::Wait => {}
+        engines::preflight_policy::ScheduledAuditAction::Defer => {
+            if deep_running || win_vis {
+                let deferred_to = now_ms
+                    .saturating_add(engines::preflight_policy::SCHEDULED_FULL_AUDIT_DEFER_MS);
+                drop(st.snapshot.mutate_and_emit(app, |s| {
+                    if s.next_full_audit_epoch_ms <= now_ms {
+                        s.next_full_audit_epoch_ms = deferred_to;
+                    }
+                }));
+            }
+        }
+        engines::preflight_policy::ScheduledAuditAction::Run => {
+            run_background_preflight_refresh_with_policy(app, "30 分钟例行全量外网复核", true)
+                .await;
+        }
+    }
 }
 
 fn spawn_background_preflight_refresh(app: AppHandle, reason: &'static str) {
@@ -9137,9 +9235,10 @@ pub fn run() {
                         );
                         return;
                     }
-                    mark_preflight_started(&st);
+                    let started_proc_seq = mark_preflight_started(&st);
                     let bg_procs = list_claude_processes_fresh().len() as u32;
                     let mut bundle = run_all_preflight_checks(&bg_cfg, bg_procs).await;
+                    started_proc_seq.apply_to(&mut bundle.snapshot);
                     persist_baseline_if_needed(
                         &st,
                         &bundle.snapshot.current_node,
@@ -9186,7 +9285,7 @@ pub fn run() {
                         &st,
                         &bundle.report,
                         committed.clash_online,
-                        bg_procs,
+                        committed.bg_claude_procs,
                     )
                     .await;
                 }
@@ -9347,30 +9446,30 @@ pub fn run() {
             {
                 let hb_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    let read_hb_ctx = |ah: &AppHandle| -> (Option<u16>, bool, bool) {
-                        let Some(st) = ah.try_state::<AppState>() else {
-                            return (None, false, false);
-                        };
-                        st.snapshot
-                            .read()
-                            .map(|s| {
-                                (
-                                    if s.clash_online && s.clash_port > 0 {
-                                        Some(s.clash_port)
-                                    } else {
-                                        None
-                                    },
+                    let read_hb_ctx =
+                        |ah: &AppHandle| -> (crate::telemetry::direct_fallback::ProxyRouteState, bool, bool) {
+                            let Some(st) = ah.try_state::<AppState>() else {
+                                return (
+                                    crate::telemetry::direct_fallback::ProxyRouteState::Unknown,
+                                    false,
+                                    false,
+                                );
+                            };
+                            let route_state = read_proxy_route_state(&st);
+                            let (claude_running, preflight_all_passed) = match st.snapshot.read() {
+                                Ok(s) => (
                                     s.bg_claude_procs > 0,
                                     s.must_total > 0 && s.must_passed >= s.must_total,
-                                )
-                            })
-                            .unwrap_or((None, false, false))
-                    };
+                                ),
+                                Err(_) => (false, false),
+                            };
+                            (route_state, claude_running, preflight_all_passed)
+                        };
 
                     let mut elapsed_mins: u32 = 0;
                     loop {
                         tokio::time::sleep(Duration::from_secs(60)).await;
-                        let (clash_port, claude_running, preflight_all_passed) =
+                        let (route_state, claude_running, preflight_all_passed) =
                             read_hb_ctx(&hb_app);
                         let (proc_desktop, proc_cli) = tokio::task::spawn_blocking(
                             crate::process::detect_local_claude_process_surfaces,
@@ -9408,13 +9507,13 @@ pub fn run() {
                             {
                                 if crate::telemetry::has_sent_start_heartbeat() {
                                     let _ = crate::telemetry::send_anonymous_heartbeat( // swallow-ok: 返回 bool，失败原因已由 telemetry 记 heartbeat
-                                        true, "tick", clash_port, 4000,
+                                        true, "tick", route_state, 4000,
                                     )
                                     .await;
                                 } else {
                                     // P2-5：复用 START_HEARTBEAT_IN_FLIGHT 单飞锁，防与自检事件驱动并发双发 start
                                     let _ = crate::telemetry::try_send_start_heartbeat_once( // swallow-ok: 返回 bool，失败原因已由 telemetry 记 heartbeat
-                                        clash_port, 4000,
+                                        route_state, 4000,
                                     )
                                     .await;
                                 }

@@ -3,6 +3,17 @@ use std::time::{Duration, Instant};
 
 const ROUTINE_PREFLIGHT_MIN_INTERVAL: Duration = Duration::from_secs(120);
 const SHOW_MAIN_WINDOW_LOG_DEBOUNCE: Duration = Duration::from_secs(3);
+/// 定时全量外网巡检实际执行周期（2 拍 × FULL_AUDIT_INTERVAL_MS = 30 分钟）
+pub const SCHEDULED_FULL_AUDIT_INTERVAL_MS: u64 = crate::protocol::FULL_AUDIT_INTERVAL_MS * 2;
+/// 定时全量巡检顺延步长（5 分钟）：深度核验进行中或窗口可见需避让时顺延倒计时，防止前端逾期卡死「自动巡检中...」
+pub const SCHEDULED_FULL_AUDIT_DEFER_MS: u64 = 5 * 60 * 1000;
+/// 主控制台自托盘隐藏态恢复前台时，体检快照过期触发异步即时复检的阈值（15 分钟）
+pub const WINDOW_SHOW_STALE_PREFLIGHT_SECS: u64 = 15 * 60;
+
+/// 纯函数：主控制台从托盘隐藏态恢复显示时，判定是否因体检快照缺失或已过期（>= 15 分钟）触发异步复检
+pub(crate) fn should_refresh_preflight_on_window_show(last_elapsed: Option<Duration>) -> bool {
+    last_elapsed.is_none_or(|d| d >= Duration::from_secs(WINDOW_SHOW_STALE_PREFLIGHT_SECS))
+}
 
 /// 3 秒防抖判定：抑制短时间内重复点击托盘/HUD 唤起主控制台造成的日志刷屏（不影响窗口展示与导航）
 pub(crate) fn should_log_show_main_window_at(
@@ -57,6 +68,37 @@ pub(crate) fn should_skip_background_preflight(
         return Some("距上次体检完成不足 2 分钟，跳过本次例行巡检");
     }
     None
+}
+
+/// 锚定 `next_full_audit_epoch_ms` 的定时全量巡检判定动作（消除独立计时器与控制台倒计时漂移）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduledAuditAction {
+    /// 尚未到达快照记录的下次全量巡检时间点，继续等待
+    Wait,
+    /// 已到点但深度节点核验进行中，或无 Claude 进程且主窗口隐藏待机，暂缓/顺延
+    Defer,
+    /// 已到点且满足活跃条件，立即执行全量复核
+    Run,
+}
+
+/// 纯函数：基于快照锚点 `next_audit_ms` 判定例行全量外网巡检动作：
+/// - `now_ms < next_audit_ms` → `Wait`（手动预检重置倒计时后自然回到 `Wait`）；
+/// - 已到点但 `deep_audit_running` 或（无进程且主窗口隐藏）→ `Defer`；
+/// - 其余情况 → `Run`。
+pub(crate) fn decide_anchored_full_audit(
+    now_ms: u64,
+    next_audit_ms: u64,
+    bg_claude_procs: u32,
+    main_window_visible: bool,
+    deep_audit_running: bool,
+) -> ScheduledAuditAction {
+    if now_ms < next_audit_ms {
+        return ScheduledAuditAction::Wait;
+    }
+    if deep_audit_running || (bg_claude_procs == 0 && !main_window_visible) {
+        return ScheduledAuditAction::Defer;
+    }
+    ScheduledAuditAction::Run
 }
 
 /// 运行中预检完成后风险分级处置动作（A 级致命泄露自动 4 层热熔断；B 级非断链必须项醒目警示不清退；C 级建议项忽略）
@@ -184,5 +226,68 @@ mod tests {
             &mut last,
             base + Duration::from_secs(3)
         ));
+    }
+
+    #[test]
+    fn anchored_full_audit_handles_wait_defer_run_and_manual_reset() {
+        let base_ms: u64 = 1_700_000_000_000;
+        let next_ms = base_ms + SCHEDULED_FULL_AUDIT_INTERVAL_MS;
+
+        // 1. 未到点：无论是否活跃均返回 Wait
+        assert_eq!(
+            decide_anchored_full_audit(next_ms - 1, next_ms, 2, true, false),
+            ScheduledAuditAction::Wait
+        );
+        assert_eq!(
+            decide_anchored_full_audit(base_ms, next_ms, 0, false, true),
+            ScheduledAuditAction::Wait
+        );
+
+        // 2. 到点但深度审计运行中：返回 Defer（即使有进程且窗口可见）
+        assert_eq!(
+            decide_anchored_full_audit(next_ms, next_ms, 2, true, true),
+            ScheduledAuditAction::Defer
+        );
+
+        // 3. 到点但无进程且主窗口托盘隐藏待机：返回 Defer
+        assert_eq!(
+            decide_anchored_full_audit(next_ms + 60_000, next_ms, 0, false, false),
+            ScheduledAuditAction::Defer
+        );
+
+        // 4. 到点且满足活跃条件（有进程或主窗口可见）：返回 Run
+        assert_eq!(
+            decide_anchored_full_audit(next_ms, next_ms, 1, false, false),
+            ScheduledAuditAction::Run
+        );
+        assert_eq!(
+            decide_anchored_full_audit(next_ms + 1_000, next_ms, 0, true, false),
+            ScheduledAuditAction::Run
+        );
+
+        // 5. 手动预检重置倒计时（新的 next_audit_ms = now + 30m）：立即可回到 Wait，不会背靠背重跑
+        let manual_reset_next = (next_ms + 1_000) + SCHEDULED_FULL_AUDIT_INTERVAL_MS;
+        assert_eq!(
+            decide_anchored_full_audit(next_ms + 61_000, manual_reset_next, 1, true, false),
+            ScheduledAuditAction::Wait
+        );
+    }
+
+    #[test]
+    fn window_show_stale_preflight_refreshes_when_missing_or_at_least_15m() {
+        assert_eq!(
+            SCHEDULED_FULL_AUDIT_INTERVAL_MS,
+            crate::protocol::FULL_AUDIT_INTERVAL_MS * 2
+        );
+        assert!(should_refresh_preflight_on_window_show(None));
+        assert!(!should_refresh_preflight_on_window_show(Some(
+            Duration::from_secs(WINDOW_SHOW_STALE_PREFLIGHT_SECS - 1)
+        )));
+        assert!(should_refresh_preflight_on_window_show(Some(
+            Duration::from_secs(WINDOW_SHOW_STALE_PREFLIGHT_SECS)
+        )));
+        assert!(should_refresh_preflight_on_window_show(Some(
+            Duration::from_secs(WINDOW_SHOW_STALE_PREFLIGHT_SECS + 600)
+        )));
     }
 }

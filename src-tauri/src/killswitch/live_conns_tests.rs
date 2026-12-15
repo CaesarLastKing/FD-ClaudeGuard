@@ -14,11 +14,13 @@ fn sample_anom_conn(id: &str) -> ClaudeConn {
         bytes_label: "460 B".to_string(),
         total_bytes: 460,
         domain_category: "web_chat".to_string(),
+        domain_kind: "core".to_string(),
         purpose_label: "主站与会话".to_string(),
         purpose_detail: "主站会话直连".to_string(),
         is_unlisted_domain: false,
         client_surface: "desktop".to_string(),
         client_surface_label: "客户端".to_string(),
+        ended_at_ms: None,
         acked: false,
         severe_leak: true,
     }
@@ -172,4 +174,121 @@ fn m03_ack_and_close_skip_recompute_on_fetch_failure_without_losing_acked_ids() 
         assert!(next_conns.is_empty());
         assert_eq!(next_anom, 0, "合法空表 `{empty_body}` 应清零异常角标");
     }
+}
+
+#[test]
+fn lazy_host_scan_skips_browser_only_and_hosts_breakdown_prevents_orca_cross_label() {
+    let empty_ports = std::collections::HashMap::new();
+    let browser_only: serde_json::Value = serde_json::json!({
+        "connections": [
+            {
+                "id": "b1",
+                "metadata": {
+                    "network": "tcp",
+                    "host": "claude.ai",
+                    "destinationPort": "443",
+                    "process": "chrome.exe",
+                    "processPath": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+                },
+                "chains": ["US-01", "Claude-Fixed"],
+                "rule": "DomainSuffix",
+                "upload": 100,
+                "download": 200,
+                "start": "2026-12-14T10:00:00Z"
+            }
+        ]
+    });
+    assert!(
+        !super::super::conn_parse::mihomo_connections_value_need_claude_host_scan(
+            &browser_only,
+            &empty_ports,
+            &empty_ports
+        ),
+        "纯浏览器连接场景不应触发 Win32 宿主进程扫描"
+    );
+
+    let claude_conns_val: serde_json::Value = serde_json::json!({
+        "connections": [
+            {
+                "id": "cli1",
+                "metadata": {
+                    "network": "tcp",
+                    "host": "api.anthropic.com",
+                    "destinationPort": "443",
+                    "process": "claude.exe",
+                    "processPath": "C:\\Users\\demo\\.local\\bin\\claude.exe"
+                },
+                "chains": ["US-01", "Claude-Fixed"],
+                "rule": "DomainSuffix",
+                "upload": 100,
+                "download": 200,
+                "start": "2026-12-14T10:00:00Z"
+            },
+            {
+                "id": "empty1",
+                "metadata": {
+                    "network": "tcp",
+                    "host": "api.anthropic.com",
+                    "destinationPort": "443",
+                    "process": "claude.exe",
+                    "processPath": ""
+                },
+                "chains": ["US-01", "Claude-Fixed"],
+                "rule": "DomainSuffix",
+                "upload": 100,
+                "download": 200,
+                "start": "2026-12-14T10:00:00Z"
+            }
+        ]
+    });
+    assert!(
+        super::super::conn_parse::mihomo_connections_value_need_claude_host_scan(
+            &claude_conns_val,
+            &empty_ports,
+            &empty_ports
+        ),
+        "含 claude.exe 连接时应按需触发宿主进程拆解"
+    );
+
+    // 多端并发：Orca CLI + 独立 CLI + 桌面端同时运行时，绝不误把独立 CLI 或空路径连接强标为 Orca CLI
+    let mixed_hosts = crate::process::ClaudeProcHostBreakdown {
+        total: 3,
+        orca_cli: 1,
+        desktop: 1,
+        standalone_cli: 1,
+    };
+    let parsed_mixed = super::super::conn_parse::parse_claude_connections_value_with_hosts(
+        &claude_conns_val,
+        &empty_ports,
+        &empty_ports,
+        &[],
+        &[],
+        false,
+        mixed_hosts,
+    );
+    assert_eq!(parsed_mixed.len(), 2);
+    let cli_conn = parsed_mixed.iter().find(|c| c.id == "cli1").unwrap();
+    let empty_conn = parsed_mixed.iter().find(|c| c.id == "empty1").unwrap();
+    assert_eq!(cli_conn.client_surface, "cli");
+    assert_eq!(empty_conn.client_surface, "desktop");
+
+    // 仅 Orca CLI 运行时，正确标注为 Orca CLI
+    let only_orca = crate::process::ClaudeProcHostBreakdown {
+        total: 1,
+        orca_cli: 1,
+        desktop: 0,
+        standalone_cli: 0,
+    };
+    let parsed_orca = super::super::conn_parse::parse_claude_connections_value_with_hosts(
+        &claude_conns_val,
+        &empty_ports,
+        &empty_ports,
+        &[],
+        &[],
+        false,
+        only_orca,
+    );
+    assert!(parsed_orca
+        .iter()
+        .all(|c| c.client_surface == "orca" && c.client_surface_label == "Orca CLI"));
 }

@@ -362,6 +362,43 @@ where
         .map_err(KeepAliveStreamErr::into_message)
 }
 
+/// 命名管道 `/version` 探测结构化错误：仅打开期 `NotFound`+`raw_os_error==Some(2)` 为 `ConfirmedNotFound`，其余一律 `Indeterminate`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PipeProbeError {
+    ConfirmedNotFound,
+    Indeterminate(String),
+}
+
+/// 将打开命名管道时的 `std::io::Error` 按单一真源分类为结构化探测错误
+pub(crate) fn classify_pipe_open_io_error(err: &std::io::Error, pipe_path: &str) -> PipeProbeError {
+    match super::endpoint_probe::classify_pipe_open_error(err) {
+        super::endpoint_probe::CandidateProbeOutcome::ConfirmedAbsent => {
+            PipeProbeError::ConfirmedNotFound
+        }
+        _ => PipeProbeError::Indeterminate(format!("打开命名管道 {pipe_path} 失败: {err}")),
+    }
+}
+
+/// 在已打开的流上执行 `GET /version` 并校验 200 JSON 对象；打开后的任何读写/HTTP/JSON 错误一律 `Indeterminate`
+#[cfg(any(windows, test))]
+pub(crate) async fn fetch_version_over_stream_structured<S>(
+    reader: &mut tokio::io::BufReader<S>,
+) -> Result<(Value, bool), PipeProbeError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (status, body, ka) = http_over_stream_keepalive(reader, "GET", "/version", None)
+        .await
+        .map_err(PipeProbeError::Indeterminate)?;
+    if status != 200 {
+        return Err(PipeProbeError::Indeterminate(format!("http_status_{status}")));
+    }
+    match serde_json::from_str::<Value>(&body) {
+        Ok(val) if val.is_object() => Ok((val, ka)),
+        _ => Err(PipeProbeError::Indeterminate("invalid_version_json".into())),
+    }
+}
+
 #[cfg(windows)]
 const NAMED_PIPE_POOL_MAX_IDLE: usize = 4;
 #[cfg(windows)]
@@ -426,21 +463,22 @@ fn return_pooled_named_pipe(
 }
 
 #[cfg(windows)]
-async fn open_named_pipe_client_async(
+async fn open_named_pipe_client_structured(
     pipe_path: &str,
     method: &str,
     path: &str,
-) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, String> {
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, (PipeProbeError, String)> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
-    let mut last_err = String::new();
+    let mut last_io_err: Option<std::io::Error> = None;
     for attempt in 0..8u64 {
         match ClientOptions::new().open(pipe_path) {
             Ok(c) => return Ok(c),
             Err(e) => {
-                last_err = format!("打开命名管道 {pipe_path} 失败: {e}");
                 // Windows ERROR_PIPE_BUSY (231) 时异步退避重试，绝不阻塞工作线程
-                if e.raw_os_error() == Some(231) || attempt < 3 {
+                let should_retry = e.raw_os_error() == Some(231) || attempt < 3;
+                last_io_err = Some(e);
+                if should_retry {
                     tokio::time::sleep(Duration::from_millis(25 * (attempt + 1))).await;
                     continue;
                 }
@@ -448,6 +486,10 @@ async fn open_named_pipe_client_async(
             }
         }
     }
+    let (probe_err, last_err) = match last_io_err {
+        Some(e) => (classify_pipe_open_io_error(&e, pipe_path), format!("打开命名管道 {pipe_path} 失败: {e}")),
+        None => (PipeProbeError::Indeterminate(format!("打开命名管道 {pipe_path} 失败: unknown")), format!("打开命名管道 {pipe_path} 失败: unknown")),
+    };
     // 管道不可用时哨兵/轮询会高频重试：节流为同原因 60s 一条，并带 io_error 原因码
     super::log_throttle::failure(
         "pipe_open_failed",
@@ -456,7 +498,23 @@ async fn open_named_pipe_client_async(
         None,
         format!("命名管道连接失败 ({method} {path}): {last_err}"),
     );
-    Err(last_err)
+    Err((probe_err, last_err))
+}
+
+/// 通过命名管道执行结构化 `GET /version` 探测，保留打开期精确 OS 错误码与读写期 `Indeterminate` 边界
+#[cfg(windows)]
+pub(super) async fn fetch_version_over_named_pipe_structured(pipe_path: &str) -> Result<Value, PipeProbeError> {
+    let client = open_named_pipe_client_structured(pipe_path, "GET", "/version").await.map_err(|(pe, _)| pe)?;
+    NAMED_PIPE_OPENS.fetch_add(1, Ordering::Relaxed);
+    let mut reader = tokio::io::BufReader::with_capacity(8192, client);
+    let (val, ka) = fetch_version_over_stream_structured(&mut reader).await?;
+    if ka { return_pooled_named_pipe(pipe_path, reader); }
+    Ok(val)
+}
+
+#[cfg(not(windows))]
+pub(super) async fn fetch_version_over_named_pipe_structured(_pipe_path: &str) -> Result<Value, PipeProbeError> {
+    Err(PipeProbeError::Indeterminate("named_pipe_unsupported".into()))
 }
 
 /// 通过 Windows 原生 IOCP 异步命名管道执行 HTTP/1.1 Keep-Alive 请求：
@@ -487,7 +545,9 @@ pub(super) async fn http_over_named_pipe_async(
         }
     }
 
-    let client = open_named_pipe_client_async(pipe_path, method, path).await?;
+    let client = open_named_pipe_client_structured(pipe_path, method, path)
+        .await
+        .map_err(|(_, msg)| msg)?;
     NAMED_PIPE_OPENS.fetch_add(1, Ordering::Relaxed);
     let mut reader = tokio::io::BufReader::with_capacity(8192, client);
     let (status, text, can_keep_alive) =

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -196,7 +196,7 @@ pub(super) fn read_text_shared_raw(path: &Path) -> std::io::Result<String> {
             "文件体积超出安全上限 (16MB)",
         ));
     }
-    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// 共享只读读取大日志文件尾部（上限 `max_bytes`，使用 `take().read_to_end` 防并发截断 UnexpectedEof）
@@ -491,6 +491,9 @@ pub struct LocalAccountAudit {
     /// Claude Code 原生 `statusLine` 被动桥接落盘的官方实时 5h/7d 快照（零外网请求）
     #[serde(default)]
     pub statusline_usage: Option<CachedUsageSummary>,
+    /// Orca 聊天模式本地只读文件会话实时 5h/7d 快照（零子进程、零外网请求，无 Orca 时为 None）
+    #[serde(default)]
+    pub orca_usage: Option<CachedUsageSummary>,
     /// CLI 与 Desktop 跨端组织是否冲突
     pub cross_client_org_mismatch: bool,
     /// 本机观测到的全部唯一 orgId 前缀（CLI + Desktop + Backups 并集）
@@ -1491,6 +1494,74 @@ fn jsonl_cache() -> &'static Mutex<HashMap<PathBuf, JsonlFileCache>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 单份 `.jsonl` 行为日志流式扫描窗口上限（64 MiB；超限时自动尾扫最新 64 MiB，避免长会话触发 16 MiB `invalid_data` 误报与整份丢弃）
+const MAX_JSONL_STREAM_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 流式按行读取 `.jsonl` 行为轮次：容忍非 UTF-8 字节（`from_utf8_lossy`）并在超窗时自动尾扫，仅真实 IO/安全校验错误向上返回
+fn read_jsonl_turns_with_limit(
+    path: &Path,
+    mtime_ms: i64,
+    max_scan_bytes: u64,
+) -> std::io::Result<Vec<JsonlTurnRecord>> {
+    if crate::config::ensure_no_reparse_point_in_path(path, "读取 JSONL 安全校验").is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "拒绝跟随符号链接或 NTFS 重解析点",
+        ));
+    }
+    let mut f = open_shared_readonly(path)?;
+    let len = f.metadata()?.len();
+    let truncated = len > max_scan_bytes;
+    if truncated {
+        f.seek(SeekFrom::Start(len - max_scan_bytes))?;
+    }
+    let mut reader = BufReader::new(f.take(max_scan_bytes));
+    let mut buf = Vec::new();
+    if truncated {
+        reader.read_until(b'\n', &mut buf)?; // 丢弃从文件中间起跳后的首个不完整残行
+        buf.clear();
+    }
+    let mut turns = Vec::new();
+    while reader.read_until(b'\n', &mut buf)? > 0 {
+        let line = String::from_utf8_lossy(&buf);
+        if line.contains("\"usage\"") {
+            if let Ok(obj) = obs::tap_json("jsonl_line_parse_failed", serde_json::from_str::<Value>(line.trim())) {
+                let usage = obj
+                    .get("message")
+                    .and_then(|m| m.get("usage"))
+                    .or_else(|| obj.get("usage"));
+                if let Some(u) = usage {
+                    let ts_ms = obj
+                        .get("timestamp")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| dt.timestamp_millis())
+                        .unwrap_or(mtime_ms);
+                    let is_sidechain = obj
+                        .get("isSidechain")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let in_tok = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let out_tok = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let cache_read = u
+                        .get("cache_read_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    turns.push(JsonlTurnRecord {
+                        ts_ms,
+                        is_sidechain,
+                        in_tok,
+                        out_tok,
+                        cache_read,
+                    });
+                }
+            }
+        }
+        buf.clear();
+    }
+    Ok(turns)
+}
+
 fn parse_jsonl_turns_cached(path: &Path, mtime_ms: i64, size: u64) -> Vec<JsonlTurnRecord> {
     if let Ok(guard) = jsonl_cache().lock() {
         if let Some(hit) = guard.get(path) {
@@ -1500,47 +1571,12 @@ fn parse_jsonl_turns_cached(path: &Path, mtime_ms: i64, size: u64) -> Vec<JsonlT
         }
     }
 
-    let mut turns = Vec::new();
-    if let Ok(raw) = read_text_shared(path) {
-        for line in raw.lines() {
-            if !line.contains("\"usage\"") {
-                continue;
-            }
-            let Ok(obj) = obs::tap_json("jsonl_line_parse_failed", serde_json::from_str::<Value>(line)) else {
-                continue;
-            };
-            let usage = obj
-                .get("message")
-                .and_then(|m| m.get("usage"))
-                .or_else(|| obj.get("usage"));
-            let Some(u) = usage else {
-                continue;
-            };
-            let ts_ms = obj
-                .get("timestamp")
-                .and_then(|v| v.as_str())
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.timestamp_millis())
-                .unwrap_or(mtime_ms);
-            let is_sidechain = obj
-                .get("isSidechain")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let in_tok = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            let out_tok = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-            let cache_read = u
-                .get("cache_read_input_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            turns.push(JsonlTurnRecord {
-                ts_ms,
-                is_sidechain,
-                in_tok,
-                out_tok,
-                cache_read,
-            });
-        }
-    }
+    let turns = obs::tap_io(
+        "local_read_failed",
+        path,
+        read_jsonl_turns_with_limit(path, mtime_ms, MAX_JSONL_STREAM_BYTES),
+    )
+    .unwrap_or_default(); // swallow-ok: 失败已由 obs::tap_io 记录 local_read_failed 并按空轮次降级
 
     if let Ok(mut guard) = jsonl_cache().lock() {
         // 防止缓存无限增长
@@ -1954,6 +1990,10 @@ pub fn quota_files_fingerprint(ctx: &ProfileContext) -> String {
     for (idx, root) in ctx.desktop_data_dirs.iter().enumerate() {
         push_stat(&format!("dp{idx}"), &root.dir.join("plan-usage-history.json"));
     }
+    let orca_fp = super::orca_quota::orca_claude_activity_fingerprint();
+    if !orca_fp.is_empty() {
+        parts.push(orca_fp);
+    }
     parts.join("|")
 }
 
@@ -1993,6 +2033,9 @@ pub fn quota_watch_dirs(ctx: &ProfileContext) -> Vec<PathBuf> {
     }
     for root in &ctx.desktop_data_dirs {
         push_unique(&root.dir);
+    }
+    for dir in super::orca_quota::collect_orca_claude_watch_dirs() {
+        push_unique(&dir);
     }
     dirs_out
 }
@@ -2551,6 +2594,10 @@ pub fn scan_local_profile_at(ctx: &ProfileContext, now_ms: i64) -> LocalAccountA
     } else {
         None
     };
+    let orca_usage = if ctx.scan_system_env {
+        let active_org = desktop.latest_active_org_prefix.as_deref().or_else(|| desktop.org_id_prefixes.first().map(String::as_str)).or(claude_json.org_uuid_prefix8.as_deref());
+        super::orca_quota::probe_orca_claude_usage_for_org(active_org, ctx.claude_json_path.as_deref())
+    } else { None };
 
     let cli_org = claude_json.org_uuid_prefix8.as_deref();
     let cross_client_org_mismatch = match cli_org {
@@ -2580,6 +2627,7 @@ pub fn scan_local_profile_at(ctx: &ProfileContext, now_ms: i64) -> LocalAccountA
         behavior,
         desktop,
         statusline_usage,
+        orca_usage,
         cross_client_org_mismatch,
         all_observed_org_prefixes: all_orgs.into_iter().collect(),
     }
@@ -2710,6 +2758,47 @@ mod tests {
         let serialized = serde_json::to_string(&report).unwrap();
         assert!(!serialized.contains("SUPER-SECRET"));
         assert!(!serialized.contains("steven.chen88@gmail.com"));
+    }
+
+    #[test]
+    fn jsonl_scan_tolerates_non_utf8_bytes_and_large_file_tail_window() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("projects").join("demo");
+        fs::create_dir_all(&proj).unwrap();
+        let jsonl = proj.join("session.jsonl");
+        let now_ms = now_epoch_ms_i64();
+        let ts1 = DateTime::<Utc>::from_timestamp_millis(now_ms - 600_000).unwrap().to_rfc3339();
+        let ts2 = DateTime::<Utc>::from_timestamp_millis(now_ms - 300_000).unwrap().to_rfc3339();
+        let line1 = format!(
+            "{{\"timestamp\":\"{ts1}\",\"message\":{{\"usage\":{{\"input_tokens\":120,\"output_tokens\":30,\"cache_read_input_tokens\":50}}}}}}\n"
+        );
+        let line3_prefix = format!("{{\"timestamp\":\"{ts2}\",\"note\":\"bad-");
+        let line3_suffix = "-utf8\",\"isSidechain\":true,\"message\":{\"usage\":{\"input_tokens\":200,\"output_tokens\":40,\"cache_read_input_tokens\":10}}}\n";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(line1.as_bytes());
+        raw.extend_from_slice(b"binary-noise-\xff\xfe-not-utf8\n");
+        raw.extend_from_slice(line3_prefix.as_bytes());
+        raw.extend_from_slice(&[0xff, 0xfe]);
+        raw.extend_from_slice(line3_suffix.as_bytes());
+        fs::write(&jsonl, &raw).unwrap();
+
+        let turns = read_jsonl_turns_with_limit(&jsonl, now_ms, MAX_JSONL_STREAM_BYTES)
+            .expect("含非 UTF-8 字节的 .jsonl 不应触发 local_read_failed");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].in_tok, 120);
+        assert_eq!(turns[1].in_tok, 200);
+        assert!(turns[1].is_sidechain);
+
+        let behavior = scan_offline_jsonl_behavior(Some(dir.path()), now_ms);
+        assert_eq!(behavior.last_24h.assistant_turns, 2);
+        assert_eq!(behavior.last_24h.sidechain_turns, 1);
+
+        // 超出流式窗口上限时自动尾扫最新窗口，绝不返回 InvalidData
+        let tail_limit = (line3_prefix.len() + 2 + line3_suffix.len() + 40) as u64;
+        let tail_turns = read_jsonl_turns_with_limit(&jsonl, now_ms, tail_limit)
+            .expect("超限大 .jsonl 必须尾扫降级而非返回 InvalidData");
+        assert_eq!(tail_turns.len(), 1);
+        assert_eq!(tail_turns[0].in_tok, 200);
     }
 }
 

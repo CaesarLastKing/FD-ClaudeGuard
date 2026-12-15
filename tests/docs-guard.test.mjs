@@ -41,7 +41,7 @@ describe("文档结构化、真源唯一与路径守卫", () => {
 
   it("DG-02: AGENTS.md 全仓目录地图与真实一级目录及 docs/ 子目录 100% 同步", () => {
     const agentsText = fs.readFileSync(path.join(ROOT, "AGENTS.md"), "utf8");
-    const ignoredRootDirs = new Set(["node_modules", "dist", ".git", ".github", ".tmp", ".runtime", ".local-private"]);
+    const ignoredRootDirs = new Set(["node_modules", ".vite", "dist", ".git", ".github", ".tmp", ".runtime", ".local-private"]);
 
     const realRootDirs = fs
       .readdirSync(ROOT, { withFileTypes: true })

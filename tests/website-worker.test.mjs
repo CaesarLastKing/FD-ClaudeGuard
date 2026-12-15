@@ -80,6 +80,18 @@ describe("website/worker.js /api/releases 免限流兜底与安全契约", () =>
       false
     );
     assert.equal(
+      isTrustedReleaseDownloadUrl(
+        "https://github.com/CaesarLastKing/FD-ClaudeGuard/releases/download/v0.4.38/%ZZ-setup.exe"
+      ),
+      false
+    );
+    assert.equal(
+      isTrustedReleaseDownloadUrl(
+        "https://github.com/CaesarLastKing/FD-ClaudeGuard/releases/download/v0.4.38/bad%24(whoami)-setup.exe"
+      ),
+      false
+    );
+    assert.equal(
       normalizeLatestJsonFallback({
         version: "../../evil",
         platforms: {

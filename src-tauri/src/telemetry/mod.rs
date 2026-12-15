@@ -49,7 +49,7 @@ static LAST_FEEDBACK_SUCCESS: OnceLock<Mutex<Option<(i64, String)>>> = OnceLock:
 static START_HEARTBEAT_SENT: AtomicBool = AtomicBool::new(false);
 /// start 心跳并发互斥标志（防止多路自检同时并发双发）
 static START_HEARTBEAT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-mod direct_fallback;
+pub(crate) mod direct_fallback;
 /// 实时连接雷达最近一次观测到各端核心 Claude 活跃流量的 Unix 秒时间戳（零锁共享）
 static LAST_WEB_SURFACE_SEEN_UNIX: AtomicI64 = AtomicI64::new(0);
 static LAST_DESKTOP_SURFACE_SEEN_UNIX: AtomicI64 = AtomicI64::new(0);
@@ -115,30 +115,25 @@ pub fn build_fix_failed_telemetry_signature(
 }
 
 /// 判定单条结构化运行日志是否属于应收入工单 `recentToolErrors` 的有效工具报错
-/// - 收录 `ERROR` 与非巡检淘汰类的 `WARN`
-/// - 排除 `module == "node_probe"` 的常规坏节点探活 `WARN`，防止全绿工单被误标为异常
+/// - 收录 `ERROR` 与非巡检/瞬态网络抖动类的 `WARN`
+/// - 排除 `module == "node_probe"`、瞬态 `exit_trace_failed` 与 `probe_cf_body_read_failed` WARN，防止全绿工单被误标为异常
 pub fn is_actionable_tool_error_log(line: &str) -> bool {
     if let Ok(val) = serde_json::from_str::<Value>(line) {
-        let level = val
-            .get("level")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if level == "ERROR" {
-            return true;
-        }
+        let level = val.get("level").and_then(|v| v.as_str()).unwrap_or("").to_ascii_uppercase();
+        if level == "ERROR" { return true; }
         if level == "WARN" {
             let module = val.get("module").and_then(|v| v.as_str()).unwrap_or("");
-            return module != "node_probe";
+            let event = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
+            return module != "node_probe"
+                && !matches!(event, "exit_trace_failed" | "probe_cf_body_read_failed");
         }
         return false;
     }
-
-    if line.contains("\"ERROR\"") {
-        return true;
-    }
+    if line.contains("\"ERROR\"") { return true; }
     if line.contains("\"WARN\"") {
-        return !line.contains("\"module\":\"node_probe\"");
+        return !line.contains("\"module\":\"node_probe\"")
+            && !line.contains("\"event\":\"exit_trace_failed\"")
+            && !line.contains("\"event\":\"probe_cf_body_read_failed\"");
     }
     false
 }
@@ -717,34 +712,59 @@ pub async fn submit_anonymous_feedback_report(
         serde_json::to_string(&payload).map_err(|e| crate::cmd_obs::err("submit_anonymous_feedback_report", format!("序列化脱敏载荷失败: {e}")))?;
     let uploaded_bytes = body_str.len();
 
-    // TELEM-01：Clash 在线时仅经本机代理上报（隐藏住宅真 IP），代理失败不回退直连；仅 Clash 不在线才直连
-    let proxied_resp = if let Some(p_client) = direct_fallback::build_proxied_http_client(
-        snapshot.clash_online,
-        snapshot.clash_port,
-        Duration::from_secs(6),
-    ) {
-        p_client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .body(body_str.clone())
-            .send()
-            .await
-            .map_err(|e| crate::cmd_obs::note("telemetry", "submit_feedback_report", "proxy_send", &format!("经本机代理上报请求失败: {e}"))).ok()
-    } else {
-        None
-    };
-    let resp = match proxied_resp {
-        Some(r) => r,
-        None if !direct_fallback::allow_direct_fallback(snapshot.clash_online) => {
-            return Err(crate::cmd_obs::err("submit_anonymous_feedback_report", "经本机代理上报失败，可稍后重试或改用本地导出脱敏诊断包"));
+    // TELEM-01 三态 Fail-Closed：仅新鲜 ConfirmedOffline 允许直连，Unknown（首检未完成/状态未知/矛盾/过期）或 Online 失败绝不直连
+    let route_state = direct_fallback::resolve_effective_proxy_route_state(
+        snapshot.proxy_route_state,
+        snapshot.proxy_state_observed_at_ms,
+        crate::state::now_epoch_ms(),
+    );
+    let resp = match route_state {
+        direct_fallback::ProxyRouteState::Unknown => {
+            return Err(crate::cmd_obs::err(
+                "submit_anonymous_feedback_report",
+                "本机代理状态尚未确认，按隐私红线拒绝直连上报；请待自检完成后重试或改用本地导出脱敏诊断包",
+            ));
         }
-        None => feedback_http_client()
+        direct_fallback::ProxyRouteState::Online(port) => {
+            let Some(p_client) =
+                direct_fallback::build_proxied_http_client(true, port, Duration::from_secs(6))
+            else {
+                return Err(crate::cmd_obs::err(
+                    "submit_anonymous_feedback_report",
+                    "经本机代理上报失败，可稍后重试或改用本地导出脱敏诊断包",
+                ));
+            };
+            p_client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .body(body_str)
+                .send()
+                .await
+                .map_err(|e| {
+                    crate::cmd_obs::note(
+                        "telemetry",
+                        "submit_feedback_report",
+                        "proxy_send",
+                        &format!("经本机代理上报请求失败: {e}"),
+                    );
+                    crate::cmd_obs::err(
+                        "submit_anonymous_feedback_report",
+                        "经本机代理上报失败，可稍后重试或改用本地导出脱敏诊断包",
+                    )
+                })?
+        }
+        direct_fallback::ProxyRouteState::ConfirmedOffline => feedback_http_client()
             .post(&url)
             .header("Content-Type", "application/json")
             .body(body_str)
             .send()
             .await
-            .map_err(|e| crate::cmd_obs::err("submit_anonymous_feedback_report", format!("连接匿名排障上报服务失败（可改用本地导出脱敏诊断包）：{e}")))?,
+            .map_err(|e| {
+                crate::cmd_obs::err(
+                    "submit_anonymous_feedback_report",
+                    format!("连接匿名排障上报服务失败（可改用本地导出脱敏诊断包）：{e}"),
+                )
+            })?,
     };
 
     let status = resp.status();
@@ -948,42 +968,40 @@ pub async fn flush_telemetry_events_if_enabled(
         "events": batch,
     });
 
-    // TELEM-01：仅 HTTP 2xx 成功后落盘去重集与配额；本机 Clash 在线时优先经代理发送以隐藏宿主机真实公网 IP
-    // 经代理发网放宽至 5s 超时，避免代理高延迟场景下请求已落库却被客户端判超时触发直连重发
-    let proxied_batch_resp = if let Some(p_client) = direct_fallback::build_proxied_http_client(
-        snapshot.clash_online,
-        snapshot.clash_port,
+    // TELEM-01：仅 HTTP 2xx 且响应体 ok==true 才落盘去重与同步事故账本；采用三态路由，Unknown / Online 失败绝不直连
+    let started = std::time::Instant::now();
+    let route_state = direct_fallback::resolve_effective_proxy_route_state(
+        snapshot.proxy_route_state,
+        snapshot.proxy_state_observed_at_ms,
+        crate::state::now_epoch_ms(),
+    );
+    let outcome = direct_fallback::post_json_with_privacy_state(
+        &url,
+        &body,
+        route_state,
         Duration::from_secs(5),
-    ) {
-        p_client.post(&url).json(&body).send().await.map_err(|e| crate::cmd_obs::note("telemetry", "flush_telemetry_events", "proxy_send", &format!("经本机代理批量上报失败: {e}"))).ok()
-    } else {
-        None
-    };
-    let send_res = match proxied_batch_resp {
-        Some(r) => Ok(r),
-        // Clash 在线但代理失败：放弃本批（不落盘去重，下次再报），绝不直连暴露真 IP
-        None if !direct_fallback::allow_direct_fallback(snapshot.clash_online) => return,
-        None => telemetry_http_client().post(&url).json(&body).send().await,
-    };
-    if let Ok(resp) = crate::cmd_obs::tap("telemetry", "flush_telemetry_events", "send", send_res) {
-        if crate::cmd_obs::http_ok("telemetry", "flush_telemetry_events", "status", resp.status().as_u16()) {
-            let store_snapshot = if let Ok(mut store) = dedup_store_mutex().lock() {
-                commit_reported_events(&mut store, &batch, &today, now_unix);
-                Some(store.clone())
-            } else {
-                None
-            };
-            let tool_diag_on = cfg.telemetry_tool_diag_enabled;
-            let sent_for_ledger = batch.clone();
-            let path_opt = dedup_store_path();
-            crate::cmd_obs::swallow("telemetry", "flush_telemetry_events_if_enabled", "spawn_blocking", tokio::task::spawn_blocking(move || {
-                if let (Some(snap_store), Some(path)) = (store_snapshot, path_opt) {
-                    persist_dedup_store_to(&path, &snap_store);
-                }
-                incidents::sync_ledger_after_batch_2xx(tool_diag_on, &sent_for_ledger, now_unix);
-            })
-            .await);
-        }
+        Some(telemetry_http_client()),
+        Duration::from_secs(2),
+    )
+    .await;
+    direct_fallback::log_l2_batch_outcome(&outcome, batch.len(), started.elapsed().as_millis() as u64);
+    if outcome.accepted {
+        let store_snapshot = if let Ok(mut store) = dedup_store_mutex().lock() {
+            commit_reported_events(&mut store, &batch, &today, now_unix);
+            Some(store.clone())
+        } else {
+            None
+        };
+        let tool_diag_on = cfg.telemetry_tool_diag_enabled;
+        let sent_for_ledger = batch.clone();
+        let path_opt = dedup_store_path();
+        crate::cmd_obs::swallow("telemetry", "flush_telemetry_events_if_enabled", "spawn_blocking", tokio::task::spawn_blocking(move || {
+            if let (Some(snap_store), Some(path)) = (store_snapshot, path_opt) {
+                persist_dedup_store_to(&path, &snap_store);
+            }
+            incidents::sync_ledger_after_batch_2xx(tool_diag_on, &sent_for_ledger, now_unix);
+        })
+        .await);
     }
 }
 
@@ -1559,11 +1577,11 @@ pub fn build_wake_preblock_exit_telemetry_event(p: &WakePreblockExitTelemetryPar
     }))
 }
 
-/// 发送一次匿名活跃心跳（启动 / 每 30 分钟 / 退出；严格受用户开关与 FD_TELEMETRY_API_URL=off 约束）
-pub async fn send_anonymous_heartbeat(
+/// 发送一次匿名活跃心跳（启动 / 每 30 分钟 / 退出；严格受用户开关、FD_TELEMETRY_API_URL=off 与三态代理路由约束）
+pub(crate) async fn send_anonymous_heartbeat(
     enabled: bool,
     event: &str,
-    clash_port: Option<u16>,
+    route_state: direct_fallback::ProxyRouteState,
     timeout_ms: u64,
 ) -> bool {
     if !enabled {
@@ -1580,42 +1598,20 @@ pub async fn send_anonymous_heartbeat(
     let url = format!("{}/api/v1/heartbeat", base.trim_end_matches('/'));
     let timeout = Duration::from_millis(timeout_ms.clamp(600, 6000));
 
-    // TELEM-01：1) 无论 start / tick / stop，只要本机 Clash 代理在线，一律优先经本机代理发送心跳（隐藏用户住宅真实公网 IP，防止 stop 退出裸连覆盖云端设备记录）
-    if let Some(port) = clash_port.filter(|p| *p > 0) {
-        let proxy_timeout = if event == "stop" {
-            timeout.min(Duration::from_millis(900))
-        } else {
-            timeout
-        };
-        if let Ok(proxy) = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
-            if let Ok(client) = reqwest::Client::builder()
-                .proxy(proxy)
-                .timeout(proxy_timeout)
-                .build()
-            {
-                if let Ok(resp) = crate::cmd_obs::tap("telemetry", "heartbeat", "proxy_send", client.post(&url).json(&payload).send().await) {
-                    if crate::cmd_obs::http_ok("telemetry", "heartbeat", "proxy_status", resp.status().as_u16()) {
-                        return true;
-                    }
-                }
-            }
-        }
-        // start / tick / stop 一律：已知本机代理在线但请求未达则静默放弃，绝不回退直连暴露真 IP
-        if !direct_fallback::allow_direct_fallback(port > 0) {
-            return false;
-        }
-    }
-
-    // 2) 仅当本机未开启代理时直连兜底一次
-    if let Ok(client) = reqwest::Client::builder().timeout(timeout).build() {
-        if let Ok(resp) = crate::cmd_obs::tap("telemetry", "heartbeat", "direct_send", client.post(&url).json(&payload).send().await) {
-            if crate::cmd_obs::http_ok("telemetry", "heartbeat", "direct_status", resp.status().as_u16()) {
-                return true;
-            }
-        }
-    }
-
-    false
+    // TELEM-01：复用 direct_fallback 三态 Fail-Closed 路由与 ok==true 校验；Unknown 与 Online 失败绝不直连
+    let started = std::time::Instant::now();
+    let proxy_timeout = if event == "stop" { timeout.min(Duration::from_millis(900)) } else { timeout };
+    let outcome = direct_fallback::post_json_with_privacy_state(
+        &url,
+        &payload,
+        route_state,
+        proxy_timeout,
+        None,
+        timeout,
+    )
+    .await;
+    direct_fallback::log_heartbeat_outcome(&outcome, event, started.elapsed().as_millis() as u64);
+    outcome.accepted
 }
 
 /// 纯函数：判定在自检完成后是否应当触发一次 start 心跳（零盲轮询、仅在 12 项必须全部通过后触发）
@@ -1640,7 +1636,10 @@ pub fn mark_start_heartbeat_sent() {
 }
 
 /// P2-5：复用 START_HEARTBEAT_IN_FLIGHT 单飞锁的异步 start 心跳发送（防止 30m 循环与自检事件驱动并发双发 start）
-pub async fn try_send_start_heartbeat_once(clash_port: Option<u16>, timeout_ms: u64) -> bool {
+pub(crate) async fn try_send_start_heartbeat_once(
+    route_state: direct_fallback::ProxyRouteState,
+    timeout_ms: u64,
+) -> bool {
     if START_HEARTBEAT_SENT.load(Ordering::Acquire) {
         return true;
     }
@@ -1649,7 +1648,7 @@ pub async fn try_send_start_heartbeat_once(clash_port: Option<u16>, timeout_ms: 
     else {
         return false;
     };
-    let ok = send_anonymous_heartbeat(true, "start", clash_port, timeout_ms).await;
+    let ok = send_anonymous_heartbeat(true, "start", route_state, timeout_ms).await;
     if ok {
         START_HEARTBEAT_SENT.store(true, Ordering::Release);
     }
@@ -1659,9 +1658,9 @@ pub async fn try_send_start_heartbeat_once(clash_port: Option<u16>, timeout_ms: 
 /// 自检完成 / 12 项全部通过后的唯一事件驱动 start 心跳入口：
 /// - 未开启开关、已成功发送过、正在发送中、或必须项未全绿时直接跳过；
 /// - 若发送失败则仅释放并发锁，绝不做定时盲重试，静待下次自检完成且必须项全绿时再试。
-pub fn trigger_start_heartbeat_if_preflight_passed(
+pub(crate) fn trigger_start_heartbeat_if_preflight_passed(
     enabled: bool,
-    clash_port: Option<u16>,
+    route_state: direct_fallback::ProxyRouteState,
     must_passed: u32,
     must_total: u32,
 ) {
@@ -1687,7 +1686,7 @@ pub fn trigger_start_heartbeat_if_preflight_passed(
         tauri::async_runtime::spawn(async move {
             let _guard = guard;
             persist_activity_tracker();
-            let ok = send_anonymous_heartbeat(true, "start", clash_port, 4000).await;
+            let ok = send_anonymous_heartbeat(true, "start", route_state, 4000).await;
             if ok {
                 START_HEARTBEAT_SENT.store(true, Ordering::Release);
             }
@@ -1695,13 +1694,16 @@ pub fn trigger_start_heartbeat_if_preflight_passed(
     }
     #[cfg(test)]
     {
-        let _ = clash_port;
+        let _ = route_state;
         drop(direct_fallback::InFlightGuard::adopt(&START_HEARTBEAT_IN_FLIGHT));
     }
 }
 
 /// 退出前尽力发送一次 stop 心跳（严格 1.2 秒硬上限，必须在隐藏窗口与托盘后调用，确保零体感卡顿）
-pub fn send_shutdown_heartbeat_blocking(enabled: bool, clash_port: Option<u16>) {
+pub(crate) fn send_shutdown_heartbeat_blocking(
+    enabled: bool,
+    route_state: direct_fallback::ProxyRouteState,
+) {
     persist_activity_tracker();
     if !enabled || telemetry_api_endpoint().is_none() {
         return;
@@ -1709,7 +1711,7 @@ pub fn send_shutdown_heartbeat_blocking(enabled: bool, clash_port: Option<u16>) 
     tauri::async_runtime::block_on(async {
         let _ = tokio::time::timeout(
             Duration::from_millis(1200),
-            send_anonymous_heartbeat(true, "stop", clash_port, 1000),
+            send_anonymous_heartbeat(true, "stop", route_state, 1000),
         )
         .await;
     });

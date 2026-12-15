@@ -241,3 +241,156 @@ fn p1_4_masks_both_current_and_locked_private_nodes_and_enforces_hard_3072b_fall
         "超大扩展字段下整条事件仍须 <= 3072B，实际 {final_bytes}B"
     );
 }
+
+#[test]
+fn node_geo_transient_jitter_under_120s_does_not_trigger_persistent_fail_but_cf403_does() {
+    let mut states: HashMap<String, PersistentFailState> = HashMap::new();
+    let mut snap = build_initial_snapshot(&AppConfig::default());
+    snap.clash_online = true;
+    snap.current_node = "UnitedStates 02".into();
+    snap.region_code = "US".into();
+    let mk_item = |id: &str, status: CheckStatus, summary: &str| PreflightItem {
+        id: id.into(),
+        part: CheckPart::Must,
+        cat: "proxy".into(),
+        icon: "geo".into(),
+        mode: "auto".into(),
+        title: id.into(),
+        status,
+        summary: summary.into(),
+        evidence: summary.into(),
+        guide: String::new(),
+        fix_label: None,
+        is_kill_item: false,
+        is_failover: false,
+    };
+    let mk_geo_fail = |summary: &str| PreflightReport {
+        checked_at: "2026-12-14T09:00:00Z".into(),
+        stage: "preflight".into(),
+        items: vec![
+            mk_item("node_proxy", CheckStatus::Ok, "ok"),
+            mk_item("node_geo", CheckStatus::Fail, summary),
+        ],
+    };
+
+    let t0: DateTime<Utc> = "2026-12-14T09:00:00Z".parse().unwrap();
+    let t_18s: DateTime<Utc> = "2026-12-14T09:00:18Z".parse().unwrap();
+    let t_125s: DateTime<Utc> = "2026-12-14T09:02:05Z".parse().unwrap();
+    let jitter_rep = mk_geo_fail("探测 Anthropic API 达总预算截止 (7502ms/7500ms)");
+
+    // 第 1 次瞬态超时：不触发
+    assert!(evaluate_persistent_must_fail_with_state(&mut states, &jitter_rep, &snap, t0).is_none());
+    // 18 秒后第 2 次瞬态超时（未满 120s 持续窗口）：仍不触发，防 18s 抖动误报云端
+    assert!(evaluate_persistent_must_fail_with_state(&mut states, &jitter_rep, &snap, t_18s).is_none());
+    // 持续超过 120 秒后再次失败：认定为持续故障，触发上报
+    let ev = evaluate_persistent_must_fail_with_state(&mut states, &jitter_rep, &snap, t_125s)
+        .expect("持续超过 120s 的 node_geo 失败应触发上报");
+    assert_eq!(ev["tag"], "node_geo");
+
+    // 明确命中 CF 403 拉黑：即使间隔 18 秒，连续 2 次立即上报
+    states.clear();
+    let cf_rep = mk_geo_fail("CF 403 已拉黑 (HTTP 403, server=cloudflare)");
+    assert!(evaluate_persistent_must_fail_with_state(&mut states, &cf_rep, &snap, t0).is_none());
+    let ev_cf = evaluate_persistent_must_fail_with_state(&mut states, &cf_rep, &snap, t_18s)
+        .expect("CF 403 拉黑应连续 2 次立即上报");
+    assert_eq!(ev_cf["tag"], "node_geo");
+}
+
+#[test]
+fn node_geo_negated_cf403_wording_does_not_bypass_120s_window() {
+    let mut states: HashMap<String, PersistentFailState> = HashMap::new();
+    let mut snap = build_initial_snapshot(&AppConfig::default());
+    snap.clash_online = true;
+    snap.current_node = "UnitedStates 02".into();
+    snap.region_code = "US".into();
+    let mk_item = |id: &str, status: CheckStatus, summary: &str, evidence: &str| PreflightItem {
+        id: id.into(),
+        part: CheckPart::Must,
+        cat: "proxy".into(),
+        icon: "geo".into(),
+        mode: "auto".into(),
+        title: id.into(),
+        status,
+        summary: summary.into(),
+        evidence: evidence.into(),
+        guide: String::new(),
+        fix_label: None,
+        is_kill_item: false,
+        is_failover: false,
+    };
+    let rep = PreflightReport {
+        checked_at: "2026-12-14T09:00:00Z".into(),
+        stage: "preflight".into(),
+        items: vec![
+            mk_item("node_proxy", CheckStatus::Ok, "ok", "ok"),
+            mk_item(
+                "node_geo",
+                CheckStatus::Fail,
+                "出口地理探针瞬态超时",
+                "可达 (TLS 正常 · 无认证响应 HTTP 404 · 非 CF 403)",
+            ),
+        ],
+    };
+
+    let t0: DateTime<Utc> = "2026-12-14T09:00:00Z".parse().unwrap();
+    let t_18s: DateTime<Utc> = "2026-12-14T09:00:18Z".parse().unwrap();
+    let t_125s: DateTime<Utc> = "2026-12-14T09:02:05Z".parse().unwrap();
+
+    assert!(evaluate_persistent_must_fail_with_state(&mut states, &rep, &snap, t0).is_none());
+    assert!(
+        evaluate_persistent_must_fail_with_state(&mut states, &rep, &snap, t_18s).is_none(),
+        "否定语境「非 CF 403」绝不可误判为 CF 403 拉黑从而绕过 120s 窗口"
+    );
+    let ev = evaluate_persistent_must_fail_with_state(&mut states, &rep, &snap, t_125s)
+        .expect("满 120s 窗口后应正常上报持续失败");
+    assert_eq!(ev["tag"], "node_geo");
+}
+
+#[test]
+fn node_geo_clock_rollback_reanchors_first_failed_without_false_trigger_or_stall() {
+    let mut states: HashMap<String, PersistentFailState> = HashMap::new();
+    let mut snap = build_initial_snapshot(&AppConfig::default());
+    snap.clash_online = true;
+    snap.current_node = "UnitedStates 02".into();
+    snap.region_code = "US".into();
+    let mk_item = |id: &str, status: CheckStatus, summary: &str| PreflightItem {
+        id: id.into(),
+        part: CheckPart::Must,
+        cat: "proxy".into(),
+        icon: "geo".into(),
+        mode: "auto".into(),
+        title: id.into(),
+        status,
+        summary: summary.into(),
+        evidence: summary.into(),
+        guide: String::new(),
+        fix_label: None,
+        is_kill_item: false,
+        is_failover: false,
+    };
+    let rep = PreflightReport {
+        checked_at: "2026-12-14T09:05:00Z".into(),
+        stage: "preflight".into(),
+        items: vec![
+            mk_item("node_proxy", CheckStatus::Ok, "ok"),
+            mk_item("node_geo", CheckStatus::Fail, "探测 Anthropic API 超时"),
+        ],
+    };
+
+    let t0: DateTime<Utc> = "2026-12-14T09:05:00Z".parse().unwrap();
+    let t_rolled_back: DateTime<Utc> = "2026-12-14T09:00:00Z".parse().unwrap();
+    let t_after_reanchor_125s: DateTime<Utc> = "2026-12-14T09:02:05Z".parse().unwrap();
+
+    // 第 1 次失败记录 t0
+    assert!(evaluate_persistent_must_fail_with_state(&mut states, &rep, &snap, t0).is_none());
+    // 时钟回拨 5 分钟：必须重锚 first_failed_unix 为回拨后时间且不误触发
+    assert!(
+        evaluate_persistent_must_fail_with_state(&mut states, &rep, &snap, t_rolled_back).is_none(),
+        "时钟回拨瞬间 span=0，不得误触发"
+    );
+    assert_eq!(states["node_geo"].first_failed_unix, t_rolled_back.timestamp());
+    // 从重锚时刻起满 125s（此时仍早于原 t0）：不再被未来时间戳永久卡死，正常触发上报
+    let ev = evaluate_persistent_must_fail_with_state(&mut states, &rep, &snap, t_after_reanchor_125s)
+        .expect("重锚后持续满 120s 应正常触发，不得因原未来时间戳永久延长");
+    assert_eq!(ev["tag"], "node_geo");
+}

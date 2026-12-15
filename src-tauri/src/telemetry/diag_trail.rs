@@ -355,9 +355,43 @@ pub fn attach_diag_context_and_enforce_budget(
     }
 }
 
-/// 纯函数：观测单轮预检结果，更新连续失败计数表并在同一非离线必检项连续 `>= 2` 次 `Fail` 时产出 `preflight_must_persistent_fail`
-pub fn evaluate_persistent_must_fail_with_streaks(
-    streaks: &mut HashMap<String, u32>,
+/// 节点可达性（`node_geo`）常规网络抖动判定为持久化故障的最小持续时长（120 秒）：
+/// 避免 18 秒级别的跨洋瞬态抖动误记为持久化故障并紧接着回传伪恢复回执。
+pub const PERSISTENT_NODE_GEO_MIN_SPAN_SECS: i64 = 120;
+
+/// 单个必检项的连续失败跟踪状态（次数 + 首次失败时间）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistentFailState {
+    pub count: u32,
+    pub first_failed_unix: i64,
+}
+
+fn is_explicit_cf_block(summary: &str, evidence: &str) -> bool {
+    let mut hay = format!("{summary} {evidence}").to_ascii_lowercase();
+    for neg in [
+        "非 cf 403",
+        "非cf 403",
+        "非 cf_403",
+        "非cf_403",
+        "非 cloudflare 403",
+        "非cloudflare 403",
+        "无拉黑",
+        "未拉黑",
+        "非拉黑",
+    ] {
+        hay = hay.replace(neg, "");
+    }
+    hay.contains("cf 403")
+        || hay.contains("cf_403")
+        || hay.contains("cloudflare 403")
+        || hay.contains("已拉黑")
+}
+
+/// 纯函数：带持续时间窗约束的连续失败判定（生产入口）：
+/// - `node_geo` 常规超时/抖动须同时满足连续失败 `>= 2` 次且距首次失败 `>= 120s` 才上报；
+/// - `node_geo` 明确命中 CF 403 拉黑或其他必检配置故障保持连续 `>= 2` 次即上报。
+pub fn evaluate_persistent_must_fail_with_state(
+    states: &mut HashMap<String, PersistentFailState>,
     report: &PreflightReport,
     snapshot: &GuardSnapshot,
     now_utc: DateTime<Utc>,
@@ -368,10 +402,11 @@ pub fn evaluate_persistent_must_fail_with_streaks(
         .any(|i| i.id == "node_proxy" && i.status == CheckStatus::Fail);
     // Clash 未启动离线时跳过下游级联失败，避免用户未开代理软件时产生无意义持续失败上报
     if !snapshot.clash_online || proxy_item_failed {
-        streaks.clear();
+        states.clear();
         return None;
     }
 
+    let now_unix = now_utc.timestamp();
     let mut status_map = Map::new();
     let mut triggered_item = None;
     for item in report.items.iter().filter(|i| i.part == CheckPart::Must) {
@@ -386,13 +421,25 @@ pub fn evaluate_persistent_must_fail_with_streaks(
             continue;
         }
         if item.status == CheckStatus::Fail {
-            let count = streaks.entry(item.id.clone()).or_insert(0);
-            *count = count.saturating_add(1);
-            if *count >= 2 && triggered_item.is_none() {
-                triggered_item = Some((item, *count));
+            let entry = states
+                .entry(item.id.clone())
+                .or_insert(PersistentFailState {
+                    count: 0,
+                    first_failed_unix: now_unix,
+                });
+            entry.count = entry.count.saturating_add(1);
+            if now_unix < entry.first_failed_unix {
+                entry.first_failed_unix = now_unix;
+            }
+            let span_secs = now_unix.saturating_sub(entry.first_failed_unix);
+            let needs_span_guard = item.id == "node_geo"
+                && !is_explicit_cf_block(&item.summary, &item.evidence);
+            let span_ready = !needs_span_guard || span_secs >= PERSISTENT_NODE_GEO_MIN_SPAN_SECS;
+            if entry.count >= 2 && span_ready && triggered_item.is_none() {
+                triggered_item = Some((item, entry.count));
             }
         } else {
-            streaks.remove(&item.id);
+            states.remove(&item.id);
         }
     }
 
@@ -437,18 +484,46 @@ pub fn evaluate_persistent_must_fail_with_streaks(
     })))
 }
 
-/// 进程级全局连续失败检测入口
+/// 纯函数（兼容旧签名）：观测单轮预检结果，更新连续失败计数表并在同一非离线必检项连续 `>= 2` 次 `Fail` 时产出 `preflight_must_persistent_fail`
+pub fn evaluate_persistent_must_fail_with_streaks(
+    streaks: &mut HashMap<String, u32>,
+    report: &PreflightReport,
+    snapshot: &GuardSnapshot,
+    now_utc: DateTime<Utc>,
+) -> Option<Value> {
+    let now_unix = now_utc.timestamp();
+    let mut states: HashMap<String, PersistentFailState> = streaks
+        .iter()
+        .map(|(k, &v)| {
+            (
+                k.clone(),
+                PersistentFailState {
+                    count: v,
+                    first_failed_unix: now_unix - PERSISTENT_NODE_GEO_MIN_SPAN_SECS,
+                },
+            )
+        })
+        .collect();
+    let out = evaluate_persistent_must_fail_with_state(&mut states, report, snapshot, now_utc);
+    streaks.clear();
+    for (k, st) in states {
+        streaks.insert(k, st.count);
+    }
+    out
+}
+
+/// 进程级全局连续失败检测入口（带 `node_geo` 120 秒瞬态抖动防误报窗口）
 pub fn observe_preflight_for_persistent_fail(
     report: &PreflightReport,
     snapshot: &GuardSnapshot,
     now_utc: DateTime<Utc>,
 ) -> Option<Value> {
-    static STREAKS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
-    let mutex = STREAKS.get_or_init(|| Mutex::new(HashMap::new()));
+    static STATES: OnceLock<Mutex<HashMap<String, PersistentFailState>>> = OnceLock::new();
+    let mutex = STATES.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut guard) = mutex.lock() else {
         return None;
     };
-    evaluate_persistent_must_fail_with_streaks(&mut guard, report, snapshot, now_utc)
+    evaluate_persistent_must_fail_with_state(&mut guard, report, snapshot, now_utc)
 }
 
 /// 构造节点锁定恢复失败 L2 诊断事件（`node_lock_restore_failed`）

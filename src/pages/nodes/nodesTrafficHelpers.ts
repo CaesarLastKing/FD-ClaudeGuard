@@ -2,13 +2,38 @@ import { extractRegionCode, isSameRegionSwitch } from "@/lib/protocol";
 import type { ClaudeConn, NodeItem } from "@/types/guard";
 
 export type NodeFilterTab = "usable" | "fixed" | "same" | "quarantine";
-export type FlowFilterTab = "all" | "client" | "web" | "anomaly" | "rejected" | "unlisted";
-export type ClientSurfaceKind = "desktop" | "cli" | "web" | "unknown";
+export type FlowFilterTab = "all" | "orca" | "client" | "cli" | "web" | "anomaly" | "rejected" | "unlisted";
+export type ClientSurfaceKind = "desktop" | "orca" | "cli" | "web" | "unknown";
 
 const BROWSER_PROC_RE =
   /^(chrome|msedge|firefox|brave|opera|arc|vivaldi|chromium|zen|waterfox|floorp|thorium|centbrowser|360chrome|360se|qqbrowser|yandex|safari)(\.exe)?$/i;
 const CLI_PROC_RE =
   /^(node|bun|deno|claude-code|pwsh|powershell|wt|cmd|code|cursor|windsurf)(\.exe)?$/i;
+const ORCA_PROC_RE = /^(orca|orca-sidecar|orca-ide|orca-dev)(\.exe)?$/i;
+
+/** 判断单条连接属于核心域（Claude/OAuth/KYC/已收编）还是附属工具域（GitHub 等进程兜底或遥测） */
+export function resolveConnDomainKind(c: ClaudeConn): "core" | "aux" {
+  if (c.domainKind === "core" || c.domainKind === "aux") {
+    return c.domainKind;
+  }
+  if (
+    c.isUnlistedDomain ||
+    c.domainCategory === "telemetry" ||
+    c.domainCategory === "unknown_new" ||
+    c.domainCategory === "local_ip"
+  ) {
+    return "aux";
+  }
+  return "core";
+}
+
+/** 格式化已结束短连接的相对结束时间（如「刚刚结束」/「2m 前结束」） */
+export function formatEndedAgo(endedAtMs: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.floor((nowMs - endedAtMs) / 1000));
+  if (diffSec < 60) return `${Math.max(1, diffSec)}s 前结束`;
+  const mins = Math.floor(diffSec / 60);
+  return `${mins}m 前结束`;
+}
 
 /** 解析单条实时连接的端来源分类（优先使用后端结构化字段，缺失时按进程名兜底） */
 export function resolveConnClientSurface(c: ClaudeConn): {
@@ -23,11 +48,14 @@ export function resolveConnClientSurface(c: ClaudeConn): {
   let kind: ClientSurfaceKind = "unknown";
   if (
     c.clientSurface === "desktop" ||
+    c.clientSurface === "orca" ||
     c.clientSurface === "cli" ||
     c.clientSurface === "web" ||
     c.clientSurface === "unknown"
   ) {
     kind = c.clientSurface;
+  } else if (ORCA_PROC_RE.test(cleanProcess)) {
+    kind = "orca";
   } else if (rawProc.includes("网页端") || BROWSER_PROC_RE.test(cleanProcess)) {
     kind = "web";
   } else if (CLI_PROC_RE.test(cleanProcess)) {
@@ -39,19 +67,25 @@ export function resolveConnClientSurface(c: ClaudeConn): {
   const label =
     c.clientSurfaceLabel && c.clientSurfaceLabel.trim()
       ? c.clientSurfaceLabel.trim()
+      : kind === "orca"
+      ? ORCA_PROC_RE.test(cleanProcess)
+        ? "Orca"
+        : "Orca CLI"
       : kind === "desktop"
-      ? "客户端"
+      ? "桌面端"
       : kind === "cli"
-      ? "CLI"
+      ? "独立 CLI"
       : kind === "web"
       ? "网页端"
       : "未识别";
 
   const tipDesc =
-    kind === "desktop"
+    kind === "orca"
+      ? `Orca 协作端（${cleanProcess}）`
+      : kind === "desktop"
       ? `桌面客户端（${cleanProcess}）`
       : kind === "cli"
-      ? `CLI / 终端（${cleanProcess}）`
+      ? `独立 CLI / 终端（${cleanProcess}）`
       : kind === "web"
       ? `浏览器网页端（${cleanProcess}）`
       : `未识别来源（短连接或 TUN 未上报进程名：${cleanProcess}）`;
@@ -89,7 +123,7 @@ export function getGeminiBadgeTip(status: string, label: string): string {
     label.includes("限区") ||
     label.includes("送中")
   ) {
-    return "AGY 限区（标记风险 · 不禁用）：Google 将该节点出口识别为中国香港或受限地区（如跳转 google.com.hk / 返回地区不支持），说明该 IP 在 Google 侧存在地区混杂或送中风险，Antigravity (AGY) 不可用；但实测 Claude 畅通，故仅标记风险、允许继续用于 Claude。";
+    return "AGY 限区（标记风险 · 不禁用）：Google 将该节点出口识别为中国香港或受限地区（如跳转 google.com.hk / 返回地区不支持），说明该 IP 在 Google 侧存在地区混杂或误判为受限区风险，Antigravity (AGY) 不可用；但实测 Claude 畅通，故仅标记风险、允许继续用于 Claude。";
   }
   if (status === "ok") {
     return "Google Antigravity (AGY) 地区准入附带参考探针实测放行可用。";
@@ -245,6 +279,27 @@ export function isSameRegionNode(
   return isSameRegionSwitch(curName, targetName);
 }
 
+/** 节点列表统一排序：当前锁定置顶 → 同区优先 → 速度（延迟低优先）→ 综合评分（高优先）→ 名称 */
+export function sortNodesForDisplay(
+  nodes: NodeItem[],
+  curItem: NodeItem | undefined,
+  curName: string
+): NodeItem[] {
+  const effectiveDelay = (n: NodeItem): number =>
+    n.delayMs !== null && n.delayMs > 0 ? n.delayMs : Number.POSITIVE_INFINITY;
+  return [...nodes].sort((a, b) => {
+    if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+    const sameA = isSameRegionNode(curItem, curName, a, a.name);
+    const sameB = isSameRegionNode(curItem, curName, b, b.name);
+    if (sameA !== sameB) return sameA ? -1 : 1;
+    const dA = effectiveDelay(a);
+    const dB = effectiveDelay(b);
+    if (dA !== dB) return dA < dB ? -1 : 1;
+    if (b.score !== a.score) return b.score - a.score;
+    return a.name.localeCompare(b.name);
+  });
+}
+
 /** 严格判定节点是否已通过 v3 深度核验且属于「固定单 IP」（无禁区、无拉黑、无多 IP 动态轮询池、无跨区分流、24h 0 漂移、真实 ASN 已核验） */
 export function isVerifiedFixedSingleIpNode(n: NodeItem): boolean {
   if (n.blocked || n.cfBlocked) return false;
@@ -336,7 +391,7 @@ export function resolveNodeExitAttribute(
       title: "动态解锁池",
       sub: targetCc ? `Claude 分流 → ${targetCc}` : `跨区多 IP (${multiIpCount} 个)`,
       titleColor: "var(--text-1)",
-      subColor: "var(--warning-fg)",
+      subColor: "var(--text-3)",
       tip: `机场服务端已将 Claude 流量分流至 ${targetCc || "海外"} 合规解锁池（独立采样命中 ${multiIpCount} 个出口 IP）。\n安全性：均为海外合规支持区，无本机真实 IP 泄漏风险；如需出口 IP 长期恒定不轮换，可筛选「固定单 IP」节点。`,
     };
   }
@@ -346,7 +401,7 @@ export function resolveNodeExitAttribute(
       title: "动态轮询池",
       sub: `同区多 IP (${multiIpCount} 个)`,
       titleColor: "var(--text-1)",
-      subColor: "var(--warning-fg)",
+      subColor: "var(--text-3)",
       tip: `3 次独立连接采样命中 ${multiIpCount} 个同地区不同出口 IP，属于机场负载均衡池。\n安全性：属地一致且无本机真实 IP 泄漏风险；如需严格单 IP 恒定可筛选「固定单 IP」节点。`,
     };
   }
@@ -356,7 +411,7 @@ export function resolveNodeExitAttribute(
       title: "跨区分流",
       sub: targetCc ? `Claude 出口 → ${targetCc}` : "与常规出口不同区",
       titleColor: "var(--text-1)",
-      subColor: "var(--warning-fg)",
+      subColor: "var(--text-3)",
       tip: `${detail || "Claude 实际出口与常规出口属地不一致"}\n安全性：出口固定且位于海外支持区，无本机真实 IP 泄漏风险；如需常规出口与 Claude 出口同国一致，可筛选「固定单 IP」节点。`,
     };
   }
@@ -392,7 +447,7 @@ export function resolveNodeExitAttribute(
   return {
     title: "固定单 IP",
     sub: "直出一致",
-    titleColor: "var(--ok-fg)",
+    titleColor: "var(--text-1)",
     subColor: "var(--text-3)",
     tip: "3 次独立连接采样出口 IP 100% 恒定，且常规出口与 Claude 实际出口同国直出一致、24h 0 漂移。",
   };

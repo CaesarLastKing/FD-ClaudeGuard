@@ -7,7 +7,7 @@
 //! 2. 独立连接池 + 宽松超时 + 1 次冷握手重试（`6s -> 7s`），与 Claude 探针同级韧性，
 //!    彻底根治高延迟住宅节点（~300ms）切节点后因 4s 超时批量误判「AGY 待测」的问题。
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::classify_gemini_probe_response;
 
@@ -123,6 +123,7 @@ async fn run_single_agy_probe_attempt(
     };
 
     let google_geo_fut = async {
+        let t0 = Instant::now();
         match client.head(AGY_GOOGLE_GEO_URL).send().await {
             Ok(resp) => resp
                 .headers()
@@ -131,13 +132,18 @@ async fn run_single_agy_probe_attempt(
                 .map(is_google_cn_or_hk_redirect)
                 .unwrap_or(false),
             Err(e) => {
-                super::log_throttle::swallow_classified("agy_google_geo_probe_failed", &e);
+                super::log_throttle::swallow_reqwest(
+                    "agy_google_geo_probe_failed",
+                    &e,
+                    Some(t0.elapsed().as_millis() as u64),
+                );
                 false
             }
         }
     };
 
     let api_fut = async {
+        let t0 = Instant::now();
         match client.get(AGY_GENERATIVE_API_URL).send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
@@ -147,25 +153,38 @@ async fn run_single_agy_probe_attempt(
                         .map(|target| (status, target, String::new()));
                 }
                 let final_url = resp.url().to_string();
-                let body = resp
-                    .text()
-                    .await
-                    .unwrap_or_else(|e| super::log_throttle::body_read_failed("agy_api_probe_body", &e));
+                let body = resp.text().await.unwrap_or_else(|e| {
+                    super::log_throttle::swallow_reqwest(
+                        "agy_api_probe_body",
+                        &e,
+                        Some(t0.elapsed().as_millis() as u64),
+                    );
+                    String::new()
+                });
                 let snippet: String = body.chars().take(1200).collect();
                 Some((status, final_url, snippet))
             }
             Err(e) => {
-                super::log_throttle::swallow_classified("agy_api_probe_failed", &e);
+                super::log_throttle::swallow_reqwest(
+                    "agy_api_probe_failed",
+                    &e,
+                    Some(t0.elapsed().as_millis() as u64),
+                );
                 None
             }
         }
     };
 
     let cloudcode_fut = async {
+        let t0 = Instant::now();
         match client.get(AGY_CLOUDCODE_URL).send().await {
             Ok(r) => classify_cloudcode_status(r.status().as_u16(), location_header(&r)),
             Err(e) => {
-                super::log_throttle::swallow_classified("agy_cloudcode_probe_failed", &e);
+                super::log_throttle::swallow_reqwest(
+                    "agy_cloudcode_probe_failed",
+                    &e,
+                    Some(t0.elapsed().as_millis() as u64),
+                );
                 None
             }
         }

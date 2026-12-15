@@ -7,6 +7,27 @@
 
 ---
 
+## [0.5.17] - 2026-12-14
+
+### [重要][安全][体验] 隐私出站全链路锁代理、控制端结构化三态发现、Orca 会话额度被动同步、15m 短连接留痕及双端一致性加固
+- **隐私红线与日志脱敏加固（`TELEM-01` / `endpoint_probe` / `sanitize_ext`）**：
+  - 祈愿投票、L2 遥测、反馈工单与匿名心跳全链路升级为控制端三态发现 `EndpointDiscoveryResult` / `ControllerProbe`（`Present / ConfirmedAbsent / Indeterminate`，Windows 命名管道与 HTTP `/version` 均保留结构化底层错误：仅 `open` 阶段明确 `ErrorKind::NotFound` 且 `raw_os_error == Some(2)` 才判 `ConfirmedAbsent`，彻底杜绝 `os error 230/231/232/233` 误匹配及打开后读写报错误判；目录枚举改用显式逐项校验杜绝 `.flatten()` 吞错，支持多候选部分成功）+ 端口三态探测 `LocalPortProbe`（`Open / Refused / Indeterminate`）+ 出站三态路由 `ProxyRouteState` 与以探测开始时刻起算的 5 分钟离线新鲜度守卫；同步新增 `proxy_obs_seq` 单调代际守卫，雷达观测到代理恢复上线瞬间失效旧离线凭证并阻断旧离线快照晚到倒灌，确保仅控制端明确缺失且端口明确 `ConnectionRefused` 且在新鲜度窗口内才允许直连，任何探测超时/请求错误/信号矛盾/过期旧离线/端口为 0/首检未完成一律 Fail-Closed 拒绝直连（杜绝暴露住宅真 IP），且仅在 HTTP 2xx 且响应 JSON 显式返回 `"ok": true` 时落盘入账；常规唤醒/切网正常恢复不再消耗每日 L2 故障配额；
+  - 新增 `logger::sanitize_ext`：对 JSON 实施键名+值及容器（数组/嵌套对象/数字值）递归透传脱敏（命中 `secret`/`password`/`token`/`cookie`/`privateKey`/`cf_clearance` 等强制掩码，安全统计/布尔豁免严格限定数值与布尔类型，拦截 `tokenCode` 字符串与敏感容器内数字并保真 `tokenCount`/`hasToken`），分享 URI 脱敏前置至邮箱/IP 之前消除尖括号截断，支持含空格/括号/标点/末尾 `/Users/<name>` 路径脱敏（不误伤 URL 小写 `/users/`）与按需缓存自定义 `CLAUDE_CONFIG_DIR`；
+  - AI 工具箱祈愿池升级为严格云端回执事务 + 跨文档唯一 `nonce` 防跨 iframe 重载串单：提交中防重复点击且不提前扣额落盘，仅收到同源匹配 `requestId` 且 `ok === true` 回执才入账一次，云端拒绝或超时绝不扣减今日次数并保留草稿支持重试。
+- **Orca 协同识别、15 分钟短连接留痕与 30 分钟省流巡检**：
+  - 实时进程雷达与连接解析识别 Orca 托管 Claude CLI（支持 `Orca.exe`/`orca-sidecar.exe`/`orca-terminal-host.exe`），后代强杀白名单纳入 Orca 进程防止误伤宿主，多端并发防连接串标且纯浏览器连接零 Win32 扫描开销；新增 `account_audit::orca_quota` 零外网被动额度源（零子进程纯只读 `orca-usage-readings.json` 采集 + 重解析点校验 + 多账号 `org_prefix8` 强归属零串账，仅运行 Orca 时触发、复用 20s 尾沿静默防抖与 60s 冷却、严格物理上界与同号择新）；
+  - `SnapshotStore` 新增进程观测单调序号 `proc_obs_seq` 防耗时预检旧快照回写覆盖雷达新观察，预检同瞬间原子采集宿主分项并由前后端统一钳位上限；
+  - 新增 `killswitch::recent_history` 15 分钟短连接滚动历史（防墙钟回拨与长采集空窗复活失真），解决 CLI/Orca 短连接瞬间归零盲区且严格隔离活跃未确认异常与熔断计数；新增核心域/附属域显示开关与多端筛选 Tab 归零自动回退；
+  - 定时全量外网巡检改为锚定 `next_full_audit_epoch_ms`（0 进程+托盘隐藏待机暂停、深度审计自动顺延、活跃/前台每 30 分钟复核），同步对齐控制台倒计时与托盘恢复/外部启动（含 `WarnOnly`）即时过期复检。
+- **探针诊断、HUD 工具窗与全站交互体验**：
+  - 新增 `hud_window` 模块且 HUD 默认 `visible: false`，通过 Win32 `WS_EX_TOOLWINDOW` 风格就绪后再显隐，彻底消除启动闪框与任务栏残留；
+  - 托盘右键菜单隐藏 CPU/内存资源状态项，保持菜单清爽并消除单核 CPU% 与任务管理器口径偏差；
+  - API 可达性探针总预算放宽至 7500ms（单轮 3500ms），`node_geo` 持续故障判定增加 120s 抖动窗口（排除 `"非 CF 403"` 反向误判并支持时钟回拨重锚）；Mihomo/Preflight 补齐 `reqwest::Error` 结构化分类、多层 `source()` 原因链与精确耗时埋点，CF 挑战探针改用 8KB 有界流式读取；日志去重键升级至 5 元组并写入摘要 `meta`；
+  - 节点列表排序统一为「当前锁定置顶 → 同区优先 → 延迟升序 → 评分降序 → 名称」（修复多无延迟节点 `NaN` 排序与过度标黄）；全站浅/暗主题与状态色克制降噪，账号审计展开行采用通栏微抬升零嵌套边框；
+  - 统一双端清理后封号组织锁存失效原语（仅清桌面端时跨阶段幂等保留 CLI 残留被封组织）、升级活跃 `.jsonl` 会话为 64 MiB 流式容错尾扫（消除超大/含非 UTF-8 字节会话反复触发 `local_read_failed` 告警）；前端重构并发已读精准回滚（`AckConcurrencyTracker`）、`excludeCritical` 非危急已读同步及静默更新在途的手动检查更新即时穿透反馈。
+
+---
+
 ## [0.5.8] - 2026-12-13
 
 ### [重要][安全] 核心防封裁决根治、三端日志单行分类防连坐与云端免日志自闭环诊断回执

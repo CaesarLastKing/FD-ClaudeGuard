@@ -18,7 +18,7 @@ const MAX_PENDING_SUMMARY_DIRS: usize = 16;
 /// FIX-01：被淘汰目录的自身溢出/IO 故障状态隔离缓存上限（仅同目录重开时恢复，绝不污染其他健康目录）
 const MAX_EVICTED_DIR_STATES: usize = 64;
 
-/// 高频同类 WARN/ERROR 折叠槽位（按 (dir, level, module, msg) 分桶，使用单调 Instant 防墙钟回拨）
+/// 高频同类 WARN/ERROR 折叠槽位（按 (dir, level, module, event, msg) 分桶，使用单调 Instant 防墙钟回拨）
 struct DedupBucket {
     first_seen: Instant,
     suppressed: u32,
@@ -37,8 +37,16 @@ enum DedupDecision {
     Proceed { inserted_key: Option<RepeatDedupKey> },
 }
 
-type RepeatDedupKey = (String, String, String, String);
+type RepeatDedupKey = (String, String, String, String, String);
 type RepeatDedupMap = HashMap<RepeatDedupKey, DedupBucket>;
+
+/// 去重分桶键引用（避免长参数列表传错 `module`/`event`/`msg` 顺序）
+struct DedupKeyRef<'a> {
+    level: &'a str,
+    module: &'a str,
+    event: &'a str,
+    msg: &'a str,
+}
 
 pub(super) struct LogRecordPayload {
     pub dir: PathBuf,
@@ -284,18 +292,11 @@ impl LogWriterState {
             .expect("pending dir bucket initialized")
     }
 
-    fn enqueue_dedup_summary(
-        &mut self,
-        dir_key: &str,
-        ts: &str,
-        level: &str,
-        module: &str,
-        suppressed: u32,
-        msg: &str,
-    ) {
+    fn enqueue_dedup_summary(&mut self, ts: &str, key: &RepeatDedupKey, suppressed: u32) {
         if suppressed == 0 {
             return;
         }
+        let (dir_key, level, module, orig_event, msg) = key;
         let summary_entry = StructuredLogEntry {
             ts: ts.to_string(),
             level: level.to_string(),
@@ -303,7 +304,12 @@ impl LogWriterState {
             event: "log_dedup_summary".into(),
             duration_ms: None,
             message: format!("[高频重复日志已合并 ×{suppressed}] {msg}"),
-            meta: None,
+            meta: Some(json!({
+                "suppressed": suppressed,
+                "origLevel": level,
+                "origEvent": orig_event,
+                "origMessage": msg,
+            })),
         };
         let Ok(mut line) = serde_json::to_string(&summary_entry) else {
             return;
@@ -445,28 +451,27 @@ impl LogWriterState {
         }
     }
 
-    /// 对 10 秒内完全相同的 WARN/ERROR 日志按 `(dir, level, module, msg)` 分桶节流。
+    /// 对 10 秒内完全相同的 WARN/ERROR 日志按 `(dir, level, module, event, msg)` 分桶节流。
     /// 返回 `Suppressed` 表示本次被抑制；返回 `Proceed` 时携带本次新插入的 `inserted_key` 以便写盘失败时原子回滚。
     fn check_and_flush_dedup(
         &mut self,
         dir: &Path,
-        level_up: &str,
-        clean_module: &str,
-        clean_msg: &str,
+        key_ref: DedupKeyRef<'_>,
         now_dt: chrono::DateTime<chrono::Local>,
         now_mono: Instant,
     ) -> DedupDecision {
-        if level_up != "WARN" && level_up != "ERROR" {
+        if key_ref.level != "WARN" && key_ref.level != "ERROR" {
             return DedupDecision::Proceed { inserted_key: None };
         }
         let window = Duration::from_secs(DEDUP_WINDOW_SECS.max(1) as u64);
         let dir_str = dir.to_string_lossy().to_string();
         let ts = now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string();
-        let key = (
+        let key: RepeatDedupKey = (
             dir_str.clone(),
-            level_up.to_string(),
-            clean_module.to_string(),
-            clean_msg.to_string(),
+            key_ref.level.to_string(),
+            key_ref.module.to_string(),
+            key_ref.event.to_string(),
+            key_ref.msg.to_string(),
         );
         if let Some(bucket) = self.dedup_map.get_mut(&key) {
             if now_mono.saturating_duration_since(bucket.first_seen) < window {
@@ -474,20 +479,14 @@ impl LogWriterState {
                 return DedupDecision::Suppressed;
             }
         }
-        let mut to_enqueue: Vec<(String, String, String, u32, String)> = Vec::new();
+        let mut to_enqueue: Vec<(RepeatDedupKey, u32)> = Vec::new();
         let mut to_remove = Vec::new();
         for (k, b) in self.dedup_map.iter_mut() {
             let expired = now_mono.saturating_duration_since(b.first_seen) >= window;
             let same_dir = k.0 == dir_str;
             // 同目录到期或切换新消息时将待汇总条目转入该目录专属有界队列（严禁跨目录串写）
             if same_dir && (expired || k != &key) && b.suppressed > 0 {
-                to_enqueue.push((
-                    k.0.clone(),
-                    k.1.clone(),
-                    k.2.clone(),
-                    b.suppressed,
-                    k.3.clone(),
-                ));
+                to_enqueue.push((k.clone(), b.suppressed));
                 b.suppressed = 0;
             }
             // R-P2-1：跨目录过期桶若仍有 suppressed > 0 暂保留，防误丢
@@ -495,8 +494,8 @@ impl LogWriterState {
                 to_remove.push(k.clone());
             }
         }
-        for (d, lv, md, sup, msg) in to_enqueue {
-            self.enqueue_dedup_summary(&d, &ts, &lv, &md, sup, &msg);
+        for (k, sup) in to_enqueue {
+            self.enqueue_dedup_summary(&ts, &k, sup);
         }
         for k in to_remove {
             self.dedup_map.remove(&k);
@@ -513,14 +512,7 @@ impl LogWriterState {
                 if let Some(evicted_bucket) = self.dedup_map.remove(&oldest_key) {
                     // P2-02：64 桶全满需要淘汰 suppressed > 0 的旧桶时，必须先格式化入队其所属目录待写队列再淘汰
                     if evicted_bucket.suppressed > 0 {
-                        self.enqueue_dedup_summary(
-                            &oldest_key.0,
-                            &ts,
-                            &oldest_key.1,
-                            &oldest_key.2,
-                            evicted_bucket.suppressed,
-                            &oldest_key.3,
-                        );
+                        self.enqueue_dedup_summary(&ts, &oldest_key, evicted_bucket.suppressed);
                     }
                 }
             }
@@ -548,7 +540,7 @@ impl LogWriterState {
         let date_key = now_dt.format("%Y%m%d").to_string();
         let ts = now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string();
         let filter_key = only_dir.map(|p| p.to_string_lossy().to_string());
-        let mut drained: Vec<(String, String, String, u32, String)> = Vec::new();
+        let mut drained: Vec<(RepeatDedupKey, u32)> = Vec::new();
         for (k, b) in self.dedup_map.iter_mut() {
             if b.suppressed == 0 {
                 continue;
@@ -558,17 +550,11 @@ impl LogWriterState {
                     continue;
                 }
             }
-            drained.push((
-                k.0.clone(),
-                k.1.clone(),
-                k.2.clone(),
-                b.suppressed,
-                k.3.clone(),
-            ));
+            drained.push((k.clone(), b.suppressed));
             b.suppressed = 0;
         }
-        for (d, lv, md, sup, msg) in drained {
-            self.enqueue_dedup_summary(&d, &ts, &lv, &md, sup, &msg);
+        for (k, sup) in drained {
+            self.enqueue_dedup_summary(&ts, &k, sup);
         }
         let pending_dirs: Vec<String> = self
             .pending_by_dir
@@ -603,9 +589,12 @@ impl LogWriterState {
 
         let inserted_key = match self.check_and_flush_dedup(
             &rec.dir,
-            &level_up,
-            &clean_module,
-            &clean_msg,
+            DedupKeyRef {
+                level: &level_up,
+                module: &clean_module,
+                event: &clean_event,
+                msg: &clean_msg,
+            },
             now_dt,
             Instant::now(),
         ) {
