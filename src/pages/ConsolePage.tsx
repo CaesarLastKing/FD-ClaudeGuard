@@ -65,6 +65,7 @@ export function ConsolePage() {
   const setSelectedId = useGuardStore((s) => s.setSelectedCheckId);
   const refreshPreflight = useGuardStore((s) => s.refreshPreflight);
   const retestingCurrentNode = useGuardStore((s) => s.retestingCurrentNode);
+  const verifyingAgyNode = useGuardStore((s) => s.verifyingAgyNode);
   const retestCurrentLockedNode = useGuardStore((s) => s.retestCurrentLockedNode);
   const fixPreflightItem = useGuardStore((s) => s.fixPreflightItem);
   const oneClickFixAll = useGuardStore((s) => s.oneClickFixAll);
@@ -1390,6 +1391,7 @@ export function ConsolePage() {
                           item={selectedItem}
                           checking={checking || retestingCurrentNode}
                           fixing={fixing}
+                          verifyingAgy={verifyingAgyNode}
                           onRetestPrimary={() => void retestCurrentLockedNode()}
                           onRetestSecondary={() => void refreshPreflight()}
                           onGotoNodes={() => handleFixItemClick(selectedItem)}

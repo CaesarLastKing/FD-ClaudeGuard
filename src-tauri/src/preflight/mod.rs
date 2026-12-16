@@ -33,6 +33,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod dns_probe;
+pub mod gpt_rules;
 mod clash_ctl;
 mod fix_flows;
 mod obs;
@@ -6793,6 +6794,27 @@ const FD_CLAUDE_FIXED_RULES: &[&str] = &[
     "PROCESS-NAME,claude.exe,Claude-Fixed",
     "PROCESS-NAME,chrome-native-host.exe,Claude-Fixed",
     "PROCESS-NAME,cowork-svc.exe,Claude-Fixed",
+    // 【第 1.5 优先级 · ChatGPT / OpenAI / Codex】QUIC 禁流 + 核心域 + 进程兜底（置于 Claude 安全层与回环保护之后）
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,openai.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,chatgpt.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,oaistatic.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,oaiusercontent.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,chat.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,sora.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,ChatGPT.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,chatgpt.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,codex.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Codex.exe)),REJECT",
+    "DOMAIN-SUFFIX,openai.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,chatgpt.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,oaistatic.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,oaiusercontent.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,chat.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,sora.com,Claude-Fixed",
+    "PROCESS-NAME,ChatGPT.exe,Claude-Fixed",
+    "PROCESS-NAME,chatgpt.exe,Claude-Fixed",
+    "PROCESS-NAME,codex.exe,Claude-Fixed",
+    "PROCESS-NAME,Codex.exe,Claude-Fixed",
     // 【第 2 优先级 · AGY 精准遥测拦截】严格仅限 AGY 进程，不误伤 Claude 与浏览器正常 Google 服务
     "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,Antigravity.exe)),REJECT",
     "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,antigravity.exe)),REJECT",
@@ -6993,6 +7015,8 @@ pub fn build_claude_fixed_rules_full(
     ] {
         push_unique(format!("PROCESS-NAME,{proc_name},Claude-Fixed"));
     }
+    // 1.5 ChatGPT / OpenAI / Codex（QUIC 禁流 + 核心域 + 进程兜底，置于 Claude 安全层与回环放行之后）
+    gpt_rules::append_gpt_fixed_rules(&mut push_unique);
     // 2. AGY 精准进程遥测拦截（严格限定 AGY 进程，不误伤 Claude 与正常 Google 服务）
     for &dom in AGY_TELEMETRY_DOMAINS {
         for &proc_name in AGY_PROCESS_NAMES {
@@ -7335,6 +7359,9 @@ pub fn detect_script_js_drift(script_raw: Option<&str>, lock_cf_and_stripe: bool
         "antigravity.google",
         "lens.l.google.com",
         "play.googleapis.com",
+        "openai.com",
+        "chatgpt.com",
+        "codex.exe",
     ] {
         if !code_only.contains(needle) {
             missing.push(needle);
@@ -7638,7 +7665,7 @@ pub fn merge_clash_override_script_full(
                 && trimmed.contains("8.8.8.8/dns-query")
         });
         let needs_full_standard_upgrade = !is_custom_user_script
-            && (!raw.contains("FD-CLAUDE-GUARD-SCHEMA: v6")
+            && (!raw.contains("FD-CLAUDE-GUARD-SCHEMA: v7")
                 || !raw.contains(SCRIPT_TUN_HARDEN_BEGIN)
                 || !raw.contains("rewriteRuleTargetGroup")
                 || !raw.contains("config.sniffer")
@@ -8926,98 +8953,14 @@ pub fn sanitize_clash_dns_deadlock_in_yaml_value(
     changed
 }
 
-/// 唯一原语：判定 `dns.fake-ip-filter` 条目是否会令 Claude/KYC/支付/OAuth/Google/AGY/STUN/探针域绕过 Fake-IP
+/// 唯一原语：判定 `dns.fake-ip-filter` 条目是否会令关键 AI/Google/探针域绕过 Fake-IP（委托 `gpt_rules` 单真源）
 fn is_unsafe_fake_ip_bypass_entry(raw: &str) -> bool {
-    let low = raw.trim().to_ascii_lowercase();
-    let is_wildcard_bypass = matches!(
-        low.as_str(),
-        "*" | "+" | "+.*" | "*.*"
-            | "+.com" | "*.com" | "+.ai" | "*.ai"
-            | "+.net" | "*.net" | "+.org" | "*.org"
-            | "+.de" | "*.de" | "+.gg" | "*.gg"
-            | "+.co" | "*.co" | "+.io" | "*.io"
-            | "+.goog" | "*.goog"
-            | "+.google.com" | "*.google.com"
-            | "+.googleapis.com" | "*.googleapis.com"
-            | "+.googleapis.cn" | "*.googleapis.cn"
-            | "+.gstatic.com" | "*.gstatic.com"
-            | "+.gstatic.cn" | "*.gstatic.cn"
-            | "+.l.google.com" | "*.l.google.com"
-            | "+.apple.com" | "*.apple.com"
-            | "geosite:google" | "geosite:youtube" | "geosite:apple" | "geosite:category-ai-!cn"
-    ) || low.starts_with("geosite:geolocation-!cn")
-        || low.starts_with("rule-set:")
-        || low.contains("stun.");
-    let is_sensitive_domain = low.contains("claude")
-        || low.contains("anthropic")
-        || low.contains("clau.de")
-        || low.contains("withpersona")
-        || low.contains("persona.co")
-        || low.contains("hcaptcha")
-        || low.contains("stripe")
-        || low.contains("cloudflare")
-        || low.contains("link.com")
-        || low.contains("b-cdn.net")
-        || low.contains("ip-api")
-        || low.contains("ipapi")
-        || low.contains("ipinfo")
-        || low.contains("accounts.google.com")
-        || low.contains("oauth2.googleapis.com")
-        || low.contains("appleid.apple.com")
-        || low.contains("mtalk.google.com")
-        || low.contains("dl.google.com")
-        || low.contains("dl.l.google.com")
-        || low.contains("lens.l.google.com")
-        || low.contains("services.googleapis.cn")
-        || low.contains("gstatic.com")
-        || low.contains("gstatic.cn")
-        || low.contains("antigravity.google")
-        || low.contains("youtube.com")
-        || low.contains("googlevideo.com");
-    is_wildcard_bypass || is_sensitive_domain
+    gpt_rules::is_unsafe_fake_ip_bypass_entry(raw)
 }
 
-/// 唯一原语：判定 `sniffer.skip-domain` 条目是否会令关键域名跳过 Mihomo TLS 嗅探（与 JS 覆写脚本 1:1 同步）
+/// 唯一原语：判定 `sniffer.skip-domain` 条目是否会令关键域名跳过 Mihomo TLS 嗅探（委托 `gpt_rules` 单真源）
 fn is_unsafe_sniffer_skip_entry(raw: &str) -> bool {
-    let low = raw.trim().to_ascii_lowercase();
-    matches!(
-        low.as_str(),
-        "*" | "+" | "+.*" | "*.*"
-            | "+.com" | "*.com" | "+.ai" | "*.ai"
-            | "+.net" | "*.net" | "+.org" | "*.org"
-            | "+.de" | "*.de" | "+.gg" | "*.gg"
-            | "+.co" | "*.co" | "+.io" | "*.io"
-            | "+.goog" | "*.goog"
-            | "+.google.com" | "*.google.com"
-            | "+.googleapis.com" | "*.googleapis.com"
-            | "+.googleapis.cn" | "*.googleapis.cn"
-            | "+.gstatic.com" | "*.gstatic.com"
-            | "+.gstatic.cn" | "*.gstatic.cn"
-            | "+.l.google.com" | "*.l.google.com"
-            | "+.apple.com" | "*.apple.com"
-    ) || low.starts_with("geosite:")
-        || low.starts_with("rule-set:")
-        || low.contains("claude")
-        || low.contains("anthropic")
-        || low.contains("clau.de")
-        || low.contains("withpersona")
-        || low.contains("persona.co")
-        || low.contains("stripe")
-        || low.contains("hcaptcha")
-        || low.contains("cloudflare")
-        || low.contains("link.com")
-        || low.contains("b-cdn.net")
-        || low.contains("ip-api")
-        || low.contains("ipapi")
-        || low.contains("ipinfo")
-        || low.contains("accounts.google.com")
-        || low.contains("oauth2.googleapis.com")
-        || low.contains("appleid.apple.com")
-        || low.contains("mtalk.google.com")
-        || low.contains("dl.google.com")
-        || low.contains("lens.l.google.com")
-        || low.contains("services.googleapis.cn")
-        || low.contains("antigravity.google")
+    gpt_rules::is_unsafe_sniffer_skip_entry(raw)
 }
 
 /// 唯一原语：统一加固 Clash YAML 中的 `dns`（fake-ip-filter / fallback-filter）与 `sniffer`（消除两处重复逻辑）
@@ -11083,17 +11026,17 @@ rules:
         );
         let (upgraded, mode) = merge_clash_override_script(Some(&legacy_v3), true);
         assert_eq!(mode, ScriptMergeMode::FallbackReplaced);
-        assert!(upgraded.contains("FD-CLAUDE-GUARD-SCHEMA: v6"));
+        assert!(upgraded.contains("FD-CLAUDE-GUARD-SCHEMA: v7"));
         assert!(upgraded.contains("config.sniffer"));
         assert!(!upgraded.contains("claudeGroup.proxies = [\"DIRECT\"]"));
         assert_eq!(
             detect_script_js_drift(Some(&upgraded), true),
             None,
-            "升级至 v6 后漂移必须彻底归零，杜绝死循环"
+            "升级至 v7 后漂移必须彻底归零，杜绝死循环"
         );
         assert!(
             !is_custom_user_override_script(&upgraded),
-            "v6 标准模板绝不能被误判为用户自定义脚本"
+            "v7 标准模板绝不能被误判为用户自定义脚本"
         );
 
         // 2) Google-Fixed 组与旧规则必须平滑并入 Claude-Fixed，且 fake-ip-filter 彻底清洗危险绕过项

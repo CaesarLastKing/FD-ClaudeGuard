@@ -16,9 +16,9 @@
 7. **原子写盘、管道与防 Panic**：关键配置/缓存用 Win32 `MoveFileExW(REPLACE_EXISTING|WRITE_THROUGH)` 或唯一临时文件替换（禁固定 `.json.tmp`）；Mihomo 管道用异步 IOCP；首次改写留基线快照，CLI `statusLine` 仅首次初始化，用户撤回不回写；禁 `taskkill /F` 杀 `clash-verge.exe`；含中文/Emoji 字符串禁裸用 `s[s.len()-N..]`，须先按 `as_bytes()` 匹配 ASCII。
 
 ## 四、UI 纯洁性与实体验收底线
-8. **层级克制**：正常态统一绿点 + 主白字，仅异常上色；展开面板「只读置顶、操作原位」；抽屉禁卡片套卡片（详见 [`ui-design-system.md`](./standards/ui-design-system.md)）。
+8. **层级克制与全局列职责**：正常态统一绿点 + 主白字，仅异常上色；展开面板「只读置顶、操作原位」；抽屉禁卡片套卡片；数据表严格「状态归状态列、操作归操作列」，禁顺着局部标注往只读状态列硬塞与操作列冲突的重复按钮（详见 [`ui-design-system.md`](./standards/ui-design-system.md)）。
 9. **标准词、原分支与节点专列**（2026-12-08）：控制台 `Warn` 胶囊严守 `风险提示`（禁改 `待确认`）；`opt_exit_geo` 须完整保留 4 分支（属地跨洲`切回同区节点` / 跨区解锁`更换属地一致节点` / 同区动态池`更换固定单 IP 节点` / 24h 漂移`重置基准`）及「已知悉，继续使用当前节点」静默项；节点表设独立「出口属性」专列（正交于 `IP 类型`/`网络质量`），展示 `固定单 IP / 动态轮询池 / 动态解锁池 (Claude→TW)` 与 4 维评分拆解（合规动态池 `80~85`、固定单 IP `88~98`、危险隔离 `≤35`）。
-10. **实体验收零糊弄**：脚本返 `null/false` 当场补测，UIPI 边界如实标明；巡检前必核进程 PE `FileVersion` + SHA-256 + 启动日志版本，禁拿旧版充数；冒烟须隔离目录或零残留还原；额度校验物理上界（5h ≤ `now+5h15m`，7d ≤ `now+7d1h`）；无明确发布指令禁 `git push` / `git tag`。
+10. **实体验收零糊弄与禁擅改既有 UI**（2026-12-15）：脚本返 `null/false` 当场补测，UIPI 边界如实标明；巡检前必核进程 PE `FileVersion` + SHA-256 + 启动日志版本，禁拿旧版充数；冒烟须隔离目录或零残留还原；额度校验物理上界（5h ≤ `now+5h15m`，7d ≤ `now+7d1h`）；发版合入工作区存量改动前必单列核对所有 UI 文案/外观 diff，未经明确要求的顶栏与按钮原样式禁顺手改写；无明确发布指令禁 `git push` / `git tag`。
 
 ## 五、系统根治与发版铁律
 11. **单一原语全收口 + 零记忆红队收敛**（2026-12-07）：① Loading(`try/finally`) 与事件代际守卫分离；② 安全原语跨 Rust/Sidecar/NSIS/静态门禁(`matchAll`) 同步收口；③ 改写状态必追「写→读回」与全调用方前置，禁 Fail-Open（`.unwrap_or(true)` / 宽泛 `ends_with`）与次级回退覆盖主源；④ 修后自动派零记忆红队复审，连续 1 轮 `0 P0 + 0 P1` 才准交付（流程见 [`pre-release-3pass-qa-prompt.md`](./prompts/pre-release-3pass-qa-prompt.md)）；⑤ 跨 ≥2 无交集域并行派 `neon` 子代理改码+跑秒级单测，汇合后仅跑 1 次 Cargo 检查与 1 次 Release 打包。

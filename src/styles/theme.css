@@ -119,6 +119,7 @@
   --pass-fg: #4b9169;
   --pass-bg: rgba(74, 158, 108, 0.052);
   --pass-border: rgba(74, 158, 108, 0.135);
+  --agy-gray-fg: #7B8497;
 
   --bad-dot: #bd5f5a;
   --bad-fg: #c56b66;
@@ -151,6 +152,20 @@
   --orca-fg: #9a96e8;
   --orca-bg: rgba(154, 150, 232, 0.09);
   --orca-border: rgba(154, 150, 232, 0.21);
+
+  /* 三平台实时连接低饱和色板 · 暗色 v5.7 压暗柔化 */
+  --plat-claude-fg: #d4926c;
+  --plat-claude-bg: rgba(212, 146, 108, 0.095);
+  --plat-claude-border: rgba(212, 146, 108, 0.24);
+  --plat-claude-dot: #d4926c;
+  --plat-gemini-fg: #6da8f5;
+  --plat-gemini-bg: rgba(109, 168, 245, 0.095);
+  --plat-gemini-border: rgba(109, 168, 245, 0.24);
+  --plat-gemini-dot: #6da8f5;
+  --plat-gpt-fg: #54ad90;
+  --plat-gpt-bg: rgba(84, 173, 144, 0.095);
+  --plat-gpt-border: rgba(84, 173, 144, 0.24);
+  --plat-gpt-dot: #54ad90;
 
   /* 向后兼容映射（保障存量页平滑继承新色板） */
   --success: var(--ok-fg);
@@ -236,6 +251,7 @@
   --pass-fg: #3b8262;
   --pass-bg: rgba(61, 153, 112, 0.065);
   --pass-border: rgba(61, 153, 112, 0.18);
+  --agy-gray-fg: var(--text-2);
 
   --bad-dot: #d65353;
   --bad-fg: #c24141;
@@ -268,6 +284,20 @@
   --orca-fg: #5b57b8;
   --orca-bg: rgba(91, 87, 184, 0.075);
   --orca-border: rgba(91, 87, 184, 0.18);
+
+  /* 三平台实时连接低饱和色板 · 浅色莫兰迪降饱和 */
+  --plat-claude-fg: #b45a28;
+  --plat-claude-bg: rgba(180, 90, 40, 0.075);
+  --plat-claude-border: rgba(180, 90, 40, 0.21);
+  --plat-claude-dot: #c26430;
+  --plat-gemini-fg: #2563eb;
+  --plat-gemini-bg: rgba(37, 99, 235, 0.07);
+  --plat-gemini-border: rgba(37, 99, 235, 0.21);
+  --plat-gemini-dot: #2563eb;
+  --plat-gpt-fg: #1d7a5b;
+  --plat-gpt-bg: rgba(29, 122, 91, 0.075);
+  --plat-gpt-border: rgba(29, 122, 91, 0.22);
+  --plat-gpt-dot: #208866;
 
   /* 向后兼容映射 */
   --success: var(--ok-fg);
@@ -583,6 +613,11 @@ body.hud-window-body,
   gap: 4.5px;
 }
 
+.node-act-btn {
+  padding: 0 6.5px;
+  gap: 3.5px;
+}
+
 .guard-text-link {
   border: none;
   background: transparent;
@@ -867,21 +902,21 @@ body.hud-window-body,
 .node-col-head,
 .node-row-grid {
   display: grid;
-  grid-template-columns: 190px 116px 82px 112px 110px 98px 138px;
+  grid-template-columns: 216px 178px 84px 102px 118px 96px 126px;
   justify-content: space-between;
   align-items: center;
-  column-gap: 10px;
-  min-width: 906px;
+  column-gap: 12px;
+  min-width: 992px;
 }
 
 .conn-col-head,
 .conn-row-grid {
   display: grid;
-  grid-template-columns: 168px 206px 76px 86px 116px 104px 54px;
+  grid-template-columns: 206px 196px 72px 84px 126px 96px 54px;
   justify-content: space-between;
   align-items: center;
   column-gap: 12px;
-  min-width: 840px;
+  min-width: 906px;
 }
 
 .node-col-head,
@@ -956,6 +991,103 @@ body.hud-window-body,
 .conn-surface-tag.is-unknown {
   border-color: var(--divider);
   color: var(--text-3);
+}
+/* 实时连接三平台微徽标与筛选分段（Claude / Gemini / GPT） */
+.conn-plat-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+.conn-plat-tag .conn-plat-dot {
+  width: 4.5px;
+  height: 4.5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.conn-plat-tag.is-claude {
+  color: var(--plat-claude-fg);
+  background: var(--plat-claude-bg);
+  border-color: var(--plat-claude-border);
+}
+.conn-plat-tag.is-claude .conn-plat-dot {
+  background: var(--plat-claude-dot);
+}
+.conn-plat-tag.is-gemini {
+  color: var(--plat-gemini-fg);
+  background: var(--plat-gemini-bg);
+  border-color: var(--plat-gemini-border);
+}
+.conn-plat-tag.is-gemini .conn-plat-dot {
+  background: var(--plat-gemini-dot);
+}
+.conn-plat-tag.is-gpt {
+  color: var(--plat-gpt-fg);
+  background: var(--plat-gpt-bg);
+  border-color: var(--plat-gpt-border);
+}
+.conn-plat-tag.is-gpt .conn-plat-dot {
+  background: var(--plat-gpt-dot);
+}
+.plat-filter-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--seg-track);
+  border: 1px solid var(--divider);
+  gap: 2px;
+  flex-shrink: 0;
+}
+.plat-filter-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 400;
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 130ms var(--ease), background-color 130ms var(--ease), box-shadow 130ms var(--ease);
+}
+.plat-filter-btn:hover {
+  color: var(--text-1);
+}
+.plat-filter-btn.active {
+  background: var(--seg-thumb);
+  color: var(--text-strong);
+  box-shadow: var(--seg-thumb-shadow);
+  font-weight: 500;
+}
+.plat-filter-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.plat-filter-dot.is-claude {
+  background: var(--plat-claude-dot);
+}
+.plat-filter-dot.is-gemini {
+  background: var(--plat-gemini-dot);
+}
+.plat-filter-dot.is-gpt {
+  background: var(--plat-gpt-dot);
 }
 .conn-domain-badge {
   display: inline-flex;
@@ -1185,7 +1317,24 @@ body.hud-window-body,
   width: 11px;
   height: 11px;
   color: var(--ok-fg);
-  opacity: 0.85;
+  opacity: 0.9;
+  flex-shrink: 0;
+}
+.plat-gray-check {
+  font-size: 11.5px;
+  color: var(--agy-gray-fg);
+  opacity: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: help;
+  white-space: nowrap;
+}
+.plat-gray-check svg {
+  width: 11px;
+  height: 11px;
+  color: var(--agy-gray-fg);
+  opacity: 1;
   flex-shrink: 0;
 }
 

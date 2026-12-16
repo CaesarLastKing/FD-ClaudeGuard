@@ -202,21 +202,21 @@ export function WindowChrome() {
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 5,
-                height: 21,
-                padding: "0 7.5px",
+                height: 22,
+                padding: "0 9px",
                 marginLeft: 2,
-                borderRadius: "var(--r-chip)",
+                borderRadius: 999,
                 border: isSec ? "1px solid var(--bad-border)" : "1px solid var(--primary-border)",
                 background: isSec ? "var(--bad-bg)" : "var(--primary-soft)",
                 color: isSec ? "var(--bad-fg)" : "var(--primary)",
                 fontSize: 11,
-                fontWeight: 400,
+                fontWeight: 500,
                 cursor: "pointer",
                 lineHeight: 1,
                 whiteSpace: "nowrap",
               }}
             >
-              <span>{isSec ? "安全更新" : "新版本发布"}</span>
+              <span>{isSec ? "🛡️ 安全更新发布 ！！" : "✨ 新版本发布 ！！"}</span>
               {updateHover && (
                 <span
                   role="tooltip"

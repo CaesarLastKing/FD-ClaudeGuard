@@ -493,10 +493,12 @@ const ALLOWED_RUST_OUTBOUND_HOSTS = new Set([
   "1.1.1.1",
   "[2606:4700:4700::1111]",
   "8.8.8.8",
-  // 节点双平台（Gemini / Google）只读连通性探测
+  // 节点多平台（Gemini / Google / OpenAI / ChatGPT）只读连通性探测
   "www.google.com",
   "generativelanguage.googleapis.com",
   "daily-cloudcode-pa.sandbox.googleapis.com",
+  "api.openai.com",
+  "chatgpt.com",
   // 网络急救宿主连通性复核
   "www.baidu.com",
   "connect.rom.miui.com",

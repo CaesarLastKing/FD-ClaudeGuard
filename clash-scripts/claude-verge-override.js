@@ -1,10 +1,10 @@
 /**
  * FD Claude Guard — Clash Verge Rev 全局扩展覆写脚本标准模板
- * // FD-CLAUDE-GUARD-SCHEMA: v6
+ * // FD-CLAUDE-GUARD-SCHEMA: v7
  * 作用：
  * 1. 创建固定手动选择策略组 Claude-Fixed (type: select)，自动剔除禁区节点 (HK/MO/CN/RU/BY/KP/IR/SY/CU) 且绝不误杀 🇨🇳台湾 与国内运营商海外专线合规节点
  * 2. 优先级铁律：Claude 核心安全策略（QUIC 禁流 / 第 3 层纯遥测拦截 / 官方全家桶与 KYC / 可选 CF·Stripe·OAuth / 出口监测 / Claude 进程）永远绝对置顶第一顺位
- * 3. 在 Claude 安全策略之后，将 AGY（精准进程遥测拦截 + 核心 AI 域 + 进程兜底）与 Google 全系（防漏直连置顶清洗 + 全生态 + YouTube + 云/开发者生态）统一并入 Claude-Fixed，并严格保留 Binance-Proxy 与原订阅主策略组零冲突
+ * 3. 在 Claude 安全策略与回环保护之后，依次将 ChatGPT / OpenAI / Codex（QUIC 禁流 + 核心域 + 进程兜底）、AGY（精准进程遥测拦截 + 核心 AI 域 + 进程兜底）与 Google 全系统一并入 Claude-Fixed，并严格保留 Binance-Proxy 与原订阅主策略组零冲突
  * 4. 关闭内核与 DNS IPv6，加固 Fake-IP（清洗 stun.* 与通配绕过），开启安全版 Mihomo 域名嗅探反制 DoH，严禁给无 fallback 订阅强注海外 DoH fallback
  */
 
@@ -166,6 +166,27 @@ const CLAUDE_RULES = [
   "PROCESS-NAME,claude.exe,Claude-Fixed",
   "PROCESS-NAME,chrome-native-host.exe,Claude-Fixed",
   "PROCESS-NAME,cowork-svc.exe,Claude-Fixed",
+  // 【第 1.5 优先级 · ChatGPT / OpenAI / Codex】QUIC 禁流 + 核心域 + 进程兜底（置于 Claude 安全层与回环保护之后）
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,openai.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,chatgpt.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,oaistatic.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,oaiusercontent.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,chat.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,sora.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,ChatGPT.exe)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,chatgpt.exe)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,codex.exe)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Codex.exe)),REJECT",
+  "DOMAIN-SUFFIX,openai.com,Claude-Fixed",
+  "DOMAIN-SUFFIX,chatgpt.com,Claude-Fixed",
+  "DOMAIN-SUFFIX,oaistatic.com,Claude-Fixed",
+  "DOMAIN-SUFFIX,oaiusercontent.com,Claude-Fixed",
+  "DOMAIN-SUFFIX,chat.com,Claude-Fixed",
+  "DOMAIN-SUFFIX,sora.com,Claude-Fixed",
+  "PROCESS-NAME,ChatGPT.exe,Claude-Fixed",
+  "PROCESS-NAME,chatgpt.exe,Claude-Fixed",
+  "PROCESS-NAME,codex.exe,Claude-Fixed",
+  "PROCESS-NAME,Codex.exe,Claude-Fixed",
   // 【第 2 优先级 · AGY 精准遥测拦截】严格仅限 AGY 进程，不误伤 Claude 与浏览器正常 Google 服务
   "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,Antigravity.exe)),REJECT",
   "AND,((DOMAIN,play.googleapis.com),(PROCESS-NAME,antigravity.exe)),REJECT",
@@ -269,80 +290,56 @@ function main(config) {
   config.dns.enable = true;
   config.dns.ipv6 = false;
   config.dns["enhanced-mode"] = "fake-ip";
-  if (!config.dns["fake-ip-range"]) {
-    config.dns["fake-ip-range"] = "198.18.0.1/16";
-  }
+  if (!config.dns["fake-ip-range"]) config.dns["fake-ip-range"] = "198.18.0.1/16";
   if (!Array.isArray(config.dns.nameserver) || config.dns.nameserver.length === 0) {
     config.dns.nameserver = ["223.5.5.5", "119.29.29.29"];
   }
   // 严禁强行给原本无 fallback 的订阅注入海外 DoH fallback（否则会激活机场原有 fallback-filter 导致节点域名解析死锁）；
   // 若原订阅本身配置了 fallback 或开启了 respect-rules 但缺少 proxy-server-nameserver，自动补齐国内直连 DNS 解析节点域名防止鸡生蛋死锁。
-  if (
-    (Array.isArray(config.dns.fallback) && config.dns.fallback.length > 0) ||
-    config.dns["respect-rules"] === true
-  ) {
+  if ((Array.isArray(config.dns.fallback) && config.dns.fallback.length > 0) || config.dns["respect-rules"] === true) {
     if (!Array.isArray(config.dns["proxy-server-nameserver"]) || config.dns["proxy-server-nameserver"].length === 0) {
       config.dns["proxy-server-nameserver"] = ["223.5.5.5", "119.29.29.29"];
     }
   }
   // 若原订阅本身已配置 dns.fallback-filter，补充 Google 核心后缀确保不走国内 DNS 污染（绝不凭空创建 fallback）
   if (config.dns["fallback-filter"] && typeof config.dns["fallback-filter"] === "object") {
-    if (!Array.isArray(config.dns["fallback-filter"].domain)) {
-      config.dns["fallback-filter"].domain = [];
-    }
+    if (!Array.isArray(config.dns["fallback-filter"].domain)) config.dns["fallback-filter"].domain = [];
     for (const d of ["+.goog", "+.googleapis.com", "+.gstatic.com", "+.gstatic.cn"]) {
-      if (!config.dns["fallback-filter"].domain.includes(d)) {
-        config.dns["fallback-filter"].domain.push(d);
-      }
+      if (!config.dns["fallback-filter"].domain.includes(d)) config.dns["fallback-filter"].domain.push(d);
     }
   }
   config.dns["fake-ip-filter-mode"] = "blacklist";
   if (!Array.isArray(config.dns["fake-ip-filter"]) || config.dns["fake-ip-filter"].length === 0) {
-    config.dns["fake-ip-filter"] = [
-      "*.lan",
-      "*.local",
-      "localhost.ptlogin2.qq.com",
-      "time.windows.com",
-      "time.nist.gov",
-      "ntp.*.com"
-    ];
+    config.dns["fake-ip-filter"] = ["*.lan", "*.local", "localhost.ptlogin2.qq.com", "time.windows.com", "time.nist.gov", "ntp.*.com"];
   } else {
-    // R2-P1-6 + v5：彻底清洗订阅中可能绕过 Fake-IP 的通配符、stun.* 以及 Claude/KYC/支付/OAuth/Google/AGY/探针域
+    // R2-P1-6 + v7：彻底清洗订阅中可能绕过 Fake-IP 的通配符、stun.* 以及 Claude/KYC/支付/OAuth/GPT/Google/AGY/探针域
     const isUnsafeFakeIpBypass = (item) => {
       if (typeof item !== "string") return false;
       const low = item.trim().toLowerCase();
       if (
         low === "*" || low === "+" || low === "+.*" || low === "*.*" ||
-        low === "+.com" || low === "*.com" || low === "+.ai" || low === "*.ai" ||
-        low === "+.net" || low === "*.net" || low === "+.org" || low === "*.org" ||
-        low === "+.de" || low === "*.de" || low === "+.gg" || low === "*.gg" ||
-        low === "+.co" || low === "*.co" || low === "+.io" || low === "*.io" ||
-        low === "+.goog" || low === "*.goog" ||
-        low === "+.google.com" || low === "*.google.com" ||
-        low === "+.googleapis.com" || low === "*.googleapis.com" ||
-        low === "+.googleapis.cn" || low === "*.googleapis.cn" ||
-        low === "+.gstatic.com" || low === "*.gstatic.com" ||
-        low === "+.gstatic.cn" || low === "*.gstatic.cn" ||
-        low === "+.l.google.com" || low === "*.l.google.com" ||
+        low === "+.com" || low === "*.com" || low === "+.ai" || low === "*.ai" || low === "+.net" || low === "*.net" ||
+        low === "+.org" || low === "*.org" || low === "+.de" || low === "*.de" || low === "+.gg" || low === "*.gg" ||
+        low === "+.co" || low === "*.co" || low === "+.io" || low === "*.io" || low === "+.goog" || low === "*.goog" ||
+        low === "+.google.com" || low === "*.google.com" || low === "+.googleapis.com" || low === "*.googleapis.com" ||
+        low === "+.googleapis.cn" || low === "*.googleapis.cn" || low === "+.gstatic.com" || low === "*.gstatic.com" ||
+        low === "+.gstatic.cn" || low === "*.gstatic.cn" || low === "+.l.google.com" || low === "*.l.google.com" ||
         low === "+.apple.com" || low === "*.apple.com" ||
-        low === "geosite:google" || low === "geosite:youtube" || low === "geosite:apple" || low === "geosite:category-ai-!cn" ||
-        low.startsWith("geosite:geolocation-!cn") || low.startsWith("rule-set:") ||
-        low.includes("stun.")
-      ) {
-        return true;
-      }
+        low === "geosite:google" || low === "geosite:youtube" || low === "geosite:apple" ||
+        low === "geosite:category-ai-!cn" || low === "geosite:openai" ||
+        low.startsWith("geosite:geolocation-!cn") || low.startsWith("rule-set:") || low.includes("stun.")
+      ) return true;
       return (
         low.includes("claude") || low.includes("anthropic") || low.includes("clau.de") ||
+        low.includes("openai") || low.includes("chatgpt") || low.includes("oaistatic") ||
+        low.includes("oaiusercontent") || low.includes("sora.com") || low === "chat.com" || low.endsWith(".chat.com") ||
         low.includes("withpersona") || low.includes("persona.co") || low.includes("hcaptcha") ||
-        low.includes("stripe") || low.includes("cloudflare") || low.includes("link.com") ||
-        low.includes("b-cdn.net") || low.includes("ip-api") || low.includes("ipapi") ||
-        low.includes("ipinfo") || low.includes("accounts.google.com") ||
-        low.includes("oauth2.googleapis.com") || low.includes("appleid.apple.com") ||
-        low.includes("mtalk.google.com") || low.includes("dl.google.com") ||
-        low.includes("dl.l.google.com") || low.includes("lens.l.google.com") ||
-        low.includes("services.googleapis.cn") || low.includes("gstatic.com") ||
-        low.includes("gstatic.cn") || low.includes("antigravity.google") ||
-        low.includes("youtube.com") || low.includes("googlevideo.com")
+        low.includes("stripe") || low.includes("cloudflare") || low.includes("link.com") || low.includes("b-cdn.net") ||
+        low.includes("ip-api") || low.includes("ipapi") || low.includes("ipinfo") ||
+        low.includes("accounts.google.com") || low.includes("oauth2.googleapis.com") || low.includes("appleid.apple.com") ||
+        low.includes("mtalk.google.com") || low.includes("dl.google.com") || low.includes("dl.l.google.com") ||
+        low.includes("lens.l.google.com") || low.includes("services.googleapis.cn") || low.includes("gstatic.com") ||
+        low.includes("gstatic.cn") || low.includes("antigravity.google") || low.includes("youtube.com") || low.includes("googlevideo.com")
       );
     };
     config.dns["fake-ip-filter"] = config.dns["fake-ip-filter"].filter((item) => !isUnsafeFakeIpBypass(item));
@@ -371,28 +368,22 @@ function main(config) {
       const low = item.trim().toLowerCase();
       return !(
         low === "*" || low === "+" || low === "+.*" || low === "*.*" ||
-        low === "+.com" || low === "*.com" || low === "+.ai" || low === "*.ai" ||
-        low === "+.net" || low === "*.net" || low === "+.org" || low === "*.org" ||
-        low === "+.de" || low === "*.de" || low === "+.gg" || low === "*.gg" ||
-        low === "+.co" || low === "*.co" || low === "+.io" || low === "*.io" ||
-        low === "+.goog" || low === "*.goog" ||
-        low === "+.google.com" || low === "*.google.com" ||
-        low === "+.googleapis.com" || low === "*.googleapis.com" ||
-        low === "+.googleapis.cn" || low === "*.googleapis.cn" ||
-        low === "+.gstatic.com" || low === "*.gstatic.com" ||
-        low === "+.gstatic.cn" || low === "*.gstatic.cn" ||
-        low === "+.l.google.com" || low === "*.l.google.com" ||
-        low === "+.apple.com" || low === "*.apple.com" ||
-        low.startsWith("geosite:") || low.startsWith("rule-set:") ||
+        low === "+.com" || low === "*.com" || low === "+.ai" || low === "*.ai" || low === "+.net" || low === "*.net" ||
+        low === "+.org" || low === "*.org" || low === "+.de" || low === "*.de" || low === "+.gg" || low === "*.gg" ||
+        low === "+.co" || low === "*.co" || low === "+.io" || low === "*.io" || low === "+.goog" || low === "*.goog" ||
+        low === "+.google.com" || low === "*.google.com" || low === "+.googleapis.com" || low === "*.googleapis.com" ||
+        low === "+.googleapis.cn" || low === "*.googleapis.cn" || low === "+.gstatic.com" || low === "*.gstatic.com" ||
+        low === "+.gstatic.cn" || low === "*.gstatic.cn" || low === "+.l.google.com" || low === "*.l.google.com" ||
+        low === "+.apple.com" || low === "*.apple.com" || low.startsWith("geosite:") || low.startsWith("rule-set:") ||
         low.includes("claude") || low.includes("anthropic") || low.includes("clau.de") ||
-        low.includes("withpersona") || low.includes("persona.co") || low.includes("stripe") ||
-        low.includes("hcaptcha") || low.includes("cloudflare") || low.includes("link.com") ||
-        low.includes("b-cdn.net") || low.includes("ip-api") || low.includes("ipapi") ||
-        low.includes("ipinfo") || low.includes("accounts.google.com") ||
-        low.includes("oauth2.googleapis.com") || low.includes("appleid.apple.com") ||
-        low.includes("mtalk.google.com") || low.includes("dl.google.com") ||
-        low.includes("lens.l.google.com") || low.includes("services.googleapis.cn") ||
-        low.includes("antigravity.google")
+        low.includes("openai") || low.includes("chatgpt") || low.includes("oaistatic") ||
+        low.includes("oaiusercontent") || low.includes("sora.com") || low === "chat.com" || low.endsWith(".chat.com") ||
+        low.includes("withpersona") || low.includes("persona.co") || low.includes("stripe") || low.includes("hcaptcha") ||
+        low.includes("cloudflare") || low.includes("link.com") || low.includes("b-cdn.net") ||
+        low.includes("ip-api") || low.includes("ipapi") || low.includes("ipinfo") ||
+        low.includes("accounts.google.com") || low.includes("oauth2.googleapis.com") || low.includes("appleid.apple.com") ||
+        low.includes("mtalk.google.com") || low.includes("dl.google.com") || low.includes("lens.l.google.com") ||
+        low.includes("services.googleapis.cn") || low.includes("antigravity.google")
       );
     });
   }
@@ -540,12 +531,9 @@ function main(config) {
 
   // 仅清理原订阅中与 Google 防漏直连 7 域冲突的旧规则（如原订阅前置 DIRECT），保留机场原有代理分流与全部 Binance-Proxy 规则以保障可逆撤回
   const managedKeys = new Set([
-    "domain,mtalk.google.com", "domain-suffix,mtalk.google.com",
-    "domain,dl.google.com", "domain-suffix,dl.google.com",
-    "domain,dl.l.google.com", "domain-suffix,dl.l.google.com",
-    "domain,lens.l.google.com", "domain-suffix,lens.l.google.com",
-    "domain,stun.l.google.com", "domain-suffix,stun.l.google.com",
-    "domain,services.googleapis.cn", "domain-suffix,services.googleapis.cn",
+    "domain,mtalk.google.com", "domain-suffix,mtalk.google.com", "domain,dl.google.com", "domain-suffix,dl.google.com",
+    "domain,dl.l.google.com", "domain-suffix,dl.l.google.com", "domain,lens.l.google.com", "domain-suffix,lens.l.google.com",
+    "domain,stun.l.google.com", "domain-suffix,stun.l.google.com", "domain,services.googleapis.cn", "domain-suffix,services.googleapis.cn",
     "domain,googletraveladservices.com", "domain-suffix,googletraveladservices.com"
   ]);
 

@@ -1,14 +1,15 @@
 import type { MouseEvent } from "react";
-import { Check, Loader2, RefreshCw } from "lucide-react";
+import { Check, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import {
   DROP_RATE_REDLINE,
   extractRegionCode,
   formatCleanNodeName,
 } from "@/lib/protocol";
+import { resolveAgyDisplayState } from "@/pages/nodes/agyStatusHelpers";
+import { resolveGptDisplayState, type GptDisplayState } from "@/pages/nodes/gptStatusHelpers";
 import {
   buildScoreBreakdownTip,
   getClaudeBadgeTip,
-  getGeminiBadgeTip,
   getNodeTypeTip,
   isCurrentLockedNodeUnavailable,
   isSameRegionNode,
@@ -23,12 +24,14 @@ export interface NodeQualityRowProps {
   nodeDown: boolean;
   switchingNodeName: string | null;
   retestingCurrentNode: boolean;
+  verifyingAgyNode?: boolean;
   deepAuditRunning: boolean;
   deepAuditCurrentNode: string;
   fixing: boolean;
   showTip: (e: MouseEvent<HTMLElement>, content: string) => void;
   hideTip: () => void;
   onRetestCurrent: () => void;
+  onVerifyAgyCurrent?: () => void;
   onRequestSwitch: (name: string) => void;
 }
 
@@ -97,22 +100,8 @@ function resolveNodeRowViewModel(
   const claudeIsOk = claudeStatus === "ok" && !isQ && !isCurUnavailable && !n.webCfChallenge;
   const claudeIsWarn =
     !isQ && !isCurUnavailable && (claudeStatus === "cf_challenge" || Boolean(n.webCfChallenge));
-  const geminiStatus = n.geminiStatus ?? "unknown";
-  const geminiLabel =
-    n.geminiLabel === "Gemini 送中" ||
-    n.geminiLabel === "Gemini ✗" ||
-    n.geminiLabel === "Gemini 限区"
-      ? "AGY 限区"
-      : n.geminiLabel === "Gemini ✓"
-      ? "AGY ✓"
-      : n.geminiLabel ?? "AGY 待测";
-  const geminiTip = getGeminiBadgeTip(geminiStatus, geminiLabel);
-  const geminiIsOk = geminiStatus === "ok";
-  const geminiIsWarn =
-    geminiStatus === "cn_redirect" ||
-    geminiStatus === "restricted" ||
-    geminiStatus === "limited" ||
-    geminiLabel.includes("限区");
+  const agyState = resolveAgyDisplayState(n, Date.now(), { isCurUnavailable });
+  const gptState = resolveGptDisplayState(n, { isCurUnavailable });
   const { riskLevel, asnShort, riskDetail } = resolveNodeRiskBadge(n, isQ);
   const exitAttr = resolveNodeExitAttribute(n, isQ);
   const driftCount = n.driftCount24h ?? 0;
@@ -173,10 +162,8 @@ function resolveNodeRowViewModel(
     claudeTip,
     claudeIsOk,
     claudeIsWarn,
-    geminiLabel,
-    geminiTip,
-    geminiIsOk,
-    geminiIsWarn,
+    agyState,
+    gptState,
     asnShort,
     riskDetail,
     nodeTypeTip: getNodeTypeTip(riskLevel, asnShort),
@@ -207,11 +194,12 @@ function NodeActionCell({
   isCurUnavailable,
   isSwitchingThis,
   isRetestingThis,
-  disabledRetest,
-  fixing,
+  isVerifyingAgyThis,
+  disabledActions,
   showTip,
   hideTip,
   onRetestCurrent,
+  onVerifyAgyCurrent,
   onRequestSwitch,
 }: {
   n: NodeItem;
@@ -219,29 +207,30 @@ function NodeActionCell({
   isCurUnavailable: boolean;
   isSwitchingThis: boolean;
   isRetestingThis: boolean;
-  disabledRetest: boolean;
-  fixing: boolean;
+  isVerifyingAgyThis: boolean;
+  disabledActions: boolean;
   showTip: (e: MouseEvent<HTMLElement>, content: string) => void;
   hideTip: () => void;
   onRetestCurrent: () => void;
+  onVerifyAgyCurrent: () => void;
   onRequestSwitch: (name: string) => void;
 }) {
   return (
-    <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 4.5 }}>
       {n.isCurrent ? (
         <>
           <button
             type="button"
             data-testid="btn-retest-current-node"
-            disabled={disabledRetest}
-            className={`guard-btn guard-btn-xs ${
+            disabled={disabledActions}
+            className={`guard-btn guard-btn-xs node-act-btn ${
               isCurUnavailable ? "guard-btn-danger-soft" : "guard-btn-flat"
             }`}
             onClick={onRetestCurrent}
             onMouseEnter={(e) =>
               showTip(
                 e,
-                "仅原地实测当前锁定节点（不切换代理组、不带账号凭据，Claude 运行中也可安全重测）"
+                "测节点可达：原地测当前节点延迟、出口 IP、Claude、AGY 与 GPT 匿名可达（不带账号凭据，0 风控）"
               )
             }
             onMouseLeave={hideTip}
@@ -251,17 +240,36 @@ function NodeActionCell({
             ) : (
               <RefreshCw size={11} strokeWidth={1.55} />
             )}
-            <span>{isRetestingThis ? "重测中" : "重测"}</span>
+            <span>{isRetestingThis ? "测节点中" : "测节点"}</span>
           </button>
-          {isCurUnavailable ? (
+          <button
+            type="button"
+            data-testid="btn-verify-agy-current"
+            disabled={disabledActions}
+            className="guard-btn guard-btn-xs node-act-btn guard-btn-flat"
+            onClick={onVerifyAgyCurrent}
+            onMouseEnter={(e) =>
+              showTip(
+                e,
+                "测 AGY 是否可用：调用本机已登录 agy.exe usage --json 并核对 Mihomo 出口（零对话配额消耗），通过后灰勾变绿勾"
+              )
+            }
+            onMouseLeave={hideTip}
+          >
+            {isVerifyingAgyThis ? (
+              <Loader2 size={11} strokeWidth={2} className="guard-spin" />
+            ) : (
+              <ShieldCheck size={11} strokeWidth={1.55} />
+            )}
+            <span>{isVerifyingAgyThis ? "验 AGY 中" : "验 AGY"}</span>
+          </button>
+          {isCurUnavailable && (
             <span
               data-testid="chip-current-node-unavailable"
               className="guard-chip guard-chip-fail"
             >
               当前不可用
             </span>
-          ) : (
-            <span className="guard-chip guard-chip-ok">当前锁定</span>
           )}
         </>
       ) : isQ ? (
@@ -269,7 +277,7 @@ function NodeActionCell({
       ) : (
         <button
           type="button"
-          disabled={fixing || disabledRetest}
+          disabled={disabledActions}
           className="guard-btn guard-btn-flat guard-btn-xs"
           onClick={() => onRequestSwitch(n.name)}
         >
@@ -281,14 +289,147 @@ function NodeActionCell({
   );
 }
 
+function NodePlatformCell({
+  n,
+  isCurUnavailable,
+  isAuditingThis,
+  isVerifyingAgyThis,
+  claudeIsOk,
+  claudeIsWarn,
+  claudeLabel,
+  claudeTip,
+  agyState,
+  gptState,
+  showTip,
+  hideTip,
+}: {
+  n: NodeItem;
+  isCurUnavailable: boolean;
+  isAuditingThis: boolean;
+  isVerifyingAgyThis: boolean;
+  claudeIsOk: boolean;
+  claudeIsWarn: boolean;
+  claudeLabel: string;
+  claudeTip: string;
+  agyState: ReturnType<typeof resolveAgyDisplayState>;
+  gptState: GptDisplayState;
+  showTip: (e: MouseEvent<HTMLElement>, content: string) => void;
+  hideTip: () => void;
+}) {
+  const showFreshAgyTip = (e: MouseEvent<HTMLElement>) =>
+    showTip(e, resolveAgyDisplayState(n, Date.now(), { isCurUnavailable }).tip);
+
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 4.5, minWidth: 0, overflow: "hidden" }}>
+      {isAuditingThis ? (
+        <span className="guard-chip guard-chip-warn" style={{ height: 19, fontSize: 10.5 }}>
+          <Loader2 size={10} strokeWidth={2} className="guard-spin" />
+          <span>测节点中</span>
+        </span>
+      ) : (
+        <>
+          {claudeIsOk ? (
+            <span className="plat-ok" onMouseEnter={(e) => showTip(e, claudeTip)} onMouseLeave={hideTip}>
+              <Check size={11} strokeWidth={2} />
+              <span>Claude</span>
+            </span>
+          ) : (
+            <span
+              className={`guard-chip ${claudeIsWarn ? "guard-chip-warn" : "guard-chip-fail"}`}
+              style={{ height: 19, fontSize: 10.5, cursor: "help" }}
+              onMouseEnter={(e) => showTip(e, claudeTip)}
+              onMouseLeave={hideTip}
+            >
+              {claudeLabel}
+            </span>
+          )}
+          {isVerifyingAgyThis ? (
+            <span
+              data-testid="agy-status-verifying"
+              className="guard-chip guard-chip-neutral"
+              style={{ height: 19, fontSize: 10.5, cursor: "help" }}
+              onMouseEnter={(e) =>
+                showTip(
+                  e,
+                  "正在调用本机 agy.exe usage --json 核验真实登录准入，并同步对账 Mihomo 出口链路..."
+                )
+              }
+              onMouseLeave={hideTip}
+            >
+              <Loader2 size={10} strokeWidth={2} className="guard-spin" />
+              <span>验 AGY 中</span>
+            </span>
+          ) : agyState.kind === "verified_ok" ? (
+            <span
+              data-testid={agyState.testId}
+              className="plat-ok"
+              onMouseEnter={showFreshAgyTip}
+              onMouseLeave={hideTip}
+            >
+              <Check size={11} strokeWidth={2} />
+              <span>{agyState.label}</span>
+            </span>
+          ) : agyState.kind === "reachable" ? (
+            <span
+              data-testid={agyState.testId}
+              className="plat-gray-check"
+              onMouseEnter={showFreshAgyTip}
+              onMouseLeave={hideTip}
+            >
+              <Check size={11} strokeWidth={2} />
+              <span>{agyState.label}</span>
+            </span>
+          ) : (
+            <span
+              data-testid={agyState.testId}
+              className={`guard-chip guard-chip-${agyState.chipTone ?? "neutral"}`}
+              style={{ height: 19, fontSize: 10.5, cursor: "help" }}
+              onMouseEnter={showFreshAgyTip}
+              onMouseLeave={hideTip}
+            >
+              {agyState.label}
+            </span>
+          )}
+          {gptState.kind === "ok" ? (
+            <span
+              data-testid={gptState.testId}
+              className="plat-ok"
+              onMouseEnter={(e) => showTip(e, gptState.tip)}
+              onMouseLeave={hideTip}
+            >
+              <Check size={11} strokeWidth={2} />
+              <span>{gptState.label}</span>
+            </span>
+          ) : (
+            <span
+              data-testid={gptState.testId}
+              className={`guard-chip guard-chip-${gptState.chipTone ?? "neutral"}`}
+              style={{ height: 19, fontSize: 10.5, cursor: "help" }}
+              onMouseEnter={(e) => showTip(e, gptState.tip)}
+              onMouseLeave={hideTip}
+            >
+              {gptState.label}
+            </span>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 /** 节点质量 7 列单行展示组件 */
 export function NodeQualityRow(props: NodeQualityRowProps) {
   const { node: n, showTip, hideTip } = props;
+  const verifyingAgyNode = Boolean(props.verifyingAgyNode);
+  const onVerifyAgyCurrent = props.onVerifyAgyCurrent ?? (() => {});
   const vm = resolveNodeRowViewModel(n, props.curNodeItem, props.currentNodeName, props.nodeDown);
   const isSwitchingThis = props.switchingNodeName === n.name;
   const isRetestingThis = n.isCurrent && props.retestingCurrentNode;
+  const isVerifyingAgyThis = n.isCurrent && verifyingAgyNode;
   const isAuditingThis =
     (props.deepAuditRunning && props.deepAuditCurrentNode === n.name) || isRetestingThis;
+  const disabledActions =
+    props.retestingCurrentNode || verifyingAgyNode || props.deepAuditRunning || props.fixing;
 
   return (
     <div className={`node-row-grid tabular ${n.isCurrent ? "is-cur" : ""}`}>
@@ -317,49 +458,20 @@ export function NodeQualityRow(props: NodeQualityRowProps) {
         </div>
       </div>
 
-      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-        {isAuditingThis ? (
-          <span className="guard-chip guard-chip-warn" style={{ height: 19, fontSize: 10.5 }}>
-            <Loader2 size={10} strokeWidth={2} className="guard-spin" />
-            <span>检测中...</span>
-          </span>
-        ) : (
-          <>
-            {vm.claudeIsOk ? (
-              <span className="plat-ok" onMouseEnter={(e) => showTip(e, vm.claudeTip)} onMouseLeave={hideTip}>
-                <Check size={11} strokeWidth={2} />
-                <span>Claude</span>
-              </span>
-            ) : (
-              <span
-                className={`guard-chip ${vm.claudeIsWarn ? "guard-chip-warn" : "guard-chip-fail"}`}
-                style={{ height: 19, fontSize: 10.5, cursor: "help" }}
-                onMouseEnter={(e) => showTip(e, vm.claudeTip)}
-                onMouseLeave={hideTip}
-              >
-                {vm.claudeLabel}
-              </span>
-            )}
-            {vm.geminiIsOk ? (
-              <span className="plat-ok" onMouseEnter={(e) => showTip(e, vm.geminiTip)} onMouseLeave={hideTip}>
-                <Check size={11} strokeWidth={2} />
-                <span>AGY</span>
-              </span>
-            ) : (
-              <span
-                className={`guard-chip ${
-                  vm.geminiIsWarn ? "guard-chip-warn" : vm.geminiLabel.includes("离线") ? "guard-chip-fail" : "guard-chip-neutral"
-                }`}
-                style={{ height: 19, fontSize: 10.5, cursor: "help" }}
-                onMouseEnter={(e) => showTip(e, vm.geminiTip)}
-                onMouseLeave={hideTip}
-              >
-                {vm.geminiLabel}
-              </span>
-            )}
-          </>
-        )}
-      </div>
+      <NodePlatformCell
+        n={n}
+        isCurUnavailable={vm.isCurUnavailable}
+        isAuditingThis={isAuditingThis}
+        isVerifyingAgyThis={isVerifyingAgyThis}
+        claudeIsOk={vm.claudeIsOk}
+        claudeIsWarn={vm.claudeIsWarn}
+        claudeLabel={vm.claudeLabel}
+        claudeTip={vm.claudeTip}
+        agyState={vm.agyState}
+        gptState={vm.gptState}
+        showTip={showTip}
+        hideTip={hideTip}
+      />
 
       <div style={{ minWidth: 0 }}>
         <div style={{ display: "inline-block", maxWidth: "100%", cursor: "help" }} onMouseEnter={(e) => showTip(e, vm.nodeTypeTip)} onMouseLeave={hideTip}>
@@ -431,11 +543,12 @@ export function NodeQualityRow(props: NodeQualityRowProps) {
         isCurUnavailable={vm.isCurUnavailable}
         isSwitchingThis={isSwitchingThis}
         isRetestingThis={isRetestingThis}
-        disabledRetest={props.retestingCurrentNode || props.deepAuditRunning || props.fixing}
-        fixing={props.fixing}
+        isVerifyingAgyThis={isVerifyingAgyThis}
+        disabledActions={disabledActions}
         showTip={showTip}
         hideTip={hideTip}
         onRetestCurrent={props.onRetestCurrent}
+        onVerifyAgyCurrent={onVerifyAgyCurrent}
         onRequestSwitch={props.onRequestSwitch}
       />
     </div>

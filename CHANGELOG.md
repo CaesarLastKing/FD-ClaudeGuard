@@ -7,6 +7,22 @@
 
 ---
 
+## [0.5.19] - 2026-12-16
+
+### [重要][安全][体验] AGY 真实登录核验加固、ChatGPT/Codex 纳入 Claude-Fixed 与三平台实时连接监控、节点流量列宽重排
+- **AGY 真实登录准入核验与安全加固（`mihomo::agy_auth_verify`）**：
+  - 新增主窗隔离命令 `verify_agy_for_current_node`：仅从官方安装目录定位 `agy.exe`（禁用不可信 `PATH` 回退），前置硬校验 **TUN 模式已启用**（未开启 TUN 直接拦截绝不启动子进程，防暴露本机直连 IP）并向子进程显式注入 Mihomo `mixed-port` 代理环境变量及清除 `NO_PROXY`；在独立临时目录无黑窗执行 `agy.exe usage --json`（零对话配额消耗、25s 硬超时 + 仅未退出时强清进程树防 PID 复用误杀、支持无尾部 `\b` 约束的完整 OAuth Token 脱敏）。
+  - 并发 120ms 轮询 Mihomo `/connections` 对账策略链：精确限定 `agy`/`agy.exe` 防止 Antigravity IDE 冒充，排除被本产品规则主动 `REJECT` 的非核心遥测域污染，强制要求至少 1 条核心域连接命中 `Claude-Fixed` 锁定落地节点才可点亮绿勾；独立持久化缓存 `~/.fd-claude-guard/agy-auth-cache.json`（与匿名探针隔离）；启动自动验真配置项 `autoVerifyAgyOnStartup` 默认关闭（`false`），且自动静默模式对 `preflight_gate` 采用非阻塞 `try_lock`。
+- **ChatGPT / OpenAI / Codex 平台支持与三平台实时连接（Schema `v6 → v7`）**：
+  - **路由迁移说明**：Clash 覆写脚本与 Rust 规则同步升级至 `FD-CLAUDE-GUARD-SCHEMA: v7`（位于 Claude 第 1 优先级安全层与本机回环放行之后，绝不抢占 Claude 顺位），将 `openai.com`、`chatgpt.com`、`oaistatic.com`、`oaiusercontent.com`、`chat.com`、`sora.com` 与 `ChatGPT.exe`/`codex.exe` 进程统一锁入 `Claude-Fixed` 与 Anthropic 共用固定出口并禁 UDP 443 QUIC，同时在 `fake-ip-filter` 与 `sniffer.skip-domain` 中清洗上述绕过项（撤回时支持全量对称剥离）。老用户同步规则后，原有独立 OpenAI 分流将被并入 `Claude-Fixed`。
+  - **无状态 GPT 节点探针（`mihomo::gpt_probe`）**：零账号凭据并发探测 `api.openai.com/v1/models` 与 `chatgpt.com/`，精准识别 VPN 封禁页（`Unable to load site / If you are using a VPN`）、地区不支持（`unsupported_country_region_territory`）与 Cloudflare 弹盾（仅 403/429/503 或 `cf-mitigated` 头判盾，避免 2xx 内嵌脚本误报），与 Claude/AGY 并行探测零增耗时，且绝不因 GPT 不可用误拉黑可用 Claude 节点。
+  - **三平台实时连接区分（`killswitch::ai_platform` + `LiveConnectionsPanel`）**：实时连接收录并区分 **Claude / Gemini / GPT** 三平台连接（过滤普通非 AI Google 杂流量），新增顶部三平台筛选分段与行内三平台色标。**安全边界说明**：GPT / Gemini 脱组泄漏在实时连接表中正常标红提醒并支持手动掐断，而后台 2 秒雷达自动掐流（`auto_cut_severe_leaks_on`）与 Claude 活跃端面统计严格限定仅作用于 Claude 平台，防止规则迁移过渡期误掐非 Claude 流量或击穿共享域护栏。
+- **节点质量页列间距均衡重排与三平台纯状态展示**：
+  - 严格遵循设计规范 §3.2 实宽紧贴 + `space-between` 均分列距重构 7 列布局（移除当前锁定行操作列冗余的「当前锁定」胶囊，仅保留「测节点」「验 AGY」双按钮，消除原两处大片空白并完整展示节点名）；平台支持列统一为「灰字绿勾」（Claude、GPT 与 AGY 实测通过均使用 `.plat-ok`，仅 AGY 匿名探针可达使用灰色 `.plat-gray-check` 区分）。
+  - 经用户明确确认，保留顶栏 Emoji 胶囊更新微标样式与文案（`✨ 新版本发布 ！！` / `🛡️ 安全更新发布 ！！`）。
+
+---
+
 ## [0.5.17] - 2026-12-14
 
 ### [重要][安全][体验] 隐私出站全链路锁代理、控制端结构化三态发现、Orca 会话额度被动同步、15m 短连接留痕及双端一致性加固

@@ -168,6 +168,7 @@ mod tests {
             ended_at_ms: None,
             acked: false,
             severe_leak: false,
+            ai_platform: "claude".into(),
         }
     }
 

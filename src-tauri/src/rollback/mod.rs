@@ -3975,8 +3975,8 @@ function main(config) {
                 return Err("急救后 clash-verge.yaml 仍残留 1.1.1.1/dns-query".into());
             }
             let upgraded_js = fs::read_to_string(&script_path).unwrap_or_default();
-            if !upgraded_js.contains("FD-CLAUDE-GUARD-SCHEMA: v5") {
-                return Err("急救后 Script.js 未升级为 v5".into());
+            if !upgraded_js.contains("FD-CLAUDE-GUARD-SCHEMA: v7") {
+                return Err("急救后 Script.js 未升级为 v7".into());
             }
             Ok(())
         }

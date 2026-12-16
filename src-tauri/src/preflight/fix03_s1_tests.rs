@@ -2,9 +2,9 @@ use super::*;
 
 #[test]
 fn script_v5_upgrades_to_v6_with_tun_harden_and_custom_neutralize_roundtrips() {
-    let full_v6 = render_full_override_script_with_custom_and_geosite(true, &[], &[], false);
+    let full_v7 = render_full_override_script_with_custom_and_geosite(true, &[], &[], false);
     let simulated_v5 = replace_marker_block(
-        &full_v6.replace("FD-CLAUDE-GUARD-SCHEMA: v6", "FD-CLAUDE-GUARD-SCHEMA: v5"),
+        &full_v7.replace("FD-CLAUDE-GUARD-SCHEMA: v7", "FD-CLAUDE-GUARD-SCHEMA: v5"),
         SCRIPT_TUN_HARDEN_BEGIN,
         SCRIPT_TUN_HARDEN_END,
         "// legacy v5 without tun harden",
@@ -15,10 +15,10 @@ fn script_v5_upgrades_to_v6_with_tun_harden_and_custom_neutralize_roundtrips() {
     assert!(detect_script_js_drift(Some(&simulated_v5), true).is_some());
     let (upgraded, mode) = merge_clash_override_script(Some(&simulated_v5), true);
     assert_eq!(mode, ScriptMergeMode::FallbackReplaced);
-    assert!(upgraded.contains("FD-CLAUDE-GUARD-SCHEMA: v6"));
+    assert!(upgraded.contains("FD-CLAUDE-GUARD-SCHEMA: v7"));
     assert!(upgraded.contains("isSafePrivateOrReservedCidr"));
 
-    let custom_script = format!("{full_v6}\nconst USER_CUSTOM_CORP_RULE = \"10.88.0.0/16\";\n");
+    let custom_script = format!("{full_v7}\nconst USER_CUSTOM_CORP_RULE = \"10.88.0.0/16\";\n");
     assert!(is_custom_user_override_script(&custom_script));
     let dir = tempfile::tempdir().unwrap();
     let sp = dir.path().join("Script.js");

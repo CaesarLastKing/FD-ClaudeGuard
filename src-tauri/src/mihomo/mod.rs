@@ -1,7 +1,10 @@
+pub mod agy_auth_verify;
 mod agy_probe;
 pub(crate) mod endpoint_probe;
+mod gpt_probe;
 mod log_throttle;
 pub(crate) mod pipe_client;
+pub use agy_auth_verify::{get_agy_auth_record, verify_current_node_agy_auth, AgyAuthRecord};
 pub use endpoint_probe::EndpointDiscoveryResult;
 pub use log_throttle::{discover_endpoint, discover_endpoint_detailed, mihomo_request};
 #[cfg(all(windows, test))]
@@ -29,6 +32,9 @@ pub struct DualAiProbeResult {
     pub claude_probe_detail: String,
     pub gemini_status: String, // "ok" | "restricted" | "cn_redirect" | "unknown"
     pub gemini_label: String,
+    pub gpt_status: String, // "ok" | "restricted" | "blocked" | "cf_challenge" | "unknown"
+    pub gpt_label: String,
+    pub gpt_probe_detail: String,
     pub cf_blocked: bool,
     pub web_cf_challenge: bool,
     pub claude_delay_ms: Option<u32>,
@@ -67,6 +73,12 @@ pub struct VerifiedNodeRecord {
     pub claude_probe_detail: String,
     pub gemini_status: String,
     pub gemini_label: String,
+    #[serde(default)]
+    pub gpt_status: String,
+    #[serde(default)]
+    pub gpt_label: String,
+    #[serde(default)]
+    pub gpt_probe_detail: String,
     pub cf_blocked: bool,
     pub web_cf_challenge: bool,
     pub claude_delay_ms: Option<u32>,
@@ -247,6 +259,7 @@ fn deep_audit_cancel_flag() -> &'static AtomicBool {
 const PROBE_LOCK_IDLE: u8 = 0;
 const PROBE_LOCK_DEEP_AUDIT: u8 = 1;
 const PROBE_LOCK_IN_PLACE: u8 = 2;
+const PROBE_LOCK_AGY_AUTH: u8 = 3;
 
 fn deep_audit_running_lock() -> &'static AtomicU8 {
     static RUNNING: OnceLock<AtomicU8> = OnceLock::new();
@@ -303,6 +316,29 @@ pub fn try_acquire_in_place_probe_lock() -> Option<InPlaceProbeLockGuard> {
 
 pub fn is_in_place_probe_running() -> bool {
     deep_audit_running_lock().load(Ordering::SeqCst) == PROBE_LOCK_IN_PLACE
+}
+
+/// AGY 真实登录核验 RAII 互斥守卫：与批量深度核验、原地单测共享原子单飞状态，Drop 时保证归零
+pub struct AgyAuthLockGuard;
+
+impl Drop for AgyAuthLockGuard {
+    fn drop(&mut self) {
+        let _ = deep_audit_running_lock().compare_exchange(
+            PROBE_LOCK_AGY_AUTH, PROBE_LOCK_IDLE, Ordering::SeqCst, Ordering::SeqCst,
+        ); // swallow-ok: RAII 释放自身持有的 AGY 核验锁
+    }
+}
+
+/// 原子抢占「AGY 真实登录核验」锁（与批量核验、原地单测三方强互斥）
+pub fn try_acquire_agy_auth_lock() -> Option<AgyAuthLockGuard> {
+    deep_audit_running_lock()
+        .compare_exchange(PROBE_LOCK_IDLE, PROBE_LOCK_AGY_AUTH, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()
+        .map(|_| AgyAuthLockGuard)
+}
+
+pub fn is_agy_auth_verify_running() -> bool {
+    deep_audit_running_lock().load(Ordering::SeqCst) == PROBE_LOCK_AGY_AUTH
 }
 
 pub fn is_deep_audit_running() -> bool {
@@ -379,20 +415,7 @@ pub fn save_verified_node_record(node_name: &str, rec: VerifiedNodeRecord) {
         );
     }
     if let Ok(mut ai_map) = dual_ai_cache().write() {
-        ai_map.insert(
-            node_name.to_string(),
-            DualAiProbeResult {
-                claude_status: rec.claude_status.clone(),
-                claude_label: rec.claude_label.clone(),
-                claude_probe_detail: rec.claude_probe_detail.clone(),
-                gemini_status: rec.gemini_status.clone(),
-                gemini_label: rec.gemini_label.clone(),
-                cf_blocked: rec.cf_blocked,
-                web_cf_challenge: rec.web_cf_challenge,
-                claude_delay_ms: rec.claude_delay_ms,
-                probed_at: Instant::now(),
-            },
-        );
+        ai_map.insert(node_name.to_string(), gpt_probe::dual_ai_from_verified_record(&rec));
     }
     if let Ok(mut rt) = runtime_integrity_cache().write() {
         rt.insert(
@@ -534,15 +557,10 @@ pub fn record_verified_node_claude_probe(
         ("ok", "Claude ✓")
     };
 
-    let existing_gemini = get_fresh_verified_record(node_name)
-        .map(|r| (r.gemini_status, r.gemini_label))
-        .or_else(|| {
-            dual_ai_cache()
-                .read()
-                .ok()
-                .and_then(|m| m.get(node_name).map(|d| (d.gemini_status.clone(), d.gemini_label.clone())))
-        })
-        .unwrap_or_else(|| ("unknown".to_string(), "AGY 待测".to_string()));
+    let existing_other = gpt_probe::existing_non_claude_ai_fields(
+        get_fresh_verified_record(node_name),
+        dual_ai_cache().read().ok().and_then(|m| m.get(node_name).cloned()),
+    );
 
     if let Ok(mut ai_map) = dual_ai_cache().write() {
         ai_map.insert(
@@ -551,8 +569,11 @@ pub fn record_verified_node_claude_probe(
                 claude_status: claude_status.to_string(),
                 claude_label: claude_label.to_string(),
                 claude_probe_detail: String::new(),
-                gemini_status: existing_gemini.0.clone(),
-                gemini_label: existing_gemini.1.clone(),
+                gemini_status: existing_other.0,
+                gemini_label: existing_other.1,
+                gpt_status: existing_other.2,
+                gpt_label: existing_other.3,
+                gpt_probe_detail: existing_other.4,
                 cf_blocked,
                 web_cf_challenge,
                 claude_delay_ms: delay_ms,
@@ -1118,17 +1139,7 @@ pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAi
         .build();
 
     let Ok(client) = client else {
-        return DualAiProbeResult {
-            claude_status: "unknown".into(),
-            claude_label: "Claude 待测".into(),
-            claude_probe_detail: "探针客户端初始化失败".into(),
-            gemini_status: "unknown".into(),
-            gemini_label: "AGY 待测".into(),
-            cf_blocked: false,
-            web_cf_challenge: false,
-            claude_delay_ms: None,
-            probed_at: Instant::now(),
-        };
+        return gpt_probe::unknown_dual_ai_result("探针客户端初始化失败");
     };
 
     // 并发探测 Anthropic API + claude.ai 网页防盾 + Gemini 无状态入口（不带任何账号 Cookie / Token）
@@ -1225,9 +1236,14 @@ pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAi
     };
 
     let agy_fut = agy_probe::probe_agy_via_proxy(&proxy_url);
+    let gpt_fut = gpt_probe::probe_gpt_via_proxy(&proxy_url);
 
-    let ((mut c_stat, mut c_lbl, cf_blocked, claude_rtt, claude_detail), web_challenge, (g_stat, g_lbl)) =
-        tokio::join!(claude_api_fut, claude_web_fut, agy_fut);
+    let (
+        (mut c_stat, mut c_lbl, cf_blocked, claude_rtt, claude_detail),
+        web_challenge,
+        (g_stat, g_lbl),
+        (gpt_stat, gpt_lbl, gpt_detail),
+    ) = tokio::join!(claude_api_fut, claude_web_fut, agy_fut, gpt_fut);
 
     if c_stat == "ok" && web_challenge {
         c_stat = "cf_challenge";
@@ -1240,6 +1256,9 @@ pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAi
         claude_probe_detail: claude_detail,
         gemini_status: g_stat.to_string(),
         gemini_label: g_lbl.to_string(),
+        gpt_status: gpt_stat.to_string(),
+        gpt_label: gpt_lbl.to_string(),
+        gpt_probe_detail: gpt_detail,
         cf_blocked,
         web_cf_challenge: web_challenge,
         claude_delay_ms: claude_rtt,
@@ -1703,6 +1722,9 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
         claude_probe_detail: final_claude_detail,
         gemini_status: ai_res.gemini_status,
         gemini_label: ai_res.gemini_label,
+        gpt_status: ai_res.gpt_status,
+        gpt_label: ai_res.gpt_label,
+        gpt_probe_detail: ai_res.gpt_probe_detail,
         cf_blocked: final_cf_blocked,
         web_cf_challenge: ai_res.web_cf_challenge,
         claude_delay_ms: effective_rtt,
@@ -2028,7 +2050,7 @@ pub struct ProxyGroupInfo {
     pub all: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeItem {
     pub name: String,
@@ -2059,6 +2081,13 @@ pub struct NodeItem {
     /// 增量 18：Gemini/Google 平台状态 ("ok" | "restricted" | "cn_redirect" | "unknown")
     pub gemini_status: String,
     pub gemini_label: String,
+    /// ChatGPT / OpenAI / Codex 平台状态 ("ok" | "restricted" | "blocked" | "cf_challenge" | "unknown")
+    #[serde(default)]
+    pub gpt_status: String,
+    #[serde(default)]
+    pub gpt_label: String,
+    #[serde(default)]
+    pub gpt_probe_detail: String,
     /// 增量 18：Claude + Gemini 双平台均通（仅用于加分与推荐，Gemini 不支持绝不阻断 Claude）
     pub dual_ai_ok: bool,
     /// 24 小时内落地 IP 静默漂移次数
@@ -2096,6 +2125,24 @@ pub struct NodeItem {
     /// 四维评分拆解：平台可达与网页弹盾加减分
     #[serde(default)]
     pub plat_delta: i32,
+    /// AGY 真实登录准入状态（"" | "verified_ok" | "verified_restricted" | "unauthenticated" | "exit_unconfirmed" | "cli_missing" | "error"）
+    #[serde(default)]
+    pub agy_auth_status: String,
+    /// AGY 实测 Google 识别地区码（如 "CN" / "HK"）
+    #[serde(default)]
+    pub agy_auth_region: String,
+    /// AGY 实测可读说明 / 错误细节 / 证据摘要
+    #[serde(default)]
+    pub agy_auth_detail: String,
+    /// AGY 实测 Mihomo 确认策略链（如 "Claude-Fixed → UnitedStates 04"）
+    #[serde(default)]
+    pub agy_auth_exit_chain: String,
+    /// AGY 实测 Unix 秒级时间戳
+    #[serde(default)]
+    pub agy_auth_verified_at_unix: i64,
+    /// AGY 实测时的脱敏出口 IP（如 "38.190.xx.xx"）
+    #[serde(default)]
+    pub agy_auth_exit_ip: String,
 }
 
 /// 将两字国码映射为紧凑中文地区标签
@@ -2876,37 +2923,22 @@ async fn resolve_current_node_dual_ai(
     let need_live_probe = force_reprobe
         || cached_rec
             .as_ref()
-            .map(|r| agy_probe::needs_agy_backfill(&r.claude_status, &r.gemini_status))
+            .map(|r| {
+                agy_probe::needs_agy_backfill(&r.claude_status, &r.gemini_status)
+                    || gpt_probe::needs_gpt_backfill(&r.claude_status, &r.gpt_status)
+            })
             .unwrap_or(true);
     if !need_live_probe {
-        if let Some(rec) = cached_rec {
-            return DualAiProbeResult {
-                claude_status: rec.claude_status,
-                claude_label: rec.claude_label,
-                claude_probe_detail: rec.claude_probe_detail,
-                gemini_status: rec.gemini_status,
-                gemini_label: rec.gemini_label,
-                cf_blocked: rec.cf_blocked,
-                web_cf_challenge: rec.web_cf_challenge,
-                claude_delay_ms: rec.claude_delay_ms,
-                probed_at: Instant::now(),
-            };
+        if let Some(ref rec) = cached_rec {
+            return gpt_probe::dual_ai_from_verified_record(rec);
         }
     }
     // 补测仍受 `probe_dual_ai_via_proxy` 内 5 分钟内存缓存节流（强制重测已由调用方 `clear_dual_ai_cache` 清空），
-    // 杜绝 AGY 持续待测时每次刷新都对 Anthropic / Google 重复外连；仅强制重测或拿到 AGY 确定结论时才回写磁盘，避免续期陈旧记录
+    // 杜绝持续待测时每次刷新都重复外连；仅强制重测或拿到 AGY/GPT 确定结论时才回写磁盘，避免续期陈旧记录
     let live = probe_dual_ai_via_proxy(display_current_node, mixed_port).await;
-    let should_persist = force_reprobe || live.gemini_status != "unknown";
+    let should_persist = force_reprobe || live.gemini_status != "unknown" || live.gpt_status != "unknown";
     if let Some(mut old_rec) = cached_rec.filter(|_| should_persist) {
-        old_rec.claude_status = live.claude_status.clone();
-        old_rec.claude_label = live.claude_label.clone();
-        old_rec.claude_probe_detail = live.claude_probe_detail.clone();
-        old_rec.gemini_status = live.gemini_status.clone();
-        old_rec.gemini_label = live.gemini_label.clone();
-        old_rec.cf_blocked = live.cf_blocked;
-        old_rec.web_cf_challenge = live.web_cf_challenge;
-        old_rec.claude_delay_ms = live.claude_delay_ms;
-        old_rec.verified_at_unix = chrono::Utc::now().timestamp();
+        gpt_probe::apply_live_dual_ai_to_record(&mut old_rec, &live);
         save_verified_node_record(display_current_node, old_rec);
     }
     live
@@ -2980,7 +3012,7 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
         current_node.clone()
     };
 
-    let current_probe = if !audit_prog.running
+    let current_probe = if !audit_prog.running && !is_agy_auth_verify_running()
         && !display_current_node.is_empty()
         && display_current_node != "未创建"
     {
@@ -3129,17 +3161,7 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
         let cached_probe = if is_current && force_reprobe && current_probe.is_some() {
             current_probe.clone()
         } else if let Some(ref rec) = disk_verified {
-            Some(DualAiProbeResult {
-                claude_status: rec.claude_status.clone(),
-                claude_label: rec.claude_label.clone(),
-                claude_probe_detail: rec.claude_probe_detail.clone(),
-                gemini_status: rec.gemini_status.clone(),
-                gemini_label: rec.gemini_label.clone(),
-                cf_blocked: rec.cf_blocked,
-                web_cf_challenge: rec.web_cf_challenge,
-                claude_delay_ms: rec.claude_delay_ms,
-                probed_at: Instant::now(),
-            })
+            Some(gpt_probe::dual_ai_from_verified_record(rec))
         } else if is_current {
             current_probe.clone()
         } else {
@@ -3149,6 +3171,17 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
                 .and_then(|m| m.get(name).cloned())
                 .filter(|hit| hit.probed_at.elapsed().as_secs() < DUAL_AI_CACHE_TTL_SECS)
         };
+
+        let (gpt_status, gpt_label, gpt_probe_detail) = cached_probe
+            .as_ref()
+            .map(|p| {
+                let (s, l) = gpt_probe::normalize_gpt_status_and_label(
+                    p.gpt_status.clone(),
+                    p.gpt_label.clone(),
+                );
+                (s, l, p.gpt_probe_detail.clone())
+            })
+            .unwrap_or_else(|| ("unknown".to_string(), "GPT 待测".to_string(), String::new()));
 
         let (
             mut claude_status,
@@ -3281,7 +3314,7 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             drift_count_24h,
         );
 
-        nodes.push(NodeItem {
+        nodes.push(agy_auth_verify::with_agy_auth(NodeItem {
             name: name.clone(),
             region_code,
             region_label,
@@ -3306,6 +3339,9 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             claude_probe_detail,
             gemini_status,
             gemini_label,
+            gpt_status,
+            gpt_label,
+            gpt_probe_detail,
             dual_ai_ok,
             drift_count_24h,
             risk_level,
@@ -3320,7 +3356,8 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             ip_delta: grade.ip_delta,
             attr_delta: grade.attr_delta,
             plat_delta: grade.plat_delta,
-        });
+            ..Default::default()
+        }));
     }
 
     sort_nodes_by_region_speed_score(&mut nodes, &display_current_node);
@@ -3740,16 +3777,17 @@ pub fn is_guard_quic_reject_rule(rule_line: &str) -> bool {
     let Some(base) = compact_base else {
         return false;
     };
-    QUIC_REJECT_RULES
-        .iter()
-        .chain(CF_STRIPE_OPTIONAL_QUIC_REJECT_RULES.iter())
-        .any(|&r| {
-            let target = normalize_clash_rule_compact(r);
-            target
-                .strip_suffix(",rejectdrop")
-                .or_else(|| target.strip_suffix(",reject"))
-                == Some(base)
-        })
+    crate::preflight::gpt_rules::is_gpt_quic_reject_rule_compact(base)
+        || QUIC_REJECT_RULES
+            .iter()
+            .chain(CF_STRIPE_OPTIONAL_QUIC_REJECT_RULES.iter())
+            .any(|&r| {
+                let target = normalize_clash_rule_compact(r);
+                target
+                    .strip_suffix(",rejectdrop")
+                    .or_else(|| target.strip_suffix(",reject"))
+                    == Some(base)
+            })
 }
 
 /// ND-05：规范化并校验用户从「未收录新域雷达」收编的自定义域名（防止注入非法逗号/空白、IP 或误拦官方核心域）
@@ -5109,6 +5147,7 @@ mod tests {
                 ip_delta: 5,
                 attr_delta: 3,
                 plat_delta: 2,
+                ..Default::default()
             },
             NodeItem {
                 name: "🇨🇳台湾1|流媒体AI".into(),
@@ -5145,6 +5184,7 @@ mod tests {
                 ip_delta: 0,
                 attr_delta: -65,
                 plat_delta: 0,
+                ..Default::default()
             },
         ];
 
@@ -5168,6 +5208,9 @@ mod tests {
             claude_probe_detail: "connect timeout".into(),
             gemini_status: "ok".into(),
             gemini_label: "AGY ✓".into(),
+            gpt_status: "ok".into(),
+            gpt_label: "GPT ✓".into(),
+            gpt_probe_detail: String::new(),
             cf_blocked: false,
             web_cf_challenge: false,
             claude_delay_ms: Some(90),
@@ -5947,3 +5990,7 @@ mod tests {
 #[cfg(test)]
 #[path = "s1_filter_tests.rs"]
 mod s1_filter_tests;
+
+#[cfg(test)]
+#[path = "agy_auth_verify_tests.rs"]
+mod agy_auth_verify_tests;

@@ -19,6 +19,7 @@ import {
 } from "@/stores/ackConcurrency";
 import { resolveNextSnapshotByRev } from "@/stores/snapshotRev";
 import { DEFAULT_CONFIG, FALLBACK_PREFLIGHT, FALLBACK_SNAPSHOT, FALLBACK_STARTUP_AUDIT, ipc, isTauriRuntime } from "@/lib/ipc";
+import { buildAgyVerifyOutcomeToast, canAutoVerifyAgyOnBootstrap } from "@/pages/nodes/agyStatusHelpers";
 import type { CleanModalState, GuardStore } from "@/stores/guardStoreTypes";
 import type { AppUpdateInfo } from "@/types/guard";
 
@@ -34,6 +35,12 @@ let preflightReqSeq = 0;
 let preflightInFlightCount = 0;
 let preflightEventGen = 0;
 let nodesReqSeq = 0;
+let pendingNodesRefreshAfterVerify = false;
+
+function reserveNodeSeqIfIdle(busy: boolean): { defer: boolean; seq: number } {
+  if (busy) { pendingNodesRefreshAfterVerify = true; return { defer: true, seq: -1 }; }
+  return { defer: false, seq: ++nodesReqSeq };
+}
 // 日志与流量并发已读精准追踪器 + 更新检查在途协调器
 const logAckTracker = new AckConcurrencyTracker();
 const flowAckTracker = new AckConcurrencyTracker();
@@ -69,6 +76,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   exitingClaude: false,
   switchingNodeName: null,
   retestingCurrentNode: false,
+  verifyingAgyNode: false,
   activeTab: "console",
   auditSubTab: "audit",
   nodesSubTab: "quality",
@@ -179,6 +187,11 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         const reason = preRes.status === "rejected" ? preRes.reason : (snapRes as PromiseRejectedResult).reason;
         get().pushToast("初始化探测未完全就绪", String(reason), "danger");
       }
+      const st = get();
+      const busy = Boolean((deepRes.status === "fulfilled" && deepRes.value.running) || st.fixing || st.deepAudit.running || st.retestingCurrentNode || st.switchingNodeName);
+      if (Boolean((st.config as { autoVerifyAgyOnStartup?: boolean }).autoVerifyAgyOnStartup) && isTauriRuntime() && nodeRes.status === "fulfilled" && canAutoVerifyAgyOnBootstrap(nodeRes.value, st.snapshot.nodeDown, busy)) {
+        void st.verifyAgyForCurrentNode(false, true);
+      }
     } finally {
       preflightInFlightCount = Math.max(0, preflightInFlightCount - 1);
       accountAuditInFlightCount = Math.max(0, accountAuditInFlightCount - 1);
@@ -191,7 +204,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
 
   async refreshPreflight(silent = false) {
     const seq = ++preflightReqSeq;
-    const nodeSeq = ++nodesReqSeq;
+    const { defer: deferNodes, seq: nodeSeq } = reserveNodeSeqIfIdle(get().verifyingAgyNode || get().retestingCurrentNode);
     const startEventGen = preflightEventGen;
     const startStartupEventGen = startupAuditEventGen;
     preflightInFlightCount += 1;
@@ -199,7 +212,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     try {
       const pPre = ipc.runPreflightChecks(true);
       const pStart = ipc.auditStartupItems();
-      const pNode = ipc.getNodesAndQuality();
+      const pNode = deferNodes ? Promise.resolve(null) : ipc.getNodesAndQuality();
       pStart.catch(() => {});
       pNode.catch(() => {});
       const preflight = await pPre;
@@ -218,7 +231,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
               ? startRes.value
               : state.startupAudit,
           nodeReport:
-            nodeRes.status === "fulfilled" && nodeSeq === nodesReqSeq
+            !deferNodes && nodeRes.status === "fulfilled" && nodeRes.value && nodeSeq === nodesReqSeq
               ? nodeRes.value
               : state.nodeReport,
         };
@@ -244,7 +257,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
     const startStartupEventGen = startupAuditEventGen;
-    const seqNode = ++nodesReqSeq;
+    const { defer: deferNodes, seq: seqNode } = reserveNodeSeqIfIdle(get().verifyingAgyNode || get().retestingCurrentNode);
     set({ fixing: true, fixingItemId: itemId });
     try {
       const res = await ipc.fixPreflightItem(itemId);
@@ -257,7 +270,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       }));
       const [startRes, nodeRes] = await Promise.allSettled([
         ipc.auditStartupItems(),
-        ipc.getNodesAndQuality(),
+        deferNodes ? Promise.resolve(null) : ipc.getNodesAndQuality(),
       ]);
       set((state) => ({
         startupAudit:
@@ -265,7 +278,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
             ? startRes.value
             : state.startupAudit,
         nodeReport:
-          nodeRes.status === "fulfilled" && seqNode === nodesReqSeq
+          !deferNodes && nodeRes.status === "fulfilled" && nodeRes.value && seqNode === nodesReqSeq
             ? nodeRes.value
             : state.nodeReport,
         fixing: false,
@@ -287,7 +300,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
     const startStartupEventGen = startupAuditEventGen;
-    const seqNode = ++nodesReqSeq;
+    const { defer: deferNodes, seq: seqNode } = reserveNodeSeqIfIdle(get().verifyingAgyNode || get().retestingCurrentNode);
     set({ fixing: true, fixingItemId: "__all__" });
     try {
       const res = await ipc.oneClickFixAll();
@@ -301,7 +314,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       }));
       const [startRes, nodeRes] = await Promise.allSettled([
         ipc.auditStartupItems(),
-        ipc.getNodesAndQuality(),
+        deferNodes ? Promise.resolve(null) : ipc.getNodesAndQuality(),
       ]);
       set((state) => ({
         startupAudit:
@@ -309,7 +322,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
             ? startRes.value
             : state.startupAudit,
         nodeReport:
-          nodeRes.status === "fulfilled" && seqNode === nodesReqSeq
+          !deferNodes && nodeRes.status === "fulfilled" && nodeRes.value && seqNode === nodesReqSeq
             ? nodeRes.value
             : state.nodeReport,
         fixing: false,
@@ -371,24 +384,17 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   async retestCurrentLockedNode() {
-    if (get().retestingCurrentNode) return false;
+    if (get().retestingCurrentNode || get().verifyingAgyNode) return false;
     const seq = ++nodesReqSeq;
+    let appliedReport = false;
     set({ retestingCurrentNode: true });
     try {
       const nodeReport = await ipc.retestCurrentLockedNode();
-      if (!isTauriRuntime()) {
-        // 预览模式下无后台事件推送，显式对齐最新预检与快照防旧 nodeDown 残留
-        await get().refreshPreflight(true);
-      }
-      if (seq === nodesReqSeq) {
-        set({ nodeReport });
-      }
+      if (!isTauriRuntime()) await get().refreshPreflight(true);
+      if (seq === nodesReqSeq) { pendingNodesRefreshAfterVerify = false; appliedReport = true; set({ nodeReport }); }
+      else pendingNodesRefreshAfterVerify = true;
       const cur = nodeReport.nodes.find((n) => n.isCurrent);
-      const outcome = evaluateCurrentNodeRetestOutcome(
-        cur,
-        nodeReport.currentNode,
-        get().snapshot.nodeDown
-      );
+      const outcome = evaluateCurrentNodeRetestOutcome(cur, nodeReport.currentNode, get().snapshot.nodeDown);
       get().pushToast(outcome.toast.title, outcome.toast.body, outcome.toast.type);
       return outcome.ok;
     } catch (err) {
@@ -396,6 +402,37 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       return false;
     } finally {
       set({ retestingCurrentNode: false });
+      if (!appliedReport && pendingNodesRefreshAfterVerify) { pendingNodesRefreshAfterVerify = false; void get().refreshNodes(false); }
+    }
+  },
+
+  async verifyAgyForCurrentNode(force = true, silent = false) {
+    if (get().verifyingAgyNode || get().retestingCurrentNode || Boolean(get().switchingNodeName)) return false;
+    const seq = ++nodesReqSeq;
+    let appliedReport = false;
+    set({ verifyingAgyNode: true });
+    try {
+      const nodeReport = await ipc.verifyAgyForCurrentNode(force, silent);
+      const outcome = buildAgyVerifyOutcomeToast(nodeReport.nodes.find((n) => n.isCurrent), nodeReport.currentNode);
+      if (seq === nodesReqSeq) {
+        pendingNodesRefreshAfterVerify = false;
+        appliedReport = true;
+        set({ nodeReport });
+      } else {
+        // 并发刷新推进代际号：finally 补刷新展示最新落盘态，手动触发仍弹结果反馈
+        pendingNodesRefreshAfterVerify = true;
+      }
+      if (!silent) get().pushToast(outcome.title, outcome.body, outcome.type);
+      return outcome.ok;
+    } catch (err) {
+      if (!silent) {
+        if (String(err).includes("preflight_busy_skipped")) get().pushToast("系统正忙", "后台巡检或规则修复正在执行，请稍候重试验 AGY。", "info");
+        else get().pushToast("验证当前节点 AGY 准入失败", String(err), "danger");
+      }
+      return false;
+    } finally {
+      set({ verifyingAgyNode: false });
+      if (!appliedReport && pendingNodesRefreshAfterVerify) { pendingNodesRefreshAfterVerify = false; void get().refreshNodes(false); }
     }
   },
 
@@ -438,13 +475,18 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         clearTimeout(deepAuditNodesRefreshTimer);
         deepAuditNodesRefreshTimer = null;
       }
-      void get().refreshNodes(false);
+      if (get().verifyingAgyNode) pendingNodesRefreshAfterVerify = true;
+      else void get().refreshNodes(false);
     } else if (progress.message.startsWith("已核验")) {
-      // 合并高频翻牌刷新：400ms 防抖且单飞，杜绝并行堆积
-      if (!deepAuditNodesRefreshTimer && !nodesRefreshInFlight) {
+      if (get().verifyingAgyNode) {
+        pendingNodesRefreshAfterVerify = true;
+      } else if (!deepAuditNodesRefreshTimer && !nodesRefreshInFlight) {
+        // 合并高频翻牌刷新：400ms 防抖且单飞，杜绝并行堆积
         deepAuditNodesRefreshTimer = setTimeout(() => {
           deepAuditNodesRefreshTimer = null;
-          if (!nodesRefreshInFlight) {
+          if (get().verifyingAgyNode) {
+            pendingNodesRefreshAfterVerify = true;
+          } else if (!nodesRefreshInFlight) {
             nodesRefreshInFlight = true;
             void get()
               .refreshNodes(false)
@@ -465,6 +507,10 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   },
 
   async switchNode(name, forceIgnoreRisk = false) {
+    if (get().verifyingAgyNode) {
+      get().pushToast("无法切换节点", "正在验证 AGY 真实登录准入，请稍候完成后再切换节点", "info");
+      return;
+    }
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
@@ -552,7 +598,8 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     }
     set({ activeTab: tab });
     if (tab === "nodes") {
-      void get().refreshNodes();
+      if (get().retestingCurrentNode || get().verifyingAgyNode) { pendingNodesRefreshAfterVerify = true; }
+      else { void get().refreshNodes(); }
     } else if (tab === "audit") {
       void get().refreshAccountAudit(true);
     }
@@ -851,9 +898,10 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       prevGeo?.status !== nextGeo?.status || prevGeo?.summary !== nextGeo?.summary;
     set({ preflight: report });
     // 后台 15 分钟全量巡检或节点事件触发出口状态变更时，复用带代际号保护的 refreshNodes；
-    // 原地单测（retestingCurrentNode）进行中时跳过二次 refreshNodes，防止事件先于返回值送达自增 nodesReqSeq 误丢重测结果
+    // 原地单测（retestingCurrentNode）或 AGY 验真（verifyingAgyNode）进行中时跳过二次 refreshNodes，防止事件先于返回值送达误丢结果
     if (get().initialized && !get().retestingCurrentNode && (geoChanged || get().activeTab === "nodes")) {
-      void get().refreshNodes(false);
+      if (get().verifyingAgyNode) pendingNodesRefreshAfterVerify = true;
+      else void get().refreshNodes(false);
     }
     if (get().initialized && geoChanged) {
       void get().refreshAccountAudit(true);

@@ -23,6 +23,7 @@ fn sample_anom_conn(id: &str) -> ClaudeConn {
         ended_at_ms: None,
         acked: false,
         severe_leak: true,
+        ai_platform: "claude".to_string(),
     }
 }
 

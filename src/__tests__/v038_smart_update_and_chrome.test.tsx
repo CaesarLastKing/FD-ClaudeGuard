@@ -36,7 +36,7 @@ describe("v0.3.8 顶栏极简更新微标、消除副标题双悬浮与取消静
     expect(screen.queryByTestId("topbar-new-version-badge")).not.toBeInTheDocument();
     unmountMinor();
 
-    // 2. 次/主版本升级（0.3.7 -> 0.4.0）：顶栏点亮 ✨ 新版本发布！！
+    // 2. 次/主版本升级（0.3.7 -> 0.4.0）：顶栏点亮 ✨ 新版本发布 ！！（999px 胶囊样式）
     useGuardStore.setState({
       updateInfo: {
         currentVersion: "0.3.7",
@@ -49,7 +49,7 @@ describe("v0.3.8 顶栏极简更新微标、消除副标题双悬浮与取消静
       },
     });
 
-    render(<WindowChrome />);
+    const { unmount: unmountNewVer } = render(<WindowChrome />);
 
     const sub = screen.getByTestId("brand-subtitle");
     expect(sub).not.toHaveAttribute("title");
@@ -61,13 +61,32 @@ describe("v0.3.8 顶栏极简更新微标、消除副标题双悬浮与取消静
     expect(screen.queryByTestId("brand-subtitle-tooltip")).not.toBeInTheDocument();
 
     const badge = screen.getByTestId("topbar-new-version-badge");
-    expect(badge).toHaveTextContent("新版本发布");
+    expect(badge).toHaveTextContent("✨ 新版本发布 ！！");
+    expect(badge.style.borderRadius).toBe("999px");
     expect(badge).not.toHaveAttribute("title");
     fireEvent.mouseEnter(badge);
     expect(screen.getByTestId("topbar-new-version-tooltip")).toHaveTextContent("v0.4.0");
     fireEvent.click(badge);
     expect(useGuardStore.getState().settingsModalOpen).toBe(true);
     expect(useGuardStore.getState().settingsModalTab).toBe("update");
+    unmountNewVer();
+
+    // 3. 重要/安全更新：顶栏点亮 🛡️ 安全更新发布 ！！（999px 胶囊样式）
+    useGuardStore.setState({
+      updateInfo: {
+        currentVersion: "0.5.16",
+        available: true,
+        latestVersion: "0.5.17",
+        publishedAt: "2026-12-14",
+        notes: "### [重要][安全] 防封与隐私加固",
+        viaProxy: true,
+        message: "发现重要安全更新 v0.5.17",
+      },
+    });
+    render(<WindowChrome />);
+    const secBadge = screen.getByTestId("topbar-new-version-badge");
+    expect(secBadge).toHaveTextContent("🛡️ 安全更新发布 ！！");
+    expect(secBadge.style.borderRadius).toBe("999px");
   });
 
   it("静默检查发现新版本绝不再弹出 Toast，仅更新全局状态；读缓存与打开更新页不重复刷接口", async () => {

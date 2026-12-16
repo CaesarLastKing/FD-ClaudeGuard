@@ -108,6 +108,9 @@ pub struct AppConfig {
     /// 用户在控制台建议项「出口节点合规性与属地一致性」中已主动确认继续使用的节点名列表（确认后该节点不再提示非禁区动态池/分流黄灯与 90s 换 IP 弹窗；禁区仍 0ms 熔断）
     #[serde(default)]
     pub acked_exit_advisory_nodes: Vec<String>,
+    /// 应用启动完成时是否自动静默执行当前锁定节点 AGY 真实登录核验（默认关闭，避免静默消耗用户登录凭据）
+    #[serde(default)]
+    pub auto_verify_agy_on_startup: bool,
 }
 
 fn default_true() -> bool {
@@ -153,6 +156,7 @@ impl Default for AppConfig {
             statusline_bridge_auto_init_done: false,
             allow_tun_route_exclude: false,
             acked_exit_advisory_nodes: Vec::new(),
+            auto_verify_agy_on_startup: false,
         }
     }
 }
@@ -184,6 +188,7 @@ pub struct AppConfigPatch {
     pub lock_cf_and_stripe_to_claude: Option<bool>,
     pub allow_tun_route_exclude: Option<bool>,
     pub acked_exit_advisory_nodes: Option<Vec<String>>,
+    pub auto_verify_agy_on_startup: Option<bool>,
 }
 
 impl AppConfig {
@@ -266,6 +271,9 @@ impl AppConfig {
         }
         if let Some(v) = patch.allow_tun_route_exclude {
             self.allow_tun_route_exclude = v;
+        }
+        if let Some(v) = patch.auto_verify_agy_on_startup {
+            self.auto_verify_agy_on_startup = v;
         }
         if let Some(list) = patch.acked_exit_advisory_nodes {
             let mut dedup = Vec::new();

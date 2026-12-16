@@ -237,6 +237,24 @@ pub fn classify_connection_client_surface_with_hosts(
     if is_browser_process_name(&lower_proc) {
         return ("web", "网页端");
     }
+    if matches!(lower_proc.as_str(), "codex.exe" | "codex") {
+        return ("cli", "Codex CLI");
+    }
+    if matches!(lower_proc.as_str(), "agy.exe" | "agy") {
+        return ("cli", "AGY CLI");
+    }
+    if matches!(lower_proc.as_str(), "chatgpt.exe" | "chatgpt") {
+        return ("desktop", "ChatGPT");
+    }
+    if matches!(
+        lower_proc.as_str(),
+        "antigravity.exe"
+            | "antigravity"
+            | "language_server.exe"
+            | "language_server_windows_x64.exe"
+    ) {
+        return ("desktop", "Antigravity");
+    }
     if is_cli_or_ide_process_name(&lower_proc, &lower_path) {
         if matches!(lower_proc.as_str(), "claude.exe" | "claude")
             && should_attribute_claude_conn_to_orca(hosts, true, false)
@@ -508,6 +526,26 @@ mod tests {
             "desktop"
         );
         assert_eq!(classify_connection_client_surface("chrome.exe", None, "").0, "web");
+        assert_eq!(
+            classify_connection_client_surface("codex.exe", None, ""),
+            ("cli", "Codex CLI")
+        );
+        assert_eq!(
+            classify_connection_client_surface("Codex.exe", None, ""),
+            ("cli", "Codex CLI")
+        );
+        assert_eq!(
+            classify_connection_client_surface("agy.exe", None, ""),
+            ("cli", "AGY CLI")
+        );
+        assert_eq!(
+            classify_connection_client_surface("ChatGPT.exe", None, ""),
+            ("desktop", "ChatGPT")
+        );
+        assert_eq!(
+            classify_connection_client_surface("Antigravity.exe", None, ""),
+            ("desktop", "Antigravity")
+        );
     }
 
     #[test]

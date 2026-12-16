@@ -1,3 +1,4 @@
+pub mod ai_platform;
 mod conn_parse;
 mod conn_close;
 mod live_conns;
@@ -148,21 +149,12 @@ pub struct ClaudeConn {
     /// 是否属于高危直连/禁区泄漏（命中 DIRECT 或 HK/MO/CN/RU 等禁区节点且未被 REJECT，用于毫秒级自动掐断）
     #[serde(default)]
     pub severe_leak: bool,
+    /// 连接归属 AI 平台（"claude" | "gemini" | "gpt"，默认 "claude" 兼容旧数据）
+    #[serde(default = "ai_platform::default_ai_platform")]
+    pub ai_platform: String,
 }
 
-fn host_matches_suffix(host: &str, suffix: &str) -> bool {
-    host == suffix || host.ends_with(&format!(".{suffix}"))
-}
-
-fn is_ip_or_local_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
-    trimmed.is_empty()
-        || trimmed == "unknown"
-        || trimmed == "localhost"
-        || trimmed.ends_with(".local")
-        || trimmed.ends_with(".lan")
-        || trimmed.parse::<std::net::IpAddr>().is_ok()
-}
+use ai_platform::{host_matches_suffix, is_ip_or_local_host};
 
 /// 区分每个 Claude 相关连接域名的具体用途（唯一真源），并自动识别未收录新域（方案 B 自动雷达）
 pub fn classify_claude_domain_purpose(
@@ -809,33 +801,9 @@ pub async fn auto_cut_severe_leaks_on(
     ep: &MihomoEndpoint,
     conns: &[ClaudeConn],
 ) -> (Vec<String>, std::collections::HashSet<String>) {
-    let has_active_claude_session = conns.iter().any(|c| {
-        let host_only = extract_host_without_port(&c.host);
-        let is_core_or_kyc = crate::mihomo::CLAUDE_CORE_DOMAINS
-            .iter()
-            .any(|&d| host_matches_suffix(&host_only, d))
-            || host_matches_suffix(&host_only, "withpersona.com")
-            || host_matches_suffix(&host_only, "persona.co");
-        is_core_or_kyc
-            || matches!(c.client_surface.as_str(), "desktop" | "cli" | "orca")
-    });
+    let targets = ai_platform::select_auto_cut_severe_leak_targets(conns);
     let mut cut_summaries = Vec::new();
     let mut cut_ids = std::collections::HashSet::new();
-    let mut targets: Vec<&ClaudeConn> = Vec::new();
-    for c in conns {
-        if !c.anomaly || !c.severe_leak || c.id.is_empty() {
-            continue;
-        }
-        let host_only = extract_host_without_port(&c.host);
-        let is_shared_infra = crate::mihomo::CF_STRIPE_OPTIONAL_DOMAINS
-            .iter()
-            .any(|&d| host_matches_suffix(&host_only, d));
-        let is_claude_client = matches!(c.client_surface.as_str(), "desktop" | "cli" | "orca");
-        if is_shared_infra && !is_claude_client && !has_active_claude_session {
-            continue;
-        }
-        targets.push(c);
-    }
     let mut join_set = tokio::task::JoinSet::new();
     for c in targets {
         let ep_c = ep.clone();

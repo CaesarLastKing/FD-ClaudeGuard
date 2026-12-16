@@ -86,35 +86,13 @@ fn is_audited_claude_connection(
     lock_cf_and_stripe: bool,
 ) -> bool {
     let effective_proc = view.resolved_proc.unwrap_or(view.raw_process);
-    let lower_proc = effective_proc.to_lowercase();
-    let host_only = view.host_only.as_str();
-
-    let is_kyc_domain = host_matches_suffix(host_only, "withpersona.com")
-        || host_matches_suffix(host_only, "persona.co");
-    let is_claude_exclusive_domain = !is_kyc_domain
-        && crate::mihomo::CLAUDE_CORE_DOMAINS
-            .iter()
-            .any(|&d| host_matches_suffix(host_only, d));
-    let is_claude_proc = lower_proc.contains("claude")
-        || lower_proc == "cowork-svc.exe"
-        || lower_proc == "cli-spawn-host.exe"
-        || (lower_proc == "chrome-native-host.exe"
-            && (is_claude_exclusive_domain || is_kyc_domain));
-
-    let is_cf_hcaptcha_or_stripe = crate::mihomo::CF_STRIPE_OPTIONAL_DOMAINS
-        .iter()
-        .any(|&d| host_matches_suffix(host_only, d));
-    let is_custom_claude_domain = custom_claude_domains
-        .iter()
-        .any(|d| host_matches_suffix(host_only, d));
-    let is_cf_or_stripe_audited =
-        is_cf_hcaptcha_or_stripe && (lock_cf_and_stripe || via_claude_fixed);
-
-    is_claude_proc
-        || is_claude_exclusive_domain
-        || is_kyc_domain
-        || is_custom_claude_domain
-        || is_cf_or_stripe_audited
+    super::ai_platform::is_audited_ai_connection(
+        view.host_only.as_str(),
+        effective_proc,
+        via_claude_fixed,
+        custom_claude_domains,
+        lock_cf_and_stripe,
+    )
 }
 
 fn build_claude_conn_from_item(
@@ -149,8 +127,13 @@ fn build_claude_conn_from_item(
     let anomaly = severe_leak || escaped_claude_group;
 
     let host_only = view.host_only.as_str();
+    let effective_proc = view.resolved_proc.unwrap_or(view.raw_process);
+    let ai_platform = super::ai_platform::resolve_conn_ai_platform(host_only, effective_proc);
     let (mut domain_category, mut purpose_label, mut purpose_detail, mut is_unlisted_domain) =
-        classify_claude_domain_purpose(view.host_raw, is_rejected, via_claude_fixed);
+        super::ai_platform::classify_multi_ai_domain_purpose(view.host_raw, ai_platform)
+            .unwrap_or_else(|| {
+                classify_claude_domain_purpose(view.host_raw, is_rejected, via_claude_fixed)
+            });
     if is_unlisted_domain {
         if custom_reject_domains
             .iter()
@@ -227,6 +210,7 @@ fn build_claude_conn_from_item(
         ended_at_ms: None,
         acked: false,
         severe_leak,
+        ai_platform: ai_platform.into(),
     }
 }
 

@@ -126,7 +126,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
 };
 export const FALLBACK_PREFLIGHT: PreflightReport = {
   checkedAt: "",
-  stage: "v0.5.17",
+  stage: "v0.5.19",
   items: [
     // 1. 代理与节点（改 Clash 配置 · 5 项）
     {
@@ -716,6 +716,12 @@ export const ipc = {
               geminiStatus: "ok",
               geminiLabel: "Gemini ✓",
               dualAiOk: true,
+              maskedIp: "104.28.xx.xx",
+              agyAuthStatus: "verified_ok",
+              agyAuthVerifiedAtUnix: Math.floor(Date.now() / 1000),
+              agyAuthExitChain: "Claude-Fixed → US-LA-Static-01",
+              agyAuthDetail: "预览模式：本机 agy.exe usage --json 准入通过且 Mihomo 确认出口",
+              agyAuthExitIp: "104.28.xx.xx",
             },
             {
               name: "US-LA-Static-02",
@@ -1720,6 +1726,30 @@ export const ipc = {
       return this.getNodesAndQuality(true);
     }
     return invoke<NodeReport>("retest_current_locked_node");
+  },
+
+  async verifyAgyForCurrentNode(force = true, autoSilent = false): Promise<NodeReport> {
+    if (!isTauriRuntime()) {
+      const report = await this.getNodesAndQuality(true);
+      const nowSec = Math.floor(Date.now() / 1000);
+      return {
+        ...report,
+        nodes: report.nodes.map((cur) =>
+          cur.isCurrent
+            ? {
+                ...cur,
+                agyAuthStatus: "verified_ok",
+                agyAuthVerifiedAtUnix: nowSec,
+                agyAuthExitChain: `Claude-Fixed → ${cur.name}`,
+                agyAuthDetail:
+                  "预览模式：本机 agy.exe usage --json 准入通过且 Mihomo 确认出口",
+                agyAuthExitIp: cur.maskedIp || cur.agyAuthExitIp,
+              }
+            : cur
+        ),
+      };
+    }
+    return invoke<NodeReport>("verify_agy_for_current_node", { force, autoSilent });
   },
 
   async cancelDeepNodeAudit(): Promise<DeepAuditProgress> {

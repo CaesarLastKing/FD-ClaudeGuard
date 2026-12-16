@@ -2460,6 +2460,14 @@ async fn get_nodes_and_quality(force: Option<bool>) -> NodeReport {
     build_node_report_with_options(force.unwrap_or(false)).await
 }
 
+#[tauri::command]
+async fn verify_agy_for_current_node(
+    window: tauri::WebviewWindow, state: State<'_, AppState>, force: Option<bool>, auto_silent: Option<bool>,
+) -> Result<NodeReport, String> {
+    ensure_main_window_caller(&window, "verify_agy_for_current_node")?;
+    crate::mihomo::agy_auth_verify::run_verify_agy_command(&state.preflight_gate, force.unwrap_or(true), auto_silent.unwrap_or(false)).await
+}
+
 static MANUAL_NODE_SWITCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[tauri::command]
@@ -2680,14 +2688,8 @@ fn spawn_deep_node_audit_task(
     target_nodes: Option<Vec<String>>,
     auto_silent: bool,
 ) -> Result<DeepAuditProgress, String> {
-    // BUG-P1-10 + P0-1：原子抢占单飞锁（与当前锁定节点原地重测强互斥），杜绝并发切节点污染缓存
-    if !try_acquire_deep_audit_lock() {
-        return if crate::mihomo::is_in_place_probe_running() {
-            crate::engines::current_node_probe::reject_deep_audit_while_in_place_busy(auto_silent)
-        } else {
-            Ok(get_deep_audit_progress())
-        };
-    }
+    // BUG-P1-10 + P0-1：原子抢占单飞锁（与原地重测、AGY 核验强互斥），杜绝并发切节点污染缓存
+    if !try_acquire_deep_audit_lock() { return crate::mihomo::agy_auth_verify::reject_deep_audit_lock_busy(auto_silent); }
     if is_within_safe_launch_guard_window() {
         release_deep_audit_lock();
         let msg = "Claude 正在安全启动握手保护窗（10 秒）内，为防止启动瞬间串 IP 已暂缓节点深度核验。".to_string();
@@ -6806,7 +6808,11 @@ fn spawn_background_engines(app: AppHandle) {
                         let mut cut_summaries: Vec<String> = Vec::new();
                         let mut cut_ids = std::collections::HashSet::<String>::new();
                         if auto_cut_enabled {
-                            let has_severe = live_conns.iter().any(|c| c.anomaly && c.severe_leak);
+                            let has_severe = live_conns.iter().any(|c| {
+                                c.anomaly
+                                    && c.severe_leak
+                                    && killswitch::ai_platform::is_claude_platform(&c.ai_platform)
+                            });
                             if has_severe {
                                 let (summaries, ids) =
                                     auto_cut_severe_leaks_on(ep, &live_conns).await;
@@ -6846,6 +6852,7 @@ fn spawn_background_engines(app: AppHandle) {
                         let mut web_conns: Vec<(&str, &str, u64)> = Vec::new();
                         for c in &live_conns {
                             if cut_ids.contains(&c.id)
+                                || !killswitch::ai_platform::is_claude_platform(&c.ai_platform)
                                 || !crate::telemetry::is_core_claude_activity_conn(
                                     &c.domain_category,
                                     &c.host,
@@ -9564,6 +9571,7 @@ pub fn run() {
             one_click_fix_all,
             safe_launch_claude,
             get_nodes_and_quality,
+            verify_agy_for_current_node,
             get_deep_audit_status,
             start_deep_node_audit,
             retest_current_locked_node,

@@ -226,7 +226,9 @@ describe("免费开源无锁门禁与核心交互回归（T-057 + 增量 17/18/1
     expect(table.textContent).toContain("Claude");
     expect(table.textContent).toContain("AGY");
     expect(table.textContent).toContain("AGY 限区");
-    expect(table.textContent).toContain("当前锁定");
+    expect(screen.getByTestId("btn-retest-current-node")).toBeInTheDocument();
+    expect(screen.getByTestId("btn-verify-agy-current")).toBeInTheDocument();
+    expect(table.textContent).not.toContain("当前锁定");
 
     // 切至隔离区胶囊查看不可用/拉黑节点与 0ms 悬停解释
     const limitChips = screen.getAllByText("AGY 限区");

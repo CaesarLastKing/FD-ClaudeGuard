@@ -137,7 +137,7 @@ pub fn sanitize_sensitive_text(input: &str) -> String {
         Regex::new(r"(^|[^A-Za-z0-9_-]|%[0-9A-Fa-f]{2})(sk-[A-Za-z0-9_-]{16,})").unwrap()
     });
     let re_third_party_secret = RE_THIRD_PARTY_SECRET.get_or_init(|| {
-        Regex::new(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{25,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b").unwrap()
+        Regex::new(r"\b(?:(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{25,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,})\b|ya29\.[0-9A-Za-z._-]{20,}|1//[0-9A-Za-z_-]{20,})").unwrap()
     });
     // 整行多值 HTTP Cookie / Set-Cookie 头（排除转义反斜杠 \ 防破坏 JSON 语法，且要求含 = 键值避免误伤普通日志）
     let re_cookie_header = RE_COOKIE_HEADER.get_or_init(|| {
@@ -4021,15 +4021,12 @@ mod tests {
     fn sanitize_sensitive_text_preserves_masked_email_and_redacts_plain_email() {
         let sample = "account=demo***88@example.com raw=alice.smith@example.com";
         let sanitized = sanitize_sensitive_text(sample);
-        assert!(
-            sanitized.contains("demo***88@example.com"),
-            "已含 *** 的脱敏邮箱应原样保留便于排障，实得: {sanitized}"
-        );
-        assert!(
-            !sanitized.contains("alice.smith@example.com"),
-            "明文邮箱必须被打码，实得: {sanitized}"
-        );
+        assert!(sanitized.contains("demo***88@example.com"), "已含 *** 的脱敏邮箱应原样保留，实得: {sanitized}");
+        assert!(!sanitized.contains("alice.smith@example.com"), "明文邮箱必须被打码，实得: {sanitized}");
         assert!(sanitized.contains(REDACT_PLACEHOLDER));
+        // P3：ya29. 与 1// 结尾为 `-` 或 `.` 时也必须完整脱敏，不得遗留尾字符
+        let oauth = "a=ya29.a0AfH6SMC_1234567890-abcdef- b=ya29.a0AfH6SMC_1234567890-abcdef. c=1//0gAbCdEfGhIjKlMnOpQrStUvWxYz1234-";
+        assert_eq!(sanitize_sensitive_text(oauth), format!("a={REDACT_PLACEHOLDER} b={REDACT_PLACEHOLDER} c={REDACT_PLACEHOLDER}"));
     }
 
     #[test]

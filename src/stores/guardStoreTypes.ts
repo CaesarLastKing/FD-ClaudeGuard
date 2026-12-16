@@ -44,6 +44,7 @@ export interface GuardStore {
   exitingClaude: boolean;
   switchingNodeName: string | null;
   retestingCurrentNode: boolean;
+  verifyingAgyNode: boolean;
   activeTab: NavTab;
   auditSubTab: AuditSubTab;
   nodesSubTab: "quality" | "traffic";
@@ -81,6 +82,7 @@ export interface GuardStore {
   safeExitClaude: () => Promise<void>;
   refreshNodes: (force?: boolean) => Promise<boolean>;
   retestCurrentLockedNode: () => Promise<boolean>;
+  verifyAgyForCurrentNode: (force?: boolean, silent?: boolean) => Promise<boolean>;
   startDeepNodeAudit: (
     forceAll?: boolean,
     targetNode?: string,

@@ -8,22 +8,16 @@ import {
   extractRegionCode,
   formatCleanNodeName,
 } from "@/lib/protocol";
+import { LiveConnectionsPanel } from "@/pages/nodes/LiveConnectionsPanel";
 import { NodeQualityRow } from "@/pages/nodes/NodeQualityRow";
 import {
-  formatChainSummary,
-  formatConnDuration,
   formatDisplayHost,
-  formatEndedAgo,
-  formatRuleSummary,
-  isConnRejected,
   isCurrentLockedNodeUnavailable,
   isSameRegionNode,
   isVerifiedFixedSingleIpNode,
   isVerifiedPureFixedNode,
   resolveConnClientSurface,
-  resolveConnDomainKind,
   sortNodesForDisplay,
-  type FlowFilterTab,
   type NodeFilterTab,
 } from "@/pages/nodes/nodesTrafficHelpers";
 import { useGuardStore } from "@/stores/guardStore";
@@ -36,16 +30,12 @@ export function NodesTrafficPage() {
   const setSubTab = useGuardStore((s) => s.setNodesSubTab);
   const nodeFilter: NodeFilterTab = useGuardStore((s) => s.nodesQualityFilter);
   const setNodeFilter = useGuardStore((s) => s.setNodesQualityFilter);
-  const [flowFilter, setFlowFilter] = useState<FlowFilterTab>("all");
-  const [showAuxDomains, setShowAuxDomains] = useState(true);
-  const [showRecentHistory, setShowRecentHistory] = useState(true);
   const [conns, setConns] = useState<ClaudeConn[]>([]);
   const [connsError, setConnsError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [refreshingNodes, setRefreshingNodes] = useState(false);
   const [loadingConns, setLoadingConns] = useState(false);
   const [closingConnId, setClosingConnId] = useState<string | null>(null);
-  const [customDrawerOpen, setCustomDrawerOpen] = useState(false);
   const [mutatingDomain, setMutatingDomain] = useState<string | null>(null);
   const connsReqSeqRef = useRef(0);
   const { tip, showTip, hideTip } = useHoverTooltip();
@@ -57,10 +47,12 @@ export function NodesTrafficPage() {
   const fixing = useGuardStore((s) => s.fixing);
   const switchingNodeName = useGuardStore((s) => s.switchingNodeName);
   const retestingCurrentNode = useGuardStore((s) => s.retestingCurrentNode);
+  const verifyingAgyNode = useGuardStore((s) => s.verifyingAgyNode);
   const ackedFlowIds = useGuardStore((s) => s.ackedFlowIds);
   const ackAllFlowIds = useGuardStore((s) => s.ackAllFlowIds);
   const refreshNodes = useGuardStore((s) => s.refreshNodes);
   const retestCurrentLockedNode = useGuardStore((s) => s.retestCurrentLockedNode);
+  const verifyAgyForCurrentNode = useGuardStore((s) => s.verifyAgyForCurrentNode);
   const startDeepNodeAudit = useGuardStore((s) => s.startDeepNodeAudit);
   const cancelDeepNodeAudit = useGuardStore((s) => s.cancelDeepNodeAudit);
   const switchNode = useGuardStore((s) => s.switchNode);
@@ -353,74 +345,12 @@ export function NodesTrafficPage() {
       ? "重测同区热备"
       : "重测隔离区";
 
-  // ---- 实时流量统计（支持 15m 短连接历史 + 核心/附属域开关 + Orca/桌面/CLI/网页四端拆分） ----
-  const visiblePool = conns.filter((c) => {
-    const isEnded = Boolean(c.endedAtMs);
-    if (!showRecentHistory && isEnded) return false;
-    if (!showAuxDomains && resolveConnDomainKind(c) === "aux" && !isConnRejected(c) && !c.anomaly) {
-      return false;
-    }
-    return true;
-  });
-  const liveConnsOnly = visiblePool.filter((c) => !c.endedAtMs);
-  const endedConnsCount = visiblePool.length - liveConnsOnly.length;
-  const activeAnomCount = liveConnsOnly.filter(
-    (c) => c.anomaly && !c.acked && !ackedFlowIds.includes(c.id)
+  // 页头「全部标为已处理」所需的未确认活跃异常连接数
+  const activeAnomCount = conns.filter(
+    (c) => !c.endedAtMs && c.anomaly && !c.acked && !ackedFlowIds.includes(c.id)
   ).length;
-  const totalAnomCount = visiblePool.filter((c) => c.anomaly).length;
-  const rejectedCount = visiblePool.filter(isConnRejected).length;
-  const unlistedDomainCount = visiblePool.filter((c) => c.isUnlistedDomain).length;
-
-  const orcaConnsCount = visiblePool.filter((c) => resolveConnClientSurface(c).kind === "orca").length;
-  const desktopConnsCount = visiblePool.filter((c) => resolveConnClientSurface(c).kind === "desktop").length;
-  const cliConnsCount = visiblePool.filter((c) => resolveConnClientSurface(c).kind === "cli").length;
-  const clientConnsCount = desktopConnsCount + cliConnsCount + orcaConnsCount;
-  const webConnsCount = visiblePool.filter((c) => resolveConnClientSurface(c).kind === "web").length;
-  const hasOrcaPresence = orcaConnsCount > 0 || (snapshot.bgClaudeOrcaProcs ?? 0) > 0;
-
-  useEffect(() => {
-    if (flowFilter === "unlisted" && unlistedDomainCount === 0) {
-      setFlowFilter("all");
-    } else if (flowFilter === "orca" && !hasOrcaPresence) {
-      setFlowFilter("all");
-    } else if (flowFilter === "cli" && cliConnsCount === 0) {
-      setFlowFilter("all");
-    }
-  }, [flowFilter, unlistedDomainCount, hasOrcaPresence, cliConnsCount]);
   const customClaudeDomains = config.customClaudeDomains ?? [];
   const customRejectDomains = config.customRejectDomains ?? [];
-  const customDomainTotal = customClaudeDomains.length + customRejectDomains.length;
-
-  const hasSplitClientSurfaces = hasOrcaPresence || cliConnsCount > 0;
-  const surfaceBreakdownText =
-    visiblePool.length === 0
-      ? "等待捕获桌面端、CLI 与网页端连接"
-      : [
-          ...(hasOrcaPresence ? [`Orca ${orcaConnsCount}`] : []),
-          `${hasSplitClientSurfaces ? "桌面客户端" : "客户端"} ${desktopConnsCount}`,
-          ...(cliConnsCount > 0 ? [`CLI ${cliConnsCount}`] : []),
-          `网页端 ${webConnsCount}`,
-        ].join(" · ");
-
-  const shownConns =
-    flowFilter === "orca"
-      ? visiblePool.filter((c) => resolveConnClientSurface(c).kind === "orca")
-      : flowFilter === "client"
-      ? visiblePool.filter((c) => {
-          const k = resolveConnClientSurface(c).kind;
-          return k === "desktop" || k === "cli" || k === "orca";
-        })
-      : flowFilter === "cli"
-      ? visiblePool.filter((c) => resolveConnClientSurface(c).kind === "cli")
-      : flowFilter === "web"
-      ? visiblePool.filter((c) => resolveConnClientSurface(c).kind === "web")
-      : flowFilter === "anomaly"
-      ? visiblePool.filter((c) => c.anomaly)
-      : flowFilter === "rejected"
-      ? visiblePool.filter(isConnRejected)
-      : flowFilter === "unlisted"
-      ? visiblePool.filter((c) => c.isUnlistedDomain)
-      : visiblePool;
 
   const renderNodeRow = (n: NodeItem) => (
     <NodeQualityRow
@@ -431,12 +361,14 @@ export function NodesTrafficPage() {
       nodeDown={snapshot.nodeDown}
       switchingNodeName={switchingNodeName}
       retestingCurrentNode={retestingCurrentNode}
+      verifyingAgyNode={verifyingAgyNode}
       deepAuditRunning={deepAudit.running}
       deepAuditCurrentNode={deepAudit.currentNode}
       fixing={fixing}
       showTip={showTip}
       hideTip={hideTip}
       onRetestCurrent={() => void retestCurrentLockedNode()}
+      onVerifyAgyCurrent={() => void verifyAgyForCurrentNode(true, false)}
       onRequestSwitch={requestSwitch}
     />
   );
@@ -457,7 +389,7 @@ export function NodesTrafficPage() {
       <div className="page-hd">
         <div className="page-hd-left">
           <h1 className="page-title">节点流量</h1>
-          <span className="page-sub">Claude + AGY 双平台评估 · 同区容灾 · 12h 流量监控</span>
+          <span className="page-sub">Claude + AGY + GPT 三平台评估 · 同区容灾 · 12h 流量监控</span>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
@@ -474,7 +406,11 @@ export function NodesTrafficPage() {
 
           <button
             type="button"
-            disabled={refreshingNodes || loadingConns}
+            disabled={
+              refreshingNodes ||
+              loadingConns ||
+              (subTab === "quality" && (retestingCurrentNode || verifyingAgyNode))
+            }
             className="guard-btn guard-btn-flat"
             onClick={async () => {
               if (subTab === "quality") {
@@ -530,10 +466,10 @@ export function NodesTrafficPage() {
               <button
                 type="button"
                 data-testid="btn-start-deep-audit"
-                disabled={refreshingNodes || fixing || retestingCurrentNode}
+                disabled={refreshingNodes || fixing || retestingCurrentNode || verifyingAgyNode}
                 className="guard-btn guard-btn-flat"
                 onClick={() => void startDeepNodeAudit(true)}
-                title="在 Claude 0 进程时慢速逐个实测全部节点的真实 IP 类型、CF 盾与 AGY 限区并永久缓存 72h"
+                title="在 Claude 0 进程时慢速逐个实测全部节点的真实 IP 类型、Claude、AGY 与 GPT 连通性并永久缓存 72h"
               >
                 <Radar size={13} strokeWidth={1.45} style={{ color: "var(--text-2)" }} />
                 <span>重新核验</span>
@@ -602,14 +538,14 @@ export function NodesTrafficPage() {
                           ? "var(--bg-subtle)"
                           : curNodeUnavailable
                           ? "var(--bad-bg)"
-                          : retestingCurrentNode
+                          : retestingCurrentNode || verifyingAgyNode
                           ? "var(--warning-soft)"
                           : "var(--ok-bg)",
                         color: !nodeReport.connected
                           ? "var(--text-3)"
                           : curNodeUnavailable
                           ? "var(--bad-fg)"
-                          : retestingCurrentNode
+                          : retestingCurrentNode || verifyingAgyNode
                           ? "var(--warning-fg)"
                           : "var(--ok-fg)",
                         border: `1px solid ${
@@ -617,7 +553,7 @@ export function NodesTrafficPage() {
                             ? "var(--divider)"
                             : curNodeUnavailable
                             ? "var(--bad-border)"
-                            : retestingCurrentNode
+                            : retestingCurrentNode || verifyingAgyNode
                             ? "var(--warning-border)"
                             : "var(--ok-border)"
                         }`,
@@ -644,7 +580,7 @@ export function NodesTrafficPage() {
                     title={nodeReport.currentExitSummary ?? undefined}
                     style={{
                       ...metricSubStyle,
-                      color: retestingCurrentNode
+                      color: retestingCurrentNode || verifyingAgyNode
                         ? "var(--warning-fg)"
                         : curNodeUnavailable
                         ? "var(--bad-fg)"
@@ -653,6 +589,8 @@ export function NodesTrafficPage() {
                   >
                     {retestingCurrentNode
                       ? "正在原地实测当前锁定节点（不切换代理）..."
+                      : verifyingAgyNode
+                      ? "正在通过本机 agy.exe 验证真实登录准入并核对 Mihomo 出口..."
                       : curNodeUnavailable
                       ? curNodeItem
                         ? `节点不可用 · ${curNodeItem.claudeLabel || "超时无响应"}（可原地重测）`
@@ -805,6 +743,7 @@ export function NodesTrafficPage() {
                       disabled={
                         deepAudit.running ||
                         retestingCurrentNode ||
+                        verifyingAgyNode ||
                         fixing ||
                         timeoutNodes.length === 0
                       }
@@ -826,11 +765,12 @@ export function NodesTrafficPage() {
                     disabled={
                       deepAudit.running ||
                       retestingCurrentNode ||
+                      verifyingAgyNode ||
                       fixing ||
                       displayedNodes.length === 0
                     }
                     className="guard-btn guard-btn-flat guard-btn-xs"
-                    title="强制重测当前列表节点的真实出口 IP、Claude 连通性与 AGY (Google Antigravity) 地区准入"
+                    title="强制重测当前列表节点的真实出口 IP、Claude、AGY 与 GPT 连通性"
                     onClick={() => void startDeepNodeAudit(true, undefined, displayedNodes.map((n) => n.name))}
                   >
                     {deepAudit.running ? (
@@ -886,615 +826,24 @@ export function NodesTrafficPage() {
               </div>
             </>
           ) : (
-            <>
-              {/* 实时流量顶部严格 4 等分统计条 */}
-              <div className="guard-card metric-strip-equal tabular">
-                <div className="metric-cell">
-                  <div style={metricLblStyle}>12h 未确认异常</div>
-                  <div style={{ marginTop: 4, display: "flex", alignItems: "baseline", gap: 4 }}>
-                    <span
-                      style={{
-                        ...metricValStyle,
-                        color: activeAnomCount > 0 ? "var(--bad-fg)" : "var(--text-strong)",
-                      }}
-                    >
-                      {activeAnomCount}
-                    </span>
-                    <span style={{ fontSize: 11, color: "var(--text-3)" }}>条</span>
-                  </div>
-                  <div style={metricSubStyle}>含防回传拦截 {rejectedCount} 条</div>
-                </div>
-
-                <div className="metric-cell">
-                  <div style={metricLblStyle}>活跃 / 15m 历史</div>
-                  <div style={{ marginTop: 4, display: "flex", alignItems: "baseline", gap: 5 }}>
-                    <span style={{ ...metricValStyle, color: "var(--text-strong)" }}>
-                      {liveConnsOnly.length}
-                    </span>
-                    <span style={{ fontSize: 11, color: "var(--text-3)" }}>活跃</span>
-                    <span style={{ color: "var(--text-4)" }}>·</span>
-                    <span style={{ ...metricValStyle, color: "var(--text-2)" }}>
-                      {endedConnsCount}
-                    </span>
-                    <span style={{ fontSize: 11, color: "var(--text-3)" }}>近期</span>
-                  </div>
-                  <div style={metricSubStyle}>短连接结束后保留 15 分钟</div>
-                </div>
-
-                <div className="metric-cell">
-                  <div style={metricLblStyle}>Claude 总连接</div>
-                  <div style={{ marginTop: 4, display: "flex", alignItems: "baseline", gap: 4 }}>
-                    <span style={metricValStyle}>{visiblePool.length}</span>
-                    <span style={{ fontSize: 11, color: "var(--text-3)" }}>条</span>
-                  </div>
-                  <div data-testid="flow-surface-breakdown" style={metricSubStyle}>
-                    {surfaceBreakdownText}
-                  </div>
-                </div>
-
-                <div className="metric-cell">
-                  <div style={metricLblStyle}>锁定策略组</div>
-                  <div
-                    style={{
-                      marginTop: 4,
-                      fontSize: 13.5,
-                      fontWeight: 500,
-                      color: "var(--text-strong)",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {nodeReport.groupName}
-                  </div>
-                  <div style={metricSubStyle}>常规连接已省略此组名前缀</div>
-                </div>
-              </div>
-
-              {/* 中段过滤胶囊 */}
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  paddingTop: 2,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className={`filter-tab ${flowFilter === "all" ? "active" : ""}`}
-                    onClick={() => setFlowFilter("all")}
-                  >
-                    <span>全部连接</span>
-                    <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
-                      {visiblePool.length}
-                    </span>
-                  </button>
-                  {hasOrcaPresence && (
-                    <button
-                      type="button"
-                      data-testid="btn-filter-orca-conns"
-                      className={`filter-tab ${flowFilter === "orca" ? "active" : ""}`}
-                      onClick={() => setFlowFilter("orca")}
-                    >
-                      <span>Orca</span>
-                      <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
-                        {orcaConnsCount}
-                      </span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="btn-filter-client-conns"
-                    className={`filter-tab ${flowFilter === "client" ? "active" : ""}`}
-                    title={
-                      hasSplitClientSurfaces
-                        ? "包含桌面客户端、独立 CLI 与 Orca 的全部非网页客户端连接"
-                        : "仅查看客户端连接"
-                    }
-                    onClick={() => setFlowFilter("client")}
-                  >
-                    <span>{hasSplitClientSurfaces ? "全部客户端" : "客户端"}</span>
-                    <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
-                      {clientConnsCount}
-                    </span>
-                  </button>
-                  {cliConnsCount > 0 && (
-                    <button
-                      type="button"
-                      data-testid="btn-filter-cli-conns"
-                      className={`filter-tab ${flowFilter === "cli" ? "active" : ""}`}
-                      onClick={() => setFlowFilter("cli")}
-                    >
-                      <span>独立 CLI</span>
-                      <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
-                        {cliConnsCount}
-                      </span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="btn-filter-web-conns"
-                    className={`filter-tab ${flowFilter === "web" ? "active" : ""}`}
-                    onClick={() => setFlowFilter("web")}
-                  >
-                    <span>网页端</span>
-                    <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
-                      {webConnsCount}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`filter-tab ${flowFilter === "anomaly" ? "active" : ""}`}
-                    onClick={() => setFlowFilter("anomaly")}
-                  >
-                    <span>仅看异常</span>
-                    <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
-                      {totalAnomCount}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`filter-tab ${flowFilter === "rejected" ? "active" : ""}`}
-                    onClick={() => setFlowFilter("rejected")}
-                  >
-                    <span>遥测拦截</span>
-                    <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
-                      {rejectedCount}
-                    </span>
-                  </button>
-                  {unlistedDomainCount > 0 && (
-                    <button
-                      type="button"
-                      data-testid="btn-filter-unlisted-domains"
-                      className={`filter-tab ${flowFilter === "unlisted" ? "active" : ""}`}
-                      onClick={() => setFlowFilter("unlisted")}
-                    >
-                      <span>未收录新域</span>
-                      <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
-                        {unlistedDomainCount}
-                      </span>
-                    </button>
-                  )}
-                </div>
-
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    data-testid="btn-toggle-aux-domains"
-                    className={`flow-toggle-chip ${showAuxDomains ? "is-on" : ""}`}
-                    onClick={() => setShowAuxDomains((v) => !v)}
-                    title="显示或隐藏 Claude 进程访问的 GitHub 等附属工具域"
-                  >
-                    <span className="dot" />
-                    <span>附属域</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="btn-toggle-recent-history"
-                    className={`flow-toggle-chip ${showRecentHistory ? "is-on" : ""}`}
-                    onClick={() => setShowRecentHistory((v) => !v)}
-                    title="保留最近 15 分钟已结束的短连接留痕，解决 CLI 闲置显示 0 条的问题"
-                  >
-                    <span className="dot" />
-                    <span>15m 历史</span>
-                  </button>
-                  {customDomainTotal > 0 && (
-                    <button
-                      type="button"
-                      data-testid="btn-toggle-custom-domains"
-                      className={`custom-dom-pill ${customDrawerOpen ? "is-open" : ""}`}
-                      onClick={() => setCustomDrawerOpen((v) => !v)}
-                      title={`查看或移出已收编的自定义域名（默认省略 :443 与 ${nodeReport.groupName}）`}
-                    >
-                      <span>已收编域</span>
-                      <span className="tabular" style={{ color: "var(--text-3)" }}>
-                        {customDomainTotal}
-                      </span>
-                      <span className="chev" aria-hidden="true">
-                        ▾
-                      </span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* 7 列实宽紧贴 + space-between 绝对均分实时连接表 */}
-              <div className="guard-card">
-                {customDrawerOpen && customDomainTotal > 0 && (
-                  <div className="custom-dom-drawer" data-testid="custom-domains-drawer">
-                    <div className="custom-dom-chips">
-                      <span style={{ fontSize: 11, color: "var(--text-3)", marginRight: 2 }}>
-                        已收编规则：
-                      </span>
-                      {customClaudeDomains.map((d) => (
-                        <span key={`c-${d}`} className="custom-dom-chip">
-                          <span className="tag-dot" style={{ background: "var(--primary)" }} />
-                          <span>{d}</span>
-                          <span style={{ fontSize: 10, color: "var(--text-3)" }}>专用组</span>
-                          <button
-                            type="button"
-                            className="rm-btn"
-                            disabled={mutatingDomain !== null}
-                            data-testid={`btn-rm-custom-domain-${d}`}
-                            title="移出自定义规则"
-                            onClick={() => void handleCustomDomainAction(d, "remove")}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                      {customRejectDomains.map((d) => (
-                        <span key={`r-${d}`} className="custom-dom-chip">
-                          <span className="tag-dot" style={{ background: "var(--bad-dot)" }} />
-                          <span>{d}</span>
-                          <span style={{ fontSize: 10, color: "var(--text-3)" }}>已拦截</span>
-                          <button
-                            type="button"
-                            className="rm-btn"
-                            disabled={mutatingDomain !== null}
-                            data-testid={`btn-rm-custom-domain-${d}`}
-                            title="移出自定义规则"
-                            onClick={() => void handleCustomDomainAction(d, "remove")}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                    <span
-                      style={{ fontSize: 10.5, color: "var(--text-3)", cursor: "help" }}
-                      onMouseEnter={(e) =>
-                        showTip(
-                          e,
-                          "所有自定义域名规则均同步持久化至 Script.js 与生效配置，撤回时一键清空。"
-                        )
-                      }
-                      onMouseLeave={hideTip}
-                    >
-                      已同步规则
-                    </span>
-                  </div>
-                )}
-                {connsError && conns.length > 0 && (
-                  <div
-                    data-testid="live-conns-stale-banner"
-                    style={{
-                      padding: "8px 14px",
-                      fontSize: 11.5,
-                      color: "var(--bad-fg)",
-                      background: "var(--bad-bg)",
-                      borderBottom: "1px solid var(--bad-border)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                    }}
-                  >
-                    <span>连接采集失败，当前展示上次缓存数据（已暂停计时）：{connsError}</span>
-                    <button
-                      type="button"
-                      className="guard-btn guard-btn-flat guard-btn-xs"
-                      onClick={() => void loadConns()}
-                    >
-                      立即重连
-                    </button>
-                  </div>
-                )}
-                <div className="table-scroll-x" data-testid="live-conns-table">
-                  <div className="conn-col-head">
-                    <span>目标 / 进程</span>
-                    <span>链路意图</span>
-                    <span>状态</span>
-                    <span>命中规则</span>
-                    <span>出口 / 异常链路</span>
-                    <span>时长 / 流量</span>
-                    <span style={{ textAlign: "right" }}>操作</span>
-                  </div>
-
-                  {shownConns.length === 0 ? (
-                    <div
-                      style={{
-                        padding: "28px 18px",
-                        textAlign: "center",
-                        fontSize: 12,
-                        color: "var(--text-3)",
-                      }}
-                    >
-                      {connsError
-                        ? `拉取实时连接失败：${connsError}（请点击右上角刷新重试）`
-                        : !nodeReport.connected
-                        ? "尚未连接 Clash Verge Mihomo 命名管道，暂无法采集实时连接流量。"
-                        : flowFilter === "unlisted"
-                        ? "当前连接均已命中已知 Claude 业务或遥测清单，未发现未收录新域名。"
-                        : "当前条件下无实时连接记录。"}
-                    </div>
-                  ) : (
-                    <div>
-                      {shownConns.map((c) => {
-                        const acked = Boolean(c.acked) || ackedFlowIds.includes(c.id);
-                        const isRejected = isConnRejected(c);
-                        const isEnded = Boolean(c.endedAtMs);
-                        const cleanHost = formatDisplayHost(c.host);
-                        const surface = resolveConnClientSurface(c);
-                        const domainKind = resolveConnDomainKind(c);
-                        const hostTip = `完整目标：${c.host}\n连接来源：${surface.tipDesc}`;
-                        const ruleInfo = formatRuleSummary(c.rule, isRejected, c.anomaly);
-                        const chainInfo = formatChainSummary(c, nodeReport.groupName, isRejected);
-                        const refEndMs = c.endedAtMs ?? nowMs;
-                        const durText = formatConnDuration(c, refEndMs, isRejected);
-                        const endedLabel = c.endedAtMs ? formatEndedAgo(c.endedAtMs, nowMs) : null;
-                        const durTip = isRejected
-                          ? `触发时刻：${c.time}\n该连接已被规则即时阻断，未建立实际传输。`
-                          : isEnded
-                          ? `建连时刻：${c.time}（已结束 · ${endedLabel}）\n本次持续 ${durText}，累计流量 ${c.bytesLabel}。`
-                          : `建连时刻：${c.time}\n当前持续时长 ${durText}，累计流量 ${c.bytesLabel}。`;
-                        const purposeLabel = c.purposeLabel || "业务连接";
-                        const purposeDetail = c.purposeDetail || c.action;
-                        const purposeTip = `${domainKind === "core" ? "核心域" : "附属域"} · ${purposeLabel}\n${purposeDetail}`;
-
-                        const pillCls = c.anomaly
-                          ? acked
-                            ? "guard-chip-neutral"
-                            : "guard-chip-fail"
-                          : isRejected
-                          ? "guard-chip-neutral"
-                          : "guard-chip-ok";
-                        const pillTxt = c.anomaly
-                          ? acked
-                            ? "已确认"
-                            : "脱组风险"
-                          : isRejected
-                          ? "已拦截"
-                          : "安全放行";
-
-                        return (
-                          <div key={c.id} className={`conn-row-grid tabular ${isEnded ? "is-ended" : ""}`.trim()}>
-                            {/* 列 1：目标 / 端来源与进程 */}
-                            <div style={{ minWidth: 0 }}>
-                              <div
-                                style={{ display: "inline-block", maxWidth: "100%", cursor: "help" }}
-                                onMouseEnter={(e) => showTip(e, hostTip)}
-                                onMouseLeave={hideTip}
-                              >
-                                <div
-                                  className="row-main"
-                                  style={{
-                                    color: "var(--text-strong)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {cleanHost}
-                                </div>
-                                <div className="row-sub conn-surface-row">
-                                  <span
-                                    data-testid={`conn-surface-${c.id}`}
-                                    className={`conn-surface-tag is-${surface.kind}`}
-                                  >
-                                    {surface.label}
-                                  </span>
-                                  <span
-                                    style={{
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                  >
-                                    {surface.cleanProcess}
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-
-                            {/* 列 2：链路意图（第 1 行核心/附属域+分类，第 2 行完整用途） */}
-                            <div style={{ minWidth: 0 }}>
-                              <div
-                                data-testid={`conn-purpose-${c.id}`}
-                                style={{ display: "inline-block", maxWidth: "100%", cursor: "help" }}
-                                onMouseEnter={(e) => showTip(e, purposeTip)}
-                                onMouseLeave={hideTip}
-                              >
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: 6,
-                                    minWidth: 0,
-                                  }}
-                                >
-                                  <span className={`conn-domain-badge is-${domainKind}`}>
-                                    {domainKind === "core" ? "核心域" : "附属域"}
-                                  </span>
-                                  <span
-                                    className="row-main"
-                                    style={{
-                                      color: c.isUnlistedDomain
-                                        ? "var(--warning-fg)"
-                                        : isRejected
-                                        ? "var(--text-2)"
-                                        : "var(--text-1)",
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                  >
-                                    {purposeLabel}
-                                  </span>
-                                </div>
-                                {!c.isUnlistedDomain && (
-                                  <div
-                                    className="row-sub"
-                                    style={{
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                  >
-                                    {purposeDetail}
-                                  </div>
-                                )}
-                              </div>
-                              {c.isUnlistedDomain && (
-                                <div className="conn-domain-actions">
-                                  <button
-                                    type="button"
-                                    disabled={mutatingDomain !== null}
-                                    data-testid={`btn-lock-domain-${c.id}`}
-                                    className="conn-domain-act is-lock"
-                                    onClick={() => void handleCustomDomainAction(c.host, "claude_fixed")}
-                                  >
-                                    + 锁入专用组
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={mutatingDomain !== null}
-                                    data-testid={`btn-reject-domain-${c.id}`}
-                                    className="conn-domain-act is-reject"
-                                    onClick={() => void handleCustomDomainAction(c.host, "reject")}
-                                  >
-                                    × 加入拦截
-                                  </button>
-                                </div>
-                              )}
-                            </div>
-
-                            {/* 列 3：状态 */}
-                            <div>
-                              <span className={`guard-chip ${pillCls}`}>{pillTxt}</span>
-                            </div>
-
-                            {/* 列 4：命中规则 */}
-                            <div style={{ minWidth: 0 }}>
-                              <div
-                                style={{ display: "inline-block", maxWidth: "100%", cursor: "help" }}
-                                onMouseEnter={(e) => showTip(e, ruleInfo.tip)}
-                                onMouseLeave={hideTip}
-                              >
-                                <div
-                                  className="row-main"
-                                  style={{
-                                    color: "var(--text-1)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {ruleInfo.label}
-                                </div>
-                                <div
-                                  className="row-sub"
-                                  style={{
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {ruleInfo.code}
-                                </div>
-                              </div>
-                            </div>
-
-                            {/* 列 5：出口 / 异常链路 */}
-                            <div style={{ minWidth: 0 }}>
-                              <div
-                                style={{ display: "inline-block", maxWidth: "100%", cursor: "help" }}
-                                onMouseEnter={(e) => showTip(e, chainInfo.tip)}
-                                onMouseLeave={hideTip}
-                              >
-                                <div
-                                  className="row-main"
-                                  style={{
-                                    color:
-                                      chainInfo.tone === "muted"
-                                        ? "var(--text-2)"
-                                        : "var(--text-1)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {chainInfo.main}
-                                </div>
-                                {chainInfo.sub && (
-                                  <div
-                                    className="row-sub"
-                                    style={{
-                                      color: "var(--text-3)",
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                  >
-                                    {chainInfo.sub}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-
-                            {/* 列 6：时长 / 流量（区分实时活跃与 15m 已结束留痕） */}
-                            <div style={{ minWidth: 0 }}>
-                              <div
-                                style={{ display: "inline-block", maxWidth: "100%", cursor: "help" }}
-                                onMouseEnter={(e) => showTip(e, durTip)}
-                                onMouseLeave={hideTip}
-                              >
-                                <div
-                                  className="row-main"
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: 5,
-                                    color: isRejected || isEnded ? "var(--text-2)" : "var(--text-1)",
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {!isEnded && !isRejected && <span className="guard-dot" />}
-                                  <span>{isEnded ? endedLabel : durText}</span>
-                                </div>
-                                <div
-                                  className="row-sub"
-                                  style={{
-                                    overflow: "hidden",
-                                    textOverflow: "ellipsis",
-                                    whiteSpace: "nowrap",
-                                  }}
-                                >
-                                  {isEnded ? `${durText} · ${c.bytesLabel}` : c.bytesLabel}
-                                </div>
-                              </div>
-                            </div>
-
-                            {/* 列 7：操作（右对齐贴边；已结束短连接显示中性态不放假按钮） */}
-                            <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end" }}>
-                              {isEnded ? (
-                                <span style={{ fontSize: 11, color: "var(--text-3)" }}>已结束</span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={closingConnId !== null}
-                                  className={`guard-btn ${
-                                    c.anomaly && !acked ? "guard-btn-danger-soft" : "guard-btn-flat"
-                                  } guard-btn-xs`}
-                                  onClick={() => void handleCloseConn(c.id)}
-                                >
-                                  {closingConnId === c.id ? "掐断中..." : "掐断"}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </>
+            <LiveConnectionsPanel
+              conns={conns}
+              connsError={connsError}
+              nowMs={nowMs}
+              connected={nodeReport.connected}
+              groupName={nodeReport.groupName}
+              ackedFlowIds={ackedFlowIds}
+              bgClaudeOrcaProcs={snapshot.bgClaudeOrcaProcs ?? 0}
+              customClaudeDomains={customClaudeDomains}
+              customRejectDomains={customRejectDomains}
+              closingConnId={closingConnId}
+              mutatingDomain={mutatingDomain}
+              onReloadConns={() => void loadConns()}
+              onCloseConn={(id) => void handleCloseConn(id)}
+              onCustomDomainAction={(rawHost, action) => void handleCustomDomainAction(rawHost, action)}
+              showTip={showTip}
+              hideTip={hideTip}
+            />
           )}
         </div>
       </ThinScrollArea>

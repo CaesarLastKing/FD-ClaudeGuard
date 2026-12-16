@@ -46,6 +46,8 @@ export interface AppConfig {
   mainWindowBounds?: { x: number; y: number; width: number; height: number; maximized?: boolean } | null;
   /** 是否已完成 statusLine 桥接自动初始化（只读透传） */
   statuslineBridgeAutoInitDone?: boolean;
+  /** 启动时自动触发当前锁定节点的 AGY 真实登录验证 */
+  autoVerifyAgyOnStartup?: boolean;
 }
 
 export type CustomDomainAction = "claude_fixed" | "reject" | "remove";
@@ -83,6 +85,7 @@ export type AppConfigPatch = Pick<
   | "lockCfAndStripeToClaude"
   | "allowTunRouteExclude"
   | "ackedExitAdvisoryNodes"
+  | "autoVerifyAgyOnStartup"
 >;
 
 export interface PreflightItem {
@@ -277,6 +280,9 @@ export interface NodeItem {
   claudeProbeDetail?: string;
   geminiStatus?: string;
   geminiLabel?: string;
+  gptStatus?: string;
+  gptLabel?: string;
+  gptProbeDetail?: string;
   dualAiOk?: boolean;
   driftCount24h?: number;
   riskLevel?: string;
@@ -300,6 +306,18 @@ export interface NodeItem {
   attrDelta?: number;
   /** 四维评分拆解：平台可达与网页弹盾加减分 */
   platDelta?: number;
+  /** AGY 真实登录验证状态（"" | "verified_ok" | "verified_restricted" | "unauthenticated" | "exit_unconfirmed" | "cli_missing" | "error"） */
+  agyAuthStatus?: string;
+  /** AGY 真实登录验证识别地区码 */
+  agyAuthRegion?: string;
+  /** AGY 真实登录验证详情说明 */
+  agyAuthDetail?: string;
+  /** AGY 真实登录验证 Mihomo 命中链路 */
+  agyAuthExitChain?: string;
+  /** AGY 真实登录验证完成时间戳（Unix 秒） */
+  agyAuthVerifiedAtUnix?: number;
+  /** AGY 真实登录验证时的脱敏出口 IP */
+  agyAuthExitIp?: string;
 }
 
 export interface NodeReport {
@@ -349,6 +367,8 @@ export interface ClaudeConn {
   endedAtMs?: number | null;
   /** 是否属于高危直连/禁区泄漏（命中 DIRECT 或禁区节点且未被 REJECT） */
   severeLeak?: boolean;
+  /** 连接归属的 AI 平台：claude | gemini | gpt */
+  aiPlatform?: "claude" | "gemini" | "gpt";
 }
 
 export interface KillReport {

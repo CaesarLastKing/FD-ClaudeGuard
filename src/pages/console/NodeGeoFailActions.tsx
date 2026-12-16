@@ -6,6 +6,7 @@ interface NodeGeoFailActionsProps {
   item: PreflightItem;
   checking: boolean;
   fixing: boolean;
+  verifyingAgy?: boolean;
   onRetestPrimary: () => void;
   onRetestSecondary: () => void;
   onGotoNodes: () => void;
@@ -20,11 +21,19 @@ export function NodeGeoFailActions({
   item,
   checking,
   fixing,
+  verifyingAgy = false,
   onRetestPrimary,
   onRetestSecondary,
   onGotoNodes,
 }: NodeGeoFailActionsProps) {
-  const disabled = fixing || checking;
+  const navDisabled = fixing || checking;
+  const retestDisabled = fixing || checking || verifyingAgy;
+  const retestBusy = checking || verifyingAgy;
+  const retestText = checking
+    ? "正在实测当前节点..."
+    : verifyingAgy
+    ? "正在验 AGY..."
+    : "重新实测当前节点";
   if (isNodeGeoRetestPrimary(item)) {
     return (
       <>
@@ -32,22 +41,22 @@ export function NodeGeoFailActions({
           type="button"
           data-testid="btn-node-geo-retest-primary"
           className="guard-btn guard-btn-primary"
-          disabled={disabled}
+          disabled={retestDisabled}
           style={{ width: "100%" }}
           onClick={onRetestPrimary}
         >
-          {checking ? (
+          {retestBusy ? (
             <Loader2 size={13} strokeWidth={1.85} className="guard-spin" />
           ) : (
             <RefreshCw size={13} strokeWidth={1.6} />
           )}
-          <span>{checking ? "正在实测当前节点..." : "重新实测当前节点"}</span>
+          <span>{retestText}</span>
         </button>
         <button
           type="button"
           data-testid="btn-node-geo-goto-nodes"
           className="guard-btn guard-btn-flat"
-          disabled={disabled}
+          disabled={navDisabled}
           style={{ width: "100%" }}
           onClick={onGotoNodes}
         >
@@ -63,7 +72,7 @@ export function NodeGeoFailActions({
         type="button"
         data-testid="btn-node-geo-goto-nodes"
         className="guard-btn guard-btn-primary"
-        disabled={disabled}
+        disabled={navDisabled}
         style={{ width: "100%" }}
         onClick={onGotoNodes}
       >
@@ -73,16 +82,16 @@ export function NodeGeoFailActions({
         type="button"
         data-testid="btn-node-geo-retest-secondary"
         className="guard-btn guard-btn-flat"
-        disabled={disabled}
+        disabled={retestDisabled}
         style={{ width: "100%" }}
         onClick={onRetestSecondary}
       >
-        {checking ? (
+        {retestBusy ? (
           <Loader2 size={12.5} strokeWidth={1.85} className="guard-spin" />
         ) : (
           <RefreshCw size={12.5} strokeWidth={1.45} style={{ color: "var(--text-2)" }} />
         )}
-        <span>{checking ? "正在实测当前节点..." : "重新实测当前节点"}</span>
+        <span>{retestText}</span>
       </button>
     </>
   );

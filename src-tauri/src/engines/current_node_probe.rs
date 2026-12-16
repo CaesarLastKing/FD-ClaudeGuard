@@ -201,6 +201,8 @@ pub async fn probe_current_locked_node_in_place() -> Result<CurrentNodeProbeOutc
     let Some(_probe_guard) = try_acquire_in_place_probe_lock() else {
         let msg = if is_in_place_probe_running() {
             "当前锁定节点正在原地重测中，请稍候...".to_string()
+        } else if crate::mihomo::is_agy_auth_verify_running() {
+            "AGY 真实登录核验正在执行中，请稍候完成后再重测当前节点。".to_string()
         } else {
             "后台批量节点核验正在进行中，请等待完成或先停止后再重测当前节点。".to_string()
         };
