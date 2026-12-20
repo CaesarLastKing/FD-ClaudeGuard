@@ -299,3 +299,66 @@ fn yaml_dns_brief_retains_only_types_and_counts_without_leaking_private_doh_path
         assert!(!brief.contains(secret), "leaked sensitive token `{secret}` in `{brief}`");
     }
 }
+
+#[test]
+fn single_mode_rechecks_once_only_on_partial_fake_ip_transient_jitter() {
+    let v6 = IpAddr::V6("2606:4700::1".parse::<Ipv6Addr>().unwrap());
+    let partial_real_ip = vec![
+        probe(CORE_DOMAINS[0], DnsOutcome::Ok(vec![v4(198, 18, 0, 201)]), 47),
+        probe(CORE_DOMAINS[1], DnsOutcome::RealIp(vec![v4(160, 79, 104, 10)]), 57),
+        probe(CORE_DOMAINS[2], DnsOutcome::Ok(vec![v4(198, 18, 0, 200)]), 24),
+    ];
+    let all_real_ip = vec![
+        probe(CORE_DOMAINS[0], DnsOutcome::RealIp(vec![v4(160, 79, 104, 10)]), 18),
+        probe(CORE_DOMAINS[1], DnsOutcome::RealIp(vec![v4(160, 79, 104, 11)]), 13),
+        probe(CORE_DOMAINS[2], DnsOutcome::RealIp(vec![v4(160, 79, 104, 12)]), 8),
+    ];
+    let partial_ipv6_leak = vec![
+        probe(CORE_DOMAINS[0], DnsOutcome::Ok(vec![v4(198, 18, 0, 201)]), 12),
+        probe(CORE_DOMAINS[1], DnsOutcome::RealIpv6(vec![v4(198, 18, 0, 202), v6]), 15),
+        probe(CORE_DOMAINS[2], DnsOutcome::Ok(vec![v4(198, 18, 0, 200)]), 11),
+    ];
+    let partial_timeout = vec![
+        probe(CORE_DOMAINS[0], DnsOutcome::Ok(vec![v4(198, 18, 0, 201)]), 12),
+        probe(CORE_DOMAINS[1], DnsOutcome::Timeout, 3000),
+        probe(CORE_DOMAINS[2], DnsOutcome::Ok(vec![v4(198, 18, 0, 200)]), 11),
+    ];
+
+    assert!(should_recheck_single_transient_jitter(&partial_real_ip));
+    assert!(!should_recheck_single_transient_jitter(&all_real_ip));
+    assert!(!should_recheck_single_transient_jitter(&partial_ipv6_leak));
+    assert!(!should_recheck_single_transient_jitter(&partial_timeout));
+    assert!(!should_recheck_single_transient_jitter(&all_ok_three(10)));
+
+    block_on(async {
+        // ① 单域瞬态抖动 → 250ms 后复核一次恢复全绿，且不污染修复遥测作用域
+        let (clock_recover, mut seen_timeouts) = (FakeClock::new(), Vec::new());
+        let recovered = probe_core_domains_with(&clock_recover, |t| {
+            seen_timeouts.push(t);
+            std::future::ready(if seen_timeouts.len() == 1 {
+                partial_real_ip.clone()
+            } else {
+                all_ok_three(200)
+            })
+        })
+        .await;
+        assert_eq!(seen_timeouts, vec![SINGLE_TIMEOUT_MS, SINGLE_TRANSIENT_RECHECK_TIMEOUT_MS]);
+        assert_eq!(clock_recover.elapsed_ms(), SINGLE_TRANSIENT_RECHECK_DELAY_MS);
+        assert!(all_passed(&recovered));
+
+        // ② 持续单域泄漏 → 最多只复核 1 次，严格 Fail-Closed 返回失败，绝不放行
+        let (clock_persist, mut persist_rounds) = (FakeClock::new(), 0usize);
+        let still_failed = probe_core_domains_with(&clock_persist, |_| {
+            persist_rounds += 1;
+            std::future::ready(partial_real_ip.clone())
+        })
+        .await;
+        assert_eq!(persist_rounds, 2);
+        assert!(!all_passed(&still_failed));
+
+        // ③ 三域全返真实 IP（TUN 未生效）或含 RealIpv6 / Timeout → 0 次复核，立即返回首轮失败
+        for non_transient in [all_real_ip, partial_ipv6_leak, partial_timeout] {
+            assert_eq!(observe_single_or_retry(non_transient).await, vec![SINGLE_TIMEOUT_MS]);
+        }
+    });
+}

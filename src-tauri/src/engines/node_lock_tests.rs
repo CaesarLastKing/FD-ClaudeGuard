@@ -6,6 +6,8 @@ fn group(names: &[&str]) -> Vec<String> {
 
 const US1: &str = "🇺🇸 UnitedStates 01";
 const US2: &str = "🇺🇸 UnitedStates 02";
+/// 串行化接触全局 `LAST_INTENTIONAL_NODE_SWITCH` / `FIX_TX_NODE_SWITCH` 的单测，消除并行竞态
+static GLOBAL_SLOT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn external_drift_restores_locked_node_instead_of_adopting() {
@@ -75,6 +77,7 @@ fn drift_to_blocked_or_direct_restores_lock() {
 
 #[test]
 fn intentional_slot_matches_only_target_node() {
+    let _serial = GLOBAL_SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     record_intentional_node_switch("node-lock-test-A");
     assert!(is_recent_intentional_node_switch("node-lock-test-A"));
     assert!(!is_recent_intentional_node_switch("node-lock-test-B"));
@@ -109,8 +112,10 @@ fn guard_state_blocks_reconcile_during_freeze_or_recovery() {
 
 #[test]
 fn fix_tx_tracks_switched_node_independently_of_ttl_and_clears_on_failure_or_drop() {
+    let _serial = GLOBAL_SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     {
         let _tx = begin_fix_node_switch_tx();
+        assert!(FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst));
         assert_eq!(current_fix_tx_switched_node(), None);
         record_intentional_node_switch(US2);
         assert_eq!(current_fix_tx_switched_node().as_deref(), Some(US2));
@@ -120,8 +125,20 @@ fn fix_tx_tracks_switched_node_independently_of_ttl_and_clears_on_failure_or_dro
         record_intentional_node_switch(US1);
         assert_eq!(current_fix_tx_switched_node().as_deref(), Some(US1));
     }
-    // Drop 自动清理事务状态
+    // Drop 自动清理事务状态与热重载激活标志
     assert_eq!(current_fix_tx_switched_node(), None);
+    assert!(!FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst));
+
+    // P1-1：模拟 node_geo 单项修复（grant_reload_grace = false），顺序验证不与上方测试并发竞争：
+    // 保留超 15s 事务切节点追踪，同时绝不拉起热重载宽限激活标志
+    {
+        let _guard = begin_fix_node_switch_tx_with_reload_grace(false);
+        assert!(!FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst));
+        record_intentional_node_switch(US2);
+        assert_eq!(current_fix_tx_switched_node().as_deref(), Some(US2));
+    }
+    assert_eq!(current_fix_tx_switched_node(), None);
+    assert!(!FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -265,4 +282,122 @@ fn p2_adopted_new_lock_resolves_immediately_while_failed_save_keeps_old_lock_unm
         rolled_back_cfg.locked_node_for_ip.as_deref(),
         US3
     ));
+}
+
+#[test]
+fn nd02_internal_reload_window_covers_tx_and_grace_then_closes() {
+    // 修复事务进行中：无论距上次事务结束多久，一律豁免（Script.js 写入 + Clash 热重载抖动）
+    assert!(internal_reload_window_open(true, None, Duration::from_secs(10)));
+    assert!(internal_reload_window_open(true, Some(Duration::from_secs(3600)), Duration::from_secs(10)));
+    // 事务刚结束：宽限期内（含边界）仍豁免，覆盖 1s 雷达采样滞后
+    assert!(internal_reload_window_open(false, Some(Duration::from_millis(800)), Duration::from_secs(10)));
+    assert!(internal_reload_window_open(false, Some(Duration::from_secs(10)), Duration::from_secs(10)));
+    // 宽限结束后必须恢复 ND-02 监测；从未发生过事务也不得豁免（外部偷换仍须拦截）
+    assert!(!internal_reload_window_open(false, Some(Duration::from_secs(11)), Duration::from_secs(10)));
+    assert!(!internal_reload_window_open(false, None, Duration::from_secs(10)));
+}
+
+#[test]
+fn p1_fix_item_triggers_clash_reload_strictly_matches_reload_whitelist() {
+    // 正例：真正改写 Script.js 或触发 Clash 热重载/重启的 4 项必须开启热重载宽限
+    for id in ["node_group", "node_tun", "node_dns", "node_proxy"] {
+        assert!(fix_item_triggers_clash_reload(id), "{id} 应触发 Clash 重载宽限");
+    }
+    // 负例：非 Clash 重载项（环境变量、自启、防火墙、系统定位/IPv6、单纯切换节点/校准等）绝不得开启 10s 宽限
+    for id in [
+        "node_geo",
+        "opt_exit_geo",
+        "sys_env",
+        "env_clean",
+        "startup_audit",
+        "opt_boot",
+        "opt_fw",
+        "opt_ntp",
+        "opt_webrtc",
+        "opt_tz",
+        "opt_browser_ext",
+        "sys_ipv6",
+        "sys_location",
+        "claude_tel",
+        "claude_endpoint",
+        "claude_ban",
+        "claude_acct",
+        "",
+    ] {
+        assert!(!fix_item_triggers_clash_reload(id), "{id} 不得开启 Clash 热重载宽限");
+    }
+}
+
+#[test]
+fn p1_nd02_grace_recheck_prevents_permanent_blindness_and_clears_on_recovery_or_intentional() {
+    const JP1: &str = "🇯🇵 Japan 01";
+    const SG1: &str = "🇸🇬 Singapore 01";
+
+    // 1. 宽限期内首次偏离 US1 -> JP1，登记 orig=US1；宽限期内二次抖动 JP1 -> SG1 绝不覆写已登记的 orig=US1
+    let mut pending: Option<String> = None;
+    record_pending_nd02_recheck(&mut pending, US1);
+    record_pending_nd02_recheck(&mut pending, JP1);
+    assert_eq!(pending.as_deref(), Some(US1));
+
+    // 宽限期仍开启时：不清空、不提前触发
+    assert_eq!(
+        evaluate_pending_nd02_grace_recheck(&mut pending, true, SG1, true, false, false),
+        GraceRecheckOutcome::Noop
+    );
+    assert_eq!(pending.as_deref(), Some(US1));
+
+    // 代理离线或当前节点为空时：暂不清空，待恢复在线再复核
+    assert_eq!(
+        evaluate_pending_nd02_grace_recheck(&mut pending, false, SG1, false, false, false),
+        GraceRecheckOutcome::Noop
+    );
+    assert_eq!(
+        evaluate_pending_nd02_grace_recheck(&mut pending, true, "", false, false, false),
+        GraceRecheckOutcome::Noop
+    );
+    assert_eq!(pending.as_deref(), Some(US1));
+
+    // 宽限期满后仍停在异常节点 SG1（未切回、非主动切换、非禁区）：清空并强制触发 ND-02 复核（orig=US1）
+    assert_eq!(
+        evaluate_pending_nd02_grace_recheck(&mut pending, true, SG1, false, false, false),
+        GraceRecheckOutcome::TriggerRecheck { orig_node: US1.to_string() }
+    );
+    assert_eq!(pending, None);
+    // 复核动作对应 cross-country 必须触发热熔断
+    assert!(matches!(
+        evaluate_unexpected_runtime_node_switch(US1, SG1, 2, false, false, true, false, false),
+        UnexpectedNodeSwitchAction::HotKillSwitch(_)
+    ));
+
+    // 2. 宽限期满时已切回原节点 US1 -> 安全清空，不误报
+    let mut pending_recovered: Option<String> = None;
+    record_pending_nd02_recheck(&mut pending_recovered, US1);
+    assert_eq!(
+        evaluate_pending_nd02_grace_recheck(&mut pending_recovered, true, US1, false, false, false),
+        GraceRecheckOutcome::Clear
+    );
+    assert_eq!(pending_recovered, None);
+
+    // 3. 宽限期满时属于本工具主动切换（intentional=true）-> 安全清空，不误报
+    let mut pending_intentional: Option<String> = None;
+    record_pending_nd02_recheck(&mut pending_intentional, US1);
+    assert_eq!(
+        evaluate_pending_nd02_grace_recheck(&mut pending_intentional, true, JP1, false, true, false),
+        GraceRecheckOutcome::Clear
+    );
+    assert_eq!(pending_intentional, None);
+
+    // 4. 宽限期内 Clash 重启短暂离线（prev_sig=""）再上线偏离至 JP1（含 800ms 瞬断自愈重算）：经 last_known_online_node 找回原节点 US1，绝不洗白漏判
+    let recovered_prev = resolve_nd02_prev_node("", Some(US1));
+    assert_eq!(recovered_prev, US1);
+    assert!(has_node_changed_for_nd02(&recovered_prev, JP1));
+    assert!(!has_node_changed_for_nd02(&recovered_prev, US1));
+    assert!(!has_node_changed_for_nd02("", JP1));
+    let mut pending_after_restart: Option<String> = None;
+    record_pending_nd02_recheck(&mut pending_after_restart, &recovered_prev);
+    assert_eq!(pending_after_restart.as_deref(), Some(US1));
+    assert_eq!(
+        evaluate_pending_nd02_grace_recheck(&mut pending_after_restart, true, JP1, false, false, false),
+        GraceRecheckOutcome::TriggerRecheck { orig_node: US1.to_string() }
+    );
 }

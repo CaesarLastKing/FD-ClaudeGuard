@@ -7,6 +7,25 @@
 
 ---
 
+## [0.5.20] - 2026-12-20
+
+### [重要][稳定性][体验] HUD 主线程零死锁与拖拽防抖加固、靠边脱靠交互修复、ND-02 热重载宽限与 DNS 瞬态抖动复核
+- **HUD 主线程串行调度防死锁与零阻塞拖拽防抖（`hud_window` + `lib.rs` + `state.rs`）**：
+  - 所有后台/异步悬浮窗几何与平移动画统一收口至 UI 主线程（`AppHandle::run_on_main_thread`）执行，并用 Win32 原生非阻塞 `GetWindowRect` 替代跨线程同步 `SendMessageW`，彻底根除工作线程 `SetWindowPos` 与 UI 主线程持锁或原生模态拖拽相遇引发的消息泵互锁假死；已在 UI 主线程且 `duration_ms == 0`（或位移 `<= 1px`）时直接同步定位，消除 `show()` 首帧旧位置闪现。
+  - `WindowEvent::Moved` 升级为 UI 主线程零写锁、零磁盘 I/O 的 64 位原子坐标暂存（`pack_window_pos` / `unpack_window_pos`，完整保留左副屏负坐标）+ 单任务防抖合并，修复防抖协程退出瞬间的 `HUD_MOVE_SCHEDULED` TOCTOU 竞态丢失；`resize_hud_height` 改用非阻塞 `try_read` 防止阻塞 UI 线程；Windows 文本缩放倍率缓存升级为 48 位单调毫秒戳 + `wrapping_sub`，消除 49.7 天 32 位回绕冻死风险；`handle_tray_quit` 主线程唤起确认窗失败时补齐 `logger::log_failure` 留痕并异步回退 `fast_hide_and_exit` 清理退出。
+- **悬浮窗靠边/脱靠交互体验与状态一致性修复（`hud_window` + `HudCard.tsx`）**：
+  - 修复取消靠边（`set_hud_edge_docked(false)` 及 `update_config` 补丁路径）在滑出动画前误将屏幕外半隐坐标 `peek_x` 持久化到 `config.hud_position` 的问题，统一计算目标展开位置 `open_x` 并经多显示器可见性校验后落盘；修复左侧副屏半隐态切换卡片/圆球形态时先缩尺寸导致 0 重叠跳回主屏的顺序竞态（先采样显示器与最近屏幕兜底再缩放）；`apply_committed_config_effects` 改为在主线程闭包内实时读取 `hud_dock_expanded`。
+  - 修复靠边展开/收起动画途中被左键轻点打断后残留 `hud_dock_expanded == true` 却停在半路的问题：未接近目标位时立即按实际坐标同步状态，并在左键释放后按光标是否仍在热区自动补展开或平滑收回；同步修复靠边展开态点击关闭隐藏至托盘后再重新开启显示时 `dockedOpen` 状态未复位导致悬停无法滑出的问题。
+  - 前端 `HudCard` 修复长拖拽超过 260ms 松手误触发打开主界面的 `suppressClick` 提前倒计时问题，拦截脱靠异步完成前已松开左键（`mouseup` / `blur`）场景下的误拉起原生拖拽，补齐脱靠 160ms 滑出动画结束后的幂等物理尺寸复核（防动画锁期间首轮 `resizeHudHeight` 丢包），并将异步窗口调用空 `.catch` 补齐上下文告警留痕。
+- **ND-02 内部修复热重载 10s 宽限防误封（`engines::node_lock` + `lib.rs`）**：
+  - 本工具执行单项修复（`fix_preflight_item`）或一键修复（`one_click_fix_all`）改写 `Script.js` 并热重载 Clash 期间及事务结束后的 10 秒宽限窗口内，豁免非主动切换下 `Claude-Fixed` 瞬时节点回落抖动的 ND-02 外部偷换告警与热熔断（全态阻止瞬时回落节点覆写锁定基线，而修复流程显式主动切换到健康节点时仍正常跟随刷新基线；宽限结束后仍不符的跳变正常恢复监测）。
+- **DNS 预检单域瞬态抖动 250ms 二次复核（`preflight::dns_probe`）**：
+  - 常规预检并发直查 `DNS_QUERY_BYPASS_CACHE` 命中「至少 1 个核心域已落入 `198.18.0.0/15` Fake-IP、个别核心域瞬态回退物理网卡且无 `RealIpv6` 真实双栈泄漏、无 `Timeout`」时，短延迟 250ms 执行最多 1 次全三域复核并完整记录两轮探测日志，降低并发竞态假红灯同时保持 IPv6 泄漏零容忍。
+- **核心大文件减重重构与单测补强（`lib.rs` / `hud_window.rs` / `HudCard.tsx` / `hudPreviewState.ts`）**：
+  - 将悬浮窗几何计算、多屏外边缘检测、靠边平滑动画与悬停看门狗从 `lib.rs` 抽离至职责模块 `hud_window.rs`，将预览态 URL 参数与 6 类状态快照映射从 `HudCard.tsx` 拆至 `hudPreviewState.ts`，大幅压降核心文件体积并补齐核心纯函数与拖拽时序回归单测。
+
+---
+
 ## [0.5.19] - 2026-12-16
 
 ### [重要][安全][体验] AGY 真实登录核验加固、ChatGPT/Codex 纳入 Claude-Fixed 与三平台实时连接监控、节点流量列宽重排

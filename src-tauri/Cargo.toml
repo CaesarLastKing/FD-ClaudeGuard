@@ -1,6 +1,6 @@
 [package]
 name = "fd-claude-guard"
-version = "0.5.19"
+version = "0.5.20"
 license = "GPL-3.0"
 description = "FD Claude 安全启动器 (FD Claude Guard)"
 authors = ["FDtools"]
@@ -50,6 +50,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Threading",
+  "Win32_UI_HiDpi",
   "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -6,7 +6,7 @@
 //! - 锁定节点已不在订阅或落入禁区时保留锁定值不覆盖，仅提醒用户重新选择。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
@@ -29,6 +29,8 @@ static LAST_INTENTIONAL_NODE_SWITCH: OnceLock<Mutex<Option<(String, Instant)>>> 
 /// 修复事务内（`fix_preflight_item` / `one_click_fix_all` 持 `preflight_gate` 期间）主动切换记录（不依赖 15s 短 TTL）：
 /// `(in_fix_tx, switched_node)`，确保弱网/多项修复+复测超 15 秒时仍确定性落盘且串行步骤间不会反切回旧磁盘锁
 static FIX_TX_NODE_SWITCH: OnceLock<Mutex<(bool, Option<String>)>> = OnceLock::new();
+/// 仅当当前修复事务确实会改写 `Script.js` 或触发 Clash 热重载/重启时置为 `true`（与节点切换追踪解耦，防止 `node_geo` 等无重载项丢失追踪或误开宽限）
+static FIX_RELOAD_TX_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn intentional_slot() -> &'static Mutex<Option<(String, Instant)>> {
     LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| Mutex::new(None))
@@ -39,22 +41,200 @@ fn fix_tx_slot() -> &'static Mutex<(bool, Option<String>)> {
 }
 
 /// 修复事务作用域守卫（Drop 自动复位，防异常/提前返回残留状态）
-pub struct FixNodeSwitchTxGuard;
+pub struct FixNodeSwitchTxGuard {
+    grant_reload_grace: bool,
+}
 
 impl Drop for FixNodeSwitchTxGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = fix_tx_slot().lock() {
             *guard = (false, None);
         }
+        if self.grant_reload_grace {
+            FIX_RELOAD_TX_ACTIVE.store(false, Ordering::SeqCst);
+            // 事务结束时登记时间戳：Clash 热重载后的节点抖动/回落可能晚于事务返回数百毫秒才被 1s 雷达看到
+            if let Ok(mut end) = fix_tx_end_slot().lock() {
+                *end = Some(Instant::now());
+            }
+        }
     }
 }
 
-/// 开启修复事务内的节点切换追踪（须在持有 `preflight_gate` 时调用）
-pub fn begin_fix_node_switch_tx() -> FixNodeSwitchTxGuard {
+/// 纯函数：判定单个预检修复项是否会改写 `Script.js` 或触发 Clash 重载/重启
+/// （仅此类修复允许开启 ND-02 10s 内部热重载宽限，系统项/环境变量/自启/防火墙等绝不豁免）
+pub fn fix_item_triggers_clash_reload(item_id: &str) -> bool {
+    matches!(item_id, "node_group" | "node_tun" | "node_dns" | "node_proxy")
+}
+
+/// ND-02：Claude 运行中检测到非本工具主动发起的 `Claude-Fixed` 节点跳变（如机场订阅刷新回落或外部误切）分级处置
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnexpectedNodeSwitchAction {
+    /// 空闲态或本工具主动切换：允许按常规刷新锁定基线
+    AllowBaselineUpdate,
+    /// 运行中非预期同国变更（或未开自动熔断）：拒绝静默覆盖基线，立即告警并触发出口复核
+    WarnAndAudit(String),
+    /// 运行中跨国跳变或 24h 冷静期内非预期变更且已开自动熔断：立即 4 层热熔断防会话漂移
+    HotKillSwitch(String),
+}
+
+/// ND-02 纯函数：判定运行中 `Claude-Fixed` 节点名变动是否属于非预期外部/订阅偷换
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_unexpected_runtime_node_switch(
+    prev_node: &str,
+    cur_node: &str,
+    bg_claude_procs: u32,
+    intentional_recent: bool,
+    calm_24h: bool,
+    auto_kill_switch: bool,
+    deep_audit_running: bool,
+    already_in_killswitch: bool,
+) -> UnexpectedNodeSwitchAction {
+    if bg_claude_procs == 0
+        || intentional_recent
+        || deep_audit_running
+        || already_in_killswitch
+        || prev_node.trim().is_empty()
+        || cur_node.trim().is_empty()
+        || prev_node == cur_node
+    {
+        return UnexpectedNodeSwitchAction::AllowBaselineUpdate;
+    }
+
+    let prev_cc = crate::mihomo::extract_region_code(prev_node);
+    let cur_cc = crate::mihomo::extract_region_code(cur_node);
+    let cross_country = prev_cc != "GL" && cur_cc != "GL" && prev_cc != cur_cc;
+
+    if calm_24h {
+        let msg = format!(
+            "24h 冷静期保护：Claude 运行中检测到节点被外部/订阅刷新擅自变更（{prev_node} → {cur_node}），已拦截防漂移"
+        );
+        return if auto_kill_switch {
+            UnexpectedNodeSwitchAction::HotKillSwitch(msg)
+        } else {
+            UnexpectedNodeSwitchAction::WarnAndAudit(msg)
+        };
+    }
+
+    if cross_country {
+        let msg = format!(
+            "订阅更新或外部误切防线：Claude 运行中检测到节点跨国跳变（{prev_node} [{prev_cc}] → {cur_node} [{cur_cc}]），已拒绝静默放行"
+        );
+        return if auto_kill_switch {
+            UnexpectedNodeSwitchAction::HotKillSwitch(msg)
+        } else {
+            UnexpectedNodeSwitchAction::WarnAndAudit(msg)
+        };
+    }
+
+    UnexpectedNodeSwitchAction::WarnAndAudit(format!(
+        "Claude 运行中检测到 Claude-Fixed 节点被外部/订阅更新变更（{prev_node} → {cur_node}），已拒绝静默覆盖基线并立即复核出口"
+    ))
+}
+
+/// 纯函数：仅在非主动切换但处于软件内部热重载窗口（写 Script.js + 重载 Clash 及 10s 宽限）时豁免瞬时抖动并阻止覆写基线；
+/// 若本轮本身是修复流程主动切换目标节点（`intentional_recent == true`），不走抖动豁免，正常允许锁定值与落地 IP 基线跟随。
+pub fn should_exempt_internal_reload_jitter(intentional_recent: bool, internal_reload: bool) -> bool {
+    !intentional_recent && internal_reload
+}
+
+/// ND-02 宽限期满后的强制复核裁决结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GraceRecheckOutcome {
+    /// 无需动作（无待复核节点、代理离线、当前节点为空，或仍处于热重载宽限期内）
+    Noop,
+    /// 已恢复原节点、属于合法主动切换或已落入禁区（由主热熔断链路处理）：安全清空待复核记录
+    Clear,
+    /// 宽限期已满但仍滞留在非原节点且非主动切换：清空待复核记录并以 `(orig_node, cur_node)` 强制执行 ND-02 裁决
+    TriggerRecheck { orig_node: String },
+}
+
+/// 纯函数：解析 ND-02 比较所用的上一有效在线节点；当 Clash 重启经历短暂离线使 `prev_sig_node` 变为空串时，
+/// 回退到雷达保留的 `last_known_online_node`，防止离线重启洗白基线导致绕过宽限满复核
+pub fn resolve_nd02_prev_node(prev_sig_node: &str, last_known_online_node: Option<&str>) -> String {
+    let direct = prev_sig_node.trim();
+    if !direct.is_empty() {
+        return direct.to_string();
+    }
+    last_known_online_node
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 纯函数：统一 ND-02 初判与 800ms 瞬断自愈复核的节点变更判定口径，严禁两处分叉
+pub fn has_node_changed_for_nd02(effective_prev_node: &str, cur_node: &str) -> bool {
+    !effective_prev_node.is_empty() && !cur_node.is_empty() && effective_prev_node != cur_node
+}
+
+/// 纯函数：热重载宽限跳过 ND-02 时登记首次偏离前的原节点（已有 `Some` 时不覆写，防止多次抖动冲掉初始节点）
+pub fn record_pending_nd02_recheck(pending: &mut Option<String>, prev_node: &str) {
+    if pending.is_none() && !prev_node.trim().is_empty() {
+        *pending = Some(prev_node.to_string());
+    }
+}
+
+/// 纯函数：雷达每拍检查宽限期跳过的待复核节点；宽限结束后立即决定清空或触发强制 ND-02 复核，消除永久失明
+pub fn evaluate_pending_nd02_grace_recheck(
+    pending: &mut Option<String>,
+    clash_online: bool,
+    cur_node: &str,
+    internal_reload_exempt: bool,
+    intentional_recent: bool,
+    cur_is_blocked: bool,
+) -> GraceRecheckOutcome {
+    if pending.is_none() || !clash_online || cur_node.trim().is_empty() || internal_reload_exempt {
+        return GraceRecheckOutcome::Noop;
+    }
+    let Some(orig_node) = pending.take() else {
+        return GraceRecheckOutcome::Noop;
+    };
+    if cur_node == orig_node || intentional_recent || cur_is_blocked {
+        GraceRecheckOutcome::Clear
+    } else {
+        GraceRecheckOutcome::TriggerRecheck { orig_node }
+    }
+}
+
+/// 修复事务结束后的 ND-02 宽限秒数（覆盖 Clash 热重载落定 + 1s 雷达采样滞后）
+pub const INTERNAL_RELOAD_GRACE_SECS: u64 = 10;
+
+/// 最近一次修复事务结束时刻（仅用于宽限窗口判定）
+static FIX_TX_LAST_END: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn fix_tx_end_slot() -> &'static Mutex<Option<Instant>> {
+    FIX_TX_LAST_END.get_or_init(|| Mutex::new(None))
+}
+
+/// 纯函数：修复事务进行中，或事务结束后 `grace` 内，视为软件内部热重载豁免窗口
+pub fn internal_reload_window_open(tx_active: bool, since_tx_end: Option<Duration>, grace: Duration) -> bool {
+    tx_active || since_tx_end.is_some_and(|d| d <= grace)
+}
+
+/// ND-02 豁免判定：本工具 `fix_preflight_item` / `one_click_fix_all` 写入 Script.js 并热重载 Clash 期间
+/// （含事务结束后的短宽限），`Claude-Fixed` 的瞬时抖动不是外部偷换，绝不触发告警/热熔断。
+/// 豁免只跳过裁决，不覆写基线；节点是否恢复为锁定节点仍由 `maybe_spawn_reconcile` 对账切回并校验，
+/// 宽限结束后任何仍与锁定值不符的跳变会重新受 ND-02 监测。
+pub fn is_internal_reload_exempt() -> bool {
+    let tx_active = FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst);
+    let since_end = fix_tx_end_slot().lock().ok().and_then(|g| g.map(|t| t.elapsed()));
+    internal_reload_window_open(tx_active, since_end, Duration::from_secs(INTERNAL_RELOAD_GRACE_SECS))
+}
+
+/// 开启修复事务内的节点切换追踪，并按需决定是否同时授予 ND-02 Clash 热重载 10s 宽限（须在持有 `preflight_gate` 时调用）
+pub fn begin_fix_node_switch_tx_with_reload_grace(grant_reload_grace: bool) -> FixNodeSwitchTxGuard {
     if let Ok(mut guard) = fix_tx_slot().lock() {
         *guard = (true, None);
     }
-    FixNodeSwitchTxGuard
+    if grant_reload_grace {
+        FIX_RELOAD_TX_ACTIVE.store(true, Ordering::SeqCst);
+    }
+    FixNodeSwitchTxGuard { grant_reload_grace }
+}
+
+/// 开启修复事务内的节点切换追踪并授予 Clash 热重载宽限（默认用于 `one_click_fix_all` 与重载类修复）
+pub fn begin_fix_node_switch_tx() -> FixNodeSwitchTxGuard {
+    begin_fix_node_switch_tx_with_reload_grace(true)
 }
 
 /// 读取当前修复事务内已记录的主动切换目标（若存在，优先级高于尚未落盘的磁盘旧锁）

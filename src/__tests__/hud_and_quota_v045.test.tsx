@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HudCard } from "@/components/HudCard";
 import { SettingsModal } from "@/components/SettingsModal";
@@ -382,5 +382,340 @@ describe("v0.4.5 双形态悬浮窗、Max 单 7D 与实时连接端来源回归�
     expect(flowTile?.textContent).not.toContain("纯净");
     const dot = flowTile?.querySelector(".guard-dot");
     expect(dot?.className).toContain("warn");
+  });
+
+  it("Tauri 模式下靠边悬浮窗拖出时先完成脱靠再拉起原生拖拽，且窗口外松手后不会永久吞掉下次点击", async () => {
+    vi.useFakeTimers();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    try {
+      const order: string[] = [];
+      let resolveUndock: (() => void) | null = null;
+      vi.spyOn(ipc, "resizeHudHeight").mockResolvedValue();
+      vi.spyOn(ipc, "setHudDockHover").mockResolvedValue();
+      vi.spyOn(ipc, "listenSnapshot").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenConfigChanged").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenHudDockHover").mockResolvedValue(() => {});
+      const undockSpy = vi.spyOn(ipc, "setHudEdgeDocked").mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            order.push("undock_start");
+            resolveUndock = () => {
+              order.push("undock_done");
+              resolve({ ...DEFAULT_CONFIG, hudEdgeDocked: false });
+            };
+          })
+      );
+      const dragSpy = vi.spyOn(ipc, "startDraggingCurrentWindow").mockImplementation(async () => {
+        order.push("start_dragging");
+      });
+      const onGoConsole = vi.fn();
+
+      render(
+        <HudCard
+          initialConfig={{ ...DEFAULT_CONFIG, hudEdgeDocked: true, hudDockSide: "right" }}
+          initialSnapshot={makeQuotaSnapshot()}
+          onGoConsole={onGoConsole}
+        />
+      );
+
+      const card = screen.getByTestId("hud-card");
+      fireEvent.mouseDown(card, { button: 0, clientX: 200, clientY: 80 });
+      fireEvent.mouseMove(window, { buttons: 1, clientX: 160, clientY: 80 });
+
+      expect(undockSpy).toHaveBeenCalledWith(false, true, undefined, true);
+      expect(dragSpy).not.toHaveBeenCalled();
+
+      resolveUndock!();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(order).toEqual(["undock_start", "undock_done", "start_dragging"]);
+
+      // 模拟原生模态拖拽在窗口外结束（未派发 DOM mouseup/click），随后再次完整轻点卡片必须正常响应而非假死
+      vi.advanceTimersByTime(300);
+      fireEvent.mouseDown(card, { button: 0, clientX: 160, clientY: 80 });
+      fireEvent.mouseUp(window);
+      fireEvent.click(card);
+      expect(onGoConsole).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      vi.useRealTimers();
+    }
+  });
+
+  it("拖拽超过 260ms 后松手不会误触发点击打开主界面（覆盖 Tauri 原生拖拽与预览拖拽）", async () => {
+    vi.useFakeTimers();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    try {
+      vi.spyOn(ipc, "resizeHudHeight").mockResolvedValue();
+      vi.spyOn(ipc, "listenSnapshot").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenConfigChanged").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenHudDockHover").mockResolvedValue(() => {});
+      const dragSpy = vi.spyOn(ipc, "startDraggingCurrentWindow").mockResolvedValue();
+      const onGoConsole = vi.fn();
+
+      render(
+        <HudCard
+          initialConfig={{ ...DEFAULT_CONFIG, hudEdgeDocked: false }}
+          initialSnapshot={makeQuotaSnapshot()}
+          onGoConsole={onGoConsole}
+        />
+      );
+
+      const card = screen.getByTestId("hud-card");
+      fireEvent.mouseDown(card, { button: 0, clientX: 120, clientY: 80 });
+      fireEvent.mouseMove(window, { buttons: 1, clientX: 150, clientY: 95 });
+      await Promise.resolve();
+      expect(dragSpy).toHaveBeenCalledTimes(1);
+
+      // 持续按住拖拽 650ms（远超 260ms）后松手并触发 click，不得误唤起控制台
+      vi.advanceTimersByTime(650);
+      fireEvent.mouseUp(window);
+      fireEvent.click(card);
+      expect(onGoConsole).not.toHaveBeenCalled();
+
+      // 后续正常原地轻点仍立即响应
+      fireEvent.mouseDown(card, { button: 0, clientX: 150, clientY: 95 });
+      fireEvent.mouseUp(window);
+      fireEvent.click(card);
+      expect(onGoConsole).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      vi.useRealTimers();
+    }
+  });
+
+  it("靠边态 setHudEdgeDocked 异步完成前若用户已松开左键或失焦，不再误触发 startDraggingCurrentWindow", async () => {
+    vi.useFakeTimers();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    try {
+      let resolveUndock: (() => void) | null = null;
+      vi.spyOn(ipc, "resizeHudHeight").mockResolvedValue();
+      vi.spyOn(ipc, "setHudDockHover").mockResolvedValue();
+      vi.spyOn(ipc, "listenSnapshot").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenConfigChanged").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenHudDockHover").mockResolvedValue(() => {});
+      const undockSpy = vi.spyOn(ipc, "setHudEdgeDocked").mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveUndock = () => resolve({ ...DEFAULT_CONFIG, hudEdgeDocked: false });
+          })
+      );
+      const dragSpy = vi.spyOn(ipc, "startDraggingCurrentWindow").mockResolvedValue();
+      const onGoConsole = vi.fn();
+
+      render(
+        <HudCard
+          initialConfig={{ ...DEFAULT_CONFIG, hudEdgeDocked: true, hudDockSide: "right" }}
+          initialSnapshot={makeQuotaSnapshot()}
+          onGoConsole={onGoConsole}
+        />
+      );
+
+      const card = screen.getByTestId("hud-card");
+      fireEvent.mouseDown(card, { button: 0, clientX: 200, clientY: 80 });
+      fireEvent.mouseMove(window, { buttons: 1, clientX: 170, clientY: 80 });
+      expect(undockSpy).toHaveBeenCalledTimes(1);
+
+      // 异步脱靠完成前用户已松开左键
+      fireEvent.mouseUp(window);
+      fireEvent.click(card);
+      expect(onGoConsole).not.toHaveBeenCalled();
+
+      resolveUndock!();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(dragSpy).not.toHaveBeenCalled();
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      vi.useRealTimers();
+    }
+  });
+
+  it("靠边态切换为自由悬浮时，在 160ms 滑出动画结束后会补发一次幂等尺寸同步以防动画期丢包", async () => {
+    vi.useFakeTimers();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+    const origOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get: () => 104 });
+    Object.defineProperty(HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 238 });
+    try {
+      let configListener: ((cfg: typeof DEFAULT_CONFIG) => void) | null = null;
+      const resizeSpy = vi.spyOn(ipc, "resizeHudHeight").mockResolvedValue();
+      vi.spyOn(ipc, "listenSnapshot").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenHudDockHover").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenConfigChanged").mockImplementation(async (cb) => {
+        configListener = cb;
+        return () => {};
+      });
+
+      render(
+        <HudCard
+          initialConfig={{ ...DEFAULT_CONFIG, hudEdgeDocked: true, hudDockSide: "right" }}
+          initialSnapshot={makeQuotaSnapshot()}
+        />
+      );
+      await Promise.resolve();
+      expect(resizeSpy).not.toHaveBeenCalled();
+
+      // 收到后端取消边缘吸附广播（此时后端 160ms+32ms 动画仍在进行，首轮同步会被后端动画锁跳过）
+      act(() => {
+        configListener!({ ...DEFAULT_CONFIG, hudEdgeDocked: false, hudDockSide: "right" });
+      });
+      expect(resizeSpy).toHaveBeenCalledTimes(1);
+
+      // 推进过 240ms 动画落定窗口后，即使 DOM 尺寸未变也必须强制重发一次 resizeHudHeight 完成最终物理校准
+      act(() => {
+        vi.advanceTimersByTime(250);
+      });
+      expect(resizeSpy).toHaveBeenCalledTimes(2);
+      expect(resizeSpy).toHaveBeenLastCalledWith(116, 250, expect.any(Number));
+    } finally {
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, "offsetHeight", origOffsetHeight);
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight;
+      if (origOffsetWidth) Object.defineProperty(HTMLElement.prototype, "offsetWidth", origOffsetWidth);
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetWidth;
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      vi.useRealTimers();
+    }
+  });
+
+  it("靠边滑出态点击关闭隐藏至托盘后再重新开启显示时，自动复位为半隐耳标态且鼠标移入可正常重新滑出", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    try {
+      let configListener: ((cfg: typeof DEFAULT_CONFIG) => void) | null = null;
+      vi.spyOn(ipc, "resizeHudHeight").mockResolvedValue();
+      const hoverSpy = vi.spyOn(ipc, "setHudDockHover").mockResolvedValue();
+      const toggleSpy = vi.spyOn(ipc, "toggleHudWindow").mockResolvedValue(false);
+      vi.spyOn(ipc, "listenSnapshot").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenHudDockHover").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenConfigChanged").mockImplementation(async (cb) => {
+        configListener = cb;
+        return () => {};
+      });
+
+      render(
+        <HudCard
+          initialConfig={{ ...DEFAULT_CONFIG, showHud: true, hudEdgeDocked: true, hudDockSide: "right" }}
+          initialSnapshot={makeQuotaSnapshot()}
+        />
+      );
+      await Promise.resolve();
+
+      const shell = screen.getByTestId("hud-shell");
+      const card = screen.getByTestId("hud-card");
+      expect(card.className).toContain("is-dock-peeking");
+
+      // 1. 悬停滑出后点击左上角 × 关闭悬浮窗（此时 OS 窗口立即隐藏，未触发 mouseLeave）
+      fireEvent.mouseEnter(shell);
+      expect(hoverSpy).toHaveBeenCalledTimes(1);
+      expect(hoverSpy).toHaveBeenLastCalledWith(true);
+      expect(card.className).not.toContain("is-dock-peeking");
+
+      fireEvent.click(screen.getByTestId("hud-btn-close"));
+      expect(toggleSpy).toHaveBeenCalledWith(false);
+
+      // 2. 用户从顶栏/托盘重新打开悬浮窗（后端默认定位在半隐位 peek_x）
+      act(() => {
+        configListener!({ ...DEFAULT_CONFIG, showHud: true, hudEdgeDocked: true, hudDockSide: "right" });
+      });
+      expect(card.className).toContain("is-dock-peeking");
+
+      // 3. 再次将鼠标移入边缘耳标时不得卡死在旧 dockedOpen=true，必须正常触发 setHudDockHover(true) 滑出
+      fireEvent.mouseEnter(shell);
+      expect(hoverSpy).toHaveBeenCalledTimes(2);
+      expect(hoverSpy).toHaveBeenLastCalledWith(true);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    }
+  });
+
+  it("Windows 原生拖拽立即 resolve 且超 500ms 无 mouseup 直接补发 click 时不误唤起主界面，随后正常轻点可响应", async () => {
+    vi.useFakeTimers();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    try {
+      vi.spyOn(ipc, "resizeHudHeight").mockResolvedValue();
+      vi.spyOn(ipc, "listenSnapshot").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenConfigChanged").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenHudDockHover").mockResolvedValue(() => {});
+      const dragSpy = vi.spyOn(ipc, "startDraggingCurrentWindow").mockResolvedValue();
+      const onGoConsole = vi.fn();
+
+      render(
+        <HudCard
+          initialConfig={{ ...DEFAULT_CONFIG, hudEdgeDocked: false }}
+          initialSnapshot={makeQuotaSnapshot()}
+          onGoConsole={onGoConsole}
+        />
+      );
+
+      const card = screen.getByTestId("hud-card");
+      fireEvent.mouseDown(card, { button: 0, clientX: 120, clientY: 80 });
+      fireEvent.mouseMove(window, { buttons: 1, clientX: 155, clientY: 95 });
+      await Promise.resolve();
+      expect(dragSpy).toHaveBeenCalledTimes(1);
+
+      // 拖拽持续 500ms（> 260ms）期间不派发 mouseup，松手瞬间 WebView2 直接补发 click -> 必须被拦截
+      vi.advanceTimersByTime(500);
+      fireEvent.click(card);
+      expect(onGoConsole).not.toHaveBeenCalled();
+
+      // 拦截完补发 click 后，随后正常轻点（mousedown + mouseup + click）必须正常唤起主界面
+      fireEvent.mouseDown(card, { button: 0, clientX: 155, clientY: 95 });
+      fireEvent.mouseUp(window);
+      fireEvent.click(card);
+      expect(onGoConsole).toHaveBeenCalledTimes(1);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      vi.useRealTimers();
+    }
+  });
+
+  it("独立窗口首次 sync 返回靠边态并悬停展开后，修改无关配置 theme 保持展开态不被误折叠", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    try {
+      let configListener: ((cfg: typeof DEFAULT_CONFIG) => void) | null = null;
+      let dockHoverListener: ((expanded: boolean) => void) | null = null;
+      const dockedCfg = {
+        ...DEFAULT_CONFIG,
+        showHud: true,
+        hudEdgeDocked: true,
+        hudDockSide: "right" as const,
+        theme: "dark" as const,
+      };
+      vi.spyOn(ipc, "resizeHudHeight").mockResolvedValue();
+      vi.spyOn(ipc, "getConfig").mockResolvedValue(dockedCfg);
+      vi.spyOn(ipc, "getSnapshot").mockResolvedValue(makeQuotaSnapshot());
+      vi.spyOn(ipc, "listenSnapshot").mockResolvedValue(() => {});
+      vi.spyOn(ipc, "listenConfigChanged").mockImplementation(async (cb) => {
+        configListener = cb;
+        return () => {};
+      });
+      vi.spyOn(ipc, "listenHudDockHover").mockImplementation(async (cb) => {
+        dockHoverListener = cb;
+        return () => {};
+      });
+
+      // 不传 initialConfig，模拟独立 HUD 窗口通过首次 sync() 拉取配置
+      render(<HudCard />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("hud-card").className).toContain("is-dock-peeking");
+      });
+
+      // 收到后端悬停展开事件进入展开态
+      act(() => {
+        dockHoverListener!(true);
+      });
+      expect(screen.getByTestId("hud-card").className).not.toContain("is-dock-peeking");
+
+      // 设置页仅修改无关项 theme: "light"，HUD 必须保持展开态而非被误折叠回半隐态
+      act(() => {
+        configListener!({ ...dockedCfg, theme: "light" });
+      });
+      expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+      expect(screen.getByTestId("hud-card").className).not.toContain("is-dock-peeking");
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    }
   });
 });

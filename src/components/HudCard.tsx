@@ -10,6 +10,7 @@ import {
   formatResetCountdown,
   isQuotaResetOutOfBounds,
 } from "@/lib/protocol";
+import { resolveHudPreviewConfigPatch, resolveHudPreviewSnapshotPatch } from "./hudPreviewState";
 import type { AppConfig, GuardSnapshot, NavTab } from "@/types/guard";
 
 interface HudCardProps {
@@ -35,6 +36,8 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   const suppressClickTimerRef = useRef<number | null>(null);
   const ignoreEnterUntilRef = useRef<number>(0);
   const prevEdgeDockedRef = useRef<boolean>(Boolean((initialConfig ?? DEFAULT_CONFIG).hudEdgeDocked));
+  const prevShowHudRef = useRef<boolean>(Boolean((initialConfig ?? DEFAULT_CONFIG).showHud));
+  const wasDockedForSizeRef = useRef<boolean>(Boolean((initialConfig ?? DEFAULT_CONFIG).hudEdgeDocked));
   const lastReportedSizeRef = useRef<{ w: number; h: number; dpr: number } | null>(null);
 
   // 整卡任意位置拖拽状态（5px 防误触死区）
@@ -42,6 +45,9 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     pending: false,
     active: false,
     suppressClick: false,
+    pointerHeld: false,
+    tauriDragInPress: false,
+    pressSeq: 0,
     startX: 0,
     startY: 0,
     grabOffsetX: 0,
@@ -54,223 +60,36 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   useEffect(() => {
     if (tauriMode || initialSnapshot) return;
     const params = new URLSearchParams(window.location.search);
-    const themeParam = params.get("theme");
-    if (themeParam === "light" || themeParam === "dark") {
-      document.documentElement.setAttribute("data-theme", themeParam);
-      setConfig((c) => ({ ...c, theme: themeParam }));
+    const cfgPatch = resolveHudPreviewConfigPatch(params);
+    if (Object.keys(cfgPatch).length > 0) {
+      setConfig((c) => ({ ...c, ...cfgPatch }));
     }
-    const foldedParam = params.get("folded");
-    if (foldedParam === "1" || foldedParam === "true") {
-      setConfig((c) => ({ ...c, hudFolded: true }));
-    } else if (foldedParam === "0" || foldedParam === "false") {
-      setConfig((c) => ({ ...c, hudFolded: false }));
-    }
-    const dockedParam = params.get("docked");
-    const sideParam = params.get("side");
-    if (dockedParam === "1" || dockedParam === "true") {
-      setConfig((c) => ({
-        ...c,
-        hudEdgeDocked: true,
-        hudDockSide: sideParam === "left" ? "left" : "right",
-      }));
-    } else if (dockedParam === "0" || dockedParam === "false") {
-      setConfig((c) => ({ ...c, hudEdgeDocked: false }));
-    } else if (sideParam === "left" || sideParam === "right") {
-      setConfig((c) => ({ ...c, hudDockSide: sideParam }));
-    }
-
-    const stateParam = params.get("state");
-    const reset5hIso = new Date(Date.now() + (2 * 60 + 18) * 60_000).toISOString();
-    const reset7dIso = new Date(Date.now() + 4 * 86_400_000).toISOString();
-    if (stateParam === "ok") {
-      setSnapshot((s) => ({
-        ...s,
-        healthLevel: "ok",
-        statusLabel: "守护正常",
-        currentNode: "US-LA-Static-01",
-        regionCode: "US",
-        exitIpMasked: "104.28.xx.xx",
-        latencyMs: 42,
-        latencyLabel: "42ms",
-        mustPassed: 12,
-        mustTotal: 12,
-        clashOnline: true,
-        killSwitchActive: false,
-        nodeDown: false,
-        unreadLogAnomalies: 0,
-        unreadLogCritical: 0,
-        unreadLogWarnings: 0,
-        activeFlowAnomalies: 0,
-        liveFlowAnomalies: 0,
-        bgClaudeProcs: 0,
-        quotaFiveHourPct: 24,
-        quotaFiveHourResetsAt: reset5hIso,
-        quotaSevenDayPct: 12,
-        quotaSevenDayResetsAt: reset7dIso,
-        quotaSourceLabel: "状态栏实时",
-        quotaStampShort: "刚刚",
-        quotaStampTooltip: "状态栏实时 · 刚刚同步",
-      }));
-    } else if (stateParam === "high") {
-      setSnapshot((s) => ({
-        ...s,
-        healthLevel: "ok",
-        statusLabel: "守护正常",
-        currentNode: "US-LA-Static-01",
-        regionCode: "US",
-        exitIpMasked: "104.28.xx.xx",
-        latencyMs: 48,
-        latencyLabel: "48ms",
-        mustPassed: 12,
-        mustTotal: 12,
-        clashOnline: true,
-        killSwitchActive: false,
-        nodeDown: false,
-        unreadLogAnomalies: 0,
-        activeFlowAnomalies: 0,
-        bgClaudeProcs: 2,
-        quotaFiveHourPct: 86,
-        quotaFiveHourResetsAt: reset5hIso,
-        quotaSevenDayPct: 68,
-        quotaSevenDayResetsAt: reset7dIso,
-        quotaSourceLabel: "桌面端缓存",
-        quotaStampShort: "2分钟前",
-        quotaStampTooltip: "桌面端缓存 · 2分钟前采样",
-      }));
-    } else if (stateParam === "danger") {
-      setSnapshot((s) => ({
-        ...s,
-        healthLevel: "danger",
-        statusLabel: "已自动熔断",
-        currentNode: "HK-Edge-03 · 禁区阻断",
-        regionCode: "HK",
-        exitIpMasked: "防火墙已锁死全部出站",
-        latencyMs: null,
-        latencyLabel: "已断流",
-        mustPassed: 10,
-        mustTotal: 12,
-        clashOnline: true,
-        killSwitchActive: true,
-        nodeDown: false,
-        unreadLogAnomalies: 2,
-        unreadLogCritical: 2,
-        unreadLogWarnings: 0,
-        activeFlowAnomalies: 3,
-        liveFlowAnomalies: 3,
-        bgClaudeProcs: 0,
-        quotaFiveHourPct: 92,
-        quotaFiveHourResetsAt: reset5hIso,
-        quotaSevenDayPct: 74,
-        quotaSevenDayResetsAt: reset7dIso,
-        quotaSourceLabel: "桌面端缓存",
-        quotaStampShort: "3分钟前",
-        quotaStampTooltip: "桌面端缓存 · 3分钟前采样",
-      }));
-    } else if (stateParam === "warn") {
-      setSnapshot((s) => ({
-        ...s,
-        healthLevel: "warn",
-        statusLabel: "2 项待办",
-        currentNode: "US-LA-Static-01",
-        regionCode: "US",
-        exitIpMasked: "104.28.xx.xx",
-        latencyMs: 42,
-        latencyLabel: "42ms",
-        mustPassed: 10,
-        mustTotal: 12,
-        clashOnline: true,
-        killSwitchActive: false,
-        nodeDown: false,
-        unreadLogAnomalies: 1,
-        unreadLogCritical: 0,
-        unreadLogWarnings: 1,
-        activeFlowAnomalies: 1,
-        liveFlowAnomalies: 1,
-        bgClaudeProcs: 2,
-        quotaFiveHourPct: 38,
-        quotaFiveHourResetsAt: reset5hIso,
-        quotaSevenDayPct: 26,
-        quotaSevenDayResetsAt: reset7dIso,
-        quotaSourceLabel: "桌面端缓存",
-        quotaStampShort: "5分钟前",
-        quotaStampTooltip: "桌面端缓存 · 5分钟前采样",
-      }));
-    } else if (stateParam === "max7d") {
-      setSnapshot((s) => ({
-        ...s,
-        healthLevel: "ok",
-        statusLabel: "守护正常",
-        currentNode: "US-LA-Static-01",
-        regionCode: "US",
-        exitIpMasked: "104.28.xx.xx",
-        latencyMs: 42,
-        latencyLabel: "42ms",
-        mustPassed: 12,
-        mustTotal: 12,
-        clashOnline: true,
-        killSwitchActive: false,
-        nodeDown: false,
-        unreadLogAnomalies: 0,
-        activeFlowAnomalies: 0,
-        bgClaudeProcs: 0,
-        quotaFiveHourPct: null,
-        quotaFiveHourResetsAt: null,
-        quotaSevenDayPct: 34,
-        quotaSevenDayResetsAt: reset7dIso,
-        quotaSourceLabel: "桌面端缓存",
-        quotaStampShort: "刚刚",
-        quotaStampTooltip: "桌面端缓存 · 刚刚采样（Max 无 5h 限制，仅展示 7d 窗口）",
-      }));
-    } else if (stateParam === "hold") {
-      setSnapshot((s) => ({
-        ...s,
-        healthLevel: "ok",
-        statusLabel: "守护正常",
-        currentNode: "JP-TYO-02",
-        regionCode: "JP",
-        exitIpMasked: "45.32.xx.xx",
-        latencyMs: 36,
-        latencyLabel: "36ms",
-        mustPassed: 12,
-        mustTotal: 12,
-        clashOnline: true,
-        killSwitchActive: false,
-        killHoldActive: true,
-        killHoldRemainingSecs: 45,
-        killHoldBlockedCount: 1,
-        killHoldTxLocked: false,
-        nodeDown: false,
-        unreadLogAnomalies: 0,
-        activeFlowAnomalies: 0,
-        bgClaudeProcs: 0,
-        quotaFiveHourPct: 35,
-        quotaFiveHourResetsAt: reset5hIso,
-        quotaSevenDayPct: 18,
-        quotaSevenDayResetsAt: reset7dIso,
-        quotaSourceLabel: "状态栏实时",
-        quotaStampShort: "刚刚",
-        quotaStampTooltip: "状态栏实时 · 刚刚同步",
-      }));
+    const snapPatch = resolveHudPreviewSnapshotPatch(params.get("state"));
+    if (snapPatch) {
+      setSnapshot((s) => ({ ...s, ...snapPatch }));
     }
   }, [tauriMode, initialSnapshot]);
 
-  // 动态贴合 Tauri 独立窗口物理尺寸（靠边态由后端锁定固定形态尺寸，避免反复 resize 抖动）
+  // 动态贴合 Tauri 独立窗口物理尺寸（靠边态由后端锁定固定形态尺寸；刚解除靠边时在 160ms 滑出动画结束后补发一次幂等校准）
   useLayoutEffect(() => {
     if (!tauriMode) return;
     if (config.hudEdgeDocked) {
+      wasDockedForSizeRef.current = true;
       lastReportedSizeRef.current = null;
       return;
     }
     const el = cardRef.current;
     if (!el) return;
+    const justUndocked = wasDockedForSizeRef.current;
+    wasDockedForSizeRef.current = false;
     let debounceTimer: number | null = null;
-    const syncSize = () => {
+    const syncSize = (force = false) => {
       const h = Math.ceil(el.offsetHeight);
       const w = Math.max(88, Math.ceil(el.offsetWidth));
       if (h > 30) {
         const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
         const prev = lastReportedSizeRef.current;
-        if (prev && prev.w === w && prev.h === h && prev.dpr === dpr) {
+        if (!force && prev && prev.w === w && prev.h === h && prev.dpr === dpr) {
           return;
         }
         lastReportedSizeRef.current = { w, h, dpr };
@@ -281,10 +100,13 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
       }
-      debounceTimer = window.setTimeout(syncSize, 32);
+      debounceTimer = window.setTimeout(() => syncSize(false), 32);
     };
-    syncSize();
-    const rafId = window.requestAnimationFrame(syncSize);
+    syncSize(false);
+    const rafId = window.requestAnimationFrame(() => syncSize(false));
+    const undockSettleTimer = justUndocked
+      ? window.setTimeout(() => syncSize(true), 240)
+      : null;
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(scheduleSync);
@@ -294,6 +116,9 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
       window.cancelAnimationFrame(rafId);
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
+      }
+      if (undockSettleTimer !== null) {
+        window.clearTimeout(undockSettleTimer);
       }
       ro?.disconnect();
     };
@@ -322,6 +147,8 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
           } catch {
             // 忽略受限存储异常
           }
+          prevEdgeDockedRef.current = cfg.hudEdgeDocked;
+          prevShowHudRef.current = cfg.showHud;
           setConfig(cfg);
           setSnapshot((prev) => resolveNextSnapshotByRev(prev, snap));
         }
@@ -359,11 +186,21 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
         } catch {
           // 忽略受限存储异常
         }
-        if (cfg.hudEdgeDocked && !prevEdgeDockedRef.current) {
+        if (!cfg.hudEdgeDocked || !cfg.showHud) {
+          if (dockCloseTimerRef.current !== null) {
+            window.clearTimeout(dockCloseTimerRef.current);
+            dockCloseTimerRef.current = null;
+          }
+          setDockedOpen(false);
+        } else if (!prevEdgeDockedRef.current) {
           ignoreEnterUntilRef.current = Date.now() + 450;
+          setDockedOpen(false);
+        } else if (!prevShowHudRef.current) {
+          ignoreEnterUntilRef.current = 0;
           setDockedOpen(false);
         }
         prevEdgeDockedRef.current = cfg.hudEdgeDocked;
+        prevShowHudRef.current = cfg.showHud;
         setConfig(cfg);
       })
     );
@@ -374,10 +211,12 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
           window.clearTimeout(dockCloseTimerRef.current);
           dockCloseTimerRef.current = null;
         }
-        if (!expanded) {
-          ignoreEnterUntilRef.current = Date.now() + 320;
-        }
-        setDockedOpen(expanded);
+        setDockedOpen((prev) => {
+          if (!expanded && prev) {
+            ignoreEnterUntilRef.current = Date.now() + 320;
+          }
+          return expanded;
+        });
       })
     );
 
@@ -461,17 +300,82 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     [onGoConsole]
   );
 
+  const clearSuppressClickTimer = useCallback(() => {
+    if (suppressClickTimerRef.current !== null) {
+      window.clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleSuppressClickReset = useCallback(
+    (delayMs = 260) => {
+      clearSuppressClickTimer();
+      suppressClickTimerRef.current = window.setTimeout(() => {
+        dragStateRef.current.suppressClick = false;
+        suppressClickTimerRef.current = null;
+      }, delayMs);
+    },
+    [clearSuppressClickTimer]
+  );
+
   // 整卡任意位置拖拽（5px 防误触死区；拖离边缘立即取消靠边，拖近左右边缘自动靠边吸附）
   useEffect(() => {
     const onMouseMove = (e: MouseEvent) => {
       const ds = dragStateRef.current;
+      if (tauriMode && ds.tauriDragInPress && (e.buttons & 1) !== 0) {
+        ds.suppressClick = true;
+        clearSuppressClickTimer();
+      }
       if (!ds.pending) return;
 
       if (!ds.active) {
+        if ((e.buttons & 1) === 0 && tauriMode) {
+          ds.pending = false;
+          ds.pointerHeld = false;
+          return;
+        }
         const dist = Math.hypot(e.clientX - ds.startX, e.clientY - ds.startY);
         if (dist < 5) return;
         ds.active = true;
         setDragging(true);
+
+        if (tauriMode) {
+          const capturedSeq = ds.pressSeq;
+          ds.pending = false;
+          ds.active = false;
+          ds.suppressClick = true;
+          ds.tauriDragInPress = true;
+          setDragging(false);
+          clearSuppressClickTimer();
+          const onNativeDragErr = (label: string) => (err: unknown) => {
+            console.warn(label, err);
+            if (dragStateRef.current.pressSeq !== capturedSeq) return;
+            dragStateRef.current.tauriDragInPress = false;
+            scheduleSuppressClickReset(260);
+          };
+          if (config.hudEdgeDocked) {
+            clearDockTimer();
+            setDockedOpen(false);
+            prevEdgeDockedRef.current = false;
+            setConfig((c) => ({ ...c, hudEdgeDocked: false }));
+            const afterUndock = () => {
+              const cur = dragStateRef.current;
+              if (cur.pressSeq !== capturedSeq) return;
+              if (!cur.pointerHeld) {
+                scheduleSuppressClickReset(260);
+                return;
+              }
+              void ipc.startDraggingCurrentWindow().then(undefined, onNativeDragErr("[HudCard] 脱靠后启动窗口原生拖拽失败:"));
+            };
+            void ipc.setHudEdgeDocked(false, true, undefined, true).then(afterUndock, (err) => {
+              console.warn("[HudCard] 拖拽前取消靠边状态失败:", err);
+              afterUndock();
+            });
+          } else {
+            void ipc.startDraggingCurrentWindow().then(undefined, onNativeDragErr("[HudCard] 启动窗口原生拖拽失败:"));
+          }
+          return;
+        }
 
         if (config.hudEdgeDocked) {
           clearDockTimer();
@@ -479,20 +383,6 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
           prevEdgeDockedRef.current = false;
           setConfig((c) => ({ ...c, hudEdgeDocked: false }));
           void ipc.setHudEdgeDocked(false, true, undefined, true);
-        }
-
-        if (tauriMode) {
-          ds.pending = false;
-          ds.active = false;
-          ds.suppressClick = true;
-          setDragging(false);
-          if (suppressClickTimerRef.current !== null) {
-            window.clearTimeout(suppressClickTimerRef.current);
-            suppressClickTimerRef.current = null;
-          }
-          // Tauri 原生拖拽期间持续屏蔽后续幽灵 click，直至下一次 mousedown 或被 clickCapture 消费
-          void ipc.startDraggingCurrentWindow();
-          return;
         }
       }
 
@@ -507,21 +397,21 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
       }
     };
 
-    const onMouseUp = () => {
+    const finishPointerHold = (fromBlur: boolean) => {
       const ds = dragStateRef.current;
+      ds.pointerHeld = false;
+      if (ds.tauriDragInPress) {
+        ds.tauriDragInPress = false;
+        ds.suppressClick = true;
+        scheduleSuppressClickReset(260);
+      }
       if (!ds.pending) return;
       if (ds.active) {
         ds.suppressClick = true;
-        if (suppressClickTimerRef.current !== null) {
-          window.clearTimeout(suppressClickTimerRef.current);
-        }
-        suppressClickTimerRef.current = window.setTimeout(() => {
-          ds.suppressClick = false;
-          suppressClickTimerRef.current = null;
-        }, 180);
+        scheduleSuppressClickReset(180);
 
         // 非 Tauri 预览态拖拽至左右边缘松手后立即自动折叠靠边
-        if (!tauriMode) {
+        if (!tauriMode && !fromBlur) {
           const rect = cardRef.current?.getBoundingClientRect();
           if (rect) {
             const threshold = 16;
@@ -546,26 +436,45 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
       setDragging(false);
     };
 
+    const onMouseUp = () => finishPointerHold(false);
+    const onWindowBlur = () => finishPointerHold(true);
+
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("blur", onWindowBlur);
     };
-  }, [clearDockTimer, config.hudEdgeDocked, config.hudFolded, tauriMode]);
+  }, [
+    clearDockTimer,
+    clearSuppressClickTimer,
+    config.hudEdgeDocked,
+    config.hudFolded,
+    scheduleSuppressClickReset,
+    tauriMode,
+  ]);
 
   const handleCardMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
+    clearSuppressClickTimer();
     if ((e.target as HTMLElement).closest("button")) {
       // 防止 Tauri 原生拖拽遗留 suppressClick 吞掉拖拽后首次点击 Pin / 关闭按钮
       dragStateRef.current.suppressClick = false;
+      dragStateRef.current.pointerHeld = false;
+      dragStateRef.current.tauriDragInPress = false;
       return;
     }
     const rect = cardRef.current?.getBoundingClientRect();
+    const nextSeq = dragStateRef.current.pressSeq + 1;
     dragStateRef.current = {
       pending: true,
       active: false,
       suppressClick: false,
+      pointerHeld: true,
+      tauriDragInPress: false,
+      pressSeq: nextSeq,
       startX: e.clientX,
       startY: e.clientY,
       grabOffsetX: rect ? e.clientX - rect.left : 0,
@@ -574,8 +483,10 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   };
 
   const handleCardClickCapture = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (dragStateRef.current.suppressClick) {
-      dragStateRef.current.suppressClick = false;
+    const ds = dragStateRef.current;
+    if (ds.suppressClick) {
+      ds.suppressClick = ds.tauriDragInPress = ds.pointerHeld = false;
+      clearSuppressClickTimer();
       e.stopPropagation();
       e.preventDefault();
     }
@@ -846,6 +757,9 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
         aria-label="隐藏到托盘"
         onClick={(e) => {
           e.stopPropagation();
+          clearDockTimer();
+          setDockedOpen(false);
+          prevShowHudRef.current = false;
           setConfig((c) => ({ ...c, showHud: false }));
           void ipc.toggleHudWindow(false);
         }}

@@ -103,3 +103,30 @@ fn f1_post_fix_runtime_risk_contract_and_snapshot_rev_consistency() {
     assert_eq!(returned_to_ipc.rev, 2);
     assert!(returned_to_ipc.kill_switch_active);
 }
+
+#[test]
+fn hud_move_worker_release_or_reacquire_closes_toctou_exit_window() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    // 1. 常规静止退出：seq == observed -> 释放 scheduled=false 并返回 false 安全退出
+    let scheduled = AtomicBool::new(true);
+    let seq = AtomicU64::new(5);
+    assert!(!super::release_or_reacquire_hud_move_worker(&scheduled, &seq, 5));
+    assert!(!scheduled.load(Ordering::SeqCst));
+
+    // 2. 退出窗口期内主线程推入新移动（seq 推进至 6，主线程 CAS 因旧 true 失败未拉起新任务）-> 旧任务自动重获 scheduled=true 继续循环
+    let scheduled_race = AtomicBool::new(true);
+    let seq_race = AtomicU64::new(6);
+    assert!(super::release_or_reacquire_hud_move_worker(&scheduled_race, &seq_race, 5));
+    assert!(scheduled_race.load(Ordering::SeqCst));
+}
+
+#[test]
+fn nd02_internal_reload_exempts_jitter_without_blocking_intentional_fix_switch() {
+    // 非主动切换 + 处于内部热重载宽限窗口：豁免 ND-02 并阻断瞬时回落节点覆写基线
+    assert!(super::should_exempt_internal_reload_jitter(false, true));
+    // 修复事务本身主动切换到健康节点（intentional=true）：绝不走抖动跳过基线分支，允许正常持久化新锁定基线
+    assert!(!super::should_exempt_internal_reload_jitter(true, true));
+    assert!(!super::should_exempt_internal_reload_jitter(true, false));
+    assert!(!super::should_exempt_internal_reload_jitter(false, false));
+}

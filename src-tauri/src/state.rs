@@ -221,6 +221,8 @@ pub struct AppState {
     pub kill_hold: RwLock<KillHoldController>,
     pub injected_logs: RwLock<Vec<LogEvent>>,
     pub hud_move_seq: AtomicU64,
+    /// 悬浮窗拖拽期间在 UI 主线程无锁暂存的最新物理坐标（高 32 位 x，低 32 位 y；彻底消除 WindowEvent::Moved 每像素抢 config.write() 写锁阻塞消息泵）
+    pub hud_pending_pos: AtomicU64,
     /// 悬浮窗靠边平移动画抢占代际号
     pub hud_dock_anim_seq: AtomicU64,
     /// 悬浮窗当前是否处于靠边滑出展示态（纯内存态）
@@ -254,6 +256,7 @@ impl AppState {
             kill_hold: RwLock::new(KillHoldController::default()),
             injected_logs: RwLock::new(Vec::new()),
             hud_move_seq: AtomicU64::new(0),
+            hud_pending_pos: AtomicU64::new(0),
             hud_dock_anim_seq: AtomicU64::new(0),
             hud_dock_expanded: AtomicBool::new(false),
             hud_dock_animating: AtomicBool::new(false),
@@ -264,6 +267,16 @@ impl AppState {
             acked_flow_ids: RwLock::new(std::collections::HashSet::new()),
         }
     }
+}
+
+pub fn pack_window_pos(x: i32, y: i32) -> u64 {
+    ((x as u32 as u64) << 32) | (y as u32 as u64)
+}
+
+pub fn unpack_window_pos(packed: u64) -> (i32, i32) {
+    let x = (packed >> 32) as u32 as i32;
+    let y = (packed & 0xFFFF_FFFF) as u32 as i32;
+    (x, y)
 }
 
 pub fn now_epoch_ms() -> u64 {

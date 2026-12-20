@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 /// 三个必须落入 Fake-IP 网段的核心域（顺序固定：首项用于摘要展示）
 pub(crate) const CORE_DOMAINS: [&str; 3] = ["claude.ai", "api.anthropic.com", "console.anthropic.com"];
 const SINGLE_TIMEOUT_MS: u64 = 3000;
+const SINGLE_TRANSIENT_RECHECK_DELAY_MS: u64 = 250;
+const SINGLE_TRANSIENT_RECHECK_TIMEOUT_MS: u64 = 1500;
 const RETRY_TIMEOUT_MS: u64 = 2000;
 const RETRY_INTERVAL_MS: u64 = 1000;
 const RETRY_BUDGET_MS: u64 = 8000;
@@ -517,7 +519,21 @@ where C: ProbeClock, L: FnMut(u64) -> Fut, Fut: Future<Output = Vec<DomainProbe>
     last_probes
 }
 
-/// 可注入时钟与单轮查询的探测入口：仅当当前 `DNS_FIX_SCOPE` 持有待消费 `armed_attempt_id` 时进入 8s 复测循环
+/// 纯函数：判定常规单轮 `DNS_QUERY_BYPASS_CACHE` 并发直查是否命中「单域/双域瞬态回退物理网卡」场景：
+/// - 必须恰好为 3 个指定核心域；
+/// - 至少已有 1 个核心域成功返回 `198.18.0.0/15` Fake-IP（证实 Mihomo Fake-IP 内核当前在线生效）；
+/// - 绝不包含 `RealIpv6`（公网 IPv6 双栈真实泄漏一律 0 妥协立即判不通过）与 `Timeout`（防止弱网/离线额外叠加耗时）。
+pub(crate) fn should_recheck_single_transient_jitter(probes: &[DomainProbe]) -> bool {
+    has_all_three_core_domains(probes)
+        && !all_passed(probes)
+        && probes.iter().any(|p| p.outcome.is_pass())
+        && !probes
+            .iter()
+            .any(|p| matches!(p.outcome, DnsOutcome::RealIpv6(_) | DnsOutcome::Timeout))
+}
+
+/// 可注入时钟与单轮查询的探测入口：仅当当前 `DNS_FIX_SCOPE` 持有待消费 `armed_attempt_id` 时进入 8s 复测循环；
+/// 常规预检若命中部分域已落入 Fake-IP、个别域因 `BYPASS_CACHE` 并发竞态瞬时回退的抖动，短延迟 250ms 执行最多 1 次全三域复核并完整留痕。
 pub(crate) async fn probe_core_domains_with<C, L, Fut>(clock: &C, mut lookup_round: L) -> Vec<DomainProbe>
 where C: ProbeClock, L: FnMut(u64) -> Fut, Fut: Future<Output = Vec<DomainProbe>> {
     let armed = with_scope(|st| st.armed_attempt_id.take().map(|id| (id, st.entry))).flatten();
@@ -526,8 +542,16 @@ where C: ProbeClock, L: FnMut(u64) -> Fut, Fut: Future<Output = Vec<DomainProbe>
     } else {
         let r0 = clock.elapsed_ms();
         let probes = lookup_round(SINGLE_TIMEOUT_MS).await;
-        if !all_passed(&probes) {
-            log_round(1, "single", &probes, clock.elapsed_ms().saturating_sub(r0));
+        if all_passed(&probes) {
+            return probes;
+        }
+        log_round(1, "single", &probes, clock.elapsed_ms().saturating_sub(r0));
+        if should_recheck_single_transient_jitter(&probes) {
+            clock.sleep(Duration::from_millis(SINGLE_TRANSIENT_RECHECK_DELAY_MS)).await;
+            let r1 = clock.elapsed_ms();
+            let rechecked = lookup_round(SINGLE_TRANSIENT_RECHECK_TIMEOUT_MS).await;
+            log_round(2, "single_transient_recheck", &rechecked, clock.elapsed_ms().saturating_sub(r1));
+            return rechecked;
         }
         probes
     }

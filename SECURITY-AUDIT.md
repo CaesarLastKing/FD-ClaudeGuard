@@ -6,7 +6,7 @@
 
 ## 一、全部外连域名白名单（Rust 后端 + 前端）
 
-本软件的所有外部网络请求均受静态契约门禁 [`scripts/check-contracts.mjs`](./scripts/check-contracts.mjs)（17 维跨界静态安全守卫，含外连白名单、全量 77 IPC 反白名单主窗口隔离、全仓禁裸 `fs::write`、生产 CSP `frame-ancestors 'self'`、NSIS 词法校验与 PS 5.1 无引号注入守卫）强制约束：任何未登记在白名单中的 Rust 生产源码 `http://` / `https://` 目标域名，都会在 `npm run check:contracts` 阶段直接阻断构建。
+本软件的所有外部网络请求均受静态契约门禁 [`scripts/check-contracts.mjs`](./scripts/check-contracts.mjs)（17 维跨界静态安全守卫，含外连白名单、全量 79 IPC 反白名单主窗口隔离、全仓禁裸 `fs::write`、生产 CSP `frame-ancestors 'self'`、NSIS 词法校验与 PS 5.1 无引号注入守卫）强制约束：任何未登记在白名单中的 Rust 生产源码 `http://` / `https://` 目标域名，都会在 `npm run check:contracts` 阶段直接阻断构建。
 
 ### 1.1 Rust 后端生产代码外连白名单
 
@@ -20,7 +20,8 @@
 | `cp.cloudflare.com` | 代理通路最小化连通探测（`generate_204`） | 代理探测 / 延迟测速 | `src-tauri/src/preflight/mod.rs:1392`、`src-tauri/src/mihomo/mod.rs:1059` |
 | `cloudflare.com` / `[2606:4700:4700::1111]` | 经本机代理只读请求无状态 `/cdn-cgi/trace`，用于单节点连续 3 次采样检测动态多 IP 池与远程 IPv6 逃逸（不带任何 Cookie/账号信息） | 仅在用户锁定/单行重测主力节点时 | `src-tauri/src/mihomo/mod.rs:1130,1162` |
 | `1.1.1.1` / `8.8.8.8` | 写入 Clash Fake-IP DoH 上游配置（`https://1.1.1.1/dns-query` 等）与 DNS 防泄漏对照 | 仅写入本地 Clash 覆写配置 | `src-tauri/src/preflight/mod.rs:6775-6776`、`src-tauri/src/rollback/mod.rs:910-911` |
-| `www.google.com` / `generativelanguage.googleapis.com` / `daily-cloudcode-pa.sandbox.googleapis.com` | 节点页无状态只读探测 Gemini / Google 服务地区可用性（不带任何用户凭据） | 用户手动执行节点双平台测速 | `src-tauri/src/mihomo/mod.rs:959,978,981` |
+| `www.google.com` / `generativelanguage.googleapis.com` / `daily-cloudcode-pa.sandbox.googleapis.com` | 节点页无状态只读探测 Gemini / Google 服务地区可用性（不带任何用户凭据）；另外当用户手动执行 AGY 真实登录核验时，仅在本地独立沙盒目录只读调用官方 `agy.exe usage --json` 并比对 Mihomo `/connections` 出口，不读取或落盘任何账号 Token | 用户手动执行节点测速 / AGY 核验 | `src-tauri/src/mihomo/mod.rs`、`src-tauri/src/mihomo/agy_auth_verify.rs` |
+| `api.openai.com` / `chatgpt.com` | 节点页无状态只读探测 ChatGPT / Codex / OpenAI API 入口可用性、VPN 拦截与地区支持度（零 Authorization / 零 Cookie / 零重定向） | 用户手动执行节点三平台测速 | `src-tauri/src/mihomo/gpt_probe.rs` |
 | `www.baidu.com` / `connect.rom.miui.com` | 「一键网络急救（提权）」后验证宿主本机网络恢复连通性 | 仅用户手动点击网络急救时 | `src-tauri/src/rollback/mod.rs:2592-2593` |
 | `github.com` / `api.github.com` | ① `tauri-plugin-updater` 检查并下载经 Ed25519 公钥验签（Key ID `524DD4CBF003E3FD`）的正式发行版（含 GitHub Releases API 校验）；② 外部链接白名单 | 更新检查 / 用户手动打开仓库 | `src-tauri/tauri.conf.json`、`src-tauri/src/updater/mod.rs`、`src-tauri/src/lib.rs` |
 | `x.com` | 外部链接安全打开白名单（作者公开主页） | 仅用户主动点击外链 | `src-tauri/src/lib.rs` |
@@ -71,7 +72,7 @@
 | **系统环境变量冲突清理**（非官方 `ANTHROPIC_BASE_URL` 等） | 否（HKCU 环境变量） | `src-tauri/src/preflight/mod.rs:2629`、`src-tauri/src/account_audit/mod.rs:2994` | 改写前调用 `capture_sys_env_baseline_if_needed()`（`rollback/mod.rs:706`）备份原键值，可一键撤回。 |
 | **开机自启计划任务**（`schtasks`） | 否（当前用户登录触发，安装包锁死 `Program Files` 受保护目录） | `src-tauri/src/startup_audit/mod.rs`、`src-tauri/nsis/hooks.nsh` | 启用前强制校验程序位于受系统 ACL 保护的 `Program Files` 目录（NSIS 安装器禁止自定义安装路径），防止 `/RL HIGHEST` 低权限目录提权；设置页开关或清理恢复页可随时删除并实证校验任务已卸载。 |
 
-> **统一提权执行器与写盘审计**：全仓关键配置落盘 100% 经 `atomic_write_text_safe`（`src-tauri/src/config/mod.rs`）执行符号链接 / Windows NTFS Junction 重解析点校验 + 随机后缀 `create_new(true)` 独占创建 + Win32 `MoveFileExW` 真原子替换（生产源码 0 处裸 `fs::write`）；所有提权 PowerShell 经 `run_ps_elevated_checked` 采用 `-EncodedCommand`、UTF-8 编码头与 Base64 传参；全量 77 个 Tauri IPC 采用反白名单默认受控，全部写操作/外连/控制命令均受 `ensure_main_window_caller` 主窗口权限隔离。
+> **统一提权执行器与写盘审计**：全仓关键配置落盘 100% 经 `atomic_write_text_safe`（`src-tauri/src/config/mod.rs`）执行符号链接 / Windows NTFS Junction 重解析点校验 + 随机后缀 `create_new(true)` 独占创建 + Win32 `MoveFileExW` 真原子替换（生产源码 0 处裸 `fs::write`）；所有提权 PowerShell 经 `run_ps_elevated_checked` 采用 `-EncodedCommand`、UTF-8 编码头与 Base64 传参；全量 79 个 Tauri IPC 采用反白名单默认受控（50 个主窗口写控命令强隔离），全部写操作/外连/控制命令均受 `ensure_main_window_caller` 主窗口权限隔离。
 > **交易所策略组跨组提示**：`Claude-Fixed` 严格隔离且不触碰 `Binance-Proxy` 等独立交易所策略组；人机盾（`challenges.cloudflare.com`）与 Stripe 支付（`stripe.com` / `stripe.network`）已内置常驻锁定至 `Claude-Fixed`（不可关闭），若浏览器或 `Binance.exe` 触发的第三方验证码遇地区限制，建议为交易所使用独立浏览器环境或单独配置分流规则。
 
 ---
