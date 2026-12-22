@@ -4,13 +4,11 @@ import { HoverTooltip, useHoverTooltip } from "@/components/HoverTooltip";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
 import { usePageVisiblePolling } from "@/hooks/usePageVisiblePolling";
 import { ipc } from "@/lib/ipc";
-import {
-  extractRegionCode,
-  formatCleanNodeName,
-} from "@/lib/protocol";
+import { extractRegionCode, formatCleanNodeName } from "@/lib/protocol";
 import { LiveConnectionsPanel } from "@/pages/nodes/LiveConnectionsPanel";
 import { NodeQualityRow } from "@/pages/nodes/NodeQualityRow";
 import {
+  buildSwitchTargetRiskPatch,
   formatDisplayHost,
   isCurrentLockedNodeUnavailable,
   isSameRegionNode,
@@ -37,6 +35,7 @@ export function NodesTrafficPage() {
   const [loadingConns, setLoadingConns] = useState(false);
   const [closingConnId, setClosingConnId] = useState<string | null>(null);
   const [mutatingDomain, setMutatingDomain] = useState<string | null>(null);
+  const [clearingAgyInferNode, setClearingAgyInferNode] = useState<string | null>(null);
   const connsReqSeqRef = useRef(0);
   const { tip, showTip, hideTip } = useHoverTooltip();
 
@@ -58,6 +57,9 @@ export function NodesTrafficPage() {
   const switchNode = useGuardStore((s) => s.switchNode);
   const openRiskModal = useGuardStore((s) => s.openRiskModal);
   const pushToast = useGuardStore((s) => s.pushToast);
+  const reportNodes = Array.isArray(nodeReport?.nodes) ? nodeReport.nodes : [];
+  const currentNode = nodeReport?.currentNode ?? "";
+  const safeConns = Array.isArray(conns) ? conns : [];
 
   const connsErrorRef = useRef<string | null>(null);
 
@@ -68,7 +70,7 @@ export function NodesTrafficPage() {
     try {
       const list = await ipc.getLiveConnections();
       if (seq !== connsReqSeqRef.current) return;
-      setConns(list);
+      setConns(Array.isArray(list) ? list : []);
       connsErrorRef.current = null;
       setConnsError(null);
       setNowMs(Date.now());
@@ -103,7 +105,7 @@ export function NodesTrafficPage() {
         .then((list) => {
           if (seq !== connsReqSeqRef.current) return;
           const wasFailed = connsErrorRef.current !== null;
-          setConns(list);
+          setConns(Array.isArray(list) ? list : []);
           connsErrorRef.current = null;
           setConnsError(null);
           setNowMs(Date.now());
@@ -180,7 +182,7 @@ export function NodesTrafficPage() {
       );
       return;
     }
-    const anomIds = conns.filter((c) => c.anomaly).map((c) => c.id);
+    const anomIds = safeConns.filter((c) => c.anomaly).map((c) => c.id);
     const ok = await ackAllFlowIds(anomIds);
     if (ok) {
       pushToast(
@@ -191,20 +193,60 @@ export function NodesTrafficPage() {
     }
   };
 
+  /** 手动清除单个节点及出口 IP 的 AGY 推理 400 限区标记并刷新列表 */
+  const handleClearAgyInfer = async (nodeName: string, exitIp: string) => {
+    if (clearingAgyInferNode) return;
+    setClearingAgyInferNode(nodeName);
+    try {
+      const ok = await ipc.clearAgyInferRestriction(nodeName, exitIp);
+      const displayName = formatCleanNodeName(nodeName);
+      const refreshed = await refreshNodes(false);
+      if (ok) {
+        pushToast(
+          "已清除 AGY 推理限区标记",
+          refreshed
+            ? `已清除「${displayName}」${exitIp ? `（${exitIp}）` : ""}的推理限区记录，列表已同步刷新。`
+            : `已清除「${displayName}」${exitIp ? `（${exitIp}）` : ""}的推理限区记录，但列表刷新失败，请稍后手动刷新。`,
+          refreshed ? "ok" : "info"
+        );
+      } else {
+        pushToast(
+          "未找到可清除的限区记录",
+          refreshed
+            ? `「${displayName}」当前无持久化 AGY 推理限区标记，已同步刷新列表。`
+            : `「${displayName}」当前无持久化 AGY 推理限区标记，但列表刷新失败，请稍后手动刷新。`,
+          "info"
+        );
+      }
+    } catch (err) {
+      pushToast("清除 AGY 推理限区失败", String(err), "danger");
+    } finally {
+      setClearingAgyInferNode(null);
+    }
+  };
+
   /** 严格比对当前节点与目标节点地区前缀（与列表「同区热备」100% 同源，绝不将未知 GL 或 JP -> US 误判为同区热备） */
   const requestSwitch = (nodeName: string) => {
-    const curNode = nodeReport.currentNode;
-    const curItem = nodeReport.nodes.find((n) => n.isCurrent);
-    const targetItem = nodeReport.nodes.find((n) => n.name === nodeName);
-    const sameRegion = isSameRegionNode(curItem, curNode, targetItem, nodeName);
-    const fromCode = curItem?.regionCode || extractRegionCode(curNode);
+    const curItem = reportNodes.find((n) => n.isCurrent);
+    const targetItem = reportNodes.find((n) => n.name === nodeName);
+    const sameRegion = isSameRegionNode(curItem, currentNode, targetItem, nodeName);
+    const fromCode = curItem?.regionCode || extractRegionCode(currentNode);
     const toCode = targetItem?.regionCode || extractRegionCode(nodeName);
     const hasProcs = snapshot.bgClaudeProcs > 0;
     const calmLocked = config.calm24h && !snapshot.nodeDown;
+    const targetRisk = buildSwitchTargetRiskPatch(targetItem, snapshot.nodeDown || calmLocked ? "danger" : sameRegion ? "ok" : "warn");
+    const sameRegionWithRisk =
+      targetRisk.extraRows.length > 0 && sameRegion && !calmLocked && !snapshot.nodeDown;
 
     openRiskModal({
-      tone: snapshot.nodeDown || calmLocked ? "danger" : sameRegion ? "ok" : "warn",
-      badge: calmLocked ? "24h 冷静期硬锁" : sameRegion ? "同区热备" : "跨洲切换",
+      tone: targetRisk.tone,
+      badge: calmLocked
+        ? "24h 冷静期硬锁"
+        : sameRegionWithRisk
+        ? "同区热备 · 含风险"
+        : sameRegion
+        ? "同区热备"
+        : "跨洲切换",
       title: snapshot.nodeDown
         ? "主节点故障 · 应急容灾切换"
         : calmLocked
@@ -212,16 +254,18 @@ export function NodesTrafficPage() {
         : "节点切换风险评估",
       subtitle: calmLocked
         ? "当前节点健康可用，新号 / 刚付费 24 小时支付反欺诈复审窗口内默认禁止切换节点"
+        : sameRegionWithRisk
+        ? "目标为同区热备但存在风险标记，请先确认下方「目标风险」后再决定是否切换"
         : sameRegion
         ? "同地区热备切换，清零后台进程后可立即无缝接管"
         : "跨地区/跨洲切换，建议切换后静默等待 15 ~ 30 分钟再使用 Claude",
       routeCompare: {
         fromCode,
-        fromName: curNode,
+        fromName: formatCleanNodeName(currentNode),
         fromRole: snapshot.nodeDown ? "当前失效" : "当前锁定",
         fromDanger: snapshot.nodeDown,
         toCode,
-        toName: nodeName,
+        toName: formatCleanNodeName(nodeName),
         toRole: sameRegion ? "同地区热备" : "跨区目标节点",
       },
       rows: [
@@ -247,6 +291,7 @@ export function NodesTrafficPage() {
             : "确认切换将更新策略组并立即重跑出口 IP 实测",
           tone: calmLocked ? "danger" : "normal",
         },
+        ...targetRisk.extraRows,
       ],
       footTip: calmLocked
         ? "如需关闭冷静保护，可前往「系统设置 → 安全策略」关闭 24h 冷静保护模式"
@@ -262,9 +307,23 @@ export function NodesTrafficPage() {
         ? () => {}
         : async () => {
             if (hasProcs) {
-              await ipc.killClaudeProcesses(true);
+              let killRes;
+              try {
+                killRes = await ipc.killClaudeProcesses(true);
+              } catch (err) {
+                pushToast("清零 Claude 进程失败，已中止切换", String(err), "danger");
+                return;
+              }
+              if (!killRes || typeof killRes.afterCount !== "number" || killRes.afterCount > 0) {
+                pushToast(
+                  "仍有 Claude 进程残留，已中止切换",
+                  `清退后仍检测到 ${killRes?.afterCount ?? "未知"} 个 Claude 进程运行中，为防双 IP 封号已取消自动切换；请手动退出 Claude 后重试，或在风险弹窗中选择忽略风险。`,
+                  "danger"
+                );
+                return;
+              }
             }
-            await switchNode(nodeName, true);
+            await switchNode(nodeName, false);
           },
       dangerLabel: calmLocked
         ? "忽略 24h 冷静保护，强制切换"
@@ -274,7 +333,22 @@ export function NodesTrafficPage() {
       onDanger: calmLocked
         ? async () => {
             if (hasProcs) {
-              await ipc.killClaudeProcesses(true);
+              try {
+                const killRes = await ipc.killClaudeProcesses(true);
+                if (!killRes || typeof killRes.afterCount !== "number" || killRes.afterCount > 0) {
+                  pushToast(
+                    "仍有 Claude 进程残留，已按强制切换继续",
+                    `清退后仍检测到 ${killRes?.afterCount ?? "未知"} 个 Claude 进程运行中；由于选择了强制切换，将继续切换锁定节点。`,
+                    "info"
+                  );
+                }
+              } catch (err) {
+                pushToast(
+                  "清零 Claude 进程失败，已按强制切换继续",
+                  `${String(err)}；由于选择了强制切换，将继续切换锁定节点。`,
+                  "info"
+                );
+              }
             }
             await switchNode(nodeName, true);
           }
@@ -287,37 +361,37 @@ export function NodesTrafficPage() {
   };
 
   // ---- 节点分类统计 ----
-  const usableNodes = nodeReport.nodes.filter((n) => !n.blocked && !n.cfBlocked);
+  const usableNodes = reportNodes.filter((n) => !n.blocked && !n.cfBlocked);
   const fixedSingleIpNodes = usableNodes.filter(isVerifiedFixedSingleIpNode);
-  const unusableNodes = nodeReport.nodes.filter((n) => n.blocked || n.cfBlocked);
-  const curNodeItem = nodeReport.nodes.find((n) => n.isCurrent);
+  const unusableNodes = reportNodes.filter((n) => n.blocked || n.cfBlocked);
+  const curNodeItem = reportNodes.find((n) => n.isCurrent);
   const curNodeUnavailable = Boolean(
     snapshot.nodeDown ||
       (curNodeItem && isCurrentLockedNodeUnavailable(curNodeItem, snapshot.nodeDown))
   );
   const curRegionCode =
-    curNodeItem?.regionCode || extractRegionCode(nodeReport.currentNode) || "GL";
+    curNodeItem?.regionCode || extractRegionCode(currentNode) || "GL";
   const sameRegionUsableNodes = usableNodes.filter(
-    (n) => n.isCurrent || isSameRegionNode(curNodeItem, nodeReport.currentNode, n, n.name)
+    (n) => n.isCurrent || isSameRegionNode(curNodeItem, currentNode, n, n.name)
   );
   const landingBlockedNodes = unusableNodes.filter(
     (n) =>
       n.claudeStatus === "blocked" ||
-      n.claudeLabel?.includes("禁区") ||
-      n.asnShort?.includes("禁区") ||
-      n.recommendation?.includes("禁区")
+      (typeof n.claudeLabel === "string" && n.claudeLabel.includes("禁区")) ||
+      (typeof n.asnShort === "string" && n.asnShort.includes("禁区")) ||
+      (typeof n.recommendation === "string" && n.recommendation.includes("禁区"))
   );
   const otherUnusableNodes = unusableNodes.filter((n) => !landingBlockedNodes.includes(n));
-  const timeoutNodes = unusableNodes.filter(
-    (n) => n.claudeStatus === "offline" || n.claudeLabel?.includes("超时")
+  const timeoutNodes = reportNodes.filter(
+    (n) => n.claudeStatus === "offline" || n.recommendation === "超时待复测"
   );
   const nameBlockedCount =
-    nodeReport.nameBlockedCount ??
-    Math.max(0, nodeReport.filteredBlockedCount - landingBlockedNodes.length);
+    nodeReport?.nameBlockedCount ??
+    Math.max(0, (nodeReport?.filteredBlockedCount ?? 0) - landingBlockedNodes.length);
   const subscriptionTotalNodes =
-    nodeReport.subscriptionTotalNodes && nodeReport.subscriptionTotalNodes >= nodeReport.nodes.length
+    nodeReport?.subscriptionTotalNodes && nodeReport.subscriptionTotalNodes >= reportNodes.length
       ? nodeReport.subscriptionTotalNodes
-      : nodeReport.nodes.length + nameBlockedCount;
+      : reportNodes.length + nameBlockedCount;
 
   // 当「当前锁定节点」处于不可用/隔离态时，在默认「可用节点」Tab 首行仍置顶展示以便第一时间原地重测（顶部可用数统计保持诚实不变）
   const rawDisplayedNodes: NodeItem[] =
@@ -333,7 +407,7 @@ export function NodesTrafficPage() {
   const displayedNodes: NodeItem[] = sortNodesForDisplay(
     rawDisplayedNodes,
     curNodeItem,
-    nodeReport.currentNode
+    currentNode
   );
 
   const scopeRetestLabel =
@@ -346,7 +420,7 @@ export function NodesTrafficPage() {
       : "重测隔离区";
 
   // 页头「全部标为已处理」所需的未确认活跃异常连接数
-  const activeAnomCount = conns.filter(
+  const activeAnomCount = safeConns.filter(
     (c) => !c.endedAtMs && c.anomaly && !c.acked && !ackedFlowIds.includes(c.id)
   ).length;
   const customClaudeDomains = config.customClaudeDomains ?? [];
@@ -357,7 +431,7 @@ export function NodesTrafficPage() {
       key={n.name}
       node={n}
       curNodeItem={curNodeItem}
-      currentNodeName={nodeReport.currentNode}
+      currentNodeName={currentNode}
       nodeDown={snapshot.nodeDown}
       switchingNodeName={switchingNodeName}
       retestingCurrentNode={retestingCurrentNode}
@@ -369,6 +443,8 @@ export function NodesTrafficPage() {
       hideTip={hideTip}
       onRetestCurrent={() => void retestCurrentLockedNode()}
       onVerifyAgyCurrent={() => void verifyAgyForCurrentNode(true, false)}
+      clearingAgyInferNode={clearingAgyInferNode}
+      onClearAgyInfer={(name, ip) => void handleClearAgyInfer(name, ip)}
       onRequestSwitch={requestSwitch}
     />
   );
@@ -421,7 +497,7 @@ export function NodesTrafficPage() {
                     const latest = useGuardStore.getState().nodeReport;
                     pushToast(
                       "已刷新节点状态",
-                      `已加载 ${latest.nodes.length} 个合规节点的实时状态与持久化核验缓存。`,
+                      `已加载 ${(latest?.nodes ?? []).length} 个合规节点的实时状态与持久化核验缓存。`,
                       "ok"
                     );
                   }
@@ -534,14 +610,14 @@ export function NodesTrafficPage() {
                         fontSize: 10,
                         padding: "1px 5.5px",
                         borderRadius: 4,
-                        background: !nodeReport.connected
+                        background: !nodeReport?.connected
                           ? "var(--bg-subtle)"
                           : curNodeUnavailable
                           ? "var(--bad-bg)"
                           : retestingCurrentNode || verifyingAgyNode
                           ? "var(--warning-soft)"
                           : "var(--ok-bg)",
-                        color: !nodeReport.connected
+                        color: !nodeReport?.connected
                           ? "var(--text-3)"
                           : curNodeUnavailable
                           ? "var(--bad-fg)"
@@ -549,7 +625,7 @@ export function NodesTrafficPage() {
                           ? "var(--warning-fg)"
                           : "var(--ok-fg)",
                         border: `1px solid ${
-                          !nodeReport.connected
+                          !nodeReport?.connected
                             ? "var(--divider)"
                             : curNodeUnavailable
                             ? "var(--bad-border)"
@@ -563,7 +639,7 @@ export function NodesTrafficPage() {
                       {curRegionCode}
                     </span>
                     <span
-                      title={nodeReport.currentNode}
+                      title={formatCleanNodeName(currentNode)}
                       style={{
                         fontSize: 13.5,
                         fontWeight: 500,
@@ -573,11 +649,11 @@ export function NodesTrafficPage() {
                         whiteSpace: "nowrap",
                       }}
                     >
-                      {formatCleanNodeName(nodeReport.currentNode)}
+                      {formatCleanNodeName(currentNode)}
                     </span>
                   </div>
                   <div
-                    title={nodeReport.currentExitSummary ?? undefined}
+                    title={nodeReport?.currentExitSummary ?? undefined}
                     style={{
                       ...metricSubStyle,
                       color: retestingCurrentNode || verifyingAgyNode
@@ -595,7 +671,7 @@ export function NodesTrafficPage() {
                       ? curNodeItem
                         ? `节点不可用 · ${curNodeItem.claudeLabel || "超时无响应"}（可原地重测）`
                         : "当前锁定节点不可用或命中禁区，请切换合规节点"
-                      : nodeReport.currentExitSummary ||
+                      : nodeReport?.currentExitSummary ||
                         (curNodeItem
                           ? `${curNodeItem.asnShort ?? curNodeItem.nodeType} · ${
                               curNodeItem.delayMs !== null ? `${curNodeItem.delayMs} ms` : "待测"
@@ -615,7 +691,7 @@ export function NodesTrafficPage() {
                     </span>
                   </div>
                   <div data-testid="nodes-usable-breakdown" style={metricSubStyle}>
-                    {nodeReport.nodes.length === 0
+                    {reportNodes.length === 0
                       ? "暂无评估节点"
                       : `含 ${sameRegionUsableNodes.length} 个同区热备`}
                   </div>
@@ -635,7 +711,7 @@ export function NodesTrafficPage() {
                     </span>
                   </div>
                   <div data-testid="nodes-blocked-breakdown" style={metricSubStyle}>
-                    落地禁区 {landingBlockedNodes.length} · 拉黑/超时 {otherUnusableNodes.length}
+                    落地禁区 {landingBlockedNodes.length} · 拉黑/异常 {otherUnusableNodes.length}
                   </div>
                 </div>
 
@@ -652,24 +728,24 @@ export function NodesTrafficPage() {
                     }}
                   >
                     <span
-                      className={`guard-dot ${nodeReport.connected ? "" : "danger"}`}
+                      className={`guard-dot ${nodeReport?.connected ? "" : "danger"}`}
                       style={{ width: 5.5, height: 5.5 }}
                     />
                     <span
                       style={{
                         fontSize: 13.5,
                         fontWeight: 500,
-                        color: nodeReport.connected ? "var(--text-strong)" : "var(--bad-fg)",
+                        color: nodeReport?.connected ? "var(--text-strong)" : "var(--bad-fg)",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
                       }}
                     >
-                      {nodeReport.connected ? "管道已连接" : "管道未连接"}
+                      {nodeReport?.connected ? "管道已连接" : "管道未连接"}
                     </span>
                   </div>
                   <div style={metricSubStyle}>
-                    {`${nodeReport.groupName} · ${snapshot.clashVersion} · :${snapshot.clashPort}`}
+                    {`${nodeReport?.groupName ?? ""} · ${snapshot.clashVersion} · :${snapshot.clashPort}`}
                   </div>
                 </div>
               </div>
@@ -701,7 +777,7 @@ export function NodesTrafficPage() {
                     data-testid="tab-nodes-fixed"
                     className={`filter-tab ${nodeFilter === "fixed" ? "active" : ""}`}
                     onClick={() => setNodeFilter("fixed")}
-                    title="仅显示已通过深度核验、出口单 IP 恒定（非动态轮询池）、常规出口与 Claude 出口直出一致且 24h 0 漂移的节点"
+                    title="仅显示已通过深度核验、出口单 IP 恒定（非动态轮询池）、常规出口、Claude 与 AGY 出口直出一致且 24h 0 漂移的节点"
                   >
                     <span>固定单 IP</span>
                     <span className="tabular" style={{ fontSize: 11, color: "var(--text-3)" }}>
@@ -736,7 +812,7 @@ export function NodesTrafficPage() {
                   <span style={{ fontSize: 11, color: "var(--text-3)" }}>
                     悬停标签可看说明 · 性质缓存 72h
                   </span>
-                  {nodeFilter === "quarantine" && (
+                  {(nodeFilter === "quarantine" || timeoutNodes.length > 0) && (
                     <button
                       type="button"
                       data-testid="btn-retest-timeout"
@@ -807,7 +883,7 @@ export function NodesTrafficPage() {
                         color: "var(--text-3)",
                       }}
                     >
-                      {!nodeReport.connected
+                      {!nodeReport?.connected
                         ? "尚未检测到在线的 Clash Verge Mihomo 命名管道，请先启动 Clash Verge Rev。"
                         : nodeFilter === "quarantine"
                         ? "当前隔离区为空，所有已评估节点均处于可用状态。"
@@ -815,7 +891,7 @@ export function NodesTrafficPage() {
                         ? "暂未检出通过深度核验的固定单 IP 节点（需出口单 IP 恒定、直出一致且 24h 0 漂移）。请点击右上角「重新核验」执行全量实测。"
                         : nodeFilter === "same"
                         ? "当前策略组内暂无同区热备节点。"
-                        : nodeReport.nodes.length > 0
+                        : reportNodes.length > 0
                         ? "当前组内评估节点均已移入隔离区，请切换「隔离区」查看或更换订阅。"
                         : "当前策略组中暂无非禁区代理节点，请检查 Clash 订阅或完成 Script.js 覆写配置。"}
                     </div>
@@ -827,11 +903,11 @@ export function NodesTrafficPage() {
             </>
           ) : (
             <LiveConnectionsPanel
-              conns={conns}
+              conns={safeConns}
               connsError={connsError}
               nowMs={nowMs}
-              connected={nodeReport.connected}
-              groupName={nodeReport.groupName}
+              connected={Boolean(nodeReport?.connected)}
+              groupName={nodeReport?.groupName ?? ""}
               ackedFlowIds={ackedFlowIds}
               bgClaudeOrcaProcs={snapshot.bgClaudeOrcaProcs ?? 0}
               customClaudeDomains={customClaudeDomains}
@@ -851,17 +927,8 @@ export function NodesTrafficPage() {
   );
 }
 
-const metricLblStyle: React.CSSProperties = {
-  fontSize: 11,
-  color: "var(--text-3)",
-};
-
-const metricValStyle: React.CSSProperties = {
-  fontSize: 15,
-  fontWeight: 500,
-  lineHeight: 1.2,
-  color: "var(--text-strong)",
-};
+const metricLblStyle: React.CSSProperties = { fontSize: 11, color: "var(--text-3)" };
+const metricValStyle: React.CSSProperties = { fontSize: 15, fontWeight: 500, lineHeight: 1.2, color: "var(--text-strong)" };
 
 const metricSubStyle: React.CSSProperties = {
   marginTop: 3,

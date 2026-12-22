@@ -4,12 +4,17 @@ use std::collections::HashSet;
 
 use super::agy_auth_verify::{
     adjudicate_agy_auth, analyze_mihomo_route_evidence, annotate_record_for_current_ip,
-    chain_confirms_expected_node, extract_detected_location_code, find_agy_executable_in,
-    format_exit_chain, is_agy_process_info, is_non_leaf_proxy_type, is_rejected_chain,
-    parse_agy_usage_output, parse_mihomo_connections_body, run_verify_agy_command,
+    apply_infer_restriction_to_agy_auth, apply_known_blocked_country_to_agy_auth,
+    chain_confirms_expected_node, create_exclusive_verify_temp_dir_in,
+    extract_detected_location_code, finalize_agy_auth_base_and_view, find_agy_executable_in,
+    format_agy_spawn_error, format_exit_chain, invalidate_infer_verified_in_map,
+    is_agy_process_info, is_non_leaf_proxy_type, is_rejected_chain, parse_agy_usage_output,
+    parse_mihomo_connections_body, resolve_cached_agy_auth_view,
+    route_confirms_strong_infer_verification, run_verify_agy_command,
     should_reuse_cached_agy_auth, validate_preconditions_from_state, AgyAuthRecord, CliVerdict,
     MihomoConnSample, RouteEvidence, AGY_AUTH_CACHE_TTL_SECS,
 };
+use super::agy_infer_guard::AgyInferRestrictionRecord;
 
 fn sample_conn(
     id: &str,
@@ -226,6 +231,7 @@ fn adjudicate_contract_covers_all_verdicts_and_safety_guards() {
         exit_chain: "Claude-Fixed → UnitedStates 04".into(),
         rule_summary: "DOMAIN-SUFFIX(googleapis.com)".into(),
         detail: "Mihomo 确认 daily-cloudcode-pa.googleapis.com 经由 Claude-Fixed → UnitedStates 04".into(),
+        ..Default::default()
     };
     let unconfirmed_route = RouteEvidence {
         confirmed_expected_node: false,
@@ -233,6 +239,7 @@ fn adjudicate_contract_covers_all_verdicts_and_safety_guards() {
         exit_chain: "DIRECT".into(),
         rule_summary: String::new(),
         detail: "实际走 DIRECT".into(),
+        ..Default::default()
     };
 
     // 1. Authorized + 确认出口 → verified_ok
@@ -331,6 +338,7 @@ fn cache_reuse_and_ip_drift_annotation() {
         exit_chain: "Claude-Fixed → UnitedStates 04".into(),
         verified_at_unix: 10_000,
         exit_ip: "38.190.xx.xx".into(),
+        infer_verified: false,
     };
 
     // 30 分钟内 + 同出口 IP + force=false → 命中复用
@@ -432,8 +440,8 @@ fn redteam_p0_3_rejects_baseline_revival_and_generic_host_and_filters_noise() {
     ];
     assert!(!analyze_mihomo_route_evidence(&generic_no_proc, "UnitedStates 04", 100_000).confirmed_expected_node);
 
-    // ③ 已有明确 agy.exe 核心域连接（prio==4）时，过滤无进程名 prio==2 噪音（如无关进程走 DIRECT）
-    let mixed = vec![
+    // ③ P2 #5b：已有明确 agy.exe 核心域连接（p==4）时，保留同期 p==2 核心域违规连接作否决检查（走 DIRECT 即拒批）
+    let mixed_direct = vec![
         sample_conn(
             "c-noise-no-proc",
             "cloudcode-pa.googleapis.com",
@@ -451,9 +459,57 @@ fn redteam_p0_3_rejects_baseline_revival_and_generic_host_and_filters_noise() {
             true,
         ),
     ];
-    let mixed_ev = analyze_mihomo_route_evidence(&mixed, "UnitedStates 04", 100_000);
-    assert!(mixed_ev.confirmed_expected_node);
-    assert_eq!(mixed_ev.matched_host, "daily-cloudcode-pa.googleapis.com");
+    let mixed_direct_ev = analyze_mihomo_route_evidence(&mixed_direct, "UnitedStates 04", 100_000);
+    assert!(!mixed_direct_ev.confirmed_expected_node, "同期无进程元数据核心域走 DIRECT 必须拒批");
+    assert!(!mixed_direct_ev.has_exact_agy_process_core_match);
+    assert_eq!(mixed_direct_ev.exit_chain, "DIRECT");
+
+    // 同期 p==2 核心域走错节点也必须拒批
+    let mixed_wrong = vec![
+        sample_conn(
+            "c-wrong-no-proc",
+            "cloudcode-pa.googleapis.com",
+            "",
+            &["Japan 01", "Claude-Fixed"],
+            Some(100_130),
+            true,
+        ),
+        sample_conn(
+            "c-agy-real-2",
+            "daily-cloudcode-pa.googleapis.com",
+            "agy.exe",
+            &["UnitedStates 04", "Claude-Fixed"],
+            Some(100_180),
+            true,
+        ),
+    ];
+    let mixed_wrong_ev = analyze_mihomo_route_evidence(&mixed_wrong, "UnitedStates 04", 100_000);
+    assert!(!mixed_wrong_ev.confirmed_expected_node, "同期无进程元数据核心域走错节点必须拒批");
+
+    // 同期 p==2 核心域同样合规走预期节点时，放行但 p==2 不参与强通过授予计数
+    let mixed_ok = vec![
+        sample_conn(
+            "c-ok-no-proc",
+            "cloudcode-pa.googleapis.com",
+            "",
+            &["UnitedStates 04", "Claude-Fixed"],
+            Some(100_120),
+            true,
+        ),
+        sample_conn(
+            "c-agy-real-3",
+            "daily-cloudcode-pa.googleapis.com",
+            "agy.exe",
+            &["UnitedStates 04", "Claude-Fixed"],
+            Some(100_180),
+            true,
+        ),
+    ];
+    let mixed_ok_ev = analyze_mihomo_route_evidence(&mixed_ok, "UnitedStates 04", 100_000);
+    assert!(mixed_ok_ev.confirmed_expected_node);
+    assert!(mixed_ok_ev.has_exact_agy_process_core_match);
+    assert_eq!(mixed_ok_ev.matched_host, "daily-cloudcode-pa.googleapis.com");
+    assert_eq!(mixed_ok_ev.matched_conn_count, 1, "p==2 仅作违规否决，不计入 p==4 强通过授予数");
 }
 
 #[test]
@@ -725,10 +781,282 @@ fn p2_3_config_auto_verify_agy_on_startup_defaults_false_and_patches() {
     assert!(cfg.auto_verify_agy_on_startup);
 }
 
+#[test]
+fn v0521_user_location_not_supported_and_blocked_country_guard() {
+    // Google 模型推理/API 标准 400 限区报错必须识别为 LocationRestricted
+    let verdict = parse_agy_usage_output(
+        "",
+        "FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+        Some(1),
+        false,
+    );
+    assert!(
+        matches!(verdict, CliVerdict::LocationRestricted { .. }),
+        "User location is not supported 必须判为地区受限: {verdict:?}"
+    );
+
+    // 已知实测禁区落地国（HK）即使 usage 配额接口误放行也必须收口为 verified_restricted
+    let ok_rec = AgyAuthRecord {
+        status: "verified_ok".into(),
+        region: String::new(),
+        detail: "已获取 AGY 配额快照（2 组）".into(),
+        exit_chain: "Claude-Fixed → HK-01".into(),
+        verified_at_unix: 1_797_800_459,
+        exit_ip: "152.175.xx.xx".into(),
+        infer_verified: false,
+    };
+    let hk_guarded = apply_known_blocked_country_to_agy_auth(ok_rec.clone(), "HK");
+    assert_eq!(hk_guarded.status, "verified_restricted");
+    assert_eq!(hk_guarded.region, "HK");
+
+    let us_kept = apply_known_blocked_country_to_agy_auth(ok_rec, "US");
+    assert_eq!(us_kept.status, "verified_ok");
+}
+
+#[test]
+fn p1_3_infer_restricted_is_view_only_never_pins_session_and_cached_branch_guards_blocked_country() {
+    let t_old = 1_790_000_000i64;
+    let t_hit = t_old + 3 * 86_400; // 3 天后触发真实 400
+    let raw_ok = AgyAuthRecord {
+        status: "verified_ok".into(),
+        region: String::new(),
+        detail: "已获取 AGY 配额快照（3 组）".into(),
+        exit_chain: "Claude-Fixed → US-01".into(),
+        verified_at_unix: t_old,
+        exit_ip: "38.190.xx.xx".into(),
+        infer_verified: false,
+    };
+    let infer_hit = AgyInferRestrictionRecord {
+        node_name: "US-01".into(),
+        exit_ip: "38.190.xx.xx".into(),
+        reason: "AGY 推理接口返回 400（LOCATION_NOT_ELIGIBLE）".into(),
+        last_seen_unix: t_hit,
+        hit_count: 2,
+    };
+
+    // 1. 拆分基础态与视图态：持久化基础态保持 verified_ok（绝不把 infer_restricted 写进会话态），展示态为 infer_restricted 且更新时间戳
+    let (base_rec, view_rec) = finalize_agy_auth_base_and_view(raw_ok.clone(), "US", Some(&infer_hit));
+    assert_eq!(base_rec.status, "verified_ok", "基础态绝不可变为 infer_restricted 以防会话永久钉死");
+    assert_eq!(base_rec.verified_at_unix, t_old);
+    assert_eq!(view_rec.status, "infer_restricted");
+    assert_eq!(
+        view_rec.verified_at_unix, t_hit,
+        "视图态 verified_at_unix 必须刷新为最新 400 命中时间而非 3 天前旧验证时间"
+    );
+
+    // 当推理 400 记录过期/清除后，用同一基础态重算视图应立即恢复 verified_ok，不会永久钉死
+    let recovered = apply_infer_restriction_to_agy_auth(base_rec, None);
+    assert_eq!(recovered.status, "verified_ok");
+
+    // 2. 30 分钟缓存命中分支补齐已知禁区国兜底（HK/CN 缓存即便曾为 verified_ok 也必须收口为 verified_restricted）
+    let hk_cached_view = resolve_cached_agy_auth_view(raw_ok.clone(), "HK", None);
+    assert_eq!(hk_cached_view.status, "verified_restricted");
+    assert_eq!(hk_cached_view.region, "HK");
+
+    // 3. 合规国缓存命中 + 无推理 400 维持 verified_ok；叠加推理 400 时升级 infer_restricted 并刷新命中时间
+    let us_cached_ok = resolve_cached_agy_auth_view(raw_ok.clone(), "US", None);
+    assert_eq!(us_cached_ok.status, "verified_ok");
+    let us_cached_infer = resolve_cached_agy_auth_view(raw_ok, "US", Some(&infer_hit));
+    assert_eq!(us_cached_infer.status, "infer_restricted");
+    assert_eq!(us_cached_infer.verified_at_unix, t_hit);
+}
+
+#[test]
+fn p2_2_apply_infer_restriction_syncs_exit_ip_when_hit_reports_newer_ip() {
+    let base_rec = AgyAuthRecord {
+        status: "verified_ok".into(),
+        region: String::new(),
+        detail: "已获取 AGY 配额快照".into(),
+        exit_chain: "Claude-Fixed → US-01".into(),
+        verified_at_unix: 1_790_000_000,
+        exit_ip: "10.0.xx.xx".into(),
+        infer_verified: false,
+    };
+    let hit_with_new_ip = AgyInferRestrictionRecord {
+        node_name: "US-01".into(),
+        exit_ip: "38.190.xx.xx".into(),
+        reason: "AGY 推理接口返回 400（LOCATION_NOT_ELIGIBLE）".into(),
+        last_seen_unix: 1_790_000_900,
+        hit_count: 1,
+    };
+    let updated = apply_infer_restriction_to_agy_auth(base_rec.clone(), Some(&hit_with_new_ip));
+    assert_eq!(updated.status, "infer_restricted");
+    assert_eq!(updated.exit_ip, "38.190.xx.xx", "跨 IP 命中 infer_restricted 时必须同步更新 rec.exit_ip");
+
+    // 命中记录 exit_ip 为空时保留原 rec.exit_ip 不被清空
+    let hit_without_ip = AgyInferRestrictionRecord {
+        exit_ip: String::new(),
+        ..hit_with_new_ip
+    };
+    let kept = apply_infer_restriction_to_agy_auth(base_rec, Some(&hit_without_ip));
+    assert_eq!(kept.status, "infer_restricted");
+    assert_eq!(kept.exit_ip, "10.0.xx.xx");
+}
+
+#[test]
+fn opt_p2_1_and_p2_5_record_compat_and_route_observability() {
+    // 1. 旧版 JSON 缺少 inferVerified 字段时必须向下兼容反序列化为 false
+    let legacy_json = r#"{"status":"verified_ok","region":"","detail":"ok","exitChain":"Claude-Fixed → US-01","verifiedAtUnix":1700000000,"exitIp":"38.190.xx.xx"}"#;
+    let parsed: AgyAuthRecord = serde_json::from_str(legacy_json).expect("旧版 JSON 应兼容反序列化");
+    assert_eq!(parsed.status, "verified_ok");
+    assert!(!parsed.infer_verified);
+
+    // 2. 出口对账证据携带命中连接数与脱敏 basename（不泄露用户目录路径）
+    let samples = vec![
+        sample_conn("c1", "daily-cloudcode-pa.googleapis.com", "agy.exe", &["UnitedStates 04", "Claude-Fixed"], Some(100_100), true),
+        sample_conn("c2", "cloudcode-pa.googleapis.com", "agy.exe", &["UnitedStates 04", "Claude-Fixed"], Some(100_120), true),
+    ];
+    let ev = analyze_mihomo_route_evidence(&samples, "UnitedStates 04", 100_000);
+    assert!(ev.confirmed_expected_node);
+    assert_eq!(ev.matched_conn_count, 2);
+    assert_eq!(ev.matched_process_basename, "agy.exe");
+    assert!(!ev.matched_process_basename.contains("Users"));
+}
+
 #[tokio::test]
 #[ignore = "真机端到端验收：调用本机 agy.exe usage --json 并同步对账 Mihomo /connections"]
 async fn live_verify_current_node_agy_auth_end_to_end() {
     let res = super::agy_auth_verify::verify_current_node_agy_auth(true).await;
     println!("LIVE AGY AUTH VERIFY RESULT: {res:#?}");
     assert!(res.is_ok(), "真机端到端验证应返回结构化结果: {res:?}");
+}
+
+#[test]
+fn rt_p1_3_strong_infer_verification_requires_p4_exact_agy_process_evidence() {
+    // 1. find-process-mode: off 缺进程元数据（仅命中 p==2）：普通观察保持兼容，但绝不授予强 infer_verified 标记
+    let no_proc_samples = vec![sample_conn(
+        "c-noprocess-core",
+        "daily-cloudcode-pa.googleapis.com",
+        "",
+        &["UnitedStates 04", "Claude-Fixed"],
+        Some(100_120),
+        true,
+    )];
+    let ev_weak = analyze_mihomo_route_evidence(&no_proc_samples, "UnitedStates 04", 100_000);
+    assert!(ev_weak.confirmed_expected_node, "普通观察兼容逻辑应保留");
+    assert!(!ev_weak.has_exact_agy_process_core_match, "缺进程元数据不得标记命中 p==4");
+    assert!(
+        !route_confirms_strong_infer_verification(&ev_weak),
+        "无 p==4 精确 agy.exe 进程实证时不得授予强推理验真"
+    );
+
+    // 2. 存在明确 agy.exe 核心域连接（p==4）：允许授予强推理验真
+    let exact_proc_samples = vec![sample_conn(
+        "c-agy-core",
+        "daily-cloudcode-pa.googleapis.com",
+        "agy.exe",
+        &["UnitedStates 04", "Claude-Fixed"],
+        Some(100_150),
+        true,
+    )];
+    let ev_strong = analyze_mihomo_route_evidence(&exact_proc_samples, "UnitedStates 04", 100_000);
+    assert!(ev_strong.confirmed_expected_node);
+    assert!(ev_strong.has_exact_agy_process_core_match);
+    assert!(route_confirms_strong_infer_verification(&ev_strong));
+}
+
+#[test]
+fn rt_p1_8_exclusive_temp_dir_and_p2_8_sanitized_spawn_error_basename() {
+    let base = std::env::temp_dir();
+    let d1 = create_exclusive_verify_temp_dir_in(&base).expect("创建独占沙盒目录 1 应成功");
+    let d2 = create_exclusive_verify_temp_dir_in(&base).expect("创建独占沙盒目录 2 应成功");
+    assert_ne!(d1, d2, "128-bit 随机目录名不得碰撞");
+    let n1 = d1.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    assert!(n1.starts_with("fd-agy-verify-"));
+    assert_eq!(n1.len(), "fd-agy-verify-".len() + 32);
+    let _ = std::fs::remove_dir_all(&d1); // swallow-ok: 测试临时目录清理
+    let _ = std::fs::remove_dir_all(&d2); // swallow-ok: 测试临时目录清理
+
+    // P2 #8：cmd.spawn 报错仅保留 basename 并清洗敏感 token，绝不泄露含用户名的完整路径
+    let exe_path = std::path::Path::new(r"C:\Users\secret_alice\AppData\Local\agy\bin\agy.exe");
+    let msg = format_agy_spawn_error(exe_path, "access denied with ya29.a0AfH6SMC_1234567890-abcdef");
+    assert!(msg.contains("agy.exe"), "应保留可执行文件名: {msg}");
+    assert!(!msg.contains("secret_alice"), "绝不可泄露含用户名的绝对路径: {msg}");
+    assert!(!msg.contains("ya29."), "错误详情中的敏感 token 应被清洗: {msg}");
+}
+
+#[test]
+fn p2_4a_invalidate_infer_verified_clears_target_node_and_same_ip_siblings() {
+    let mut map = std::collections::HashMap::new();
+    let mk = |ip: &str, infer_verified: bool| AgyAuthRecord {
+        status: "verified_ok".into(),
+        region: String::new(),
+        detail: "配额 + 最小推理实测通过".into(),
+        exit_chain: "Claude-Fixed → Node".into(),
+        verified_at_unix: 1_800_000_000,
+        exit_ip: ip.into(),
+        infer_verified,
+    };
+    map.insert("US-01".into(), mk("38.190.xx.xx", true));
+    map.insert("US-02-Sibling".into(), mk("38.190.xx.xx", true));
+    map.insert("JP-01-Other".into(), mk("45.10.xx.xx", true));
+
+    let changed = invalidate_infer_verified_in_map(&mut map, "US-01", Some("38.190.xx.xx"));
+    assert_eq!(changed, 2, "目标节点与同 IP 兄弟节点均应失效 infer_verified");
+    assert!(!map["US-01"].infer_verified);
+    assert!(!map["US-02-Sibling"].infer_verified);
+    assert!(map["JP-01-Other"].infer_verified, "不同 IP 的其他节点不应受影响");
+
+    // 视图叠加 infer_restricted 时也必须同步将 infer_verified 置 false
+    let hit = AgyInferRestrictionRecord {
+        node_name: "JP-01-Other".into(),
+        exit_ip: "45.10.xx.xx".into(),
+        reason: "400".into(),
+        last_seen_unix: 1_800_000_100,
+        hit_count: 1,
+    };
+    let view = apply_infer_restriction_to_agy_auth(map["JP-01-Other"].clone(), Some(&hit));
+    assert_eq!(view.status, "infer_restricted");
+    assert!(!view.infer_verified);
+}
+
+#[test]
+fn r2_p1_5_and_p2_1_json_single_pass_anti_splice_anti_quadratic_and_usage_priority() {
+    // 1. 拼接洗白：>= 2 个顶层 JSON 对象（ERROR 后拼接 SUCCESS，含换行/紧邻/夹杂日志）均必须 Fail-Closed
+    let splice_cases = [
+        "{\"status\":\"ERROR\",\"error\":\"upstream fail\"}\n{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\"}}",
+        "{\"status\":\"ERROR\",\"error\":\"upstream fail\"}{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\"}}",
+        "{\"status\":\"ERROR\",\"error\":\"upstream fail\"}\n[info] divider\n{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\"}}",
+    ];
+    for spliced in splice_cases {
+        assert_eq!(super::agy_auth_verify::try_parse_json_from_text(spliced), None, "多顶层 JSON 拼接必须 Fail-Closed: {spliced}");
+        let v = parse_agy_usage_output(spliced, "", Some(0), false);
+        assert!(
+            !matches!(v, CliVerdict::Authorized { .. }),
+            "拼接洗白绝不可判 Authorized: {spliced} -> {v:?}"
+        );
+    }
+
+    // 2. 大量 `{` 防 O(N²) 回归：超 16 候选直接有界 Fail-Closed（毫秒级完成）
+    let many_open_braces = "{".repeat(100_000);
+    assert_eq!(super::agy_auth_verify::try_parse_json_from_text(&many_open_braces), None);
+    let many_bad_objs = "{bad}\n".repeat(10_000);
+    assert_eq!(super::agy_auth_verify::try_parse_json_from_text(&many_bad_objs), None);
+    let hidden_second = format!(
+        "{{\"status\":\"ERROR\"}}\n{}{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\"}}}}",
+        "{x}\n".repeat(20)
+    );
+    assert_eq!(super::agy_auth_verify::try_parse_json_from_text(&hidden_second), None);
+
+    // 3. P2 #1：JSON SUCCESS（无 error 且 exit_code==0）优先返回 Authorized，不被 stderr 文档噪声误判限区
+    let ok_json = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"id":"g1"}]}}}"#;
+    let noisy_stderr = "docs hint: LOCATION_NOT_ELIGIBLE means user location is not supported";
+    assert!(matches!(
+        parse_agy_usage_output(ok_json, noisy_stderr, Some(0), false),
+        CliVerdict::Authorized { .. }
+    ));
+
+    // 4. P2 #1：JSON SUCCESS 但含非空 error 限区字段时绝不判 Authorized
+    let ok_with_err = r#"{"status":"SUCCESS","command":{"name":"usage"},"error":"LOCATION_NOT_ELIGIBLE"}"#;
+    assert!(matches!(
+        parse_agy_usage_output(ok_with_err, "", Some(0), false),
+        CliVerdict::LocationRestricted { .. }
+    ));
+
+    // 5. P2 #1：JSON 非 SUCCESS 且含非限区 error 字段时，仅基于 error 字段匹配 RESTRICTED_KEYS，不被 stderr 噪声误判限区
+    let net_err_json = r#"{"status":"ERROR","error":"tls handshake timeout"}"#;
+    assert!(matches!(
+        parse_agy_usage_output(net_err_json, noisy_stderr, Some(1), false),
+        CliVerdict::Error { .. }
+    ));
 }

@@ -641,7 +641,7 @@ pub async fn download_and_install_app_update(
     let install_res = update
         .download_and_install(
             make_download_progress_cb(app.clone()),
-            make_verifying_finish_cb(app.clone(), "更新包 Ed25519 签名校验通过，正在准备安装"),
+            make_verifying_finish_cb(app.clone(), "更新包下载完成，正在执行 Ed25519 签名校验与安装"),
         )
         .await;
 
@@ -678,7 +678,7 @@ pub async fn download_and_install_app_update(
             direct_update
                 .download_and_install(
                     make_download_progress_cb(app.clone()),
-                    make_verifying_finish_cb(app.clone(), "直连回退更新包 Ed25519 签名校验通过，正在准备安装"),
+                    make_verifying_finish_cb(app.clone(), "直连回退更新包下载完成，正在执行 Ed25519 签名校验与安装"),
                 )
                 .await
                 .map_err(|e| crate::cmd_obs::errm("updater", "download_and_install_app_update", format!("下载或安装更新包失败（请检查网络与签名）：{e}")))?;
@@ -689,7 +689,7 @@ pub async fn download_and_install_app_update(
         }
     }
 
-    logger::log_info("updater", format!("更新包 v{target_ver} 签名校验通过并已交由安装器执行覆盖升级"));
+    logger::log_info("updater", format!("更新包 v{target_ver} Ed25519 签名校验通过并已启动安装"));
     // Windows NSIS 目标由 tauri-plugin-updater 拉起新安装器覆盖安装并重启，绝不可在 400ms 后抢拉旧版 handle.restart() 导致文件锁冲突
     #[cfg(not(windows))]
     {

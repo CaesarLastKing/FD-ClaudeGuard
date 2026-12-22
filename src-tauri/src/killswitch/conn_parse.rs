@@ -95,6 +95,56 @@ fn is_audited_claude_connection(
     )
 }
 
+/// 从 Mihomo 单条连接 JSON 提取原始 `chains` 数组元素（保持展示顺序，绝不经过拼接串二次拆分）
+pub(super) fn extract_conn_raw_chains(item: &Value) -> Vec<String> {
+    item.get("chains")
+        .and_then(|c| c.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .rev()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 从 Mihomo `/connections` JSON 顶层构建 `conn_id -> 全部原始 chains 记录列表` 权威映射表
+/// （保留同 ID 多次出现的全部记录，绝不后写覆盖，供连接清理精确比对并阻断重复 ID / `" → "` 拼接注入绕过）
+pub(super) fn extract_raw_chains_by_id(val: &Value) -> HashMap<String, Vec<Vec<String>>> {
+    let Some(arr) = val.get("connections").and_then(|c| c.as_array()) else {
+        return HashMap::new();
+    };
+    let mut map: HashMap<String, Vec<Vec<String>>> = HashMap::with_capacity(arr.len());
+    for item in arr {
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        map.entry(id.to_string())
+            .or_default()
+            .push(extract_conn_raw_chains(item));
+    }
+    map
+}
+
+/// 严格按 Mihomo 原始 `chains` 数组元素判定连接是否命中 `REJECT` / `REJECT-DROP`
+pub(super) fn raw_chains_has_reject(raw_chains: &[String]) -> bool {
+    raw_chains.iter().any(|c| {
+        let s = c.trim();
+        s.eq_ignore_ascii_case("REJECT") || s.eq_ignore_ascii_case("REJECT-DROP")
+    })
+}
+
+/// 严格按 Mihomo 原始 `chains` 数组元素精确判定连接是否已走指定节点（绝不对 `" → "` 拼接串二次 split）
+pub(super) fn raw_chains_contains_node(raw_chains: &[String], target: &str) -> bool {
+    let target = target.trim();
+    !target.is_empty() && raw_chains.iter().any(|c| c.trim() == target)
+}
+
 fn build_claude_conn_from_item(
     item: &Value,
     view: ConnMetaView<'_>,
@@ -116,9 +166,7 @@ fn build_claude_conn_from_item(
         .to_string();
     let chain_str = chains.join(" → ");
 
-    let is_rejected = chains
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case("REJECT") || c.eq_ignore_ascii_case("REJECT-DROP"));
+    let is_rejected = raw_chains_has_reject(&chains);
     let blocked_chain = chains
         .iter()
         .any(|c| is_blocked_node_name(c) || c.eq_ignore_ascii_case("DIRECT"));
@@ -285,16 +333,7 @@ pub fn parse_claude_connections_value_with_hosts(
         let Some(view) = extract_conn_meta_view(meta, tcp_port_procs, udp_port_procs) else {
             continue;
         };
-        let chains: Vec<String> = item
-            .get("chains")
-            .and_then(|c| c.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .rev()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let chains = extract_conn_raw_chains(item);
         let via_claude_fixed = chains.iter().any(|c| c == "Claude-Fixed");
 
         if !is_audited_claude_connection(
@@ -393,4 +432,66 @@ pub fn mihomo_connections_need_local_port_lookup(raw_json: &str) -> bool {
         return false;
     };
     mihomo_connections_value_need_local_port_lookup(&val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malicious_arrow_node_name_is_never_misclassified_as_reject_or_target() {
+        let payload = serde_json::json!({
+            "connections": [
+                {
+                    "id": "evil-reject",
+                    "chains": ["US-01 → REJECT", "Claude-Fixed"],
+                    "metadata": { "host": "api.anthropic.com", "destinationPort": "443", "process": "Claude.exe" }
+                },
+                {
+                    "id": "evil-target",
+                    "chains": ["US-01 → New-JP-02", "Claude-Fixed"],
+                    "metadata": { "host": "claude.ai", "destinationPort": "443", "process": "Claude.exe" }
+                }
+            ]
+        });
+        let raw_map = extract_raw_chains_by_id(&payload);
+        let evil_reject_list = raw_map.get("evil-reject").expect("应提取 evil-reject 原始链");
+        assert_eq!(evil_reject_list.len(), 1);
+        assert!(!raw_chains_has_reject(&evil_reject_list[0]));
+        assert!(!raw_chains_contains_node(&evil_reject_list[0], "REJECT"));
+
+        let evil_target_list = raw_map.get("evil-target").expect("应提取 evil-target 原始链");
+        assert_eq!(evil_target_list.len(), 1);
+        assert!(!raw_chains_contains_node(&evil_target_list[0], "New-JP-02"));
+        assert!(raw_chains_contains_node(&evil_target_list[0], "US-01 → New-JP-02"));
+
+        let empty = HashMap::new();
+        let parsed = parse_claude_connections_value_with_options(&payload, &empty, &empty, &[], &[], true);
+        let c = parsed.iter().find(|x| x.id == "evil-reject").expect("应解析出恶意节点连接");
+        assert_ne!(c.action, "已拦截（防回传）", "节点名含 ' → REJECT' 不得被误判为已拦截");
+    }
+
+    #[test]
+    fn duplicate_conn_id_preserves_all_raw_chains_entries_without_overwrite() {
+        let payload = serde_json::json!({
+            "connections": [
+                {
+                    "id": "dup-1",
+                    "chains": ["Old-US-01", "Claude-Fixed"],
+                    "metadata": { "host": "api.anthropic.com", "destinationPort": "443", "process": "Claude.exe" }
+                },
+                {
+                    "id": "dup-1",
+                    "chains": ["REJECT"],
+                    "metadata": { "host": "statsig.anthropic.com", "destinationPort": "443", "process": "Claude.exe" }
+                }
+            ]
+        });
+        let raw_map = extract_raw_chains_by_id(&payload);
+        let records = raw_map.get("dup-1").expect("应保留重复 ID 的全部记录");
+        assert_eq!(records.len(), 2, "重复连接 ID 严禁后写覆盖");
+        assert!(!raw_chains_has_reject(&records[0]));
+        assert!(raw_chains_contains_node(&records[0], "Old-US-01"));
+        assert!(raw_chains_has_reject(&records[1]));
+    }
 }

@@ -1,10 +1,24 @@
 pub mod agy_auth_verify;
+pub mod agy_infer_guard;
+#[cfg(test)]
+mod agy_infer_guard_tests;
+pub mod agy_infer_probe;
 mod agy_probe;
 pub(crate) mod endpoint_probe;
 mod gpt_probe;
 mod log_throttle;
+pub mod node_health_policy;
+#[cfg(test)]
+mod node_health_policy_tests;
 pub(crate) mod pipe_client;
+pub(crate) mod quic_audit;
 pub use agy_auth_verify::{get_agy_auth_record, verify_current_node_agy_auth, AgyAuthRecord};
+pub use node_health_policy::{
+    classify_drop_health, classify_drop_health_with_healing, compute_recent_drop_stats,
+    compute_recent_drop_stats_timed, count_24h_landing_drifts, evaluate_strict_node_grade,
+    evaluate_strict_node_grade_v2, is_within_time_window, DropHealthTier, NodeGradeBreakdown,
+    NodeGradeInput, DRIFT_WINDOW_SECS,
+};
 pub use endpoint_probe::EndpointDiscoveryResult;
 pub use log_throttle::{discover_endpoint, discover_endpoint_detailed, mihomo_request};
 #[cfg(all(windows, test))]
@@ -32,12 +46,15 @@ pub struct DualAiProbeResult {
     pub claude_probe_detail: String,
     pub gemini_status: String, // "ok" | "restricted" | "cn_redirect" | "unknown"
     pub gemini_label: String,
+    pub agy_country_code: String,
     pub gpt_status: String, // "ok" | "restricted" | "blocked" | "cf_challenge" | "unknown"
     pub gpt_label: String,
     pub gpt_probe_detail: String,
     pub cf_blocked: bool,
     pub web_cf_challenge: bool,
     pub claude_delay_ms: Option<u32>,
+    pub verified_at_unix: i64,
+    pub probed_at_ms: i64,
     pub probed_at: Instant,
 }
 
@@ -52,6 +69,7 @@ pub struct VerifiedNodeGeo {
     /// 紧凑风险说明（如 "无代理标记" | "0 滥用记录" | "公共 VPN / 代理段" | "命中滥用黑名单"）
     pub risk_detail: String,
     pub blocked_country: bool,
+    pub verified_at_unix: i64,
     pub updated_at: Instant,
 }
 
@@ -74,6 +92,8 @@ pub struct VerifiedNodeRecord {
     pub gemini_status: String,
     pub gemini_label: String,
     #[serde(default)]
+    pub agy_country_code: String,
+    #[serde(default)]
     pub gpt_status: String,
     #[serde(default)]
     pub gpt_label: String,
@@ -88,6 +108,9 @@ pub struct VerifiedNodeRecord {
     /// ND-06：3 次采样发现的独立出口 IP 数
     #[serde(default)]
     pub multi_ip_sample_count: u8,
+    /// P1-1：实际成功的 `claude.ai/cdn-cgi/trace` 采样轮数（0..=3）
+    #[serde(default)]
+    pub exit_trace_success_count: u8,
     /// ND-06：远程节点是否自带 IPv6 出口且落入禁区或与 IPv4 跨国
     #[serde(default)]
     pub ipv6_leak_risk: bool,
@@ -98,6 +121,9 @@ pub struct VerifiedNodeRecord {
     /// 缓存探针算法版本（v3 强制全量深度核验执行 3 次独立连接单 IP 稳定性 + 双栈 IPv6/分流一致性检测，淘汰旧版未跑轻验伤的假阴性缓存）
     #[serde(default)]
     pub probe_schema_version: u8,
+    /// 连续深度探测 `offline` 轮次（向下兼容旧 JSON，默认 0）
+    #[serde(default)]
+    pub consecutive_offline_rounds: u8,
 }
 
 const CURRENT_PROBE_SCHEMA_VERSION: u8 = 3;
@@ -111,6 +137,7 @@ pub struct ClaudeTraceDualSampleResult {
     pub blocked_country: bool,
     pub multi_ip_pool: bool,
     pub sample_count: u8,
+    pub success_rounds: u8,
     pub split_risk: bool,
     pub split_detail: String,
 }
@@ -119,8 +146,10 @@ pub struct ClaudeTraceDualSampleResult {
 struct RuntimeIntegrityObs {
     multi_ip_pool: bool,
     multi_ip_sample_count: u8,
+    exit_trace_success_count: u8,
     ipv6_leak_risk: bool,
     ipv6_leak_detail: String,
+    verified_at_unix: i64,
 }
 
 fn runtime_integrity_cache() -> &'static RwLock<HashMap<String, RuntimeIntegrityObs>> {
@@ -158,23 +187,35 @@ impl Default for DeepAuditProgress {
     }
 }
 
-/// 单个节点的本地持久化稳定性与 24h 落地漂移记录（保存在 ~/.fd-claude-guard/node-stability.json）
+/// 单个节点的本地持久化稳定性与 24h 落地漂移记录（保存在 ~/.fd-claude-guard/node-stability-v2.json）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct NodeStabilityRecord {
+pub(crate) struct NodeStabilityRecord {
     #[serde(default)]
-    rtt_samples: Vec<u32>,
+    pub(crate) rtt_samples: Vec<u32>,
     #[serde(default)]
-    probe_total: u32,
+    pub(crate) probe_total: u32,
     #[serde(default)]
-    probe_failures: u32,
+    pub(crate) probe_failures: u32,
     /// 最近 12 次探测成败滑动窗口（true=成功, false=失败），防止单次瞬时抖动长期拉黑健康节点
     #[serde(default)]
-    recent_outcomes: Vec<bool>,
+    pub(crate) recent_outcomes: Vec<bool>,
+    /// 最近 12 次带时间戳的探测成败滑动窗口 `(unix_secs, ok)`，用于 24h 时间衰减与连续成功自愈
+    #[serde(default)]
+    pub(crate) recent_timed_outcomes: Vec<(i64, bool)>,
+    /// 连续深度探测 `offline` 轮次（向下兼容旧 JSON）
+    #[serde(default)]
+    pub(crate) consecutive_offline_rounds: u8,
+    /// 最近一次记录 `offline` 轮次的 Unix 秒时间戳（超过 30 分钟视为过期）
+    #[serde(default)]
+    pub(crate) last_offline_round_unix: i64,
     /// (unix_secs, "CC:masked_ip")
     #[serde(default)]
-    landing_history: Vec<(i64, String)>,
+    pub(crate) landing_history: Vec<(i64, String)>,
 }
+
+/// 连续离线轮次计数过期窗口（30 分钟），防止跨天偶发超时误累加
+const OFFLINE_ROUND_EXPIRE_SECS: i64 = 1800;
 
 const DUAL_AI_CACHE_TTL_SECS: u64 = 300;
 /// 健康节点 ISP / 归属 / 平台可达性缓存有效期（72 小时 / 3 天），降低重复探测频率避免节点被频繁标记
@@ -182,7 +223,6 @@ const VERIFIED_GEO_CACHE_TTL_SECS: u64 = 72 * 3600;
 const VERIFIED_DISK_TTL_SECS: i64 = 72 * 3600;
 /// 瞬时超时（offline）短缓存周期（5 分钟），避免一次网络抖动将健康节点误锁死 72 小时
 const OFFLINE_DISK_TTL_SECS: i64 = 5 * 60;
-const DRIFT_WINDOW_SECS: i64 = 24 * 3600;
 
 fn dual_ai_cache() -> &'static RwLock<HashMap<String, DualAiProbeResult>> {
     static CACHE: OnceLock<RwLock<HashMap<String, DualAiProbeResult>>> = OnceLock::new();
@@ -395,39 +435,101 @@ pub fn get_fresh_verified_record(node_name: &str) -> Option<VerifiedNodeRecord> 
         })
 }
 
+fn is_dual_ai_definite(r: &DualAiProbeResult) -> bool {
+    r.claude_status != "unknown" || r.gemini_status != "unknown" || r.gpt_status != "unknown"
+}
+
+fn has_definite_dual_ai_cache(node_name: &str) -> bool {
+    match dual_ai_cache().read() {
+        Ok(m) => m.get(node_name).is_some_and(is_dual_ai_definite),
+        Err(e) => {
+            crate::logger::log_swallow("mihomo", "dual_ai_cache_read_poisoned", &e);
+            false
+        }
+    }
+}
+
+/// 单调写入 `dual_ai_cache`：按 `(verified_at_unix, probed_at_ms)` 单调递增，且同秒内拒绝用 `unknown` 覆写确定态
+fn upsert_dual_ai_cache_monotonic(node_name: &str, incoming: DualAiProbeResult) {
+    match dual_ai_cache().write() {
+        Ok(mut ai_map) => {
+            let allow = match ai_map.get(node_name) {
+                None => true,
+                Some(cur) if cur.verified_at_unix > incoming.verified_at_unix => false,
+                Some(cur) if cur.verified_at_unix == incoming.verified_at_unix => {
+                    let unknown_downgrade = (cur.claude_status != "unknown" && incoming.claude_status == "unknown")
+                        || (is_dual_ai_definite(cur) && !is_dual_ai_definite(&incoming));
+                    !unknown_downgrade && incoming.probed_at_ms >= cur.probed_at_ms
+                }
+                Some(_) => true,
+            };
+            if allow {
+                ai_map.insert(node_name.to_string(), incoming);
+            }
+        }
+        Err(e) => crate::logger::log_swallow("mihomo", "dual_ai_cache_write_poisoned", &e),
+    }
+}
+
+/// 单调写入 `verified_geo_cache`：拒绝旧时间戳回写覆盖新实测地理信息
+fn upsert_verified_geo_monotonic(node_name: &str, incoming: VerifiedNodeGeo) {
+    match verified_geo_cache().write() {
+        Ok(mut geo_map) => {
+            if geo_map.get(node_name).map(|c| c.verified_at_unix <= incoming.verified_at_unix).unwrap_or(true) {
+                geo_map.insert(node_name.to_string(), incoming);
+            }
+        }
+        Err(e) => crate::logger::log_swallow("mihomo", "verified_geo_cache_write_poisoned", &e),
+    }
+}
+
+/// 单调写入 `runtime_integrity_cache`：拒绝旧时间戳回写覆盖新运行期完整性观测
+fn upsert_runtime_integrity_monotonic(node_name: &str, incoming: RuntimeIntegrityObs) {
+    match runtime_integrity_cache().write() {
+        Ok(mut rt) => {
+            if rt.get(node_name).map(|c| c.verified_at_unix <= incoming.verified_at_unix).unwrap_or(true) {
+                rt.insert(node_name.to_string(), incoming);
+            }
+        }
+        Err(e) => crate::logger::log_swallow("mihomo", "runtime_integrity_cache_write_poisoned", &e),
+    }
+}
+
+/// 将持久化深度核验记录同步刷新到 3 份内存缓存（地理情报、双平台可达性、运行期完整性）
+fn sync_verified_memory_caches(node_name: &str, rec: &VerifiedNodeRecord) {
+    upsert_verified_geo_monotonic(
+        node_name,
+        VerifiedNodeGeo {
+            country_code: rec.country_code.clone(),
+            masked_ip: rec.masked_ip.clone(),
+            asn_purity: rec.asn_purity.clone(),
+            risk_level: rec.risk_level.clone(),
+            risk_detail: rec.risk_detail.clone(),
+            blocked_country: rec.blocked_country,
+            verified_at_unix: rec.verified_at_unix,
+            updated_at: Instant::now(),
+        },
+    );
+    upsert_dual_ai_cache_monotonic(node_name, gpt_probe::dual_ai_from_verified_record(rec));
+    upsert_runtime_integrity_monotonic(
+        node_name,
+        RuntimeIntegrityObs {
+            multi_ip_pool: rec.multi_ip_pool,
+            multi_ip_sample_count: rec.multi_ip_sample_count,
+            exit_trace_success_count: rec.exit_trace_success_count,
+            ipv6_leak_risk: rec.ipv6_leak_risk,
+            ipv6_leak_detail: rec.ipv6_leak_detail.clone(),
+            verified_at_unix: rec.verified_at_unix,
+        },
+    );
+}
+
 /// 写入并落盘单节点深度核验记录，同步刷新内存缓存
 pub fn save_verified_node_record(node_name: &str, rec: VerifiedNodeRecord) {
     if node_name.trim().is_empty() {
         return;
     }
-    if let Ok(mut geo_map) = verified_geo_cache().write() {
-        geo_map.insert(
-            node_name.to_string(),
-            VerifiedNodeGeo {
-                country_code: rec.country_code.clone(),
-                masked_ip: rec.masked_ip.clone(),
-                asn_purity: rec.asn_purity.clone(),
-                risk_level: rec.risk_level.clone(),
-                risk_detail: rec.risk_detail.clone(),
-                blocked_country: rec.blocked_country,
-                updated_at: Instant::now(),
-            },
-        );
-    }
-    if let Ok(mut ai_map) = dual_ai_cache().write() {
-        ai_map.insert(node_name.to_string(), gpt_probe::dual_ai_from_verified_record(&rec));
-    }
-    if let Ok(mut rt) = runtime_integrity_cache().write() {
-        rt.insert(
-            node_name.to_string(),
-            RuntimeIntegrityObs {
-                multi_ip_pool: rec.multi_ip_pool,
-                multi_ip_sample_count: rec.multi_ip_sample_count,
-                ipv6_leak_risk: rec.ipv6_leak_risk,
-                ipv6_leak_detail: rec.ipv6_leak_detail.clone(),
-            },
-        );
-    }
+    sync_verified_memory_caches(node_name, &rec);
     if let Ok(mut map) = verified_disk_cache().write() {
         map.insert(node_name.to_string(), rec);
         persist_verified_disk_map(&map);
@@ -445,17 +547,21 @@ pub fn record_runtime_node_integrity_observation(
     if node_name.trim().is_empty() || (!multi_ip_pool && !ipv6_leak_risk) {
         return;
     }
+    let now_secs = chrono::Utc::now().timestamp();
     if let Ok(mut rt) = runtime_integrity_cache().write() {
         let entry = rt.entry(node_name.to_string()).or_default();
-        if multi_ip_pool {
-            entry.multi_ip_pool = true;
-            entry.multi_ip_sample_count = entry.multi_ip_sample_count.max(sample_count.max(2));
-        }
-        if ipv6_leak_risk {
-            entry.ipv6_leak_risk = true;
-            if !ipv6_leak_detail.trim().is_empty() {
-                entry.ipv6_leak_detail = ipv6_leak_detail.trim().to_string();
+        if entry.verified_at_unix <= now_secs {
+            if multi_ip_pool {
+                entry.multi_ip_pool = true;
+                entry.multi_ip_sample_count = entry.multi_ip_sample_count.max(sample_count.max(2));
             }
+            if ipv6_leak_risk {
+                entry.ipv6_leak_risk = true;
+                if !ipv6_leak_detail.trim().is_empty() {
+                    entry.ipv6_leak_detail = ipv6_leak_detail.trim().to_string();
+                }
+            }
+            entry.verified_at_unix = now_secs;
         }
     }
     if let Ok(mut map) = verified_disk_cache().write() {
@@ -545,6 +651,7 @@ pub fn record_verified_node_claude_probe(
     if node_name.trim().is_empty() {
         return;
     }
+    let probe_ts = chrono::Utc::now().timestamp();
     let (claude_status, claude_label) = if blocked_country {
         ("blocked", "落地禁区")
     } else if cf_blocked {
@@ -557,43 +664,95 @@ pub fn record_verified_node_claude_probe(
         ("ok", "Claude ✓")
     };
 
-    let existing_other = gpt_probe::existing_non_claude_ai_fields(
-        get_fresh_verified_record(node_name),
-        dual_ai_cache().read().ok().and_then(|m| m.get(node_name).cloned()),
-    );
-
-    if let Ok(mut ai_map) = dual_ai_cache().write() {
-        ai_map.insert(
-            node_name.to_string(),
-            DualAiProbeResult {
-                claude_status: claude_status.to_string(),
-                claude_label: claude_label.to_string(),
-                claude_probe_detail: String::new(),
-                gemini_status: existing_other.0,
-                gemini_label: existing_other.1,
-                gpt_status: existing_other.2,
-                gpt_label: existing_other.3,
-                gpt_probe_detail: existing_other.4,
-                cf_blocked,
-                web_cf_challenge,
-                claude_delay_ms: delay_ms,
-                probed_at: Instant::now(),
-            },
-        );
-    }
-
-    // 若磁盘缓存中已有记录则同步更新 Claude 实测字段
-    if let Ok(mut map) = verified_disk_cache().write() {
-        if let Some(rec) = map.get_mut(node_name) {
-            rec.claude_status = claude_status.to_string();
-            rec.claude_label = claude_label.to_string();
-            rec.cf_blocked = cf_blocked || blocked_country;
-            rec.web_cf_challenge = web_cf_challenge;
-            rec.claude_delay_ms = delay_ms.or(rec.claude_delay_ms);
-            rec.verified_at_unix = chrono::Utc::now().timestamp();
-            persist_verified_disk_map(&map);
+    // RT-P1-2：按严格锁序 `verified_disk_cache` → `stability_cache` 合并单调护栏与离线轮次推进，持锁快照最终记录杜绝释锁后旧结果倒灌
+    let now_secs = chrono::Utc::now().timestamp();
+    let (accepted, snapshotted_rec) = match verified_disk_cache().write() {
+        Ok(mut disk_map) => {
+            let mut stab_guard = match stability_cache().write() {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    crate::logger::log_swallow("mihomo", "stability_cache_write_poisoned", &e);
+                    None
+                }
+            };
+            let latest_offline_rounds = stab_guard
+                .as_deref()
+                .and_then(|m| m.get(node_name))
+                .map(|r| effective_offline_rounds(r, now_secs));
+            if !node_health_policy::should_accept_dual_ai_disk_merge(
+                disk_map.get(node_name),
+                probe_ts,
+                claude_status,
+                latest_offline_rounds,
+            ) {
+                (false, None)
+            } else {
+                let mut final_offline_rounds = latest_offline_rounds;
+                if let Some(smap) = stab_guard.as_deref_mut() {
+                    if matches!(claude_status, "ok" | "cf_challenge" | "offline") {
+                        let entry = smap.entry(node_name.to_string()).or_default();
+                        if !(entry.last_offline_round_unix > probe_ts && entry.last_offline_round_unix <= now_secs.max(probe_ts)) {
+                            final_offline_rounds = Some(apply_offline_round_to_record(entry, claude_status == "offline", probe_ts));
+                            persist_stability_map(smap);
+                        }
+                    }
+                }
+                let snap = if let Some(rec) = disk_map.get_mut(node_name) {
+                    rec.claude_status = claude_status.to_string();
+                    rec.claude_label = claude_label.to_string();
+                    rec.cf_blocked = cf_blocked || blocked_country;
+                    rec.web_cf_challenge = web_cf_challenge;
+                    rec.claude_delay_ms = delay_ms.or(rec.claude_delay_ms);
+                    // 保留真实探测完成时间戳，不以落盘延迟时刻覆写 probe_ts
+                    rec.verified_at_unix = probe_ts;
+                    if let Some(rounds) = final_offline_rounds {
+                        rec.consecutive_offline_rounds = rounds;
+                    }
+                    let cloned = rec.clone();
+                    persist_verified_disk_map(&disk_map);
+                    Some(cloned)
+                } else {
+                    None
+                };
+                (true, snap)
+            }
         }
+        Err(e) => {
+            crate::logger::log_swallow("mihomo", "verified_disk_cache_write_poisoned", &e);
+            (false, None)
+        }
+    };
+    if !accepted {
+        return;
     }
+
+    let incoming = if let Some(ref rec) = snapshotted_rec {
+        gpt_probe::dual_ai_from_verified_record(rec)
+    } else {
+        let mem = match dual_ai_cache().read() {
+            Ok(m) => m.get(node_name).cloned(),
+            Err(e) => { crate::logger::log_swallow("mihomo", "dual_ai_cache_read_poisoned", &e); None }
+        };
+        let other = gpt_probe::existing_non_claude_ai_fields(None, mem);
+        DualAiProbeResult {
+            claude_status: claude_status.to_string(),
+            claude_label: claude_label.to_string(),
+            claude_probe_detail: String::new(),
+            gemini_status: other.0,
+            gemini_label: other.1,
+            agy_country_code: other.5,
+            gpt_status: other.2,
+            gpt_label: other.3,
+            gpt_probe_detail: other.4,
+            cf_blocked,
+            web_cf_challenge,
+            claude_delay_ms: delay_ms,
+            verified_at_unix: probe_ts,
+            probed_at_ms: chrono::Utc::now().timestamp_millis(),
+            probed_at: Instant::now(),
+        }
+    };
+    upsert_dual_ai_cache_monotonic(node_name, incoming);
 }
 
 fn stability_store_path() -> Option<PathBuf> {
@@ -670,76 +829,205 @@ pub fn has_streaming_pool_name_hint(node_name: &str) -> bool {
         || lower.contains("动态池")
 }
 
-/// 从候选合规节点中优先挑出已深度核验且真正纯净固定（无禁区/非拉黑/非高危代理/真实 ASN 已验明/无动态轮询池/无双栈分裂/0 漂移/无 CF 盾/ISP 住宅优先/双 AI 通优先/低延迟）的节点
-pub fn pick_best_verified_node(candidates: &[String]) -> Option<String> {
-    let now_secs = chrono::Utc::now().timestamp();
-    let stab_snapshot = stability_cache().read().ok().map(|m| m.clone());
-    let rt_snapshot = runtime_integrity_cache().read().ok().map(|m| m.clone());
-    let mut best: Option<(u8, u8, u8, u8, u8, u32, String)> = None;
+/// 纯函数：从快照中筛选最优合规已核验节点（跳过 `SevereIsolate`，降权 `FlakyWarn`）
+fn pick_best_verified_node_from_snapshots<FVerified, FAgyAuth, FInfer>(
+    candidates: &[String],
+    stab_snapshot: Option<&HashMap<String, NodeStabilityRecord>>,
+    rt_snapshot: Option<&HashMap<String, RuntimeIntegrityObs>>,
+    now_secs: i64,
+    get_verified: FVerified,
+    get_agy_auth: FAgyAuth,
+    is_infer_restricted: FInfer,
+) -> Option<String>
+where
+    FVerified: Fn(&str) -> Option<VerifiedNodeRecord>,
+    FAgyAuth: Fn(&str) -> String,
+    FInfer: Fn(&str, &str) -> bool,
+{
+    let mut best: Option<(node_health_policy::BestNodeRankKey, String)> = None;
     for name in candidates {
-        if is_blocked_node_name(name)
-            || name.eq_ignore_ascii_case("DIRECT")
-            || name.eq_ignore_ascii_case("REJECT")
-        {
+        if is_unsafe_mihomo_terminal_node(name) {
             continue;
         }
-        if let Some(rec) = get_fresh_verified_record(name) {
-            let (rt_multi, rt_v6) = rt_snapshot
-                .as_ref()
-                .and_then(|m| m.get(name))
-                .map(|r| (r.multi_ip_pool, r.ipv6_leak_risk))
-                .unwrap_or((false, false));
-            if rec.blocked_country
-                || rec.cf_blocked
-                || rec.claude_status != "ok"
-                || rec.multi_ip_pool
-                || rt_multi
-                || rec.ipv6_leak_risk
-                || rt_v6
-                || matches!(rec.risk_level.as_str(), "abuser" | "proxy" | "unknown" | "")
-            {
-                continue;
-            }
-            let drift_cnt = stab_snapshot
-                .as_ref()
-                .and_then(|m| m.get(name))
-                .map(|r| count_24h_landing_drifts(&r.landing_history, now_secs))
-                .unwrap_or(0);
-            let drift_tier: u8 = if drift_cnt == 0 { 0 } else if drift_cnt == 1 { 1 } else { 2 };
-            let cf_tier: u8 = if rec.web_cf_challenge { 1 } else { 0 };
-            let isp_tier: u8 = if rec.risk_level == "isp" { 0 } else { 1 };
-            let agy_tier: u8 = if rec.gemini_status == "ok" { 0 } else { 1 };
-            let clean_name_tier: u8 = if has_streaming_pool_name_hint(name) { 1 } else { 0 };
-            let rtt = rec.claude_delay_ms.unwrap_or(9999);
-            let key = (
-                drift_tier,
-                cf_tier,
-                isp_tier,
-                agy_tier,
-                clean_name_tier,
-                rtt,
-                name.clone(),
-            );
-            if best
-                .as_ref()
-                .map(|b| (key.0, key.1, key.2, key.3, key.4, key.5) < (b.0, b.1, b.2, b.3, b.4, b.5))
-                .unwrap_or(true)
-            {
-                best = Some(key);
-            }
+        let Some(rec) = get_verified(name) else { continue };
+        let (rt_multi, rt_v6) = rt_snapshot.and_then(|m| m.get(name)).map(|r| (r.multi_ip_pool, r.ipv6_leak_risk)).unwrap_or((false, false));
+        if rec.blocked_country || rec.cf_blocked || rec.claude_status != "ok" || rec.multi_ip_pool || rt_multi || rec.ipv6_leak_risk || rt_v6 || matches!(rec.risk_level.as_str(), "abuser" | "proxy" | "unknown" | "") {
+            continue;
+        }
+        let stab_rec = stab_snapshot.and_then(|m| m.get(name));
+        if node_health_policy::resolve_effective_offline_rounds(stab_rec, Some(&rec), now_secs, OFFLINE_ROUND_EXPIRE_SECS) >= 2 {
+            continue;
+        }
+        let drop_stats = stab_rec
+            .map(|r| compute_recent_drop_stats_timed(&r.recent_timed_outcomes, &r.recent_outcomes, r.probe_total, r.probe_failures, now_secs))
+            .unwrap_or_default();
+        let drop_tier = classify_drop_health_with_healing(drop_stats);
+        if drop_tier == DropHealthTier::SevereIsolate {
+            continue;
+        }
+        let jitter_ms = stab_rec.and_then(|r| compute_real_jitter_ms(&r.rtt_samples)).unwrap_or(0);
+        let drift_cnt = stab_rec.map(|r| count_24h_landing_drifts(&r.landing_history, now_secs)).unwrap_or(0);
+        let agy_auth_st = get_agy_auth(name);
+        let rank_key = node_health_policy::build_best_node_rank_key(&node_health_policy::BestNodeRankInput {
+            drift_count_24h: drift_cnt,
+            web_cf_challenge: rec.web_cf_challenge,
+            drop_flaky_warn: drop_tier == DropHealthTier::FlakyWarn,
+            drop_rate_pct: drop_stats.drop_rate_pct,
+            jitter_ms,
+            risk_level: &rec.risk_level,
+            gemini_status: &rec.gemini_status,
+            agy_auth_status: &agy_auth_st,
+            agy_infer_restricted: is_infer_restricted(name, &rec.masked_ip),
+            agy_split_cross_region: node_health_policy::is_agy_split_cross_region(&rec.country_code, &rec.agy_country_code),
+            node_name: name,
+            claude_delay_ms: rec.claude_delay_ms,
+        });
+        if best.as_ref().map(|b| rank_key < b.0).unwrap_or(true) {
+            best = Some((rank_key, name.clone()));
         }
     }
-    best.map(|b| b.6)
+    best.map(|b| b.1)
+}
+
+/// 从候选合规节点中优先挑出已深度核验且真正纯净固定的节点（排除 `SevereIsolate`，降权 `FlakyWarn`）
+pub fn pick_best_verified_node(candidates: &[String]) -> Option<String> {
+    let now_secs = chrono::Utc::now().timestamp();
+    let stab_snapshot = if let Ok(m) = stability_cache().read() { Some(m.clone()) } else { None };
+    let rt_snapshot = if let Ok(m) = runtime_integrity_cache().read() { Some(m.clone()) } else { None };
+    pick_best_verified_node_from_snapshots(
+        candidates, stab_snapshot.as_ref(), rt_snapshot.as_ref(), now_secs,
+        get_fresh_verified_record,
+        |name| agy_auth_verify::get_agy_auth_record(name).map(|r| r.status).unwrap_or_default(),
+        |name, ip| agy_infer_guard::get_active_infer_restriction(name, ip).is_some(),
+    )
+}
+
+/// 升级迁移：裁剪超长 `recent_outcomes` 至末尾 12 条；若仅有旧版无时间戳样本，按原序回填递进近似时间戳，
+/// 并支持以文件 `mtime_secs` 封顶基准时间，避免数天前的陈旧失败被续命 24h。
+pub(crate) fn migrate_legacy_outcomes_if_needed(
+    entry: &mut NodeStabilityRecord,
+    now_secs: i64,
+    mtime_secs: Option<i64>,
+) -> bool {
+    let mut changed = false;
+    if entry.recent_outcomes.len() > 12 {
+        let excess = entry.recent_outcomes.len() - 12;
+        entry.recent_outcomes.drain(0..excess);
+        changed = true;
+    }
+    if !entry.recent_timed_outcomes.is_empty() || entry.recent_outcomes.is_empty() {
+        return changed;
+    }
+    let base_ts = match mtime_secs {
+        Some(mt) if mt > 0 && mt < now_secs => mt,
+        _ => now_secs,
+    };
+    let len = entry.recent_outcomes.len();
+    entry.recent_timed_outcomes = entry
+        .recent_outcomes
+        .iter()
+        .enumerate()
+        .map(|(idx, &ok)| (base_ts.saturating_sub(((len - idx) as i64) * 60), ok))
+        .collect();
+    true
+}
+
+/// 纯函数：向稳定性记录写入单次探测样本（含旧窗口无缝回填与最近 12 条截断）
+pub(crate) fn push_node_probe_sample_to_record(
+    entry: &mut NodeStabilityRecord,
+    delay_ms: Option<u32>,
+    now_secs: i64,
+) {
+    migrate_legacy_outcomes_if_needed(entry, now_secs, None);
+    entry.probe_total = entry.probe_total.saturating_add(1);
+    let ok = delay_ms.is_some();
+    entry.recent_outcomes.push(ok);
+    if entry.recent_outcomes.len() > 12 {
+        let excess = entry.recent_outcomes.len() - 12;
+        entry.recent_outcomes.drain(0..excess);
+    }
+    entry.recent_timed_outcomes.push((now_secs, ok));
+    if entry.recent_timed_outcomes.len() > 12 {
+        let excess = entry.recent_timed_outcomes.len() - 12;
+        entry.recent_timed_outcomes.drain(0..excess);
+    }
+    if let Some(ms) = delay_ms {
+        entry.rtt_samples.push(ms);
+        if entry.rtt_samples.len() > 12 {
+            let excess = entry.rtt_samples.len() - 12;
+            entry.rtt_samples.drain(0..excess);
+        }
+    } else {
+        entry.probe_failures = entry.probe_failures.saturating_add(1);
+    }
+    if entry.probe_total > 40 {
+        entry.probe_total /= 2;
+        entry.probe_failures /= 2;
+    }
+}
+
+/// 纯函数：按 30 分钟过期窗口更新连续离线轮次（近期更早乱序 probe_ts 跳过防误重置，超 30 分钟或遥远未来时钟回拨重置为 1，恢复畅通双双归零）
+pub(crate) fn apply_offline_round_to_record(
+    entry: &mut NodeStabilityRecord,
+    is_offline: bool,
+    now_secs: i64,
+) -> u8 {
+    if entry.last_offline_round_unix > now_secs
+        && entry.last_offline_round_unix - now_secs <= OFFLINE_ROUND_EXPIRE_SECS
+    {
+        return entry.consecutive_offline_rounds;
+    }
+    if is_offline {
+        if !is_within_time_window(entry.last_offline_round_unix, now_secs, OFFLINE_ROUND_EXPIRE_SECS) {
+            entry.consecutive_offline_rounds = 1;
+        } else {
+            entry.consecutive_offline_rounds = entry.consecutive_offline_rounds.saturating_add(1);
+        }
+        entry.last_offline_round_unix = now_secs;
+    } else {
+        entry.consecutive_offline_rounds = 0;
+        entry.last_offline_round_unix = 0;
+    }
+    entry.consecutive_offline_rounds
+}
+
+/// 纯函数：读取有效连续离线轮次（超 30 分钟、零时间戳或异常未来时间戳均视为过期归 0）
+pub(crate) fn effective_offline_rounds(entry: &NodeStabilityRecord, now_secs: i64) -> u8 {
+    if entry.consecutive_offline_rounds == 0 {
+        return 0;
+    }
+    if !is_within_time_window(entry.last_offline_round_unix, now_secs, OFFLINE_ROUND_EXPIRE_SECS) {
+        return 0;
+    }
+    entry.consecutive_offline_rounds
 }
 
 fn stability_cache() -> &'static RwLock<HashMap<String, NodeStabilityRecord>> {
     static CACHE: OnceLock<RwLock<HashMap<String, NodeStabilityRecord>>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let mut loaded = stability_store_path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
+        let store_path = stability_store_path();
+        let file_mtime_secs = store_path.as_ref().and_then(|p| {
+            if let Ok(meta) = std::fs::metadata(p) {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                        return Some(dur.as_secs() as i64);
+                    }
+                }
+            }
+            None
+        });
+        let mut loaded = store_path
+            .and_then(|p| std::fs::read_to_string(p).ok()) // swallow-ok: 首次启动或文件不存在时按空表初始化
             .and_then(|raw| serde_json::from_str::<HashMap<String, NodeStabilityRecord>>(raw.trim_start_matches('\u{feff}')).inspect_err(|e| log_throttle::swallow("stability_cache_parse_failed", "parse_error", e)).ok())
             .unwrap_or_default();
-        if sanitize_stability_map(&mut loaded) {
+        let now_secs = chrono::Utc::now().timestamp();
+        let mut migrated = false;
+        for rec in loaded.values_mut() {
+            if migrate_legacy_outcomes_if_needed(rec, now_secs, file_mtime_secs) {
+                migrated = true;
+            }
+        }
+        if sanitize_stability_map(&mut loaded) || migrated {
             persist_stability_map(&loaded);
         }
         RwLock::new(loaded)
@@ -754,79 +1042,75 @@ fn persist_stability_map(map: &HashMap<String, NodeStabilityRecord>) {
     }
 }
 
-/// 计算 24 小时内同一节点落地 IP 切换次数（纯函数，供单测与生产共用）
-pub fn count_24h_landing_drifts(history: &[(i64, String)], now_secs: i64) -> u32 {
-    let mut prev: Option<&str> = None;
-    let mut drifts: u32 = 0;
-    for (ts, sig) in history {
-        if now_secs - *ts > DRIFT_WINDOW_SECS {
-            continue;
-        }
-        if let Some(p) = prev {
-            if p != sig.as_str() {
-                drifts += 1;
-            }
-        }
-        prev = Some(sig.as_str());
-    }
-    drifts
-}
-
-/// 根据多轮 RTT 样本计算真实平均抖动（相邻样本差值均值）
+/// 根据多轮 RTT 样本计算真实抗毛刺平均抖动（相邻样本差值均值；样本 ≥ 4 且单次尖峰满足 `max > 2 * median && max - median >= 150` 时剔除 1 个极端冷毛刺）
 pub fn compute_real_jitter_ms(samples: &[u32]) -> Option<u32> {
     if samples.len() < 2 {
         return None;
     }
-    let mut diff_sum: u64 = 0;
-    for pair in samples.windows(2) {
-        diff_sum += pair[0].abs_diff(pair[1]) as u64;
+    let filtered: Vec<u32> = if samples.len() >= 4 {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let mid = sorted.len() / 2;
+        let median = if sorted.len() % 2 == 1 {
+            sorted[mid]
+        } else {
+            ((sorted[mid - 1] as u64 + sorted[mid] as u64) / 2) as u32
+        };
+        let max_val = sorted[sorted.len() - 1];
+        if max_val > median.saturating_mul(2) && max_val.saturating_sub(median) >= 150 {
+            let mut dropped = false;
+            samples
+                .iter()
+                .copied()
+                .filter(|&v| {
+                    if !dropped && v == max_val {
+                        dropped = true;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect()
+        } else {
+            samples.to_vec()
+        }
+    } else {
+        samples.to_vec()
+    };
+    if filtered.len() < 2 {
+        return None;
     }
-    Some((diff_sum / (samples.len() as u64 - 1)) as u32)
-}
-
-/// 计算节点近期滑动窗口断连率与样本数（供单测与生产共用）
-pub fn compute_recent_drop_stats(recent_outcomes: &[bool], fallback_total: u32, fallback_failures: u32) -> (f64, usize) {
-    if !recent_outcomes.is_empty() {
-        let total = recent_outcomes.len();
-        let fails = recent_outcomes.iter().filter(|&&ok| !ok).count();
-        let pct = ((fails as f64 / total as f64) * 1000.0).round() / 10.0;
-        return (pct, total);
-    }
-    if fallback_total > 0 {
-        let pct = ((fallback_failures as f64 / fallback_total as f64) * 1000.0).round() / 10.0;
-        return (pct, fallback_total as usize);
-    }
-    (0.0, 0)
+    let diff_sum: u64 = filtered
+        .windows(2)
+        .map(|pair| pair[0].abs_diff(pair[1]) as u64)
+        .sum();
+    Some((diff_sum / (filtered.len() as u64 - 1)) as u32)
 }
 
 fn record_node_probe_sample(node_name: &str, delay_ms: Option<u32>) {
     if node_name.trim().is_empty() {
         return;
     }
+    let now_secs = chrono::Utc::now().timestamp();
     if let Ok(mut map) = stability_cache().write() {
         let entry = map.entry(node_name.to_string()).or_default();
-        entry.probe_total = entry.probe_total.saturating_add(1);
-        entry.recent_outcomes.push(delay_ms.is_some());
-        if entry.recent_outcomes.len() > 12 {
-            let excess = entry.recent_outcomes.len() - 12;
-            entry.recent_outcomes.drain(0..excess);
-        }
-        if let Some(ms) = delay_ms {
-            entry.rtt_samples.push(ms);
-            if entry.rtt_samples.len() > 12 {
-                let excess = entry.rtt_samples.len() - 12;
-                entry.rtt_samples.drain(0..excess);
-            }
-        } else {
-            entry.probe_failures = entry.probe_failures.saturating_add(1);
-        }
-        // 避免计数无限膨胀，保持近 40 次滑动统计感
-        if entry.probe_total > 40 {
-            entry.probe_total /= 2;
-            entry.probe_failures /= 2;
-        }
+        push_node_probe_sample_to_record(entry, delay_ms, now_secs);
         persist_stability_map(&map);
     }
+}
+
+fn record_node_offline_round(node_name: &str, is_offline: bool) -> u8 {
+    if node_name.trim().is_empty() {
+        return if is_offline { 1 } else { 0 };
+    }
+    let now_secs = chrono::Utc::now().timestamp();
+    if let Ok(mut map) = stability_cache().write() {
+        let entry = map.entry(node_name.to_string()).or_default();
+        let rounds = apply_offline_round_to_record(entry, is_offline, now_secs);
+        persist_stability_map(&map);
+        return rounds;
+    }
+    if is_offline { 1 } else { 0 }
 }
 
 /// 记录由 preflight 经真实出口 IP 探测得到的权威国家码、IP 纯净度/脏度与 24h 落地漂移历史（带策略组锁死门禁，防脱组/切节点串线污染）
@@ -944,20 +1228,19 @@ pub fn record_verified_node_geo_guarded(
             }
         }
     }
-    if let Ok(mut cache) = verified_geo_cache().write() {
-        cache.insert(
-            node_name.to_string(),
-            VerifiedNodeGeo {
-                country_code: cc.clone(),
-                masked_ip: masked_ip.to_string(),
-                asn_purity: asn_purity.to_string(),
-                risk_level: risk_level.to_string(),
-                risk_detail: risk_detail.to_string(),
-                blocked_country,
-                updated_at: Instant::now(),
-            },
-        );
-    }
+    upsert_verified_geo_monotonic(
+        node_name,
+        VerifiedNodeGeo {
+            country_code: cc.clone(),
+            masked_ip: masked_ip.to_string(),
+            asn_purity: asn_purity.to_string(),
+            risk_level: risk_level.to_string(),
+            risk_detail: risk_detail.to_string(),
+            blocked_country,
+            verified_at_unix: now_secs,
+            updated_at: Instant::now(),
+        },
+    );
     if let Ok(mut map) = stability_cache().write() {
         let (drifts, changed) = {
             let entry = map.entry(node_name.to_string()).or_default();
@@ -1062,7 +1345,12 @@ pub fn classify_gemini_probe_response(
         return ("cn_redirect", "AGY 限区");
     }
 
-    if body_lower.contains("user location is not supported")
+    if url_lower.contains("available_regions")
+        || url_lower.contains("/unsupported")
+        || url_lower.contains("unsupported_country")
+        || url_lower.contains("unsupported_region")
+        || url_lower.contains("location_unsupported")
+        || body_lower.contains("user location is not supported")
         || body_lower.contains("failed_precondition")
         || body_lower.contains("not available in your country")
         || body_lower.contains("not available in your region")
@@ -1075,11 +1363,20 @@ pub fn classify_gemini_probe_response(
         return ("restricted", "AGY 限区");
     }
 
-    // generativelanguage 带占位 key 通过地区校验后会返回 400 API_KEY_INVALID，说明 Google 认可该出口地区支持 AGY/AI API
-    if (200..400).contains(&status)
-        || (status == 400 && body_lower.contains("api_key_invalid"))
-    {
-        return ("ok", "AGY ✓");
+    // generativelanguage 带占位 key 仅证明匿名接口可达，未验证推理地区准入，绝不输出高信任绿勾；
+    // P2 #6：空响应体 HTTP 200（透明代理/劫持断流）或 generativelanguage 非预期响应体绝不得假绿为 AGY 连通
+    let body_trimmed = body_lower.trim();
+    if status == 400 && body_trimmed.contains("api_key_invalid") {
+        return ("ok", "AGY 连通");
+    }
+    if (200..300).contains(&status) && !body_trimmed.is_empty() {
+        if url_lower.contains("generativelanguage.googleapis.com") {
+            if body_trimmed.contains("\"models\"") || body_trimmed.contains("\"error\"") {
+                return ("ok", "AGY 连通");
+            }
+            return ("unknown", "AGY 待测");
+        }
+        return ("ok", "AGY 连通");
     }
 
     ("unknown", "AGY 待测")
@@ -1119,16 +1416,61 @@ pub fn is_claude_web_cf_challenge(status: u16, cf_mitigated: &str, body_snippet:
             || lower.contains("cloudflare"))
 }
 
-/// 无状态只读探测当前锁定出口的 Claude (API + claude.ai 防盾) + Gemini 双平台可用性（强制走本地代理，5 分钟缓存）
-pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAiProbeResult {
-    if let Ok(cache) = dual_ai_cache().read() {
-        if let Some(hit) = cache.get(node_name) {
-            if hit.probed_at.elapsed().as_secs() < DUAL_AI_CACHE_TTL_SECS {
-                return hit.clone();
+async fn probe_claude_api_via_proxy(
+    node_name_for_log: String,
+    proxy_url_claude: String,
+) -> (&'static str, &'static str, bool, Option<u32>, String) {
+    let mut last_res: (&'static str, &'static str, bool, Option<u32>, String) =
+        ("unknown", "Claude 待测", false, None, String::new());
+    for (attempt, timeout_secs) in [(0usize, 5u64), (1usize, 6u64)] {
+        let fresh_client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy_url_claude).unwrap_or_else(|_| {
+                reqwest::Proxy::http("http://127.0.0.1:7890").expect("fallback proxy")
+            }))
+            .timeout(Duration::from_secs(timeout_secs))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+            .build();
+        let Ok(c) = fresh_client else {
+            last_res.4 = "初始化 Anthropic 探针客户端失败".into();
+            break;
+        };
+        let t0 = Instant::now();
+        match c.get("https://api.anthropic.com/v1/models").send().await {
+            Ok(resp) => {
+                let rtt = t0.elapsed().as_millis().min(9999) as u32;
+                let status = resp.status().as_u16();
+                let body = gpt_probe::read_resp_text_capped(resp, gpt_probe::PROBE_BODY_MAX_BYTES)
+                    .await
+                    .unwrap_or_else(|e| log_throttle::body_read_failed("claude_api_probe_body", &e));
+                let snippet: String = body.chars().take(600).collect();
+                let (st, lbl, blocked) = classify_claude_probe_response(status, &snippet);
+                let detail = match st {
+                    "ok" => format!("api.anthropic.com 畅通 (HTTP {status}, {rtt}ms)"),
+                    "cf_403" => "Cloudflare 403 拉黑 (HTTP 403)".to_string(),
+                    "blocked" => format!("Anthropic 返回地区不支持 (HTTP {status})"),
+                    _ => format!("Anthropic 服务端返回异常 HTTP {status}"),
+                };
+                last_res = (st, lbl, blocked, Some(rtt), detail);
+                if status < 500 {
+                    return last_res;
+                }
+                crate::logger::log_info("node_probe", format!("节点「{node_name_for_log}」探测 api.anthropic.com 第 {} 次返回 HTTP {status}，准备重试", attempt + 1));
+            }
+            Err(e) => {
+                let err_brief = if e.is_timeout() { format!("连接 api.anthropic.com 超时 (>{timeout_secs}s)") } else if e.is_connect() { format!("无法经代理建连 api.anthropic.com ({e})") } else { format!("请求 api.anthropic.com 异常 ({e})") };
+                crate::logger::log_info("node_probe", format!("节点「{node_name_for_log}」第 {} 次探测 api.anthropic.com 失败: {err_brief}", attempt + 1));
+                last_res = ("unknown", "Claude 待测", false, None, err_brief);
             }
         }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
+    last_res
+}
 
+/// 无状态纯探测（不读写 `dual_ai_cache`，供切点复核通过后再经单调通道落库）
+async fn probe_dual_ai_via_proxy_uncached(node_name: &str, proxy_port: u16) -> DualAiProbeResult {
     let proxy_url = format!("http://127.0.0.1:{proxy_port}");
     let client = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(&proxy_url).unwrap_or_else(|_| {
@@ -1137,137 +1479,64 @@ pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAi
         .timeout(Duration::from_secs(4))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
         .build();
-
     let Ok(client) = client else {
         return gpt_probe::unknown_dual_ai_result("探针客户端初始化失败");
     };
 
-    // 并发探测 Anthropic API + claude.ai 网页防盾 + Gemini 无状态入口（不带任何账号 Cookie / Token）
-    // Anthropic API 每次重试新建独立 Client（不复用可能刚切节点损坏的连接池），超时 5s -> 6s，并记录真实失败原因
-    let proxy_url_claude = proxy_url.clone();
-    let node_name_for_log = node_name.to_string();
-    let claude_api_fut = async move {
-        let mut last_res: (&'static str, &'static str, bool, Option<u32>, String) =
-            ("unknown", "Claude 待测", false, None, String::new());
-        for (attempt, timeout_secs) in [(0usize, 5u64), (1usize, 6u64)] {
-            let fresh_client = reqwest::Client::builder()
-                .proxy(reqwest::Proxy::all(&proxy_url_claude).unwrap_or_else(|_| {
-                    reqwest::Proxy::http("http://127.0.0.1:7890").expect("fallback proxy")
-                }))
-                .timeout(Duration::from_secs(timeout_secs))
-                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
-                .build();
-            let Ok(c) = fresh_client else {
-                last_res.4 = "初始化 Anthropic 探针客户端失败".into();
-                break;
-            };
-            let t0 = Instant::now();
-            match c.get("https://api.anthropic.com/v1/models").send().await {
-                Ok(resp) => {
-                    let rtt = t0.elapsed().as_millis().min(9999) as u32;
-                    let status = resp.status().as_u16();
-                    let body = resp.text().await.unwrap_or_else(|e| log_throttle::body_read_failed("claude_api_probe_body", &e));
-                    let snippet: String = body.chars().take(600).collect();
-                    let (st, lbl, blocked) = classify_claude_probe_response(status, &snippet);
-                    let detail = if st == "ok" {
-                        format!("api.anthropic.com 畅通 (HTTP {status}, {rtt}ms)")
-                    } else if st == "cf_403" {
-                        "Cloudflare 403 拉黑 (HTTP 403)".to_string()
-                    } else if st == "blocked" {
-                        format!("Anthropic 返回地区不支持 (HTTP {status})")
-                    } else {
-                        format!("Anthropic 服务端返回异常 HTTP {status}")
-                    };
-                    last_res = (st, lbl, blocked, Some(rtt), detail);
-                    // 拿到明确非 5xx HTTP 响应立即返回，无需无谓重试
-                    if status < 500 {
-                        return last_res;
-                    }
-                    // 单节点探活失败/重试属于正常节点筛选淘汰，记录为 INFO 避免污染工具 WARN 报错统计
-                    crate::logger::log_info(
-                        "node_probe",
-                        format!(
-                            "节点「{node_name_for_log}」探测 api.anthropic.com 第 {} 次返回 HTTP {status}，准备重试",
-                            attempt + 1
-                        ),
-                    );
-                }
-                Err(e) => {
-                    let err_brief = if e.is_timeout() {
-                        format!("连接 api.anthropic.com 超时 (>{timeout_secs}s)")
-                    } else if e.is_connect() {
-                        format!("无法经代理建连 api.anthropic.com ({e})")
-                    } else {
-                        format!("请求 api.anthropic.com 异常 ({e})")
-                    };
-                    crate::logger::log_info(
-                        "node_probe",
-                        format!(
-                            "节点「{node_name_for_log}」第 {} 次探测 api.anthropic.com 失败: {err_brief}",
-                            attempt + 1
-                        ),
-                    );
-                    last_res = ("unknown", "Claude 待测", false, None, err_brief);
-                }
-            }
-            if attempt == 0 {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
-        last_res
-    };
-
+    let claude_api_fut = probe_claude_api_via_proxy(node_name.to_string(), proxy_url.clone());
     let claude_web_fut = async {
         match client.get("https://claude.ai/login").send().await {
             Ok(resp) => {
                 let status = resp.status().as_u16();
-                let cf_mit = resp
-                    .headers()
-                    .get("cf-mitigated")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let body = resp.text().await.unwrap_or_else(|e| log_throttle::body_read_failed("claude_web_probe_body", &e));
+                let cf_mit = resp.headers().get("cf-mitigated").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let body = gpt_probe::read_resp_text_capped(resp, gpt_probe::PROBE_BODY_MAX_BYTES)
+                    .await
+                    .unwrap_or_else(|e| log_throttle::body_read_failed("claude_web_probe_body", &e));
                 let snippet: String = body.chars().take(900).collect();
                 is_claude_web_cf_challenge(status, &cf_mit, &snippet)
             }
             Err(e) => { log_throttle::swallow_classified("claude_web_probe_failed", &e); false }
         }
     };
-
-    let agy_fut = agy_probe::probe_agy_via_proxy(&proxy_url);
+    let agy_fut = agy_probe::probe_agy_via_proxy_detailed(&proxy_url);
     let gpt_fut = gpt_probe::probe_gpt_via_proxy(&proxy_url);
 
-    let (
-        (mut c_stat, mut c_lbl, cf_blocked, claude_rtt, claude_detail),
-        web_challenge,
-        (g_stat, g_lbl),
-        (gpt_stat, gpt_lbl, gpt_detail),
-    ) = tokio::join!(claude_api_fut, claude_web_fut, agy_fut, gpt_fut);
-
+    let ((mut c_stat, mut c_lbl, cf_blocked, claude_rtt, claude_detail), web_challenge, agy_out, (gpt_stat, gpt_lbl, gpt_detail)) =
+        tokio::join!(claude_api_fut, claude_web_fut, agy_fut, gpt_fut);
     if c_stat == "ok" && web_challenge {
         c_stat = "cf_challenge";
         c_lbl = "Claude 弹盾";
     }
-
-    let res = DualAiProbeResult {
+    DualAiProbeResult {
         claude_status: c_stat.to_string(),
         claude_label: c_lbl.to_string(),
         claude_probe_detail: claude_detail,
-        gemini_status: g_stat.to_string(),
-        gemini_label: g_lbl.to_string(),
+        gemini_status: agy_out.status.to_string(),
+        gemini_label: agy_out.label.to_string(),
+        agy_country_code: agy_out.google_country,
         gpt_status: gpt_stat.to_string(),
         gpt_label: gpt_lbl.to_string(),
         gpt_probe_detail: gpt_detail,
         cf_blocked,
         web_cf_challenge: web_challenge,
         claude_delay_ms: claude_rtt,
+        verified_at_unix: chrono::Utc::now().timestamp(),
+        probed_at_ms: chrono::Utc::now().timestamp_millis(),
         probed_at: Instant::now(),
-    };
-
-    if let Ok(mut cache) = dual_ai_cache().write() {
-        cache.insert(node_name.to_string(), res.clone());
     }
+}
+
+/// 无状态只读探测当前锁定出口的 Claude (API + claude.ai 防盾) + Gemini 双平台可用性（强制走本地代理，5 分钟单调缓存）
+pub async fn probe_dual_ai_via_proxy(node_name: &str, proxy_port: u16) -> DualAiProbeResult {
+    if let Ok(cache) = dual_ai_cache().read() {
+        if let Some(hit) = cache.get(node_name) {
+            if hit.probed_at.elapsed().as_secs() < DUAL_AI_CACHE_TTL_SECS {
+                return hit.clone();
+            }
+        }
+    }
+    let res = probe_dual_ai_via_proxy_uncached(node_name, proxy_port).await;
+    upsert_dual_ai_cache_monotonic(node_name, res.clone());
     res
 }
 
@@ -1370,7 +1639,7 @@ pub async fn probe_exit_trace_lightweight(mixed_port: u16) -> Option<(String, St
     if !resp.status().is_success() {
         return log_throttle::status_none_timed("exit_trace_failed", resp.status().as_u16(), t0.elapsed().as_millis() as u64);
     }
-    let text = resp.text().await.inspect_err(|e| log_throttle::swallow_reqwest("exit_trace_body_failed", e, Some(t0.elapsed().as_millis() as u64))).ok()?;
+    let text = gpt_probe::read_resp_text_capped(resp, 16 * 1024).await.inspect_err(|e| log_throttle::swallow_reqwest("exit_trace_body_failed", e, Some(t0.elapsed().as_millis() as u64))).ok()?;
     let (ip, loc) = parse_cloudflare_trace_ip_and_loc(&text).or_else(|| log_throttle::parse_none("exit_trace_parse_failed"))?;
     let (masked, fp) = mask_ip_and_fingerprint(&ip);
     Some((masked, fp, loc))
@@ -1406,6 +1675,7 @@ pub fn summarize_claude_trace_samples(
 ) -> Option<ClaudeTraceDualSampleResult> {
     let first = samples.first()?;
     let (multi_ip_pool, sample_count) = evaluate_multi_ip_pool_samples(samples);
+    let success_rounds = samples.len().min(u8::MAX as usize) as u8;
     let mut blocked_country = false;
     let mut split_risk = false;
     let mut split_detail = String::new();
@@ -1436,6 +1706,7 @@ pub fn summarize_claude_trace_samples(
         blocked_country,
         multi_ip_pool,
         sample_count,
+        success_rounds,
         split_risk,
         split_detail,
     })
@@ -1479,7 +1750,7 @@ pub async fn collect_claude_trace_samples(
             if !resp.status().is_success() {
                 return log_throttle::status_none_timed("exit_trace_failed", resp.status().as_u16(), t0.elapsed().as_millis() as u64);
             }
-            let text = resp.text().await.inspect_err(|e| log_throttle::swallow_reqwest("exit_trace_body_failed", e, Some(t0.elapsed().as_millis() as u64))).ok()?;
+            let text = gpt_probe::read_resp_text_capped(resp, 16 * 1024).await.inspect_err(|e| log_throttle::swallow_reqwest("exit_trace_body_failed", e, Some(t0.elapsed().as_millis() as u64))).ok()?;
             parse_cloudflare_trace_ip_and_loc(&text).or_else(|| log_throttle::parse_none("exit_trace_parse_failed"))
         });
     }
@@ -1499,7 +1770,7 @@ pub async fn collect_claude_trace_samples(
 pub async fn probe_node_light_integrity(
     proxy_url: &str,
     ipv4_cc: &str,
-) -> (bool, u8, bool, String) {
+) -> (bool, u8, u8, bool, String) {
     let sample_fut = async {
         let samples = collect_claude_trace_samples(proxy_url, 3, 180).await;
         summarize_claude_trace_samples(&samples, ipv4_cc)
@@ -1525,7 +1796,7 @@ pub async fn probe_node_light_integrity(
             .await
         {
             if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
+                if let Ok(text) = gpt_probe::read_resp_text_capped(resp, 16 * 1024).await {
                     if let Some((ip, loc)) = parse_cloudflare_trace_ip_and_loc(&text) {
                         if ip.contains(':') {
                             return evaluate_remote_ipv6_leak(ipv4_cc, Some(&loc));
@@ -1538,11 +1809,11 @@ pub async fn probe_node_light_integrity(
     };
 
     let (trace_summary, (literal_v6_risk, literal_v6_detail)) = tokio::join!(sample_fut, ipv6_fut);
-    let (multi_ip_pool, multi_ip_sample_count, trace_split_risk, trace_split_detail) =
+    let (multi_ip_pool, multi_ip_sample_count, exit_trace_success_count, trace_split_risk, trace_split_detail) =
         if let Some(s) = trace_summary {
-            (s.multi_ip_pool, s.sample_count, s.split_risk, s.split_detail)
+            (s.multi_ip_pool, s.sample_count, s.success_rounds, s.split_risk, s.split_detail)
         } else {
-            (false, 0, false, String::new())
+            (false, 0, 0, false, String::new())
         };
     let (ipv6_leak_risk, ipv6_leak_detail) =
         if trace_split_risk && trace_split_detail.contains("禁区") {
@@ -1556,12 +1827,7 @@ pub async fn probe_node_light_integrity(
         } else {
             (false, String::new())
         };
-    (
-        multi_ip_pool,
-        multi_ip_sample_count,
-        ipv6_leak_risk,
-        ipv6_leak_detail,
-    )
+    (multi_ip_pool, multi_ip_sample_count, exit_trace_success_count, ipv6_leak_risk, ipv6_leak_detail)
 }
 
 /// 对单个已切入代理的节点发起 100% 真实 HTTP 深度核验（真实出口类型 + Anthropic API + claude.ai 防盾 + 3 次独立连接单 IP 稳定性 + 双栈 IPv6/分流一致性 + AGY 限区 + 纯净单次 RTT），并永久落盘缓存
@@ -1597,7 +1863,7 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
     );
 
     let effective_rtt = pure_rtt.or(ai_res.claude_delay_ms);
-    record_node_probe_sample(node_name, effective_rtt);
+    record_node_probe_sample(node_name, node_health_policy::resolve_anthropic_probe_sample_rtt(&ai_res.claude_status, ai_res.claude_delay_ms, effective_rtt));
 
     let (country_code, masked_ip, asn_org, asn_purity, risk_level, risk_detail, blocked_country) =
         match geo_res.inspect_err(|e| log_throttle::swallow_classified("exit_geo_probe_failed", e)) {
@@ -1669,24 +1935,20 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
     };
 
     let mut integrity_verified = blocked_country || claude_status == "offline";
-    let (multi_ip_pool, multi_ip_sample_count, ipv6_leak_risk, ipv6_leak_detail) =
+    let (multi_ip_pool, multi_ip_sample_count, exit_trace_success_count, ipv6_leak_risk, ipv6_leak_detail) =
         if run_integrity && !blocked_country && claude_status != "offline" {
-            integrity_verified = true;
-            probe_node_light_integrity(&proxy_url, &country_code).await
+            let (mp, sc, ok_rounds, v6, v6_det) = probe_node_light_integrity(&proxy_url, &country_code).await;
+            integrity_verified = ok_rounds >= 3 || mp || v6;
+            (mp, sc, ok_rounds, v6, v6_det)
         } else if let Some(prev) = get_fresh_verified_record(node_name) {
             if !masked_ip.is_empty() && prev.masked_ip == masked_ip {
-                integrity_verified = true;
-                (
-                    prev.multi_ip_pool,
-                    prev.multi_ip_sample_count,
-                    prev.ipv6_leak_risk,
-                    prev.ipv6_leak_detail,
-                )
+                integrity_verified = prev.exit_trace_success_count >= 3 || prev.multi_ip_pool || prev.ipv6_leak_risk;
+                (prev.multi_ip_pool, prev.multi_ip_sample_count, prev.exit_trace_success_count, prev.ipv6_leak_risk, prev.ipv6_leak_detail)
             } else {
-                (false, 0, false, String::new())
+                (false, 0, 0, false, String::new())
             }
         } else {
-            (false, 0, false, String::new())
+            (false, 0, 0, false, String::new())
         };
 
     // 若远程双栈 IPv6 或 claude.ai 分流出口直接落入了禁区（如 IPv4 在 US 但 claude.ai 双栈走 HK），立即升级为硬禁区阻断
@@ -1709,35 +1971,24 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
             )
         };
 
+    let (gemini_status, gemini_label) = agy_probe::apply_country_restriction_to_agy(&country_code, ai_res.gemini_status, ai_res.gemini_label);
+    let consecutive_offline_rounds = record_node_offline_round(node_name, final_claude_status == "offline");
     let rec = VerifiedNodeRecord {
-        country_code,
-        masked_ip,
-        asn_org,
-        asn_purity,
-        risk_level,
-        risk_detail,
+        country_code, masked_ip, asn_org, asn_purity, risk_level, risk_detail,
         blocked_country: final_blocked_country,
-        claude_status: final_claude_status,
-        claude_label: final_claude_label,
-        claude_probe_detail: final_claude_detail,
-        gemini_status: ai_res.gemini_status,
-        gemini_label: ai_res.gemini_label,
-        gpt_status: ai_res.gpt_status,
-        gpt_label: ai_res.gpt_label,
-        gpt_probe_detail: ai_res.gpt_probe_detail,
-        cf_blocked: final_cf_blocked,
-        web_cf_challenge: ai_res.web_cf_challenge,
-        claude_delay_ms: effective_rtt,
-        multi_ip_pool,
-        multi_ip_sample_count,
-        ipv6_leak_risk,
-        ipv6_leak_detail,
+        claude_status: final_claude_status, claude_label: final_claude_label, claude_probe_detail: final_claude_detail,
+        gemini_status, gemini_label, agy_country_code: ai_res.agy_country_code,
+        gpt_status: ai_res.gpt_status, gpt_label: ai_res.gpt_label, gpt_probe_detail: ai_res.gpt_probe_detail,
+        cf_blocked: final_cf_blocked, web_cf_challenge: ai_res.web_cf_challenge,
+        claude_delay_ms: effective_rtt, multi_ip_pool, multi_ip_sample_count, exit_trace_success_count,
+        ipv6_leak_risk, ipv6_leak_detail,
         verified_at_unix: chrono::Utc::now().timestamp(),
         probe_schema_version: if integrity_verified {
             CURRENT_PROBE_SCHEMA_VERSION
         } else {
             2
         },
+        consecutive_offline_rounds,
     };
 
     save_verified_node_record(node_name, rec.clone());
@@ -1794,6 +2045,11 @@ fn taiwan_safe_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)(台湾|臺灣|Taiwan|🇹🇼)").expect("invalid taiwan regex"))
 }
 
+fn taiwan_cn_flag_prefix_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"🇨🇳\s*(?:台湾|臺灣)").expect("invalid tw cn flag regex"))
+}
+
 fn carrier_prefix_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -1837,7 +2093,7 @@ fn bare_cn2_regex() -> &'static Regex {
 }
 
 /// 禁区节点 `exclude-filter` 单一真源（FIX-06 S1：100% 兼容 Go RE2，通过 `(?-i:...)` 局部大小写敏感分支补齐独立大写 `BY|CU|MO`，同时精确保护 `Powered by`、`CU9929/4837/VIP` 与 `US-MO`）
-pub const BLOCKED_EXCLUDE_FILTER: &str = r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$)|(?-i:(?:^|[^A-Za-z])BY(?:[^A-Za-z]|$)|(?:^|[^A-Za-z])CU(?:$|[^A-Za-z49\s_-]|[\s_-]+(?:$|[^49Vv]))|(?:^|[^Ss][\s_-]|[^A-Za-z\s_-])MO(?:[^A-Za-z]|$)))";
+pub const BLOCKED_EXCLUDE_FILTER: &str = r"(?i)(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$)|(?-i:(?:^|[^A-Za-z])BY(?:[^A-Za-z]|$)|(?:^|[^A-Za-z])CU(?:$|[^A-Za-z49\s_-]|[\s_-]+(?:$|[^49Vv]))|(?:^|[^A-Za-z\s_-]|(?:^|[^Ss]|(?:^|[^Uu]|[A-Za-z][Uu])[Ss])[\s_-])MO(?:[^A-Za-z]|$)))";
 
 pub fn blocked_exclude_filter_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -1879,15 +2135,20 @@ pub fn has_zero_compliant_runtime_leaf_proxies(proxies: &HashMap<String, Value>)
 /// 国家代码黑名单（ISO 3166-1 alpha-2）
 pub const BLOCKED_COUNTRY_CODES: &[&str] = &["HK", "MO", "CN", "RU", "BY", "KP", "IR", "SY", "CU"];
 
-/// 判断节点名称是否落入禁区（精确保护 🇨🇳台湾、国内运营商海外专线、联通 CU9929/4837、Powered by、US-MO 与海外直连；同时严拦硬禁区、裸 🇨🇳、大陆/制裁国城市与裸 CN2）
+/// 判断节点名称是否落入禁区（精确保护 🇨🇳台湾、国内运营商海外专线、联通 CU9929/4837、Powered by、US-MO 与海外直连；同时严拦硬禁区、台湾冲突组合 CN/MO/🇨🇳直连、裸 🇨🇳、大陆/制裁国城市与裸 CN2）
 pub fn is_blocked_node_name(name: &str) -> bool {
     if blocked_hard_conflict_regex().is_match(name) {
         return true;
     }
-    if taiwan_safe_regex().is_match(name) {
-        return false;
-    }
     let cleaned = carrier_prefix_regex().replace_all(name, "");
+    let cleaned_no_us_mo = us_missouri_regex().replace_all(&cleaned, "US");
+    if taiwan_safe_regex().is_match(&cleaned) {
+        let stripped_tw_flag = taiwan_cn_flag_prefix_regex().replace_all(&cleaned, "台湾");
+        return blocked_upper_ambig_iso_regex().is_match(&cleaned_no_us_mo)
+            || blocked_region_regex().is_match(&cleaned)
+            || (cleaned.contains("🇨🇳") && cleaned.contains("直连"))
+            || stripped_tw_flag.contains("🇨🇳");
+    }
     let has_overseas = safe_overseas_hint_regex().is_match(&cleaned);
     if cleaned.contains("直连") && !has_overseas {
         return true;
@@ -1895,7 +2156,6 @@ pub fn is_blocked_node_name(name: &str) -> bool {
     if blocked_city_or_flag_regex().is_match(&cleaned) {
         return true;
     }
-    let cleaned_no_us_mo = us_missouri_regex().replace_all(&cleaned, "US");
     if blocked_upper_ambig_iso_regex().is_match(&cleaned_no_us_mo) && !has_overseas {
         return true;
     }
@@ -1908,8 +2168,8 @@ pub fn is_blocked_node_name(name: &str) -> bool {
     blocked_region_regex().is_match(name)
 }
 
-/// 判定 Mihomo 终端节点名称是否属于直连/拒绝/兼容/禁区等不安全出口
-/// R5-P0-1 / R5-P1-2 唯一真源：同时拦截 `COMPATIBLE`、`PASS`、`REJECT-DROP` 等 Mihomo 内置等价直连/拒绝代理
+/// 判定 Mihomo 终端节点名称是否属于直连/拒绝/兼容/全局/禁区等不安全出口
+/// R5-P0-1 / R5-P1-2 唯一真源：同时拦截 `GLOBAL`、`COMPATIBLE`、`PASS`、`REJECT-DROP` 等 Mihomo 内置代理
 pub fn is_unsafe_mihomo_terminal_node(node: &str) -> bool {
     let trimmed = node.trim();
     if trimmed.is_empty() {
@@ -1918,7 +2178,7 @@ pub fn is_unsafe_mihomo_terminal_node(node: &str) -> bool {
     let upper = trimmed.to_ascii_uppercase();
     matches!(
         upper.as_str(),
-        "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS"
+        "GLOBAL" | "DIRECT" | "REJECT" | "REJECT-DROP" | "COMPATIBLE" | "PASS"
     ) || is_blocked_node_name(trimmed)
 }
 
@@ -2081,6 +2341,8 @@ pub struct NodeItem {
     /// 增量 18：Gemini/Google 平台状态 ("ok" | "restricted" | "cn_redirect" | "unknown")
     pub gemini_status: String,
     pub gemini_label: String,
+    #[serde(default)]
+    pub agy_country_code: String,
     /// ChatGPT / OpenAI / Codex 平台状态 ("ok" | "restricted" | "blocked" | "cf_challenge" | "unknown")
     #[serde(default)]
     pub gpt_status: String,
@@ -2104,6 +2366,11 @@ pub struct NodeItem {
     /// ND-06：3 次采样命中的独立出口 IP 数
     #[serde(default)]
     pub multi_ip_sample_count: u8,
+    #[serde(default)] pub exit_trace_success_count: u8,
+    #[serde(default)] pub exit_integrity_verified: bool,
+    #[serde(default)] pub stability_sample_count: u16,
+    #[serde(default)] pub jitter_sample_count: u16,
+    #[serde(default)] pub jitter_source: String,
     /// ND-06：节点远程 IPv6 出口存在禁区或跨国分裂风险
     #[serde(default)]
     pub ipv6_leak_risk: bool,
@@ -2125,7 +2392,7 @@ pub struct NodeItem {
     /// 四维评分拆解：平台可达与网页弹盾加减分
     #[serde(default)]
     pub plat_delta: i32,
-    /// AGY 真实登录准入状态（"" | "verified_ok" | "verified_restricted" | "unauthenticated" | "exit_unconfirmed" | "cli_missing" | "error"）
+    /// AGY 真实登录准入状态（"" | "verified_ok" | "verified_restricted" | "infer_restricted" | "unauthenticated" | "exit_unconfirmed" | "cli_missing" | "error"）
     #[serde(default)]
     pub agy_auth_status: String,
     /// AGY 实测 Google 识别地区码（如 "CN" / "HK"）
@@ -2143,6 +2410,16 @@ pub struct NodeItem {
     /// AGY 实测时的脱敏出口 IP（如 "38.190.xx.xx"）
     #[serde(default)]
     pub agy_auth_exit_ip: String,
+    #[serde(default)]
+    pub agy_infer_restricted: bool,
+    #[serde(default)]
+    pub agy_infer_restricted_detail: String,
+    #[serde(default)] pub agy_infer_verified: bool,
+    #[serde(default)] pub agy_split_cross_region: bool,
+    #[serde(default)]
+    pub network_flaky_warn: bool,
+    #[serde(default)] pub drop_severity: String,
+    #[serde(default)] pub score_detail: String,
 }
 
 /// 将两字国码映射为紧凑中文地区标签
@@ -2163,62 +2440,40 @@ pub fn region_code_to_label(code: &str) -> &'static str {
     }
 }
 
-/// 精准提取节点所在地区两字国码
+fn starts_with_region_prefix(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| rest.chars().next().map(|c| !c.is_ascii_alphabetic()).unwrap_or(true))
+}
+
+/// 精准提取节点所在地区两字国码（英文前缀强制词边界/非字母分隔符，防 HKG/USAGE/CAKE/DEAL 误判）
 pub fn extract_region_code(name: &str) -> String {
+    const RULES: &[(&str, &[&str], &[&str])] = &[
+        ("HK", &["香港", "hong kong", "🇭🇰"], &["HK"]),
+        ("MO", &["澳门", "澳門", "macau", "🇲🇴"], &["MO"]),
+        ("TW", &["台湾", "台灣", "台北", "taiwan", "🇹🇼"], &["TW"]),
+        ("US", &["美国", "美國", "洛杉矶", "硅谷", "🇺🇸"], &["US"]),
+        ("JP", &["日本", "东京", "大阪", "🇯🇵"], &["JP"]),
+        ("SG", &["新加坡", "狮城", "🇸🇬"], &["SG"]),
+        ("AU", &["澳大利亚", "澳洲", "悉尼", "🇦🇺"], &["AU"]),
+        ("GB", &["英国", "伦敦", "🇬🇧"], &["GB", "UK"]),
+        ("DE", &["德国", "法兰克福", "🇩🇪"], &["DE"]),
+        ("KR", &["韩国", "首尔", "🇰🇷"], &["KR"]),
+        ("CA", &["加拿大", "多伦多", "温哥华", "🇨🇦"], &["CA"]),
+        ("NL", &["荷兰", "阿姆斯特丹", "🇳🇱"], &["NL"]),
+        ("FR", &["法国", "巴黎", "🇫🇷"], &["FR"]),
+        ("CH", &["瑞士", "苏黎世", "🇨🇭"], &["CH"]),
+        ("IE", &["爱尔兰", "都柏林", "🇮🇪"], &["IE"]),
+        ("SE", &["瑞典", "斯德哥尔摩", "🇸🇪"], &["SE"]),
+        ("NZ", &["新西兰", "奥克兰", "🇳🇿"], &["NZ"]),
+        ("IN", &["印度", "孟买", "🇮🇳"], &["IN"]),
+    ];
     let lower = name.to_lowercase();
-    if lower.contains("香港") || lower.contains("hong kong") || lower.contains("🇭🇰") || name.starts_with("HK") {
-        return "HK".into();
-    }
-    if lower.contains("澳门") || lower.contains("澳門") || lower.contains("macau") || lower.contains("🇲🇴") || name.starts_with("MO") {
-        return "MO".into();
-    }
-    if lower.contains("台湾") || lower.contains("台灣") || lower.contains("台北") || lower.contains("taiwan") || lower.contains("🇹🇼") || name.starts_with("TW") {
-        return "TW".into();
-    }
-    if lower.contains("美国") || lower.contains("美國") || lower.contains("洛杉矶") || lower.contains("硅谷") || lower.contains("🇺🇸") || name.starts_with("US") {
-        return "US".into();
-    }
-    if lower.contains("日本") || lower.contains("东京") || lower.contains("大阪") || lower.contains("🇯🇵") || name.starts_with("JP") {
-        return "JP".into();
-    }
-    if lower.contains("新加坡") || lower.contains("狮城") || lower.contains("🇸🇬") || name.starts_with("SG") {
-        return "SG".into();
-    }
-    if lower.contains("澳大利亚") || lower.contains("澳洲") || lower.contains("悉尼") || lower.contains("🇦🇺") || name.starts_with("AU") {
-        return "AU".into();
-    }
-    if lower.contains("英国") || lower.contains("伦敦") || lower.contains("🇬🇧") || name.starts_with("GB") || name.starts_with("UK") {
-        return "GB".into();
-    }
-    if lower.contains("德国") || lower.contains("法兰克福") || lower.contains("🇩🇪") || name.starts_with("DE") {
-        return "DE".into();
-    }
-    if lower.contains("韩国") || lower.contains("首尔") || lower.contains("🇰🇷") || name.starts_with("KR") {
-        return "KR".into();
-    }
-    if lower.contains("加拿大") || lower.contains("多伦多") || lower.contains("温哥华") || lower.contains("🇨🇦") || name.starts_with("CA") {
-        return "CA".into();
-    }
-    if lower.contains("荷兰") || lower.contains("阿姆斯特丹") || lower.contains("🇳🇱") || name.starts_with("NL") {
-        return "NL".into();
-    }
-    if lower.contains("法国") || lower.contains("巴黎") || lower.contains("🇫🇷") || name.starts_with("FR") {
-        return "FR".into();
-    }
-    if lower.contains("瑞士") || lower.contains("苏黎世") || lower.contains("🇨🇭") || name.starts_with("CH") {
-        return "CH".into();
-    }
-    if lower.contains("爱尔兰") || lower.contains("都柏林") || lower.contains("🇮🇪") || name.starts_with("IE") {
-        return "IE".into();
-    }
-    if lower.contains("瑞典") || lower.contains("斯德哥尔摩") || lower.contains("🇸🇪") || name.starts_with("SE") {
-        return "SE".into();
-    }
-    if lower.contains("新西兰") || lower.contains("奥克兰") || lower.contains("🇳🇿") || name.starts_with("NZ") {
-        return "NZ".into();
-    }
-    if lower.contains("印度") || lower.contains("孟买") || lower.contains("🇮🇳") || name.starts_with("IN") {
-        return "IN".into();
+    for &(code, kws, prefixes) in RULES {
+        if kws.iter().any(|k| lower.contains(k))
+            || prefixes.iter().any(|p| starts_with_region_prefix(name, p))
+        {
+            return code.into();
+        }
     }
     "GL".into()
 }
@@ -2559,7 +2814,9 @@ async fn mihomo_request_inner(
             }
             let resp = req.send().await.map_err(|e| format!("请求 Mihomo HTTP 失败: {e}"))?;
             let status = resp.status().as_u16();
-            let text = resp.text().await.unwrap_or_else(|e| log_throttle::body_read_failed("request_body_read_failed", &e));
+            let text = gpt_probe::read_resp_text_capped(resp, 2 * 1024 * 1024)
+                .await
+                .unwrap_or_else(|e| log_throttle::body_read_failed("request_body_read_failed", &e));
             Ok((status, text))
         }
     }
@@ -2910,11 +3167,54 @@ pub async fn build_node_report() -> NodeReport {
     build_node_report_with_options(false).await
 }
 
+/// 纯函数：校验实时 `/proxies` 快照中目标策略组（优先 `Claude-Fixed`）锁点是否仍为 `expected_node`
+fn is_proxies_snapshot_locked_on_node(
+    proxies: &HashMap<String, Value>,
+    group_name: &str,
+    expected_node: &str,
+) -> bool {
+    let target = expected_node.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let check_group = if proxies.contains_key("Claude-Fixed") {
+        "Claude-Fixed"
+    } else {
+        group_name
+    };
+    let live_now = extract_proxy_group(proxies, check_group).map(|g| g.now);
+    let live_leaf = resolve_terminal_proxy_node(proxies, check_group);
+    live_now.as_deref().map(str::trim) == Some(target)
+        || live_leaf.as_deref().map(str::trim) == Some(target)
+}
+
+/// 写盘前按双锁护栏条件推进稳定性离线轮次（供无需落盘路径复用，消除护栏前 TOCTOU）
+fn advance_stability_offline_round_if_fresh(node_name: &str, probe_ts: i64, claude_status: &str) {
+    if !matches!(claude_status, "ok" | "cf_challenge" | "offline") {
+        return;
+    }
+    let now_secs = chrono::Utc::now().timestamp();
+    if let Ok(disk_map) = verified_disk_cache().read() {
+        if let Ok(mut stab_map) = stability_cache().write() {
+            let latest = stab_map.get(node_name).map(|r| effective_offline_rounds(r, now_secs));
+            if node_health_policy::should_accept_dual_ai_disk_merge(disk_map.get(node_name), probe_ts, claude_status, latest) {
+                let entry = stab_map.entry(node_name.to_string()).or_default();
+                if !(entry.last_offline_round_unix > probe_ts && entry.last_offline_round_unix <= now_secs.max(probe_ts)) {
+                    apply_offline_round_to_record(entry, claude_status == "offline", probe_ts);
+                    persist_stability_map(&stab_map);
+                }
+            }
+        }
+    }
+}
+
 /// 获取当前节点的双平台（Claude + AGY）实测结果：
 /// - `force_reprobe=true`（调用方已清空内存缓存）或磁盘缓存缺失/AGY 仍为 `unknown` 时实时探测（补测受 5 分钟内存缓存节流），
-///   仅强制重测或拿到 AGY 确定结论时回写 72h 磁盘缓存；
+///   探测完成时记录真实 `probe_ts`，落盘前复核实时 `Claude-Fixed` 锁点是否仍为同一节点，防切点 A→B 跨节点脏写；
 /// - 其余情况直接复用 72h 磁盘缓存，保持零外网开销。
 async fn resolve_current_node_dual_ai(
+    ep: &MihomoEndpoint,
+    group_name: &str,
     display_current_node: &str,
     mixed_port: u16,
     force_reprobe: bool,
@@ -2933,13 +3233,57 @@ async fn resolve_current_node_dual_ai(
             return gpt_probe::dual_ai_from_verified_record(rec);
         }
     }
-    // 补测仍受 `probe_dual_ai_via_proxy` 内 5 分钟内存缓存节流（强制重测已由调用方 `clear_dual_ai_cache` 清空），
-    // 杜绝持续待测时每次刷新都重复外连；仅强制重测或拿到 AGY/GPT 确定结论时才回写磁盘，避免续期陈旧记录
-    let live = probe_dual_ai_via_proxy(display_current_node, mixed_port).await;
+    if !force_reprobe {
+        if let Ok(cache) = dual_ai_cache().read() {
+            if let Some(hit) = cache.get(display_current_node).filter(|h| h.probed_at.elapsed().as_secs() < DUAL_AI_CACHE_TTL_SECS) {
+                return hit.clone();
+            }
+        }
+    }
+    // R2-P1-7：先无缓存纯探测，切点复核 + 单调护栏全部通过后再统一写入 dual_ai_cache，彻底消除提前写脏与误删旧缓存
+    let mut live = probe_dual_ai_via_proxy_uncached(display_current_node, mixed_port).await;
+    let probe_ts = live.verified_at_unix;
+    // 落盘前复核实时锁点：若探测期间已从 A 切换至 B 或无法确认同节点，立即放弃落盘防跨节点脏写
+    let still_same_node = match fetch_proxies_raw(ep).await {
+        Ok(live_proxies) => is_proxies_snapshot_locked_on_node(&live_proxies, group_name, display_current_node),
+        Err(e) => { crate::logger::log_swallow("mihomo", "dual_ai_pre_persist_node_recheck_failed", &e); false }
+    };
+    if !still_same_node {
+        crate::logger::log_info("mihomo", format!("双平台补测完成但 {group_name} 已切换离「{display_current_node}」，放弃落盘防跨节点脏写"));
+        return cached_rec.as_ref().map(gpt_probe::dual_ai_from_verified_record).unwrap_or(live);
+    }
+    if let Some(ref rec) = cached_rec {
+        (live.gemini_status, live.gemini_label) = agy_probe::apply_country_restriction_to_agy(
+            &rec.country_code,
+            live.gemini_status,
+            live.gemini_label,
+        );
+    }
     let should_persist = force_reprobe || live.gemini_status != "unknown" || live.gpt_status != "unknown";
-    if let Some(mut old_rec) = cached_rec.filter(|_| should_persist) {
-        gpt_probe::apply_live_dual_ai_to_record(&mut old_rec, &live);
-        save_verified_node_record(display_current_node, old_rec);
+    if let Some(old_rec) = cached_rec.filter(|_| should_persist) {
+        if let Some(effective_rec) = gpt_probe::persist_dual_ai_with_monotonic_guard_force(
+            display_current_node,
+            probe_ts,
+            old_rec,
+            &live,
+            None,
+            force_reprobe,
+        ) {
+            return gpt_probe::dual_ai_from_verified_record(&effective_rec);
+        }
+    } else {
+        if let Ok(disk_map) = verified_disk_cache().read() {
+            if let Some(existing) = disk_map.get(display_current_node) {
+                if existing.verified_at_unix > probe_ts {
+                    return gpt_probe::dual_ai_from_verified_record(existing);
+                }
+            }
+        }
+        advance_stability_offline_round_if_fresh(display_current_node, probe_ts, &live.claude_status);
+    }
+    // P2-4：should_persist == false 时仅当 dual_ai_cache 中该节点尚无确定态时才写入，防止弱结果污染已有确定态
+    if should_persist || !has_definite_dual_ai_cache(display_current_node) {
+        upsert_dual_ai_cache_monotonic(display_current_node, live.clone());
     }
     live
 }
@@ -3016,17 +3360,14 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
         && !display_current_node.is_empty()
         && display_current_node != "未创建"
     {
-        Some(resolve_current_node_dual_ai(&display_current_node, mixed_port, force_reprobe).await)
+        Some(resolve_current_node_dual_ai(&ep, &group_name, &display_current_node, mixed_port, force_reprobe).await)
     } else {
         None
     };
 
     let mut valid_candidates: Vec<(String, String)> = Vec::new();
     for name in &candidates {
-        if name == "DIRECT" || name == "REJECT" || name == "COMPATIBLE" {
-            continue;
-        }
-        if is_blocked_node_name(name) {
+        if is_unsafe_mihomo_terminal_node(name) {
             continue;
         }
         let info = proxies.get(name);
@@ -3069,30 +3410,16 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             .ok()
             .and_then(|m| m.get(name).cloned());
 
-        // 优先使用我们自己多轮实测 Anthropic RTT 样本计算真实抖动与断连率，不足 2 轮再参考 Mihomo 历史
-        let jitter_ms = stab_rec
-            .as_ref()
-            .and_then(|r| compute_real_jitter_ms(&r.rtt_samples))
-            .unwrap_or_else(|| {
-                if non_zero.len() >= 2 {
-                    let max_d = *non_zero.iter().max().unwrap_or(&0);
-                    let min_d = *non_zero.iter().min().unwrap_or(&0);
-                    (max_d - min_d) / 2
-                } else {
-                    4
-                }
-            });
+        // 优先使用多轮实测 Anthropic RTT 样本计算真实抖动，不足 2 轮参考 Mihomo 历史，绝不伪造 4ms 假抖动
+        let probe_rtts: &[u32] = stab_rec.as_ref().map(|r| r.rtt_samples.as_slice()).unwrap_or(&[]);
+        let (jitter_ms, jitter_sample_count, jitter_source_str) =
+            node_health_policy::resolve_node_jitter(probe_rtts, &non_zero);
+        let jitter_source = jitter_source_str.to_string();
 
-        let (drop_rate_pct, drop_sample_count) = if let Some(ref r) = stab_rec {
-            compute_recent_drop_stats(&r.recent_outcomes, r.probe_total, r.probe_failures)
-        } else if history.is_empty() {
-            (0.0, 0)
-        } else {
-            let zeros = history.iter().filter(|&&d| d == 0).count();
-            (((zeros as f64 / history.len() as f64) * 1000.0).round() / 10.0, history.len())
-        };
-        let high_drop_unusable =
-            drop_sample_count >= 4 && drop_rate_pct >= crate::protocol::DROP_RATE_REDLINE;
+        let drop_stats = node_health_policy::resolve_node_drop_stats(stab_rec.as_ref(), &history, now_secs);
+        let stability_sample_count = drop_stats.sample_count.max(probe_rtts.len()).max(history.len()).min(u16::MAX as usize) as u16;
+        let drop_rate_pct = drop_stats.drop_rate_pct;
+        let drop_tier = classify_drop_health_with_healing(drop_stats);
         let drift_count_24h = stab_rec
             .as_ref()
             .map(|r| count_24h_landing_drifts(&r.landing_history, now_secs))
@@ -3110,6 +3437,7 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
                 risk_level: r.risk_level.clone(),
                 risk_detail: r.risk_detail.clone(),
                 blocked_country: r.blocked_country,
+                verified_at_unix: r.verified_at_unix,
                 updated_at: Instant::now(),
             })
             .or_else(|| {
@@ -3187,8 +3515,8 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             mut claude_status,
             mut claude_label,
             mut claude_probe_detail,
-            gemini_status,
-            gemini_label,
+            mut gemini_status,
+            mut gemini_label,
             mut cf_blocked,
             web_cf_challenge,
             probe_delay,
@@ -3220,9 +3548,8 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             claude_status = "blocked".to_string();
             claude_label = "落地禁区".to_string();
             cf_blocked = true;
-            if claude_probe_detail.is_empty() {
-                claude_probe_detail = format!("实测真实出口归属禁区 ({region_code})");
-            }
+            (gemini_status, gemini_label) = agy_probe::apply_country_restriction_to_agy(&region_code, gemini_status, gemini_label);
+            if claude_probe_detail.is_empty() { claude_probe_detail = format!("实测真实出口归属禁区 ({region_code})"); }
         }
 
         // 保留真实基础网络延迟，避免出现「0.0% 断连却强行抹成超时」的自相矛盾展示
@@ -3261,31 +3588,18 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             .read()
             .ok()
             .and_then(|m| m.get(name).cloned());
-        let (multi_ip_pool, multi_ip_sample_count, ipv6_leak_risk, ipv6_leak_detail) =
+        let (multi_ip_pool, multi_ip_sample_count, exit_trace_success_count, ipv6_leak_risk, ipv6_leak_detail) =
             match (disk_verified.as_ref(), rt_obs.as_ref()) {
                 (Some(r), Some(rt)) => (
                     r.multi_ip_pool || rt.multi_ip_pool,
                     r.multi_ip_sample_count.max(rt.multi_ip_sample_count),
+                    r.exit_trace_success_count.max(rt.exit_trace_success_count),
                     r.ipv6_leak_risk || rt.ipv6_leak_risk,
-                    if !r.ipv6_leak_detail.is_empty() {
-                        r.ipv6_leak_detail.clone()
-                    } else {
-                        rt.ipv6_leak_detail.clone()
-                    },
+                    if !r.ipv6_leak_detail.is_empty() { r.ipv6_leak_detail.clone() } else { rt.ipv6_leak_detail.clone() },
                 ),
-                (Some(r), None) => (
-                    r.multi_ip_pool,
-                    r.multi_ip_sample_count,
-                    r.ipv6_leak_risk,
-                    r.ipv6_leak_detail.clone(),
-                ),
-                (None, Some(rt)) => (
-                    rt.multi_ip_pool,
-                    rt.multi_ip_sample_count,
-                    rt.ipv6_leak_risk,
-                    rt.ipv6_leak_detail.clone(),
-                ),
-                (None, None) => (false, 0, false, String::new()),
+                (Some(r), None) => (r.multi_ip_pool, r.multi_ip_sample_count, r.exit_trace_success_count, r.ipv6_leak_risk, r.ipv6_leak_detail.clone()),
+                (None, Some(rt)) => (rt.multi_ip_pool, rt.multi_ip_sample_count, rt.exit_trace_success_count, rt.ipv6_leak_risk, rt.ipv6_leak_detail.clone()),
+                (None, None) => (false, 0, 0, false, String::new()),
             };
 
         let masked_ip = verified_geo
@@ -3294,68 +3608,61 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
             .filter(|s| !s.is_empty())
             .unwrap_or_default();
 
-        let raw_score = compute_node_score_weighted(delay_ms, jitter_ms as f64, drop_rate_pct, stability);
-        let grade = evaluate_strict_node_grade(
-            name,
-            raw_score,
-            delay_ms,
-            has_fresh_verified,
-            asn_verified_blocked,
-            cf_blocked,
-            &claude_status,
-            &gemini_status,
-            dual_ai_ok,
-            high_drop_unusable,
-            &risk_level,
-            web_cf_challenge,
-            multi_ip_pool,
-            ipv6_leak_risk,
-            &ipv6_leak_detail,
-            drift_count_24h,
+        let consecutive_offline_rounds = node_health_policy::resolve_effective_offline_rounds(
+            stab_rec.as_ref(),
+            disk_verified.as_ref(),
+            now_secs,
+            OFFLINE_ROUND_EXPIRE_SECS,
         );
+        let agy_auth_rec = agy_auth_verify::get_agy_auth_record(name);
+        let agy_auth_status_str = agy_auth_rec.as_ref().map(|r| r.status.clone()).unwrap_or_default();
+        let agy_infer_restricted = agy_infer_guard::get_active_infer_restriction(name, &masked_ip)
+            .is_some()
+            || agy_auth_status_str == "infer_restricted";
+        let agy_infer_verified = agy_auth_rec
+            .as_ref()
+            .map(|r| r.status == "verified_ok" && (r.infer_verified || r.detail.contains("最小推理实测通过")))
+            .unwrap_or(false)
+            && !agy_infer_restricted
+            && !asn_verified_blocked
+            && !is_blocked_country(&region_code);
+        let agy_country_code = if is_current && force_reprobe && current_probe.is_some() {
+            current_probe.as_ref().map(|p| p.agy_country_code.clone()).unwrap_or_default()
+        } else {
+            disk_verified.as_ref().map(|r| r.agy_country_code.clone()).filter(|s| !s.is_empty()).or_else(|| match dual_ai_cache().read() { Ok(m) => m.get(name).map(|d| d.agy_country_code.clone()), Err(e) => { crate::logger::log_swallow("mihomo", "dual_ai_cache_read_poisoned", &e); None } }).unwrap_or_default()
+        };
+        let agy_country_known = node_health_policy::is_valid_non_blocked_country_code(&agy_country_code);
+        let agy_split_cross_region = node_health_policy::is_agy_split_cross_region(&region_code, &agy_country_code);
+        let exit_integrity_verified = node_health_policy::is_exit_integrity_verified(
+            multi_ip_pool, ipv6_leak_risk, agy_split_cross_region, agy_country_known,
+            exit_trace_success_count, multi_ip_sample_count, asn_verified_blocked,
+            cf_blocked, &claude_status, drift_count_24h, &risk_level,
+        );
+        let raw_score = compute_node_score_weighted(delay_ms, jitter_ms as f64, drop_rate_pct, stability);
+        let grade = evaluate_strict_node_grade_v2(&NodeGradeInput {
+            node_name: name, raw_score, delay_ms, jitter_ms, drop_rate_pct, has_fresh_verified,
+            asn_verified_blocked, cf_blocked, claude_status: &claude_status, gemini_status: &gemini_status,
+            agy_auth_status: &agy_auth_status_str, agy_infer_verified, agy_infer_restricted, agy_split_cross_region,
+            dual_ai_ok: dual_ai_ok && !agy_infer_restricted, drop_tier, consecutive_offline_rounds,
+            risk_level: &risk_level, web_cf_challenge, multi_ip_pool, ipv6_leak_risk,
+            ipv6_leak_detail: &ipv6_leak_detail, drift_count_24h,
+            exit_trace_success_count, agy_country_known, jitter_sample_count,
+        });
 
-        nodes.push(agy_auth_verify::with_agy_auth(NodeItem {
-            name: name.clone(),
-            region_code,
-            region_label,
-            node_type: node_type.clone(),
-            delay_ms,
-            jitter_ms,
-            drop_rate_pct,
-            blocked: grade.node_unusable,
-            is_current,
-            score: grade.score,
-            recommendation: grade.recommendation,
-            asn_purity,
-            asn_short,
-            anthropic_probe: if asn_verified_blocked {
-                "落地禁区（禁止使用）".into()
-            } else {
-                claude_label.clone()
-            },
-            cf_blocked,
-            claude_status,
-            claude_label,
-            claude_probe_detail,
-            gemini_status,
-            gemini_label,
-            gpt_status,
-            gpt_label,
-            gpt_probe_detail,
-            dual_ai_ok,
-            drift_count_24h,
-            risk_level,
-            risk_detail,
-            web_cf_challenge,
-            multi_ip_pool,
-            multi_ip_sample_count,
-            ipv6_leak_risk,
-            ipv6_leak_detail,
-            masked_ip,
-            base_score: grade.base_score,
-            ip_delta: grade.ip_delta,
-            attr_delta: grade.attr_delta,
-            plat_delta: grade.plat_delta,
+        nodes.push(apply_agy_auth_to_node_item(NodeItem {
+            name: name.clone(), region_code, region_label, node_type: node_type.clone(),
+            delay_ms, jitter_ms, drop_rate_pct, blocked: grade.node_unusable, is_current,
+            score: grade.score, recommendation: grade.recommendation, asn_purity, asn_short,
+            anthropic_probe: if asn_verified_blocked { "落地禁区（禁止使用）".into() } else { claude_label.clone() },
+            cf_blocked, claude_status, claude_label, claude_probe_detail,
+            gemini_status, gemini_label, gpt_status, gpt_label, gpt_probe_detail,
+            dual_ai_ok: dual_ai_ok && !agy_infer_restricted, drift_count_24h, risk_level, risk_detail,
+            web_cf_challenge, multi_ip_pool, multi_ip_sample_count, exit_trace_success_count,
+            exit_integrity_verified, stability_sample_count, jitter_sample_count, jitter_source,
+            ipv6_leak_risk, ipv6_leak_detail,
+            masked_ip, base_score: grade.base_score, ip_delta: grade.ip_delta, attr_delta: grade.attr_delta,
+            plat_delta: grade.plat_delta, network_flaky_warn: grade.network_flaky_warn,
+            agy_country_code, agy_infer_verified, agy_split_cross_region, drop_severity: grade.drop_severity.to_string(), score_detail: grade.score_detail,
             ..Default::default()
         }));
     }
@@ -3404,7 +3711,19 @@ pub async fn build_node_report_with_options(force_reprobe: bool) -> NodeReport {
     }
 }
 
-/// 节点列表统一排序：当前锁定置顶 → 同区优先 → 速度（延迟升序）→ 综合评分（降序）→ 名称
+/// 节点列表统一排序：当前锁定置顶 → 同区优先 → 综合安全评分（降序）→ 速度（延迟升序）→ 名称
+/// P2 #4b：叠加 AGY 真实登录与推理限区视图；若禁区覆盖将状态改写为 `verified_restricted`（或非 `verified_ok`/命中推理限区），同步置 `agy_infer_verified = false`
+fn apply_agy_auth_to_node_item(item: NodeItem) -> NodeItem {
+    let mut out = agy_auth_verify::with_agy_auth(item);
+    if out.agy_auth_status == "verified_restricted"
+        || out.agy_auth_status != "verified_ok"
+        || out.agy_infer_restricted
+    {
+        out.agy_infer_verified = false;
+    }
+    out
+}
+
 fn sort_nodes_by_region_speed_score(nodes: &mut [NodeItem], current_node_name: &str) {
     let cur_region = nodes
         .iter()
@@ -3433,206 +3752,13 @@ fn sort_nodes_by_region_speed_score(nodes: &mut [NodeItem], current_node_name: &
         b.is_current
             .cmp(&a.is_current)
             .then_with(|| is_same_region(b).cmp(&is_same_region(a)))
-            .then_with(|| effective_delay(a).cmp(&effective_delay(b)))
             .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| effective_delay(a).cmp(&effective_delay(b)))
             .then_with(|| a.name.cmp(&b.name))
     });
 }
 
-/// 四维安全锚定节点评分拆解明细（供前端质量评分悬浮提示透明展示加减分构成）
-#[derive(Debug, Clone)]
-pub struct NodeGradeBreakdown {
-    pub node_unusable: bool,
-    pub score: u32,
-    pub recommendation: String,
-    pub base_score: u32,
-    pub ip_delta: i32,
-    pub attr_delta: i32,
-    pub plat_delta: i32,
-}
-
-/// SCORE-02 四维安全锚定节点分级纯函数（不修改底层 4 项网络 RTT/抖动/丢包/稳定度权重契约）：
-/// 1) 安全红线优先：禁区（含双栈出口落禁区 `<= 25`）、CF 403 拉黑、离线/高断连、共享代理/高危滥用（`<= 35`）直接归入隔离区；
-/// 2) 固定单 IP 优先：通过 v3 深度核验（3 次独立连接单 IP 恒定 + 直出一致 + 0 漂移）获稳定加分（ISP 住宅 `88~98` 分，常规机房 `88~95` 分）；
-/// 3) 合规动态池理性分级：机场服务端分流的海外合规动态解锁池/轮询池无本地真实 IP 泄漏风险，仅在出口属性维适度扣 `-6 ~ -9` 分（典型 `78~86` 分绿色高可用），绝不压至低分红条；
-/// 4) 未深度核验节点封顶 `<= 82` 分，自然排在已核验固定单 IP 节点之后。
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_strict_node_grade(
-    node_name: &str,
-    raw_score: u32,
-    delay_ms: Option<u32>,
-    has_fresh_verified: bool,
-    asn_verified_blocked: bool,
-    cf_blocked: bool,
-    claude_status: &str,
-    gemini_status: &str,
-    dual_ai_ok: bool,
-    high_drop_unusable: bool,
-    risk_level: &str,
-    web_cf_challenge: bool,
-    multi_ip_pool: bool,
-    ipv6_leak_risk: bool,
-    ipv6_leak_detail: &str,
-    drift_count_24h: u32,
-) -> NodeGradeBreakdown {
-    let ipv6_blocked_leak = ipv6_leak_risk && ipv6_leak_detail.contains("禁区");
-    let node_unusable = asn_verified_blocked
-        || ipv6_blocked_leak
-        || cf_blocked
-        || claude_status == "offline"
-        || high_drop_unusable
-        || matches!(risk_level, "abuser" | "proxy");
-
-    if node_unusable {
-        let cap = if asn_verified_blocked || ipv6_blocked_leak {
-            25
-        } else {
-            35
-        };
-        let rec = if ipv6_blocked_leak {
-            "双栈禁区不可用"
-        } else if asn_verified_blocked {
-            "禁区不可用"
-        } else if cf_blocked {
-            "拉黑不可用"
-        } else if high_drop_unusable {
-            "高断连不可用"
-        } else if claude_status == "offline" {
-            if delay_ms.is_some() {
-                "Anthropic 超时"
-            } else {
-                "离线不可用"
-            }
-        } else if risk_level == "abuser" {
-            "高危滥用不可用"
-        } else {
-            "共享代理不可用"
-        };
-        let capped = raw_score.min(cap);
-        return NodeGradeBreakdown {
-            node_unusable: true,
-            score: capped,
-            recommendation: rec.to_string(),
-            base_score: raw_score,
-            ip_delta: 0,
-            attr_delta: (capped as i32) - (raw_score as i32),
-            plat_delta: 0,
-        };
-    }
-
-    let is_verified_known =
-        has_fresh_verified && claude_status != "unknown" && !matches!(risk_level, "unknown" | "");
-    let is_fixed_single_ip = is_verified_known
-        && claude_status == "ok"
-        && !multi_ip_pool
-        && !ipv6_leak_risk
-        && drift_count_24h == 0;
-
-    let ip_delta: i32 = match risk_level {
-        "isp" => 5,
-        "hosting" => 0,
-        _ => -2,
-    };
-
-    let has_realtime_topology_obs =
-        claude_status == "ok" && (multi_ip_pool || ipv6_leak_risk);
-    let attr_delta: i32 = if !is_verified_known && !has_realtime_topology_obs {
-        0
-    } else if is_fixed_single_ip {
-        3
-    } else {
-        let topology_pen = if multi_ip_pool && ipv6_leak_risk {
-            -9
-        } else if multi_ip_pool || ipv6_leak_risk {
-            -6
-        } else {
-            0
-        };
-        let drift_pen = if !multi_ip_pool {
-            if drift_count_24h >= 2 {
-                -12
-            } else if drift_count_24h == 1 {
-                -6
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        topology_pen + drift_pen
-    };
-
-    let plat_delta: i32 = (if web_cf_challenge { -12 } else { 0 })
-        + (if is_fixed_single_ip && dual_ai_ok && !web_cf_challenge {
-            2
-        } else {
-            0
-        });
-
-    let mut computed =
-        (raw_score as i32 + ip_delta + attr_delta + plat_delta).clamp(45, 100) as u32;
-
-    if web_cf_challenge {
-        computed = computed.min(75);
-    }
-    if !multi_ip_pool && drift_count_24h >= 2 {
-        computed = computed.min(76);
-    }
-    if !is_verified_known {
-        computed = computed.min(if has_streaming_pool_name_hint(node_name) {
-            80
-        } else {
-            82
-        });
-    }
-
-    let recommendation = if web_cf_challenge {
-        "网页弹盾"
-    } else if multi_ip_pool && ipv6_leak_risk {
-        "合规动态池"
-    } else if multi_ip_pool {
-        "同区动态池"
-    } else if ipv6_leak_risk {
-        "合规跨区分流"
-    } else if !is_verified_known {
-        "待深度核验"
-    } else if drift_count_24h >= 2 {
-        "近期多次漂移"
-    } else if drift_count_24h == 1 {
-        "近期偶发漂移"
-    } else if is_fixed_single_ip && risk_level == "isp" {
-        if dual_ai_ok {
-            "固定首选"
-        } else {
-            "固定单 IP · 仅 Claude"
-        }
-    } else if is_fixed_single_ip {
-        if dual_ai_ok && computed >= 88 {
-            "固定推荐"
-        } else if matches!(gemini_status, "restricted" | "cn_redirect") {
-            "固定单 IP · 仅 Claude"
-        } else {
-            "固定单 IP"
-        }
-    } else if delay_ms
-        .map(|d| d > crate::protocol::LATENCY_WARN_MS)
-        .unwrap_or(false)
-    {
-        "高延迟备选"
-    } else {
-        "可用备选"
-    };
-
-    NodeGradeBreakdown {
-        node_unusable: false,
-        score: computed,
-        recommendation: recommendation.to_string(),
-        base_score: raw_score,
-        ip_delta,
-        attr_delta,
-        plat_delta,
-    }
-}
+// NodeGradeBreakdown / evaluate_strict_node_grade 已外迁至 node_health_policy.rs 并通过顶部 pub use 兼容导出。
 
 /// 精确统计订阅节点账目（保证 `subscription_total_nodes == name_blocked_count + evaluated_nodes.len()` 严丝合缝）：
 /// 返回 `(subscription_total_nodes, name_blocked_count)`
@@ -3778,6 +3904,7 @@ pub fn is_guard_quic_reject_rule(rule_line: &str) -> bool {
         return false;
     };
     crate::preflight::gpt_rules::is_gpt_quic_reject_rule_compact(base)
+        || crate::preflight::agy_quic_rules::is_agy_quic_reject_rule_compact(base)
         || QUIC_REJECT_RULES
             .iter()
             .chain(CF_STRIPE_OPTIONAL_QUIC_REJECT_RULES.iter())
@@ -3988,7 +4115,9 @@ pub const GOOGLE_ANTI_DIRECT_DOMAINS: &[&str] = &[
 pub const AGY_GOOGLE_AI_DOMAINS: &[&str] = &[
     "antigravity.google",
     "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
     "daily-cloudcode-pa.sandbox.googleapis.com",
+    "aicode.googleapis.com",
     "generativelanguage.googleapis.com",
     "aistudio.google.com",
     "gemini.google.com",
@@ -4396,7 +4525,7 @@ fn normalize_rule_type(raw: &str) -> String {
 }
 
 /// 匹配 Mihomo `DOMAIN-WILDCARD` 表达式（支持 `+` / `*` 通配前缀或子域段）
-fn match_domain_wildcard(pattern: &str, domain: &str) -> bool {
+pub(crate) fn match_domain_wildcard(pattern: &str, domain: &str) -> bool {
     if pattern.is_empty() || domain.is_empty() {
         return false;
     }
@@ -4497,6 +4626,16 @@ fn opaque_ruleset_may_hijack_domain(rtype: &str, payload: &str, target: &str) ->
     false
 }
 
+fn match_domain_regex_fail_closed(pattern_raw: &str, target_lower: &str) -> bool {
+    !pattern_raw.is_empty()
+        && regex::RegexBuilder::new(pattern_raw)
+            .case_insensitive(true)
+            .size_limit(1 << 20)
+            .build()
+            .map(|re| re.is_match(target_lower))
+            .unwrap_or(true)
+}
+
 /// 模拟 Mihomo 自上而下首命中规则匹配（返回首个命中的代理/策略组名称，兼容 WILDCARD / REGEX / GEOSITE / RULE-SET 截胡审计）
 pub fn resolve_first_matching_rule_proxy(rules: &[Value], domain: &str) -> Option<String> {
     let target = domain.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -4505,13 +4644,8 @@ pub fn resolve_first_matching_rule_proxy(rules: &[Value], domain: &str) -> Optio
     }
     for r in rules {
         let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
-        let payload = r
-            .get("payload")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+        let payload_raw = r.get("payload").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let payload = payload_raw.trim_end_matches('.').to_ascii_lowercase();
         let proxy = r.get("proxy").and_then(|v| v.as_str()).unwrap_or("").trim();
         if proxy.is_empty() {
             continue;
@@ -4524,8 +4658,7 @@ pub fn resolve_first_matching_rule_proxy(rules: &[Value], domain: &str) -> Optio
             }
             "domainkeyword" => !payload.is_empty() && target.contains(&payload),
             "domainwildcard" => match_domain_wildcard(&payload, &target),
-            "domainregex" => !payload.is_empty()
-                && Regex::new(&payload).map(|re| re.is_match(&target)).unwrap_or(false),
+            "domainregex" => match_domain_regex_fail_closed(payload_raw, &target),
             "geosite" | "ruleset" => {
                 // 仅当排在前面的集合可能截胡且目标组不是 Claude-Fixed 时判定为首命中截胡
                 proxy != "Claude-Fixed" && opaque_ruleset_may_hijack_domain(&rtype, &payload, &target)
@@ -4566,13 +4699,8 @@ fn resolve_first_matching_rule_proxy_for_claude_proc(
     let proc_c = normalize_clash_rule_compact(proc_name);
     for r in rules {
         let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
-        let payload = r
-            .get("payload")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
+        let payload_raw = r.get("payload").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let payload = payload_raw.trim_end_matches('.').to_ascii_lowercase();
         let proxy = r.get("proxy").and_then(|v| v.as_str()).unwrap_or("").trim();
         if proxy.is_empty() {
             continue;
@@ -4585,12 +4713,7 @@ fn resolve_first_matching_rule_proxy_for_claude_proc(
             }
             "domainkeyword" => !payload.is_empty() && target.contains(&payload),
             "domainwildcard" => match_domain_wildcard(&payload, &target),
-            "domainregex" => {
-                !payload.is_empty()
-                    && Regex::new(&payload)
-                        .map(|re| re.is_match(&target))
-                        .unwrap_or(false)
-            }
+            "domainregex" => match_domain_regex_fail_closed(payload_raw, &target),
             "and" => {
                 let compact = normalize_clash_rule_compact(&payload);
                 // 排除纯 UDP 443 QUIC 规则，避免误把仅禁 UDP 443 的规则当成全协议遥测拦截
@@ -4617,35 +4740,42 @@ fn resolve_first_matching_rule_proxy_for_claude_proc(
     None
 }
 
-/// 递归解包 Mihomo 策略组链，获得当前实际落地节点名称（最多 8 层防循环）
+/// 递归解包 Mihomo 策略组链，获得当前实际落地节点名称（最多 8 层 + `visited` 判环；遇环、`all`-only 聚合组与超深组 Fail-Closed 返回空串）
 pub fn resolve_final_proxy_node(proxies: &HashMap<String, Value>, target: &str) -> String {
     let mut cur = target.trim().to_string();
+    let mut visited = std::collections::HashSet::with_capacity(8);
     for _ in 0..8 {
         if cur.is_empty()
-            || cur.eq_ignore_ascii_case("DIRECT")
-            || cur.eq_ignore_ascii_case("REJECT")
-            || cur.eq_ignore_ascii_case("REJECT-DROP")
-            || cur.eq_ignore_ascii_case("PASS")
+            || matches!(
+                cur.to_ascii_uppercase().as_str(),
+                "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+            )
         {
-            break;
+            return cur;
+        }
+        if !visited.insert(cur.clone()) {
+            return String::new();
         }
         let Some(entry) = proxies.get(&cur) else {
-            break;
+            return cur;
         };
-        let Some(next) = entry
-            .get("now")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            break;
+        let has_all = entry.get("all").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+        let Some(next) = entry.get("now").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            return if has_all { String::new() } else { cur };
         };
         if next == cur {
-            break;
+            return if has_all { String::new() } else { cur };
+        }
+        if visited.contains(next) {
+            return String::new();
         }
         cur = next.to_string();
     }
-    cur
+    if proxies.get(&cur).is_some_and(|e| e.get("all").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty())) {
+        String::new()
+    } else {
+        cur
+    }
 }
 
 fn is_reject_proxy(proxy: &str) -> bool {
@@ -4772,68 +4902,14 @@ pub fn audit_claude_rules(
         }
     }
 
-    // 6. ND-01：校验 Claude 核心域 QUIC (UDP 443) 禁用规则不仅存在，且顺序必须排在首个放行该域的规则之前（防放行规则提前吃掉 UDP 443 导致假绿灯）
+    // 6. RT-P1-4：Claude 核心域 QUIC (UDP 443) 禁用规则审计彻底复用 `quic_audit::has_ordered_domain_quic_reject`（消除松散 contains 与 Fail-Open 正则）
     for &quic_domain in &["anthropic.com", "claude.ai", "withpersona.com"] {
-        let quic_idx = rules.iter().position(|r| {
-            let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
-            let proxy = r.get("proxy").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let payload_low = r
-                .get("payload")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            rtype == "and"
-                && is_reject_proxy(proxy)
-                && payload_low.contains("udp")
-                && payload_low.contains("443")
-                && payload_low.contains(quic_domain)
-        });
-        let first_allow_idx = rules.iter().position(|r| {
-            let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
-            let proxy = r.get("proxy").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let payload_low = r
-                .get("payload")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            if is_reject_proxy(proxy) || proxy.is_empty() {
-                return false;
-            }
-            match rtype.as_str() {
-                "domain" => payload_low == quic_domain,
-                "domainsuffix" => {
-                    !payload_low.is_empty()
-                        && (quic_domain == payload_low
-                            || quic_domain.ends_with(&format!(".{payload_low}")))
-                }
-                "domainkeyword" => !payload_low.is_empty() && quic_domain.contains(&payload_low),
-                "domainwildcard" => match_domain_wildcard(&payload_low, quic_domain),
-                "domainregex" => !payload_low.is_empty()
-                    && Regex::new(&payload_low)
-                        .map(|re| re.is_match(quic_domain))
-                        .unwrap_or(false),
-                "geosite" | "ruleset" => opaque_ruleset_may_hijack_domain(&rtype, &payload_low, quic_domain),
-                "process" | "processname" => REQUIRED_CLAUDE_PROCESSES
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&payload_low)),
-                "and" => payload_low.contains(quic_domain),
-                "match" => true,
-                _ => false,
-            }
-        });
-        let covered_in_order = match (quic_idx, first_allow_idx) {
-            (Some(qi), Some(ai)) => qi < ai,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if !covered_in_order {
+        if !quic_audit::has_ordered_domain_quic_reject(rules, quic_domain) {
             report.quic_block_missing.push(quic_domain.to_string());
         }
     }
 
-    // 7. v5 运行态核验：确认 AGY 精准遥测拦截与 Google/AGY 关键域在运行态 /rules 已实际热重载生效（防磁盘已更但运行态未载入假绿）
+    // 7. v5 运行态核验：确认 AGY 精准遥测拦截、Google/AGY 关键域及全部 AGY QUIC 核心域在运行态 /rules 已实际热重载生效
     for &v5_domain in &["antigravity.google", "lens.l.google.com"] {
         if resolve_first_matching_rule_proxy(rules, v5_domain).as_deref() != Some("Claude-Fixed") {
             report.v5_google_agy_missing.push(v5_domain.to_string());
@@ -4842,20 +4918,16 @@ pub fn audit_claude_rules(
     let has_agy_tel_reject = rules.iter().any(|r| {
         let rtype = normalize_rule_type(r.get("type").and_then(|v| v.as_str()).unwrap_or(""));
         let proxy = r.get("proxy").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let payload_low = r
-            .get("payload")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        rtype == "and"
-            && is_reject_proxy(proxy)
-            && payload_low.contains("play.googleapis.com")
-            && payload_low.contains("antigravity.exe")
+        let payload_low = r.get("payload").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        rtype == "and" && is_reject_proxy(proxy) && payload_low.contains("play.googleapis.com") && payload_low.contains("antigravity.exe")
     });
     if !has_agy_tel_reject {
-        report
-            .v5_google_agy_missing
-            .push("AGY 遥测拦截(play.googleapis.com)".into());
+        report.v5_google_agy_missing.push("AGY 遥测拦截(play.googleapis.com)".into());
+    }
+    for &agy_quic_domain in quic_audit::AGY_QUIC_CORE_DOMAINS {
+        if !quic_audit::has_ordered_domain_quic_reject(rules, agy_quic_domain) {
+            report.v5_google_agy_missing.push(format!("AGY QUIC 禁用({agy_quic_domain} UDP 443)"));
+        }
     }
 
     report
@@ -4960,11 +5032,11 @@ mod tests {
     fn classifies_dual_ai_claude_and_gemini_probe_responses() {
         assert_eq!(
             classify_gemini_probe_response(200, "https://aistudio.google.com/welcome", "<html>AI Studio</html>"),
-            ("ok", "AGY ✓")
+            ("ok", "AGY 连通")
         );
         assert_eq!(
             classify_gemini_probe_response(400, "https://generativelanguage.googleapis.com/v1beta/models", r#"{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}"#),
-            ("ok", "AGY ✓")
+            ("ok", "AGY 连通")
         );
         assert_eq!(
             classify_gemini_probe_response(400, "https://generativelanguage.googleapis.com/v1beta/models", r#"{"error":{"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}"#),
@@ -4973,6 +5045,23 @@ mod tests {
         assert_eq!(
             classify_gemini_probe_response(302, "https://www.google.com.hk/?gws_rd=ssl", ""),
             ("cn_redirect", "AGY 限区")
+        );
+        // P2 #6：空响应体 HTTP 200 与 generativelanguage 非预期响应体绝不假绿为 AGY 连通
+        assert_eq!(
+            classify_gemini_probe_response(200, "https://generativelanguage.googleapis.com/v1beta/models", ""),
+            ("unknown", "AGY 待测")
+        );
+        assert_eq!(
+            classify_gemini_probe_response(200, "https://generativelanguage.googleapis.com/v1beta/models", "<html>portal</html>"),
+            ("unknown", "AGY 待测")
+        );
+        assert_eq!(
+            classify_gemini_probe_response(200, "https://aistudio.google.com/welcome", "   "),
+            ("unknown", "AGY 待测")
+        );
+        assert_eq!(
+            classify_gemini_probe_response(200, "https://generativelanguage.googleapis.com/v1beta/models", r#"{"models":[]}"#),
+            ("ok", "AGY 连通")
         );
         assert_eq!(
             classify_claude_probe_response(401, r#"{"type":"error","error":{"type":"authentication_error"}}"#),
@@ -5056,6 +5145,7 @@ mod tests {
                     (1300, "KR:3.36.xx.xx".into()),
                     (1400, "AU:172.105.xx.xx".into()),
                 ],
+                ..Default::default()
             },
         );
         // 清洗后 AU 仅剩同国 AU 记录，假漂移归零
@@ -5208,6 +5298,7 @@ mod tests {
             claude_probe_detail: "connect timeout".into(),
             gemini_status: "ok".into(),
             gemini_label: "AGY ✓".into(),
+            agy_country_code: String::new(),
             gpt_status: "ok".into(),
             gpt_label: "GPT ✓".into(),
             gpt_probe_detail: String::new(),
@@ -5216,10 +5307,12 @@ mod tests {
             claude_delay_ms: Some(90),
             multi_ip_pool: false,
             multi_ip_sample_count: 1,
+            exit_trace_success_count: 3,
             ipv6_leak_risk: false,
             ipv6_leak_detail: String::new(),
             verified_at_unix: now - age_secs,
             probe_schema_version: CURRENT_PROBE_SCHEMA_VERSION,
+            consecutive_offline_rounds: 0,
         };
         let fresh_offline = make_rec("offline", 120);
         let expired_offline = make_rec("offline", OFFLINE_DISK_TTL_SECS + 10);
@@ -5418,9 +5511,6 @@ mod tests {
         for &d in &["antigravity.google", "lens.l.google.com"] {
             upgraded_rules.push(serde_json::json!({"type": "DomainSuffix", "payload": d, "proxy": "Claude-Fixed"}));
         }
-        upgraded_rules.push(serde_json::json!({"type": "DomainSuffix", "payload": "challenges.cloudflare.com", "proxy": "天悦云"}));
-        upgraded_rules.push(serde_json::json!({"type": "Match", "payload": "", "proxy": "天悦云"}));
-
         let good_cfg = MihomoConfigs {
             mixed_port: 7897,
             ipv6: false,
@@ -5430,6 +5520,48 @@ mod tests {
             dns_ipv6: Some(false),
             find_process_mode: Some("strict".into()),
         };
+        // 未含 cloudcode-pa.googleapis.com QUIC 规则（哪怕存在相邻的 daily-cloudcode-pa.googleapis.com）时仍必须报缺口
+        let mut with_only_daily_quic = upgraded_rules.clone();
+        with_only_daily_quic.insert(0, serde_json::json!({
+            "type": "AND",
+            "payload": "((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com))",
+            "proxy": "REJECT"
+        }));
+        let rep_missing_agy_quic = audit_claude_rules(&with_only_daily_quic, Some(&proxies), Some(&good_cfg), true);
+        assert!(
+            rep_missing_agy_quic
+                .v5_google_agy_missing
+                .iter()
+                .any(|m| m.contains("cloudcode-pa.googleapis.com")),
+            "缺少精确 cloudcode-pa.googleapis.com QUIC 规则时不得被 daily-cloudcode-pa 子串绕过: {:?}",
+            rep_missing_agy_quic.v5_google_agy_missing
+        );
+        // 仅含单个 cloudcode-pa.googleapis.com 而缺失其余 AGY QUIC 核心域时仍必须报缺口（P2 #12a）
+        let mut with_only_cloudcode_quic = upgraded_rules.clone();
+        with_only_cloudcode_quic.push(serde_json::json!({
+            "type": "AND",
+            "payload": "((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,cloudcode-pa.googleapis.com))",
+            "proxy": "REJECT"
+        }));
+        let rep_partial_agy_quic = audit_claude_rules(&with_only_cloudcode_quic, Some(&proxies), Some(&good_cfg), true);
+        assert!(
+            rep_partial_agy_quic
+                .v5_google_agy_missing
+                .iter()
+                .any(|m| m.contains("aistudio.google.com")),
+            "仅含单个 AGY QUIC 域时必须检出其余核心域缺口: {:?}",
+            rep_partial_agy_quic.v5_google_agy_missing
+        );
+        for &agy_dom in quic_audit::AGY_QUIC_CORE_DOMAINS {
+            upgraded_rules.push(serde_json::json!({
+                "type": "AND",
+                "payload": format!("((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{agy_dom}))"),
+                "proxy": "REJECT"
+            }));
+        }
+        upgraded_rules.push(serde_json::json!({"type": "DomainSuffix", "payload": "challenges.cloudflare.com", "proxy": "天悦云"}));
+        upgraded_rules.push(serde_json::json!({"type": "Match", "payload": "", "proxy": "天悦云"}));
+
         let rep_ok = audit_claude_rules(&upgraded_rules, Some(&proxies), Some(&good_cfg), true);
         assert!(!rep_ok.has_hard_core_failure(), "升级后不应有核心失败: {:?}", rep_ok);
         assert!(!rep_ok.has_required_upgrade_gap(), "升级后不应有待升级缺口: {:?}", rep_ok.required_gap_messages());
@@ -5512,141 +5644,7 @@ mod tests {
         assert!(!evaluate_remote_ipv6_leak("US", None).0);
     }
 
-    #[test]
-    fn score02_strict_purity_grading_rewards_pure_fixed_and_caps_rotating_or_unverified() {
-        // 1. 已核验固定单 IP ISP 住宅节点（美西 175ms 延迟基础分 84，+5 ISP +3 固定单IP +2 双平台 = 94 分，「固定首选」）
-        let g_isp = evaluate_strict_node_grade(
-            "🇺🇸美国|原生住宅静态",
-            84,
-            Some(175),
-            true,
-            false,
-            false,
-            "ok",
-            "ok",
-            true,
-            false,
-            "isp",
-            false,
-            false,
-            false,
-            "",
-            0,
-        );
-        assert!(!g_isp.node_unusable);
-        assert_eq!((g_isp.ip_delta, g_isp.attr_delta, g_isp.plat_delta), (5, 3, 2));
-        assert!(g_isp.score >= 94, "固定单 IP ISP 节点得分应 >= 94，实际 {}", g_isp.score);
-        assert_eq!(g_isp.recommendation, "固定首选");
-
-        // 2. 已核验固定单 IP 常规机房节点（140ms 基础分 86，+0 机房 +3 固定单IP +2 双平台 = 91 分，「固定推荐」）
-        let g_fixed = evaluate_strict_node_grade(
-            "🇯🇵日本|东京专线01",
-            86,
-            Some(140),
-            true,
-            false,
-            false,
-            "ok",
-            "ok",
-            true,
-            false,
-            "hosting",
-            false,
-            false,
-            false,
-            "",
-            0,
-        );
-        assert!(!g_fixed.node_unusable);
-        assert!(g_fixed.score >= 90, "固定单 IP 机房得分应 >= 90，实际 {}", g_fixed.score);
-        assert_eq!(g_fixed.recommendation, "固定推荐");
-
-        // 3. 未深度核验的超低延迟节点（45ms 基础分高达 96，封顶 <= 82 分，自然排在已核验固定单 IP 节点之后）
-        let g_unv = evaluate_strict_node_grade(
-            "🇸🇬狮城1|高速节点",
-            96,
-            Some(45),
-            false,
-            false,
-            false,
-            "unknown",
-            "unknown",
-            false,
-            false,
-            "unknown",
-            false,
-            false,
-            false,
-            "",
-            0,
-        );
-        assert!(!g_unv.node_unusable);
-        assert!(g_unv.score <= 82, "未核验节点得分必须 <= 82，实际 {}", g_unv.score);
-        assert_eq!(g_unv.recommendation, "待深度核验");
-        assert!(g_isp.score > g_fixed.score && g_fixed.score > g_unv.score);
-
-        // 4. 合规跨区动态解锁池节点（如 US IPv4 + TW IPv6 轮询池）：无本地真实 IP 泄漏，适度扣 -9 分落在 80~86 安全可用区间
-        let samples_us_tw_pool = vec![
-            ("2602:fa4f:1d9:fc0f::5117".to_string(), "TW".to_string()),
-            ("2602:fa4f:1cb:609e::80f3".to_string(), "TW".to_string()),
-        ];
-        let summary = summarize_claude_trace_samples(&samples_us_tw_pool, "US").unwrap();
-        assert!(summary.multi_ip_pool);
-        assert_eq!(summary.sample_count, 2);
-        assert!(summary.split_risk);
-        assert!(summary.split_detail.contains("跨区分流"));
-
-        let g_pool = evaluate_strict_node_grade(
-            "🇺🇸美国1|流媒体AI",
-            92,
-            Some(120),
-            true,
-            false,
-            false,
-            "ok",
-            "ok",
-            true,
-            false,
-            "hosting",
-            false,
-            summary.multi_ip_pool,
-            summary.split_risk,
-            &summary.split_detail,
-            0,
-        );
-        assert!(!g_pool.node_unusable);
-        assert_eq!(g_pool.attr_delta, -9);
-        assert!(
-            (80..=86).contains(&g_pool.score),
-            "合规动态解锁池得分应落在 80~86 安全区间，实际 {}",
-            g_pool.score
-        );
-        assert!(g_fixed.score > g_pool.score, "固定单 IP 得分应高于动态池节点");
-        assert_eq!(g_pool.recommendation, "合规动态池");
-
-        // 5. 双栈漏入香港禁区（IPv4 在 US，但 claude.ai 双栈走 HK）：直接判不可用并移入隔离区（<= 25 分）
-        let g_hk = evaluate_strict_node_grade(
-            "🇺🇸美国|异常双栈",
-            90,
-            Some(110),
-            true,
-            false,
-            false,
-            "ok",
-            "ok",
-            true,
-            false,
-            "hosting",
-            false,
-            false,
-            true,
-            "Claude 出口落入禁区 HK",
-            0,
-        );
-        assert!(g_hk.node_unusable);
-        assert!(g_hk.score <= 25);
-        assert_eq!(g_hk.recommendation, "双栈禁区不可用");
-    }
+    // score02_strict_purity_grading_rewards_pure_fixed_and_caps_rotating_or_unverified 已迁至 node_health_policy_tests.rs
 
     #[test]
     fn v0418_redteam_transit_node_allowed_quic_order_enforced_and_wildcard_hijack_caught() {
@@ -5935,13 +5933,14 @@ mod tests {
             );
         }
 
-        // R5-P0-1 / R5-P1-2：严格 Fail-Closed 终端节点解析与不安全内置代理拦截负例
-        assert!(is_unsafe_mihomo_terminal_node("COMPATIBLE"));
-        assert!(is_unsafe_mihomo_terminal_node("PASS"));
-        assert!(is_unsafe_mihomo_terminal_node("REJECT-DROP"));
-        assert!(is_unsafe_mihomo_terminal_node("DIRECT"));
-        assert!(is_unsafe_mihomo_terminal_node("深港IEPL 01"));
+        // R5-P0-1 / R5-P1-2 / P2 #7-8：严格 Fail-Closed 终端节点解析、不安全内置代理、台湾冲突组合与 domainregex 一致性
+        for bad in ["GLOBAL", "COMPATIBLE", "PASS", "REJECT-DROP", "DIRECT", "深港IEPL 01", "Taiwan-CN-01", "Taiwan-MO", "🇨🇳台湾直连", "中国台湾"] {
+            assert!(is_unsafe_mihomo_terminal_node(bad), "必须拦截不安全终端/禁区冲突: {bad}");
+        }
         assert!(!is_unsafe_mihomo_terminal_node("🇺🇸美国1"));
+        assert!(!is_blocked_node_name("🇨🇳台湾2|流媒体AI"));
+        assert!(match_domain_regex_fail_closed(r"^\D+\.ai$", "claude.ai"));
+        assert!(match_domain_regex_fail_closed("[invalid-regex", "claude.ai"));
 
         let mut proxies = HashMap::new();
         // 1) 缺失起始组 -> None（绝不返回 Some("Claude-Fixed")）
@@ -5957,6 +5956,8 @@ mod tests {
             serde_json::json!({ "all": ["深港IEPL 01", "DIRECT"] }),
         );
         assert_eq!(resolve_terminal_proxy_node(&proxies, "Claude-Fixed"), None);
+        assert_eq!(resolve_final_proxy_node(&proxies, "Claude-Fixed"), "");
+        assert_eq!(resolve_final_proxy_node(&proxies, "COMPATIBLE"), "COMPATIBLE");
 
         // 3) 超 8 层深嵌套未到叶子 -> None
         let mut deep = HashMap::new();
@@ -5984,6 +5985,50 @@ mod tests {
             resolve_terminal_proxy_node(&ok_nested, "Claude-Fixed").as_deref(),
             Some("🇺🇸美国1")
         );
+    }
+
+    #[test]
+    fn rt_p1_2_lock_recheck_and_p2_4b_blocked_clears_agy_infer_verified() {
+        let mut live_proxies = HashMap::new();
+        live_proxies.insert("Claude-Fixed".into(), serde_json::json!({ "now": "🇺🇸节点A", "all": ["🇺🇸节点A", "🇯🇵节点B"] }));
+        assert!(is_proxies_snapshot_locked_on_node(&live_proxies, "Claude-Fixed", "🇺🇸节点A"));
+        assert!(!is_proxies_snapshot_locked_on_node(&live_proxies, "Claude-Fixed", "🇯🇵节点B"));
+        let mut item = NodeItem { name: "__test_hk_p2_4b".into(), region_code: "HK".into(), agy_infer_verified: true, ..Default::default() };
+        item = apply_agy_auth_to_node_item(item);
+        assert!(!item.agy_infer_verified, "非 verified_ok 或禁区覆盖时 agy_infer_verified 必须同步清零");
+        let mut newer = gpt_probe::unknown_dual_ai_result("");
+        newer.claude_status = "ok".into();
+        newer.verified_at_unix = 3000;
+        newer.probed_at_ms = 3_000_500;
+        let mut older = gpt_probe::unknown_dual_ai_result("");
+        older.claude_status = "offline".into();
+        older.verified_at_unix = 2900;
+        older.probed_at_ms = 2_900_500;
+        let mut same_ts_unknown = gpt_probe::unknown_dual_ai_result("");
+        same_ts_unknown.verified_at_unix = 3000;
+        same_ts_unknown.probed_at_ms = 3_000_900;
+        upsert_dual_ai_cache_monotonic("__test_mono_r2p17", newer);
+        upsert_dual_ai_cache_monotonic("__test_mono_r2p17", older);
+        upsert_dual_ai_cache_monotonic("__test_mono_r2p17", same_ts_unknown);
+        assert_eq!(dual_ai_cache().read().unwrap().get("__test_mono_r2p17").unwrap().claude_status, "ok");
+        assert!(has_definite_dual_ai_cache("__test_mono_r2p17"));
+        // P1-A5：VerifiedNodeGeo & RuntimeIntegrityObs 单调时间戳校验
+        upsert_verified_geo_monotonic("__test_geo_mono", VerifiedNodeGeo { country_code: "US".into(), masked_ip: "1.1.xx.xx".into(), asn_purity: "ISP".into(), risk_level: "isp".into(), risk_detail: String::new(), blocked_country: false, verified_at_unix: 4000, updated_at: Instant::now() });
+        upsert_verified_geo_monotonic("__test_geo_mono", VerifiedNodeGeo { country_code: "JP".into(), masked_ip: "2.2.xx.xx".into(), asn_purity: "机房".into(), risk_level: "hosting".into(), risk_detail: String::new(), blocked_country: false, verified_at_unix: 3900, updated_at: Instant::now() });
+        assert_eq!(verified_geo_cache().read().unwrap().get("__test_geo_mono").unwrap().country_code, "US");
+        upsert_runtime_integrity_monotonic("__test_rt_mono", RuntimeIntegrityObs { multi_ip_pool: true, multi_ip_sample_count: 3, exit_trace_success_count: 3, ipv6_leak_risk: false, ipv6_leak_detail: String::new(), verified_at_unix: 4000 });
+        upsert_runtime_integrity_monotonic("__test_rt_mono", RuntimeIntegrityObs { multi_ip_pool: false, multi_ip_sample_count: 1, exit_trace_success_count: 1, ipv6_leak_risk: false, ipv6_leak_detail: String::new(), verified_at_unix: 3900 });
+        assert!(runtime_integrity_cache().read().unwrap().get("__test_rt_mono").unwrap().multi_ip_pool);
+        // P2-3 & P2-5：词边界前缀防误判 & A->B->A 环路 Fail-Closed 返回空串
+        assert_eq!(extract_region_code("HK-01"), "HK");
+        assert_eq!(extract_region_code("HKG-01"), "GL");
+        assert_eq!(extract_region_code("USAGE-01"), "GL");
+        assert_eq!(extract_region_code("CAKE-01"), "GL");
+        assert_eq!(extract_region_code("DEAL-01"), "GL");
+        let mut cyc = HashMap::new();
+        cyc.insert("A".into(), serde_json::json!({ "now": "B", "all": ["B"] }));
+        cyc.insert("B".into(), serde_json::json!({ "now": "A", "all": ["A"] }));
+        assert_eq!(resolve_final_proxy_node(&cyc, "A"), "");
     }
 }
 

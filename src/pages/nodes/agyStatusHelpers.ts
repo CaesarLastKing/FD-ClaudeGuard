@@ -1,3 +1,4 @@
+import { asSafeStr, formatCleanNodeName } from "@/lib/protocol";
 import type { NodeItem, ToastMessage } from "@/types/guard";
 
 export interface AgyDisplayState {
@@ -27,24 +28,46 @@ export function formatRelativeVerifyTime(unixSec?: number, nowMs = Date.now()): 
   return `${Math.floor(diffSec / 86400)}天前`;
 }
 
+/** 判定节点是否具备 AGY 最小推理实测通过凭证（优先信任结构化 agyInferVerified，旧快照回退 detail 关键字） */
+export function hasAgyInferProof(n?: NodeItem): boolean {
+  if (!n) return false;
+  if (typeof n.agyInferVerified === "boolean") {
+    return n.agyInferVerified;
+  }
+  return asSafeStr(n.agyAuthDetail).includes("最小推理实测通过");
+}
+
 /** 根据实测登录状态与匿名回退状态，解析节点 AGY 展示模型 */
 export function resolveAgyDisplayState(
   n: NodeItem,
   nowMs = Date.now(),
   options?: { isCurUnavailable?: boolean }
 ): AgyDisplayState {
-  const status = (n.agyAuthStatus ?? "").trim();
+  const status = asSafeStr(n.agyAuthStatus).trim();
   const relTime = formatRelativeVerifyTime(n.agyAuthVerifiedAtUnix, nowMs);
-  const chainText = n.agyAuthExitChain?.trim()
-    ? `（出口链路：${n.agyAuthExitChain.trim()}）`
-    : "";
-  const detailText = n.agyAuthDetail?.trim() ? `\n详情：${n.agyAuthDetail.trim()}` : "";
+  const cleanNodeName = formatCleanNodeName(asSafeStr(n.name));
+  const chainTrim = formatCleanNodeName(asSafeStr(n.agyAuthExitChain));
+  const chainText = chainTrim ? `（出口链路：${chainTrim}）` : "";
+  const detailTrim = asSafeStr(n.agyAuthDetail).trim();
+  const detailText = detailTrim ? `\n详情：${detailTrim}` : "";
+  const curIpTrim = asSafeStr(n.maskedIp).trim();
+  const authIpTrim = asSafeStr(n.agyAuthExitIp).trim();
   const ipChangedNote =
-    n.maskedIp?.trim() &&
-    n.agyAuthExitIp?.trim() &&
-    n.maskedIp.trim() !== n.agyAuthExitIp.trim()
-      ? `\n提示：当前出口 IP（${n.maskedIp.trim()}）与上次实测时（${n.agyAuthExitIp.trim()}）不同，建议重验。`
+    curIpTrim && authIpTrim && curIpTrim !== authIpTrim
+      ? `\n提示：当前出口 IP（${curIpTrim}）与上次实测时（${authIpTrim}）不同，建议重验。`
       : "";
+
+  if (status === "infer_restricted" || n.agyInferRestricted === true) {
+    const ipTag = curIpTrim || authIpTrim || "当前出口 IP";
+    const inferDetail = asSafeStr(n.agyInferRestrictedDetail).trim() || detailTrim;
+    return {
+      kind: "chip",
+      chipTone: "fail",
+      label: "AGY 推理限区",
+      tip: `运行时实测推理受限（${relTime} · 出口 ${ipTag}）：配额可能通过但推理实测触发 400（User location is not supported），非本地分流泄漏，建议切换其他 IP 段节点。${inferDetail ? `\n详情：${inferDetail}` : ""}`,
+      testId: "agy-status-chip",
+    };
+  }
 
   if (status === "verified_ok") {
     if (options?.isCurUnavailable) {
@@ -56,26 +79,41 @@ export function resolveAgyDisplayState(
         testId: "agy-status-chip",
       };
     }
+    const hasInferProof = hasAgyInferProof(n);
     const baseTip = n.isCurrent
-      ? `已通过真实登录验证（${relTime}）：本机 agy.exe 准入通过且 Mihomo 确认流量命中当前节点 ${n.name}${chainText}（与灰色打勾的区别：这是真实账号验证通过，确实可用）。`
-      : `历史实测通过（${relTime}）：此前锁定该节点时真实登录准入通过${chainText}；切回锁定后可点右侧「验 AGY」复核。`;
+      ? hasInferProof
+        ? `已通过配额 + 最小推理真实验证（${relTime}）：本机 agy.exe 推理接口正常响应且 Mihomo 确认命中当前节点 ${cleanNodeName}${chainText}。`
+        : `已通过配额登录验证（${relTime} · 尚未完成最小推理实测）：本机 agy.exe usage 通过且 Mihomo 确认命中当前节点 ${cleanNodeName}${chainText}；不等同于「AGY 推理✓」，如需确认推理接口不触发 400，请点右侧「验 AGY」复核。`
+      : hasInferProof
+      ? `历史推理实测通过（${relTime}）：此前锁定该节点时已完成配额 + 最小推理准入验证${chainText}；切回锁定后可点右侧「验 AGY」复核。`
+      : `历史配额登录通过（${relTime} · 旧配额缓存）：此前仅完成配额登录验证、尚未执行最小推理实测${chainText}；不等同于「AGY 推理✓」，切回锁定后请点右侧「验 AGY」核验推理准入。`;
+    const isHostingOrProxy = n.riskLevel === "hosting" || n.riskLevel === "proxy";
+    const isQuotaOnlyHost =
+      !hasInferProof &&
+      /aicode\.googleapis\.com/i.test(detailTrim) &&
+      !/cloudcode-pa\.googleapis\.com/i.test(detailTrim);
+    const subject = n.isCurrent ? "当前节点" : "该节点";
+    const hostingNote =
+      !hasInferProof && (isHostingOrProxy || isQuotaOnlyHost)
+        ? `\n提醒：${subject}为机房/共享 IP 或仅命中配额域，Google 对模型推理的地区校验更严；请点「验 AGY」实测最小推理，若报 400 请换选 ISP 住宅节点。`
+        : "";
     return {
       kind: "verified_ok",
-      label: "AGY",
-      tip: `${baseTip}${ipChangedNote}`,
+      label: hasInferProof ? "AGY 推理" : "AGY",
+      tip: `${baseTip}${ipChangedNote}${hostingNote}`,
       testId: "agy-status-verified",
     };
   }
 
   if (status === "verified_restricted") {
-    const region = n.agyAuthRegion?.trim() || "";
+    const region = asSafeStr(n.agyAuthRegion).trim();
     const label = region ? `AGY 限区 · ${region}` : "AGY 限区";
     const regionNote = region ? `（Google 识别地区：${region}）` : "";
     return {
       kind: "chip",
       chipTone: "fail",
       label,
-      tip: `实测地区受限（${relTime}）：本机 AGY 登录请求返回地区受限${regionNote}，且 Mihomo 已确认命中 ${n.name}${chainText}。匿名重测不会覆盖此结论。${detailText}`,
+      tip: `实测地区受限（${relTime}）：本机 AGY 登录请求返回地区受限${regionNote}，且 Mihomo 已确认命中 ${cleanNodeName}${chainText}。匿名重测不会覆盖此结论。${detailText}`,
       testId: "agy-status-chip",
     };
   }
@@ -95,7 +133,7 @@ export function resolveAgyDisplayState(
       kind: "chip",
       chipTone: "warn",
       label: "AGY 出口未确认",
-      tip: `未能通过 Mihomo 确认流量命中当前锁定节点 ${n.name}，未写入通过或限区结论。${detailText}`,
+      tip: `未能通过 Mihomo 确认流量命中当前锁定节点 ${cleanNodeName}，未写入通过或限区结论。${detailText}`,
       testId: "agy-status-chip",
     };
   }
@@ -125,14 +163,14 @@ export function resolveAgyDisplayState(
 
 /** 无实测登录结论时，按匿名探测结果回退展示灰勾或状态胶囊 */
 function resolveFallbackAnonAgyState(n: NodeItem): AgyDisplayState {
-  const gs = n.geminiStatus ?? "unknown";
-  const gl = n.geminiLabel ?? "";
+  const gs = asSafeStr(n.geminiStatus).trim() || "unknown";
+  const gl = asSafeStr(n.geminiLabel);
 
   if (gs === "ok") {
     return {
       kind: "reachable",
-      label: "AGY",
-      tip: "仅匿名接口可达（未验证账号准入）：匿名检测未见送中/403，但未走本机 AGY 真实登录验证，不代表实际一定可用。锁定为当前节点后，可点击右侧「验 AGY」核验。",
+      label: "AGY 连通",
+      tip: "仅匿名网络可达（未验 AGY 推理准入；机场分流或机房 IP 仍可能触发 400 地区不支持）。锁定为当前节点后，点击右侧「验 AGY」执行配额 + 最小推理实测。",
       testId: "agy-status-reachable",
     };
   }
@@ -178,24 +216,37 @@ export function buildAgyVerifyOutcomeToast(
   curNode: NodeItem | undefined,
   currentNodeName: string
 ): AgyVerifyToastOutcome {
-  const nodeName = curNode?.name || currentNodeName || "当前锁定节点";
-  const status = (curNode?.agyAuthStatus ?? "").trim();
-  const detail = curNode?.agyAuthDetail?.trim() || "";
-  const chain = curNode?.agyAuthExitChain?.trim()
-    ? `（出口：${curNode.agyAuthExitChain.trim()}）`
-    : "";
+  const nodeName = formatCleanNodeName(curNode?.name || currentNodeName || "") || "当前锁定节点";
+  const status = asSafeStr(curNode?.agyAuthStatus).trim();
+  const detail = asSafeStr(curNode?.agyAuthDetail).trim();
+  const chainTrim = formatCleanNodeName(asSafeStr(curNode?.agyAuthExitChain));
+  const chain = chainTrim ? `（出口：${chainTrim}）` : "";
+
+  if (status === "infer_restricted" || curNode?.agyInferRestricted === true) {
+    const ipTag = asSafeStr(curNode?.maskedIp).trim() || asSafeStr(curNode?.agyAuthExitIp).trim() || "当前出口 IP";
+    const inferDetail = asSafeStr(curNode?.agyInferRestrictedDetail).trim() || detail;
+    return {
+      ok: false,
+      title: "AGY 运行时推理限区",
+      body: `「${nodeName}」（出口 ${ipTag}）配额可能通过但推理实测触发 400（User location is not supported），非本地分流泄漏，建议切换其他 IP 段节点。${inferDetail ? ` 详情：${inferDetail}` : ""}`,
+      type: "danger",
+    };
+  }
 
   if (status === "verified_ok") {
+    const inferOk = hasAgyInferProof(curNode);
     return {
       ok: true,
-      title: "AGY 真实登录验证通过",
-      body: `「${nodeName}」已通过本机 agy.exe 准入且 Mihomo 确认出口${chain} → 绿勾 ✓ AGY`,
+      title: inferOk ? "AGY 推理准入验证通过" : "AGY 配额登录验证通过",
+      body: inferOk
+        ? `「${nodeName}」已通过配额与最小推理实测且 Mihomo 确认出口${chain} → 绿勾 ✓ AGY 推理`
+        : `「${nodeName}」仅通过本机 agy.exe 配额登录准入（未含最小推理实测）且 Mihomo 确认出口${chain} → 绿勾 ✓ AGY`,
       type: "ok",
     };
   }
 
   if (status === "verified_restricted") {
-    const region = curNode?.agyAuthRegion?.trim();
+    const region = asSafeStr(curNode?.agyAuthRegion).trim();
     const regionTag = region ? `（地区：${region}）` : "";
     return {
       ok: false,
@@ -249,7 +300,7 @@ export function buildAgyVerifyOutcomeToast(
   };
 }
 
-/** 判定启动完成时是否应静默发起一次当前锁定节点 AGY 验真（排除断网/禁区/离线/忙碌态，防止卡 25s 阻塞救灾） */
+/** 判定启动完成时是否应静默发起一次当前锁定节点 AGY 验真（排除断网/禁区/离线/已知推理限区/忙碌态，防止卡 25s 阻塞救灾或无收益调用） */
 export function canAutoVerifyAgyOnBootstrap(
   report: { connected: boolean; currentNode: string; nodes: NodeItem[] },
   nodeDown: boolean,
@@ -261,6 +312,8 @@ export function canAutoVerifyAgyOnBootstrap(
   return (
     !cur.blocked &&
     !cur.cfBlocked &&
+    !cur.agyInferRestricted &&
+    cur.agyAuthStatus !== "infer_restricted" &&
     typeof cur.delayMs === "number" &&
     cur.claudeStatus !== "offline" &&
     cur.claudeStatus !== "blocked" &&

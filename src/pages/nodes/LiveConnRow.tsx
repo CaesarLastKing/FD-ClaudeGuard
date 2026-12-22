@@ -1,4 +1,5 @@
 import type { MouseEvent } from "react";
+import { asSafeStr, formatCleanNodeName } from "@/lib/protocol";
 import { getAiPlatformLabel, resolveConnAiPlatform } from "@/pages/nodes/gptStatusHelpers";
 import {
   formatChainSummary,
@@ -34,7 +35,9 @@ const ellipsisStyle: React.CSSProperties = {
 function buildConnRowModel(c: ClaudeConn, nowMs: number, groupName: string, acked: boolean) {
   const isRejected = isConnRejected(c);
   const isEnded = Boolean(c.endedAtMs);
-  const cleanHost = formatDisplayHost(c.host);
+  const rawHost = asSafeStr(c.host);
+  const safeHost = formatCleanNodeName(rawHost);
+  const cleanHost = formatCleanNodeName(asSafeStr(formatDisplayHost(rawHost)));
   const surface = resolveConnClientSurface(c);
   const platform = resolveConnAiPlatform(c);
   const platformLabel = getAiPlatformLabel(platform);
@@ -43,15 +46,17 @@ function buildConnRowModel(c: ClaudeConn, nowMs: number, groupName: string, acke
   const chainInfo = formatChainSummary(c, groupName, isRejected);
   const durText = formatConnDuration(c, c.endedAtMs ?? nowMs, isRejected);
   const endedLabel = c.endedAtMs ? formatEndedAgo(c.endedAtMs, nowMs) : null;
-  const purposeLabel = c.purposeLabel || "业务连接";
-  const purposeDetail = c.purposeDetail || c.action;
-  const hostTip = `完整目标：${c.host}\n归属平台：${platformLabel}\n连接来源：${surface.tipDesc}`;
+  const purposeLabel = formatCleanNodeName(asSafeStr(c.purposeLabel)) || "业务连接";
+  const purposeDetail = formatCleanNodeName(asSafeStr(c.purposeDetail)) || formatCleanNodeName(asSafeStr(c.action));
+  const safeTime = formatCleanNodeName(asSafeStr(c.time));
+  const bytesLabel = formatCleanNodeName(asSafeStr(c.bytesLabel));
+  const hostTip = `完整目标：${safeHost}\n归属平台：${platformLabel}\n连接来源：${surface.tipDesc}`;
   const purposeTip = `${platformLabel} · ${domainKind === "core" ? "核心域" : "附属域"} · ${purposeLabel}\n${purposeDetail}`;
   const durTip = isRejected
-    ? `触发时刻：${c.time}\n该连接已被规则即时阻断，未建立实际传输。`
+    ? `触发时刻：${safeTime}\n该连接已被规则即时阻断，未建立实际传输。`
     : isEnded
-    ? `建连时刻：${c.time}（已结束 · ${endedLabel}）\n本次持续 ${durText}，累计流量 ${c.bytesLabel}。`
-    : `建连时刻：${c.time}\n当前持续时长 ${durText}，累计流量 ${c.bytesLabel}。`;
+    ? `建连时刻：${safeTime}（已结束 · ${endedLabel}）\n本次持续 ${durText}，累计流量 ${bytesLabel}。`
+    : `建连时刻：${safeTime}\n当前持续时长 ${durText}，累计流量 ${bytesLabel}。`;
   const pillCls = c.anomaly
     ? acked
       ? "guard-chip-neutral"
@@ -74,6 +79,7 @@ function buildConnRowModel(c: ClaudeConn, nowMs: number, groupName: string, acke
     endedLabel,
     purposeLabel,
     purposeDetail,
+    bytesLabel,
     hostTip,
     purposeTip,
     durTip,
@@ -274,7 +280,7 @@ export function LiveConnRow(props: LiveConnRowProps) {
             <span>{vm.isEnded ? vm.endedLabel : vm.durText}</span>
           </div>
           <div className="row-sub" style={ellipsisStyle}>
-            {vm.isEnded ? `${vm.durText} · ${c.bytesLabel}` : c.bytesLabel}
+            {vm.isEnded ? `${vm.durText} · ${vm.bytesLabel}` : vm.bytesLabel}
           </div>
         </div>
       </div>

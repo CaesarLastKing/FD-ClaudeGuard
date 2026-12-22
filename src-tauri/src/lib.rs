@@ -29,7 +29,8 @@ use crate::killswitch::safety::{read_rwlock_recover, write_rwlock_recover};
 use crate::killswitch::{
     apply_fetched_live_connections, apply_killswitch_activated_to_snapshot,
     apply_killswitch_cleared_to_snapshot, auto_cut_severe_leaks_on,
-    cleanup_all_guard_firewall_rules, close_all_live_claude_connections_on,
+    cleanup_all_guard_firewall_rules, try_close_all_live_claude_connections_except_node_on,
+    try_close_all_live_claude_connections_on,
     close_mihomo_connection, format_killswitch_alert_copy, format_killswitch_hud_message,
     has_active_guard_firewall_rules,
     has_active_wake_rules, is_killswitch_triggering, recompute_after_close_connection,
@@ -116,6 +117,12 @@ pub struct SwitchNodeResult {
     pub message: String,
     pub report: PreflightReport,
     pub snapshot: GuardSnapshot,
+    #[serde(default)]
+    pub config_persisted: Option<bool>,
+    #[serde(default)]
+    pub cleanup_failed: Option<bool>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -950,7 +957,7 @@ fn ensure_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
 
 /// 带 EVENT_DEDUP_WINDOW_MS (60489ms) 去重的系统原生高优/预警通知分发器
 /// critical 级不可静音，即使悬浮窗隐藏也强制触发 Windows 原生通知
-fn dispatch_native_alert(
+pub(crate) fn dispatch_native_alert(
     app: &AppHandle,
     state: &AppState,
     dedup_key: &str,
@@ -2056,7 +2063,185 @@ async fn verify_agy_for_current_node(
     crate::mihomo::agy_auth_verify::run_verify_agy_command(&state.preflight_gate, force.unwrap_or(true), auto_silent.unwrap_or(false)).await
 }
 
+#[tauri::command]
+async fn clear_agy_infer_restriction(
+    window: tauri::WebviewWindow,
+    node_name: String,
+    exit_ip: String,
+) -> Result<bool, String> {
+    ensure_main_window_caller(&window, "clear_agy_infer_restriction")?;
+    let (node_c, ip_c) = (node_name.clone(), exit_ip.clone());
+    let cleared = tokio::task::spawn_blocking(move || {
+        crate::mihomo::agy_infer_guard::clear_active_infer_restriction(&node_c, &ip_c)
+    })
+    .await
+    .map_err(|e| format!("清除 AGY 推理限区任务异常: {e}"))?;
+    let sanitize_log = |s: &str| -> String {
+        s.replace(['\r', '\n'], " ").chars().take(128).collect()
+    };
+    logger::log_info(
+        "nodes",
+        format!(
+            "清除 AGY 推理限区标记: node={} exit_ip={} cleared={cleared}",
+            sanitize_log(&node_name),
+            sanitize_log(&exit_ip)
+        ),
+    );
+    Ok(cleared)
+}
+
 static MANUAL_NODE_SWITCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwitchNodeOutcome {
+    switched: bool,
+    config_persisted: bool,
+    cleanup_failed: bool,
+    warnings: Vec<String>,
+    message: String,
+}
+
+/// 纯函数：根据最终读回节点、提交快照节点以及同步/写盘/连接清理状态判定切节点真实结果（防外部切回或静默失败伪报成功）
+fn evaluate_switch_node_outcome(
+    target: &str,
+    readback_node: &str,
+    committed_node: &str,
+    sync_ok: bool,
+    save_ok: bool,
+    cleanup_ok: bool,
+) -> SwitchNodeOutcome {
+    let target = target.trim();
+    let readback = readback_node.trim();
+    let committed = committed_node.trim();
+    let mut warnings = Vec::new();
+    if !sync_ok {
+        warnings.push("Clash 策略组或配置文件同步未完全成功".to_string());
+    }
+    if !save_ok {
+        warnings.push("本地锁定配置写盘失败（重启后可能回退）".to_string());
+    }
+    if !cleanup_ok {
+        warnings.push("旧节点残留连接查询或清理存在失败".to_string());
+    }
+    let config_persisted = sync_ok && save_ok;
+    let cleanup_failed = !cleanup_ok;
+
+    let readback_mismatch = !readback.is_empty() && readback != target;
+    let committed_mismatch = committed != target;
+    if readback_mismatch || committed_mismatch {
+        let actual = if readback_mismatch {
+            readback
+        } else if !committed.is_empty() {
+            committed
+        } else {
+            "未知"
+        };
+        let mut msg = format!("切点读回不一致：期望 {target}，实际仍为 {actual}");
+        if !warnings.is_empty() {
+            msg.push_str(&format!("（附加告警：{}）", warnings.join("；")));
+        }
+        return SwitchNodeOutcome {
+            switched: false,
+            config_persisted,
+            cleanup_failed,
+            warnings,
+            message: msg,
+        };
+    }
+
+    let message = if warnings.is_empty() {
+        format!("已切换锁定节点至 {target} 并完成真实出口与风控核验。")
+    } else {
+        format!("运行态已切换至 {target}，但存在部分告警：{}。", warnings.join("；"))
+    };
+    SwitchNodeOutcome {
+        switched: true,
+        config_persisted,
+        cleanup_failed,
+        warnings,
+        message,
+    }
+}
+
+/// 执行切点前后连接清理、策略组切换、全端同步与本地配置落盘，返回 `(sync_ok, save_ok, cleanup_ok)`
+async fn apply_switch_and_persist_config(
+    state: &State<'_, AppState>,
+    ep: &crate::mihomo::MihomoEndpoint,
+    target_group: &str,
+    name: &str,
+) -> Result<(bool, bool, bool), String> {
+    let mut cleanup_ok = true;
+    // P1-A6：切换策略组前先并发掐断旧节点活跃长连接，彻底消除双 IP 并发窗口，并区分查询/清理失败与 0 残留
+    let closed_before = match try_close_all_live_claude_connections_on(ep).await {
+        Ok(n) => n,
+        Err(e) => {
+            cleanup_ok = false;
+            logger::log_warn("nodes", format!("切节点至 {name} 前清理旧连接失败：{e}"));
+            0
+        }
+    };
+    // ND-02：标记本次为软件内主动合法切换，避免 1s 哨兵误判为外部/订阅静默偷换
+    record_intentional_node_switch(name);
+    select_proxy_in_group(ep, target_group, name).await?;
+    // P1-C4 / R2-P1-12：紧贴 select_proxy_in_group 成功后立即掐断 chains 不含新节点的漏网旧连接（含 Claude 与 Google/AGY）
+    let closed_after = match try_close_all_live_claude_connections_except_node_on(ep, Some(name)).await {
+        Ok(n) => n,
+        Err(e) => {
+            cleanup_ok = false;
+            logger::log_warn("nodes", format!("切节点至 {name} 后清理残留连接失败：{e}"));
+            0
+        }
+    };
+    // T-102：清连接后再同步更新 Clash 顶层主策略组与 profiles.yaml，失败单独留痕与上报
+    let sync_ok = match crate::preflight::sync_clash_selection_everywhere(ep, name).await {
+        Ok(_) => true,
+        Err(e) => {
+            logger::log_warn("nodes", format!("同步 Clash 策略组与配置失败：{e}"));
+            false
+        }
+    };
+    let closed_stale = closed_before + closed_after;
+    if closed_stale > 0 {
+        logger::log_info(
+            "nodes",
+            format!("切节点至 {name} 前后已主动掐断 {closed_stale} 条旧节点残留长连接（含 Claude 与 Google/AGY），防止双 IP 并发"),
+        );
+    }
+    #[cfg(windows)]
+    {
+        crate::cmd_obs::swallow("lib", "switch_locked_node", "spawn_blocking", tokio::task::spawn_blocking(|| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            crate::cmd_obs::swallow("lib", "switch_locked_node", "ipconfig", crate::config::system_command("ipconfig")
+                .creation_flags(CREATE_NO_WINDOW)
+                .arg("/flushdns")
+                .status());
+        })
+        .await);
+    }
+    // 用户在软件内主动点击「切换锁定」时，同步更新主力节点基线、清空旧 IP 基线并校准新节点漂移历史
+    crate::mihomo::reset_node_drift_history(name);
+    crate::preflight::clear_contaminated_node_if_switched(name);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let save_ok = match state.config.write() {
+        Ok(mut guard) => {
+            guard.locked_node_for_ip = Some(name.to_string());
+            guard.locked_landing_ip = None;
+            match save_config(&state.config_path, &guard) {
+                Ok(()) => true,
+                Err(e) => {
+                    logger::log_warn("nodes", format!("持久化锁定节点配置失败：{e}"));
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            logger::log_warn("nodes", format!("写入配置锁失败，无法持久化锁定节点：{e}"));
+            false
+        }
+    };
+    Ok((sync_ok, save_ok, cleanup_ok))
+}
 
 #[tauri::command]
 async fn switch_locked_node(
@@ -2121,58 +2306,24 @@ async fn switch_locked_node(
     if use_kill_hold {
         acquire_kill_hold_tx(&app, &state, &format!("正在切换锁定节点至 {name}"));
     }
-    // P1-A6：切换策略组前先并发掐断旧节点活跃长连接，彻底消除双 IP 并发窗口
-    let closed_before = close_all_live_claude_connections_on(&ep).await;
-    // ND-02：标记本次为软件内主动合法切换，避免 1s 哨兵误判为外部/订阅静默偷换
-    record_intentional_node_switch(&name);
-    let select_res = select_proxy_in_group(&ep, &target_group, &name).await;
-    if let Err(err) = select_res {
-        if use_kill_hold {
-            release_kill_hold_tx(&app, &state, Some(cfg.kill_hold_seconds));
+    let (sync_ok, save_ok, cleanup_ok) = match apply_switch_and_persist_config(&state, &ep, &target_group, &name).await {
+        Ok(flags) => flags,
+        Err(err) => {
+            if use_kill_hold {
+                release_kill_hold_tx(&app, &state, Some(cfg.kill_hold_seconds));
+            }
+            return Err(crate::cmd_obs::err("switch_locked_node", err));
         }
-        return Err(crate::cmd_obs::err("switch_locked_node", err));
-    }
-    // T-102：用户在软件内手动切换节点时，同步更新 Clash 顶层主策略组与 profiles.yaml selected[0]=Claude-Fixed，确保两端 100% 一致
-    crate::cmd_obs::swallow("lib", "switch_locked_node", "sync_clash_selection_everywhere", crate::preflight::sync_clash_selection_everywhere(&ep, &name).await);
-    // R2-P1-12 / P1-A6：切完后二次仅掐 chains 不含新节点的漏网旧连接（不误掐刚建的新连接）并静默刷新 DNS 缓存
-    let closed_after =
-        crate::killswitch::close_all_live_claude_connections_except_node_on(&ep, Some(&name))
-            .await;
-    let closed_stale = closed_before + closed_after;
-    if closed_stale > 0 {
-        logger::log_info(
-            "nodes",
-            format!("切节点至 {name} 前后已主动掐断 {closed_stale} 条旧节点残留长连接，防止双 IP 并发"),
-        );
-    }
-    #[cfg(windows)]
-    {
-        crate::cmd_obs::swallow("lib", "switch_locked_node", "spawn_blocking", tokio::task::spawn_blocking(|| {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            crate::cmd_obs::swallow("lib", "switch_locked_node", "ipconfig", crate::config::system_command("ipconfig")
-                .creation_flags(CREATE_NO_WINDOW)
-                .arg("/flushdns")
-                .status());
-        })
-        .await);
-    }
-    // 用户在软件内主动点击「切换锁定」时，同步更新主力节点基线、清空旧 IP 基线并校准新节点漂移历史（绝不把切节点算成漂移）
-    crate::mihomo::reset_node_drift_history(&name);
-    crate::preflight::clear_contaminated_node_if_switched(&name);
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    };
     let mut cfg_updated = cfg.clone();
     cfg_updated.locked_node_for_ip = Some(name.clone());
     cfg_updated.locked_landing_ip = None;
-    if let Ok(mut guard) = state.config.write() {
-        guard.locked_node_for_ip = Some(name.clone());
-        guard.locked_landing_ip = None;
-        crate::cmd_obs::swallow("lib", "switch_locked_node", "save_config", save_config(&state.config_path, &guard));
-    }
     // 切换后立即对新锁定节点发起 100% 真实深度核验 + ND-06 多 IP 轮询池与远程 IPv6 逃逸轻验伤并落盘
     let mixed_port = fetch_configs(&ep).await.map(|c| c.mixed_port).unwrap_or(7890);
     tokio::time::sleep(Duration::from_millis(220)).await;
     let _ = probe_single_node_deep_via_proxy_with_integrity(&name, mixed_port, true).await; // swallow-ok: 返回探测记录，失败已由探测模块留痕
+    // P1-2 防慢切点竞态：深测结束后二次续期主动切节点宽限，防止在 snapshot 尚未刷新前误将新节点 400 归因旧节点
+    record_intentional_node_switch(&name);
     let started_proc_seq = mark_preflight_started(&state);
     let cur_procs = list_claude_processes().len() as u32;
     let mut bundle = run_all_preflight_checks(&cfg_updated, cur_procs).await;
@@ -2195,13 +2346,28 @@ async fn switch_locked_node(
         Vec::new(),
     )
     .await;
+    let readback_node = fetch_proxy_group_now(&ep, &target_group).await.unwrap_or_default();
+    let outcome = evaluate_switch_node_outcome(
+        &name,
+        &readback_node,
+        &committed.current_node,
+        sync_ok,
+        save_ok,
+        cleanup_ok,
+    );
+    if !outcome.switched {
+        logger::log_warn("nodes", format!("切节点读回核验未通过：{target_group} -> {}", outcome.message));
+    }
 
     Ok(SwitchNodeResult {
-        switched: true,
-        node_name: name.clone(),
-        message: format!("已将 {target_group} 切换至 {name} 并完成真实出口与风控核验。"),
+        switched: outcome.switched,
+        node_name: name,
+        message: outcome.message,
         report: bundle.report,
         snapshot: committed,
+        config_persisted: Some(outcome.config_persisted),
+        cleanup_failed: Some(outcome.cleanup_failed),
+        warnings: outcome.warnings,
     })
 }
 
@@ -4023,8 +4189,61 @@ async fn audit_startup_items(_state: State<'_, AppState>) -> Result<StartupAudit
     .map_err(|e| crate::cmd_obs::err("audit_startup_items", format!("启动项审计调度失败: {e}")))
 }
 
+const FRONTEND_LOG_WINDOW: Duration = Duration::from_secs(10);
+const FRONTEND_LOG_WINDOW_MAX: u32 = 60;
+
+struct FrontendLogRateState {
+    window_start: Option<Instant>,
+    count: u32,
+    dropped: u32,
+}
+
+static FRONTEND_LOG_RATE: std::sync::Mutex<FrontendLogRateState> =
+    std::sync::Mutex::new(FrontendLogRateState {
+        window_start: None,
+        count: 0,
+        dropped: 0,
+    });
+
+/// 评估前端日志写入速率窗口（每 10 秒上限 60 条），超限静默丢弃并按周期汇总丢弃数，防渲染死循环打满日志盘
+fn check_frontend_log_rate_limit(state: &mut FrontendLogRateState, now: Instant) -> (bool, u32) {
+    let expired = state
+        .window_start
+        .is_none_or(|start| now.saturating_duration_since(start) >= FRONTEND_LOG_WINDOW);
+    let prev_dropped = if expired {
+        let dropped = state.dropped;
+        state.window_start = Some(now);
+        state.count = 0;
+        state.dropped = 0;
+        dropped
+    } else {
+        0
+    };
+    if state.count < FRONTEND_LOG_WINDOW_MAX {
+        state.count += 1;
+        (true, prev_dropped)
+    } else {
+        state.dropped = state.dropped.saturating_add(1);
+        (false, prev_dropped)
+    }
+}
+
 #[tauri::command]
 fn log_frontend_event(level: String, module: String, message: String) {
+    let (allowed, prev_dropped) = {
+        let mut guard = FRONTEND_LOG_RATE.lock().unwrap_or_else(|e| e.into_inner());
+        check_frontend_log_rate_limit(&mut guard, Instant::now())
+    };
+    if prev_dropped > 0 {
+        logger::write_log(
+            "WARN",
+            "ui:rate_limit",
+            &format!("上一 10s 周期前端日志超限（上限 {FRONTEND_LOG_WINDOW_MAX} 条/10s），已静默丢弃 {prev_dropped} 条"),
+        );
+    }
+    if !allowed {
+        return;
+    }
     let norm = match level.to_uppercase().as_str() {
         "ERROR" => "ERROR",
         "WARN" => "WARN",
@@ -4040,12 +4259,16 @@ fn log_frontend_event(level: String, module: String, message: String) {
     } else {
         clean_mod
     };
-    // 限长至 4096 字节并安全按 UTF-8 字符边界截断，防超大前端载荷刷爆本地日志盘
+    // 限长至 4096 字节并安全按 UTF-8 字符边界截断，同时将 C0/C1 控制字符（如 \r/\n/\0）替换为空格防日志伪造注入
     let mut end = message.len().min(4096);
     while end > 0 && !message.is_char_boundary(end) {
         end -= 1;
     }
-    logger::write_log(norm, &format!("ui:{safe_mod}"), &message[..end]);
+    let safe_msg: String = message[..end]
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    logger::write_log(norm, &format!("ui:{safe_mod}"), &safe_msg);
 }
 
 #[tauri::command]
@@ -7040,6 +7263,9 @@ fn spawn_background_engines(app: AppHandle) {
         }
     });
 
+    // 3.5 AGY 推理 400 被动哨兵（启动即刻 spawn_blocking 预热游标，随后每 15s spawn_blocking 增量扫描）
+    crate::mihomo::agy_infer_guard::spawn_agy_infer_guard_task(app.clone());
+
     // 4. 启动自动静默节点预核验（首检完成后再触发，严禁在首检并发期间切用户 Clash 节点）
     let app_preaudit = app;
     tauri::async_runtime::spawn(async move {
@@ -7719,10 +7945,12 @@ async fn get_cached_app_update() -> Option<crate::updater::AppUpdateInfo> {
 /// 检查 GitHub Releases 自动更新（优先复用本机 Clash 动态代理，失败回退直连；force=false 时严格遵守 4h 持久化节流）
 #[tauri::command]
 async fn check_app_update(
+    window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<crate::updater::AppUpdateInfo, String> {
+    ensure_main_window_caller(&window, "check_app_update")?;
     let clash_port = state
         .snapshot
         .read()
@@ -8720,7 +8948,9 @@ fn handle_hud_window_moved(app_handle: &AppHandle, pos: PhysicalPosition<i32>) {
     let Some(state) = app_handle.try_state::<AppState>() else {
         return;
     };
-    if state.hud_dock_animating.load(Ordering::SeqCst) {
+    if state.hud_dock_animating.load(Ordering::SeqCst)
+        || crate::hud_window::is_within_hud_dock_anim_settle(200)
+    {
         return;
     }
     if state.config.try_read().is_ok_and(|cfg| cfg.hud_edge_docked) {
@@ -9213,6 +9443,7 @@ pub fn run() {
             safe_launch_claude,
             get_nodes_and_quality,
             verify_agy_for_current_node,
+            clear_agy_infer_restriction,
             get_deep_audit_status,
             start_deep_node_audit,
             retest_current_locked_node,
@@ -10335,6 +10566,53 @@ mod window_size_tests {
         // 排空后无新静默则返回 None，总累计保持不变
         assert!(stats.drain_period_summary().is_none());
         assert_eq!(stats.total_suppressed(), 3);
+    }
+
+    #[test]
+    fn p1_5_evaluate_switch_node_outcome_covers_readback_persist_and_cleanup() {
+        // 1. PUT 后被外部切回旧节点：必须返回 switched=false 且明确报读回不一致
+        let reverted = super::evaluate_switch_node_outcome(
+            "US-NEW", "US-OLD", "US-OLD", true, true, true,
+        );
+        assert!(!reverted.switched);
+        assert!(reverted.message.contains("读回不一致"));
+        assert!(reverted.message.contains("US-NEW") && reverted.message.contains("US-OLD"));
+
+        // 2. 策略组读回一致但预检快照仍停留在旧节点：同样不得报成功
+        let snap_stale = super::evaluate_switch_node_outcome(
+            "US-NEW", "US-NEW", "US-OLD", true, true, true,
+        );
+        assert!(!snap_stale.switched);
+        assert!(snap_stale.message.contains("读回不一致"));
+
+        // 3. 运行态成功但写盘失败：switched=true、config_persisted=false 且附带告警
+        let save_fail = super::evaluate_switch_node_outcome(
+            "US-NEW", "US-NEW", "US-NEW", true, false, true,
+        );
+        assert!(save_fail.switched);
+        assert!(!save_fail.config_persisted);
+        assert!(!save_fail.cleanup_failed);
+        assert_eq!(save_fail.warnings.len(), 1);
+        assert!(save_fail.message.contains("写盘失败"));
+
+        // 4. 运行态成功但清理查询失败：switched=true、cleanup_failed=true 且附带告警
+        let clean_fail = super::evaluate_switch_node_outcome(
+            "US-NEW", "US-NEW", "US-NEW", true, true, false,
+        );
+        assert!(clean_fail.switched);
+        assert!(clean_fail.config_persisted);
+        assert!(clean_fail.cleanup_failed);
+        assert_eq!(clean_fail.warnings.len(), 1);
+        assert!(clean_fail.message.contains("清理"));
+
+        // 5. 稳定成功：switched=true、config_persisted=true、cleanup_failed=false、无告警
+        let stable = super::evaluate_switch_node_outcome(
+            "US-NEW", "US-NEW", "US-NEW", true, true, true,
+        );
+        assert!(stable.switched);
+        assert!(stable.config_persisted);
+        assert!(!stable.cleanup_failed);
+        assert!(stable.warnings.is_empty());
     }
 }
 

@@ -288,36 +288,40 @@ export interface NodeItem {
   riskLevel?: string;
   riskDetail?: string;
   webCfChallenge?: boolean;
-  /** ND-06：3 次独立采样命中 >=2 个不同出口 IP（多 IP 动态轮询池） */
+  /** ND-06：多 IP 动态轮询池、独立出口 IP 数与远程 IPv6 逃逸风险 */
   multiIpPool?: boolean;
-  /** ND-06：3 次采样发现的独立出口 IP 数 */
   multiIpSampleCount?: number;
-  /** ND-06：节点远程服务器自带 IPv6 出口且归属禁区或与 IPv4 跨国分裂 */
   ipv6LeakRisk?: boolean;
-  /** ND-06：远程 IPv6 逃逸详细说明 */
   ipv6LeakDetail?: string;
   /** 实测脱敏出口 IP（如 "140.235.xx.xx"） */
   maskedIp?: string;
-  /** 四维评分拆解：网络传输基础分 */
+  /** 四维评分拆解：网络传输基础分 / IP 类型 / 出口属性 / 平台可达与网页弹盾加减分 */
   baseScore?: number;
-  /** 四维评分拆解：IP 类型加减分 */
   ipDelta?: number;
-  /** 四维评分拆解：出口属性加减分 */
   attrDelta?: number;
-  /** 四维评分拆解：平台可达与网页弹盾加减分 */
   platDelta?: number;
-  /** AGY 真实登录验证状态（"" | "verified_ok" | "verified_restricted" | "unauthenticated" | "exit_unconfirmed" | "cli_missing" | "error"） */
+  /** AGY 真实登录验证字段（状态/识别地区/详情/Mihomo 链路/验证时间戳/脱敏出口 IP/最小推理实测布尔标记） */
   agyAuthStatus?: string;
-  /** AGY 真实登录验证识别地区码 */
   agyAuthRegion?: string;
-  /** AGY 真实登录验证详情说明 */
   agyAuthDetail?: string;
-  /** AGY 真实登录验证 Mihomo 命中链路 */
   agyAuthExitChain?: string;
-  /** AGY 真实登录验证完成时间戳（Unix 秒） */
   agyAuthVerifiedAtUnix?: number;
-  /** AGY 真实登录验证时的脱敏出口 IP */
   agyAuthExitIp?: string;
+  agyInferVerified?: boolean;
+  /** A1/B1/v0.5.22：AGY 推理 400 限区、波动软降权、Google 分流国码与跨区标记、断链黄红级别与五维评分明细 */
+  agyInferRestricted?: boolean;
+  agyInferRestrictedDetail?: string;
+  networkFlakyWarn?: boolean;
+  agyCountryCode?: string;
+  agySplitCrossRegion?: boolean;
+  dropSeverity?: "ok" | "warn" | "bad";
+  scoreDetail?: string;
+  /** P1-1/P1-2：出口 trace 实际成功次数(0..=3)、后端出口固定单一真源与稳定性观测样本元数据 */
+  exitTraceSuccessCount?: number;
+  exitIntegrityVerified?: boolean;
+  stabilitySampleCount?: number;
+  jitterSampleCount?: number;
+  jitterSource?: "probe" | "mihomo" | "none";
 }
 
 export interface NodeReport {
@@ -339,6 +343,9 @@ export interface SwitchNodeResult {
   message: string;
   report: PreflightReport;
   snapshot: GuardSnapshot;
+  configPersisted?: boolean;
+  cleanupFailed?: boolean;
+  warnings?: string[];
 }
 
 export interface ClaudeConn {

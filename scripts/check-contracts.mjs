@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * FD Claude Guard 1 秒跨界静态契约防错检查脚本（替代低效高频全量单测，专杀跨端漂移与低级隐患）
- * 校验 17 大维度：
+ * 校验 19 大维度：
  * 1. Rust #[tauri::command] & 参数 <-> src/lib/ipc.ts invoke 1:1 对齐
  * 2. Rust app.emit(...) <-> 前端 listen(...) 双向对齐
  * 3. diag-worker/src/index.js SQL 列名 <-> diag-worker/schema.sql 表定义一致
@@ -19,10 +19,16 @@
  * 15. Windows 外部字节解码词法守卫（禁止对 .stdout/.stderr/.bytes 直接使用 from_utf8_lossy / from_utf8）
  * 16. 生产源码文件与函数体积红线（.rs <= 1000 / .ts/.tsx/.js <= 600 / 函数 <= 150，存量基线只降不升）
  * 17. 吞错留痕（AGENTS.md 第5节：let _ = / .ok(); / Result.unwrap_or_default() 增量门禁，scripts/swallow-baseline.json 只降不升）
+ * 18. 高权限文件安全原语守卫 UnsafeFsGuard（preflight/rollback/mihomo/account_audit 禁裸 fs::copy / fs::remove_dir_all / fs::remove_file）
+ * 19. 探针有界读体守卫 UnboundedRespTextGuard（mihomo 生产源码禁裸 .text().await，强制走有界流式读体）
+ * 20. 前端 IPC 收口守卫 FrontendIpcBoundaryGuard（src/ 除 src/lib/ipc.ts 外禁导 @tauri-apps/api/core 或裸调 invoke(）
+ * 21. 前端 DOM/动态代码安全守卫 FrontendUnsafeDomEvalGuard（src/ 禁 dangerouslySetInnerHTML / .innerHTML= / eval( / new Function(）
+ * 22. 裸 fs::read_to_string 增量守卫 BareReadToStringGuard（src-tauri/src/ 生产源码只降不升，严禁新增裸读文件）
  */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { checkFileAndFunctionSizes } from "./file-size-guard.mjs";
 import { checkSwallowBaseline, updateSwallowBaseline } from "./swallow-guard.mjs";
 import {
@@ -36,6 +42,206 @@ import {
   findDirectUtf8OnWinBytes,
 } from "./contract-lexer.mjs";
 
+/**
+ * 第 18 维静态守卫：扫描生产 Rust 代码（剥除 #[cfg(test)]、注释与字符串字面量），
+ * 拦截裸调 fs::copy( / fs::remove_dir_all( / fs::remove_file( 及 use std::fs::{copy|remove_*} 导入绕过。
+ */
+export function findUnsafeFsCalls(rawSrc) {
+  const prod = stripRustTestsAndComments(rawSrc);
+  const masked = maskRustStrings(prod);
+  const hits = [];
+  const callRe = /(?<![A-Za-z0-9_])(?:std::)?fs::(copy|remove_dir_all|remove_file)\s*\(/g;
+  let m;
+  while ((m = callRe.exec(masked)) !== null) {
+    const line = prod.slice(0, m.index).split("\n").length;
+    hits.push({ line, api: `fs::${m[1]}`, snippet: m[0].trim() });
+  }
+  const useRe = /\buse\s+(?:std::)?fs::[^;\n]*\b(copy|remove_dir_all|remove_file)\b/g;
+  while ((m = useRe.exec(masked)) !== null) {
+    const line = prod.slice(0, m.index).split("\n").length;
+    hits.push({ line, api: `use fs::${m[1]}`, snippet: m[0].trim() });
+  }
+  return hits.sort((a, b) => a.line - b.line);
+}
+
+/**
+ * 第 19 维静态守卫：扫描 mihomo 生产 Rust 代码（剥除 #[cfg(test)]、注释与字符串字面量），
+ * 永久禁止裸调 `.text().await`（强制走有界流式读体 read_resp_text_capped）。
+ */
+export function findUnboundedRespTextCalls(rawSrc) {
+  const prod = stripRustTestsAndComments(rawSrc);
+  const masked = maskRustStrings(prod);
+  const hits = [];
+  const re = /\.\s*text\s*\(\s*\)\s*\.\s*await\b/g;
+  let m;
+  while ((m = re.exec(masked)) !== null) {
+    const line = prod.slice(0, m.index).split("\n").length;
+    hits.push({ line, snippet: m[0].replace(/\s+/g, "") });
+  }
+  return hits;
+}
+
+/** 词法剥离 TS/TSX/JS 注释（可选同时遮蔽字符串/模板字面量），保留换行符以维持精确行号 */
+function maskTsTokensPreservingLines(rawSrc, { maskStrings = false } = {}) {
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.JSX, rawSrc);
+  let out = "";
+  let pos = 0;
+  let token = scanner.scan();
+  while (token !== ts.SyntaxKind.EndOfFileToken) {
+    const start = scanner.getTokenPos();
+    const end = scanner.getTextPos();
+    const isComment =
+      token === ts.SyntaxKind.SingleLineCommentTrivia ||
+      token === ts.SyntaxKind.MultiLineCommentTrivia;
+    const isStringLike =
+      maskStrings &&
+      (token === ts.SyntaxKind.StringLiteral ||
+        token === ts.SyntaxKind.NoSubstitutionTemplateLiteral ||
+        token === ts.SyntaxKind.TemplateHead ||
+        token === ts.SyntaxKind.TemplateMiddle ||
+        token === ts.SyntaxKind.TemplateTail);
+    if (isComment || isStringLike) {
+      out += rawSrc.slice(pos, start);
+      out += rawSrc.slice(start, end).replace(/[^\n]/g, " ");
+      pos = end;
+    }
+    token = scanner.scan();
+  }
+  out += rawSrc.slice(pos);
+  return out;
+}
+
+/**
+ * 第 20 维静态守卫：前端生产目录 `src/` 除 `src/lib/ipc.ts` 外，禁止直接从 `@tauri-apps/api/core` 导入或裸调用 `invoke(`。
+ */
+export function findDirectTauriInvokeInFrontend(rawSrc, relPath = "") {
+  const norm = String(relPath || "").replace(/\\/g, "/");
+  if (norm === "src/lib/ipc.ts") return [];
+  const noComments = maskTsTokensPreservingLines(rawSrc, { maskStrings: false });
+  const masked = maskTsTokensPreservingLines(rawSrc, { maskStrings: true });
+  const hits = [];
+
+  const importRe =
+    /(?:\bimport\b[\s\S]*?\bfrom\s*["']@tauri-apps\/api\/core["']|\b(?:import|require)\s*\(\s*["']@tauri-apps\/api\/core["']\s*\))/g;
+  let m;
+  while ((m = importRe.exec(noComments)) !== null) {
+    const line = noComments.slice(0, m.index).split("\n").length;
+    hits.push({ line, kind: "import_tauri_core", snippet: m[0].trim().slice(0, 80) });
+  }
+
+  const invokeRe = /(?<![A-Za-z0-9_$.])\binvoke\s*(?:<[^>\n]*>)?\s*\(/g;
+  while ((m = invokeRe.exec(masked)) !== null) {
+    const line = masked.slice(0, m.index).split("\n").length;
+    hits.push({ line, kind: "direct_invoke", snippet: m[0].trim() });
+  }
+  return hits.sort((a, b) => a.line - b.line);
+}
+
+/**
+ * 第 21 维静态守卫：前端生产目录 `src/` 永久禁止 `dangerouslySetInnerHTML`、`.innerHTML =`、`eval(`、`new Function(`。
+ */
+export function findUnsafeDomOrEvalInFrontend(rawSrc) {
+  const masked = maskTsTokensPreservingLines(rawSrc, { maskStrings: true });
+  const hits = [];
+  const patterns = [
+    { kind: "dangerouslySetInnerHTML", re: /\bdangerouslySetInnerHTML\b/g },
+    { kind: "innerHTML_assign", re: /\.innerHTML\s*=/g },
+    { kind: "eval_call", re: /(?<![A-Za-z0-9_$.])\beval\s*\(/g },
+    { kind: "new_Function", re: /\bnew\s+Function\s*\(/g },
+  ];
+  for (const { kind, re } of patterns) {
+    let m;
+    while ((m = re.exec(masked)) !== null) {
+      const line = masked.slice(0, m.index).split("\n").length;
+      hits.push({ line, kind, snippet: m[0].trim() });
+    }
+  }
+  return hits.sort((a, b) => a.line - b.line);
+}
+
+/** 第 3 维扩展：校验 Worker SQL 中的 `DELETE FROM <table>` 表名必须存在于 schema.sql */
+export function findInvalidWorkerDeleteSql(workerSrc, tableCols) {
+  const issues = [];
+  for (const dm of workerSrc.matchAll(/\bDELETE\s+FROM\s+([a-z_][a-z0-9_]*)\b/gi)) {
+    const tbl = dm[1];
+    if (!tableCols.has(tbl)) {
+      issues.push(`[Worker SQL] DELETE 引用了 schema.sql 不存在的表: ${tbl}`);
+    }
+  }
+  return issues;
+}
+
+/** 第 5 维扩展：从 Cargo.lock 提取指定包名对应的 version 字段 */
+export function extractCargoLockPackageVersion(lockContent, pkgName = "fd-claude-guard") {
+  const escaped = pkgName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = String(lockContent || "").match(
+    new RegExp(`\\[\\[package\\]\\]\\r?\\nname\\s*=\\s*"${escaped}"\\r?\\nversion\\s*=\\s*"([^"]+)"`)
+  );
+  return m ? m[1] : null;
+}
+
+/** 第 22 维存量只降不升基线：src-tauri/src/ 生产代码中裸 fs::read_to_string 上限（已清零的 logger/rollback/agy_* 已从基线移除进入永久 0 容忍硬门禁） */
+export const BARE_READ_TO_STRING_BASELINE = Object.freeze({
+  "src-tauri/src/account_audit/mod.rs": 1,
+  "src-tauri/src/account_audit/obs.rs": 1,
+  "src-tauri/src/maintenance/mod.rs": 3,
+  "src-tauri/src/mihomo/mod.rs": 3,
+  "src-tauri/src/preflight/clash_ctl.rs": 3,
+  "src-tauri/src/preflight/fix_flows.rs": 3,
+  "src-tauri/src/preflight/mod.rs": 15,
+  "src-tauri/src/startup_audit/mod.rs": 1,
+  "src-tauri/src/telemetry/incidents.rs": 1,
+  "src-tauri/src/telemetry/mod.rs": 3,
+  "src-tauri/src/updater/mod.rs": 1,
+});
+
+/** 第 22 维静态守卫：扫描 Rust 生产源码（剥离 #[cfg(test)]、注释与字符串）中的裸 fs::read_to_string 调用或导入 */
+export function findBareReadToStringCalls(rawSrc) {
+  const prod = stripRustTestsAndComments(rawSrc);
+  const masked = maskRustStrings(prod);
+  const hits = [];
+  const callRe = /(?<![A-Za-z0-9_])(?:std::)?fs::read_to_string\s*\(/g;
+  let m;
+  while ((m = callRe.exec(masked)) !== null) {
+    const line = prod.slice(0, m.index).split("\n").length;
+    hits.push({ line, api: "fs::read_to_string", snippet: m[0].trim() });
+  }
+  const useRe = /\buse\s+(?:std::)?fs::[^;\n]*\bread_to_string\b/g;
+  while ((m = useRe.exec(masked)) !== null) {
+    const line = prod.slice(0, m.index).split("\n").length;
+    hits.push({ line, api: "use fs::read_to_string", snippet: m[0].trim() });
+  }
+  return hits.sort((a, b) => a.line - b.line);
+}
+
+/** 校验各文件裸 fs::read_to_string 数量不高于只降不升基线 */
+export function checkBareReadToStringBudget(fileCounts, baseline = BARE_READ_TO_STRING_BASELINE) {
+  const errors = [];
+  const hints = [];
+  for (const [rel, count] of Object.entries(fileCounts)) {
+    const allowed = baseline[rel];
+    if (typeof allowed !== "number") {
+      if (count > 0) {
+        errors.push(
+          `[BareReadToStringGuard] ${rel} 新增裸 fs::read_to_string (${count} 处)，请改用带体积上限的有界读文件原语`
+        );
+      }
+    } else if (count > allowed) {
+      errors.push(
+        `[BareReadToStringGuard] ${rel} 裸 fs::read_to_string 升至 ${count} 处（基线 ${allowed} 处；只降不升，禁止新增）`
+      );
+    }
+  }
+  for (const [rel, allowed] of Object.entries(baseline)) {
+    const cur = fileCounts[rel] || 0;
+    if (cur < allowed) {
+      hints.push(`[BareReadToStringGuard] ${rel} 已从 ${allowed} 处降至 ${cur} 处（可择机收紧基线）`);
+    }
+  }
+  return { errors, hints };
+}
+
+function runAllContractChecks() {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const errors = [];
 
@@ -67,7 +273,7 @@ const toCamel = (s) => s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
 const normPath = (p) => String(p).replace(/\\/g, "/");
 const isTestTsFile = (p) => {
   const n = normPath(p);
-  return n.includes("/__tests__/") || n.includes("/src/test/");
+  return n.includes("/__tests__/") || n.includes("/src/test/") || /\.(test|spec)\.[cm]?[jt]sx?$/i.test(n);
 };
 const rsFiles = [
   ...walk(path.join(ROOT, "src-tauri/src"), [".rs"]),
@@ -75,7 +281,7 @@ const rsFiles = [
     ? walk(path.join(ROOT, "src-tauri/quota-bridge/src"), [".rs"])
     : []),
 ];
-const tsFiles = walk(path.join(ROOT, "src"), [".ts", ".tsx", ".css"]);
+const tsFiles = walk(path.join(ROOT, "src"), [".ts", ".tsx", ".js", ".jsx", ".css"]);
 
 // 1. Command & 参数检查
 const libRs = fs.readFileSync(path.join(ROOT, "src-tauri/src/lib.rs"), "utf8");
@@ -311,6 +517,9 @@ for (const um of workerJs.matchAll(/\bUPDATE\s+([a-z_]+)\s+SET\s+([\s\S]+?)(?:\s
     }
   }
 }
+for (const issue of findInvalidWorkerDeleteSql(workerJs, tableCols)) {
+  errors.push(issue);
+}
 
 // 4. CSS 变量完整性
 const definedVars = new Set();
@@ -339,6 +548,15 @@ if (pkg.version !== tauriConf.version || pkg.version !== cargoVer || pkg.version
   errors.push(
     `[Version] 版本不一致: package=${pkg.version}, tauri=${tauriConf.version}, Cargo=${cargoVer}, quota-bridge=${bridgeVer}`
   );
+}
+const cargoLockPath = path.join(ROOT, "src-tauri/Cargo.lock");
+if (fs.existsSync(cargoLockPath)) {
+  const cargoLockVer = extractCargoLockPackageVersion(fs.readFileSync(cargoLockPath, "utf8"), "fd-claude-guard");
+  if (cargoLockVer !== pkg.version) {
+    errors.push(
+      `[Version] src-tauri/Cargo.lock 中 fd-claude-guard 版本不一致: Cargo.lock=${cargoLockVer ?? "missing"} (期望 ${pkg.version})`
+    );
+  }
 }
 const siteDataPath = path.join(ROOT, "website/src/generated/site-data.json");
 if (fs.existsSync(siteDataPath)) {
@@ -495,6 +713,8 @@ const ALLOWED_RUST_OUTBOUND_HOSTS = new Set([
   "8.8.8.8",
   // 节点多平台（Gemini / Google / OpenAI / ChatGPT）只读连通性探测
   "www.google.com",
+  "www.youtube.com",
+  "aistudio.google.com",
   "generativelanguage.googleapis.com",
   "daily-cloudcode-pa.sandbox.googleapis.com",
   "api.openai.com",
@@ -559,7 +779,6 @@ const NON_MAIN_ALLOWED_CMDS = new Set([
   "audit_account_local",
   "get_account_audit_history_report",
   "get_cached_app_update",
-  "check_app_update",
 ]);
 const libRsNoComments = stripRustTests(fs.readFileSync(path.join(ROOT, "src-tauri/src/lib.rs"), "utf8"));
 let guardedCmdCount = 0;
@@ -724,11 +943,78 @@ for (const hint of swallowResult.hints) {
   console.log("ℹ️ " + hint);
 }
 
+// 18. 高权限文件安全原语守卫 UnsafeFsGuard：preflight / rollback / mihomo / account_audit 生产代码永久禁裸 fs::copy / fs::remove_dir_all / fs::remove_file
+// 19. 探针有界读体守卫 UnboundedRespTextGuard：mihomo 生产代码永久禁裸 .text().await
+// 22. 裸 fs::read_to_string 增量守卫 BareReadToStringGuard：src-tauri/src/ 生产代码只降不升，严禁新增
+const isRustTestFile = (rel) => /\/(?:tests|.*_tests?)\.rs$/i.test(rel) || /^tests\.rs$/i.test(rel);
+const bareReadToStringCounts = {};
+for (const f of rsFiles) {
+  const rel = path.relative(ROOT, f).replace(/\\/g, "/");
+  if (isRustTestFile(rel)) continue;
+  const inUnsafeFsScope = /^src-tauri\/src\/(preflight|rollback|mihomo|account_audit)\//.test(rel);
+  const inMihomoScope = /^src-tauri\/src\/mihomo\//.test(rel);
+  const inMainCrateSrc = rel.startsWith("src-tauri/src/");
+  if (!inUnsafeFsScope && !inMihomoScope && !inMainCrateSrc) continue;
+  const raw = fs.readFileSync(f, "utf8");
+  if (inUnsafeFsScope) {
+    for (const hit of findUnsafeFsCalls(raw)) {
+      errors.push(
+        `[UnsafeFsGuard] ${rel}:${hit.line} 禁止裸调 ${hit.api} (${hit.snippet})，请改用 crate::config::{backup_file_safe, remove_file_safe, remove_dir_safe}`
+      );
+    }
+  }
+  if (inMihomoScope) {
+    for (const hit of findUnboundedRespTextCalls(raw)) {
+      errors.push(
+        `[UnboundedRespTextGuard] ${rel}:${hit.line} 禁止裸调 ${hit.snippet}，请改用有界流式读体 read_resp_text_capped`
+      );
+    }
+  }
+  if (inMainCrateSrc) {
+    const rtsHits = findBareReadToStringCalls(raw);
+    if (rtsHits.length > 0) {
+      bareReadToStringCounts[rel] = rtsHits.length;
+    }
+  }
+}
+const bareReadResult = checkBareReadToStringBudget(bareReadToStringCounts);
+for (const issue of bareReadResult.errors) {
+  errors.push(issue);
+}
+for (const hint of bareReadResult.hints) {
+  console.log("ℹ️ " + hint);
+}
+
+// 20. 前端 IPC 收口守卫 FrontendIpcBoundaryGuard & 21. 前端 DOM/动态代码安全守卫 FrontendUnsafeDomEvalGuard
+for (const f of tsFiles) {
+  if (isTestTsFile(f) || f.endsWith(".css")) continue;
+  const rel = path.relative(ROOT, f).replace(/\\/g, "/");
+  const raw = fs.readFileSync(f, "utf8");
+  for (const hit of findDirectTauriInvokeInFrontend(raw, rel)) {
+    errors.push(
+      `[FrontendIpcBoundaryGuard] ${rel}:${hit.line} 禁止在 src/lib/ipc.ts 之外直接导入 @tauri-apps/api/core 或调用 invoke (${hit.snippet})`
+    );
+  }
+  for (const hit of findUnsafeDomOrEvalInFrontend(raw)) {
+    errors.push(
+      `[FrontendUnsafeDomEvalGuard] ${rel}:${hit.line} 禁止使用不安全 DOM/动态执行原语 ${hit.kind} (${hit.snippet})`
+    );
+  }
+}
+
 if (errors.length > 0) {
   console.error("❌ 跨界静态契约检查未通过:\n" + errors.map((e) => `  - ${e}`).join("\n"));
   process.exit(1);
 }
 
 console.log(
-  `✅ 静态契约检查通过 (17 维门禁全绿 | 吞错基线 ${swallowResult.stats.total} 处 | ${registeredCmds.length} commands (${guardedCmdCount} 主窗强隔离), ${emitted.size} events, ${definedVars.size} CSS vars, ${fileSizeResult.stats.scannedFileCount} 生产文件/${fileSizeResult.stats.scannedFnCount} 函数, v${pkg.version}, ${pkg.license})`
+  `✅ 静态契约检查通过 (22 维门禁全绿 | 吞错基线 ${swallowResult.stats.total} 处 | ${registeredCmds.length} commands (${guardedCmdCount} 主窗强隔离), ${emitted.size} events, ${definedVars.size} CSS vars, ${fileSizeResult.stats.scannedFileCount} 生产文件/${fileSizeResult.stats.scannedFnCount} 函数, v${pkg.version}, ${pkg.license})`
 );
+}
+
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
+if (isMainModule) {
+  runAllContractChecks();
+}

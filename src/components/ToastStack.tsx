@@ -50,7 +50,16 @@ export function ToastStack() {
           />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--text-strong)", lineHeight: 1.35 }}>
+              <div
+                style={{
+                  minWidth: 0,
+                  fontSize: 12.5,
+                  fontWeight: 500,
+                  color: "var(--text-strong)",
+                  lineHeight: 1.35,
+                  overflowWrap: "anywhere",
+                }}
+              >
                 {t.title}
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
@@ -71,7 +80,15 @@ export function ToastStack() {
                 <X size={13} strokeWidth={1.5} style={{ color: "var(--text-4)" }} />
               </div>
             </div>
-            <div style={{ fontSize: 11.5, color: "var(--text-2)", marginTop: 3, lineHeight: 1.5 }}>
+            <div
+              style={{
+                fontSize: 11.5,
+                color: "var(--text-2)",
+                marginTop: 3,
+                lineHeight: 1.5,
+                overflowWrap: "anywhere",
+              }}
+            >
               {t.body}
             </div>
             {t.action && (

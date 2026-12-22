@@ -20,6 +20,80 @@ export const EVENT_DEDUP_WINDOW_MS = 60489;
 export const LOCAL_HEARTBEAT_MS = 29121;
 export const FULL_AUDIT_INTERVAL_MS = 904543;
 
+export const NODE_SAFETY_SCORE_WEIGHTS = {
+  EXIT_TOPOLOGY: 0.28,
+  IP_PURITY: 0.28,
+  PLATFORM_ACCESS: 0.18,
+  DROP_STABILITY: 0.14,
+  NET_QUALITY: 0.12,
+  NET_LATENCY: 0.06,
+  NET_JITTER: 0.06,
+} as const;
+
+export const JITTER_WARN_MS = 50;
+export const JITTER_BAD_MS = 150;
+export const DROP_WARN_MIN_PCT = 0.5;
+export const DROP_SEVERE_PCT = 20.0;
+export const DROP_HEALED_PENALTY_RETENTION = 0.6;
+export const DROP_FLAKY_SCORE_CAP = 82.0;
+export const DROP_PREFERRED_MAX_PCT = 10.0;
+
+export const NODE_SCORE_BOUNDS = {
+  NON_ISOLATED_MIN: 36,
+  NON_ISOLATED_MAX: 100,
+  ISOLATED_CAP: 35,
+  ISOLATED_BLOCKED_CAP: 25,
+  HOSTING_CAP: 86,
+  DRIFT_ONCE_CAP: 86,
+  SAME_REGION_POOL_CAP: 82,
+  CROSS_REGION_POOL_CAP: 78,
+  JITTER_WARN_CAP: 88,
+  JITTER_BAD_CAP: 78,
+  HIGH_HISTORICAL_DROP_CAP: 85,
+  HIGH_FLAKY_DROP_CAP: 80,
+} as const;
+
+/**
+ * 计算网络体验分（严格 100% 对齐 Rust `calculate_network_experience_score` 与 `docs/standards/protocol-constants.md`）
+ */
+export function calculateNetworkExperienceScore(
+  latencyMs: number | null | undefined,
+  jitterMs: number,
+): [number, number] {
+  let lat: number;
+  if (typeof latencyMs !== "number" || !Number.isFinite(latencyMs)) {
+    lat = 30.0;
+  } else if (latencyMs <= 80) {
+    lat = 100.0;
+  } else if (latencyMs <= 150) {
+    lat = 100.0 - ((latencyMs - 80) / 70.0) * 12.0;
+  } else if (latencyMs <= 220) {
+    lat = 88.0 - ((latencyMs - 150) / 70.0) * 18.0;
+  } else if (latencyMs <= 300) {
+    lat = 70.0 - ((latencyMs - 220) / 80.0) * 20.0;
+  } else if (latencyMs <= 500) {
+    lat = 50.0 - ((latencyMs - 300) / 200.0) * 25.0;
+  } else {
+    lat = 15.0;
+  }
+  const j = Number.isFinite(jitterMs) ? Math.max(jitterMs, 0.0) : 0.0;
+  let jit: number;
+  if (j <= 15.0) {
+    jit = 100.0;
+  } else if (j <= 50.0) {
+    jit = 100.0 - ((j - 15.0) / 35.0) * 35.0;
+  } else if (j <= 100.0) {
+    jit = 65.0 - ((j - 50.0) / 50.0) * 35.0;
+  } else if (j <= 150.0) {
+    jit = 30.0 - ((j - 100.0) / 50.0) * 20.0;
+  } else if (j <= 250.0) {
+    jit = 10.0 - ((j - 150.0) / 100.0) * 10.0;
+  } else {
+    jit = 0.0;
+  }
+  return [lat, jit];
+}
+
 export const NODE_SCORE_WEIGHTS = {
   LATENCY: 0.37,
   JITTER: 0.25,
@@ -53,11 +127,14 @@ export const OFFICIAL_CLAUDE_MSSTORE_URL = "ms-windows-store://pdp/?ProductId=9P
 export const OFFICIAL_CLAUDE_MSSTORE_WEB_URL = "https://apps.microsoft.com/detail/9P6K58THS811";
 export const OFFICIAL_ANTHROPIC_STATUS_URL = "https://status.anthropic.com";
 
+/** 仅对字符串返回原值，非字符串（脏快照数字/对象/数组/null）安全回退空串，防前端 .includes/.split/.trim TypeError 白屏 */
+export const asSafeStr = (v: unknown): string => (typeof v === "string" ? v : "");
+
 /**
  * 精准提取节点所在地区代码（用于严格比对同区热备 vs 跨洲切换）
  */
 export function extractRegionCode(nodeName: string): string {
-  const s = nodeName || "";
+  const s = typeof nodeName === "string" ? nodeName : "";
   if (/(香港|Hong\s*Kong|\bHK\b|🇭🇰)/i.test(s)) return "HK";
   if (/(澳门|澳門|Macau|\bMO\b|🇲🇴)/i.test(s)) return "MO";
   if (/(台湾|台灣|Taiwan|\bTW\b|🇹🇼)/i.test(s)) return "TW";
@@ -75,14 +152,25 @@ export function extractRegionCode(nodeName: string): string {
   return prefix ? prefix[1] : "GL";
 }
 
+/** Unicode Bidi 双向控制符、不可见格式控制符与 C0/C1 控制符（不含已折叠的空白分隔符） */
+const NODE_NAME_CONTROL_RE =
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+/** 换行、制表与 Unicode 行/段分隔符 */
+const NODE_NAME_BREAK_RE = /[\r\n\t\v\f\u0085\u2028\u2029]+/g;
+
 /**
- * 清理节点名称开头的前导国旗 Emoji（修复 Windows 下退化为灰色小字母 us/cn/sg 贴字问题）
+ * 清理节点名称中的 Bidi/不可见控制符、换行制表及开头前导国旗 Emoji
+ * 防止恶意节点名通过 RLO/换行视觉伪造国家/地区，并修复 Windows 下国旗退化为灰色小字母问题
  */
 export function formatCleanNodeName(rawName: string): string {
-  const s = (rawName || "").trim();
-  if (!s) return s;
-  const cleaned = s.replace(/^(?:[\u{1F1E6}-\u{1F1FF}]{2}\s*)+/u, "").trim();
-  return cleaned || s;
+  const sanitized = (typeof rawName === "string" ? rawName : "")
+    .replace(NODE_NAME_BREAK_RE, " ")
+    .replace(NODE_NAME_CONTROL_RE, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
+  if (!sanitized) return "";
+  const cleaned = sanitized.replace(/^(?:[\u{1F1E6}-\u{1F1FF}]{2}\s*)+/u, "").trim();
+  return cleaned || sanitized;
 }
 
 /**

@@ -6,7 +6,7 @@
 
 ## 一、全部外连域名白名单（Rust 后端 + 前端）
 
-本软件的所有外部网络请求均受静态契约门禁 [`scripts/check-contracts.mjs`](./scripts/check-contracts.mjs)（17 维跨界静态安全守卫，含外连白名单、全量 79 IPC 反白名单主窗口隔离、全仓禁裸 `fs::write`、生产 CSP `frame-ancestors 'self'`、NSIS 词法校验与 PS 5.1 无引号注入守卫）强制约束：任何未登记在白名单中的 Rust 生产源码 `http://` / `https://` 目标域名，都会在 `npm run check:contracts` 阶段直接阻断构建。
+本软件的所有外部网络请求均受静态契约门禁 [`scripts/check-contracts.mjs`](./scripts/check-contracts.mjs)（17 维跨界静态安全守卫，含外连白名单、全量 80 IPC 反白名单主窗口隔离、全仓禁裸 `fs::write`、生产 CSP `frame-ancestors 'self'`、NSIS 词法校验与 PS 5.1 无引号注入守卫）强制约束：任何未登记在白名单中的 Rust 生产源码 `http://` / `https://` 目标域名，都会在 `npm run check:contracts` 阶段直接阻断构建。
 
 ### 1.1 Rust 后端生产代码外连白名单
 
@@ -20,7 +20,7 @@
 | `cp.cloudflare.com` | 代理通路最小化连通探测（`generate_204`） | 代理探测 / 延迟测速 | `src-tauri/src/preflight/mod.rs:1392`、`src-tauri/src/mihomo/mod.rs:1059` |
 | `cloudflare.com` / `[2606:4700:4700::1111]` | 经本机代理只读请求无状态 `/cdn-cgi/trace`，用于单节点连续 3 次采样检测动态多 IP 池与远程 IPv6 逃逸（不带任何 Cookie/账号信息） | 仅在用户锁定/单行重测主力节点时 | `src-tauri/src/mihomo/mod.rs:1130,1162` |
 | `1.1.1.1` / `8.8.8.8` | 写入 Clash Fake-IP DoH 上游配置（`https://1.1.1.1/dns-query` 等）与 DNS 防泄漏对照 | 仅写入本地 Clash 覆写配置 | `src-tauri/src/preflight/mod.rs:6775-6776`、`src-tauri/src/rollback/mod.rs:910-911` |
-| `www.google.com` / `generativelanguage.googleapis.com` / `daily-cloudcode-pa.sandbox.googleapis.com` | 节点页无状态只读探测 Gemini / Google 服务地区可用性（不带任何用户凭据）；另外当用户手动执行 AGY 真实登录核验时，仅在本地独立沙盒目录只读调用官方 `agy.exe usage --json` 并比对 Mihomo `/connections` 出口，不读取或落盘任何账号 Token | 用户手动执行节点测速 / AGY 核验 | `src-tauri/src/mihomo/mod.rs`、`src-tauri/src/mihomo/agy_auth_verify.rs` |
+| `www.google.com` / `www.youtube.com` / `aistudio.google.com` / `generativelanguage.googleapis.com` / `daily-cloudcode-pa.sandbox.googleapis.com` | 节点页无状态只读探测 Gemini / Google 服务地区可用性（含流式有界只读提取公开页 `INNERTUBE_CONTEXT_GL` 检测跨区分流，不带任何用户凭据）；另外仅在用户手动点击「验 AGY」且官方 `agy.exe usage --json` 配额与 Mihomo `/connections` 出口对账通过后，才会在本地独立沙盒目录触发 1 次事前最小推理验真（`agy.exe -p --output-format json`，传入固定无隐私提示词 `"Reply OK only."` 及 `--effort low --print-timeout 18s --no-server --disable-slash-commands`；老版本不支持 `--effort` 时仅去该参数重试 1 次），不读取或落盘任何账号 Token，启动静默模式零推理调用 | 用户手动执行节点测速 / AGY 核验 | `src-tauri/src/mihomo/mod.rs`、`src-tauri/src/mihomo/agy_probe.rs`、`src-tauri/src/mihomo/agy_auth_verify.rs`、`src-tauri/src/mihomo/agy_infer_probe.rs` |
 | `api.openai.com` / `chatgpt.com` | 节点页无状态只读探测 ChatGPT / Codex / OpenAI API 入口可用性、VPN 拦截与地区支持度（零 Authorization / 零 Cookie / 零重定向） | 用户手动执行节点三平台测速 | `src-tauri/src/mihomo/gpt_probe.rs` |
 | `www.baidu.com` / `connect.rom.miui.com` | 「一键网络急救（提权）」后验证宿主本机网络恢复连通性 | 仅用户手动点击网络急救时 | `src-tauri/src/rollback/mod.rs:2592-2593` |
 | `github.com` / `api.github.com` | ① `tauri-plugin-updater` 检查并下载经 Ed25519 公钥验签（Key ID `524DD4CBF003E3FD`）的正式发行版（含 GitHub Releases API 校验）；② 外部链接白名单 | 更新检查 / 用户手动打开仓库 | `src-tauri/tauri.conf.json`、`src-tauri/src/updater/mod.rs`、`src-tauri/src/lib.rs` |
@@ -72,7 +72,7 @@
 | **系统环境变量冲突清理**（非官方 `ANTHROPIC_BASE_URL` 等） | 否（HKCU 环境变量） | `src-tauri/src/preflight/mod.rs:2629`、`src-tauri/src/account_audit/mod.rs:2994` | 改写前调用 `capture_sys_env_baseline_if_needed()`（`rollback/mod.rs:706`）备份原键值，可一键撤回。 |
 | **开机自启计划任务**（`schtasks`） | 否（当前用户登录触发，安装包锁死 `Program Files` 受保护目录） | `src-tauri/src/startup_audit/mod.rs`、`src-tauri/nsis/hooks.nsh` | 启用前强制校验程序位于受系统 ACL 保护的 `Program Files` 目录（NSIS 安装器禁止自定义安装路径），防止 `/RL HIGHEST` 低权限目录提权；设置页开关或清理恢复页可随时删除并实证校验任务已卸载。 |
 
-> **统一提权执行器与写盘审计**：全仓关键配置落盘 100% 经 `atomic_write_text_safe`（`src-tauri/src/config/mod.rs`）执行符号链接 / Windows NTFS Junction 重解析点校验 + 随机后缀 `create_new(true)` 独占创建 + Win32 `MoveFileExW` 真原子替换（生产源码 0 处裸 `fs::write`）；所有提权 PowerShell 经 `run_ps_elevated_checked` 采用 `-EncodedCommand`、UTF-8 编码头与 Base64 传参；全量 79 个 Tauri IPC 采用反白名单默认受控（50 个主窗口写控命令强隔离），全部写操作/外连/控制命令均受 `ensure_main_window_caller` 主窗口权限隔离。
+> **统一提权执行器与写盘审计**：全仓关键配置落盘 100% 经 `atomic_write_text_safe`（`src-tauri/src/config/mod.rs`）执行符号链接 / Windows NTFS Junction 重解析点校验 + 随机后缀 `create_new(true)` 独占创建 + Win32 `MoveFileExW` 真原子替换（生产源码 0 处裸 `fs::write`）；所有提权 PowerShell 经 `run_ps_elevated_checked` 采用 `-EncodedCommand`、UTF-8 编码头与 Base64 传参；全量 80 个 Tauri IPC 采用反白名单默认受控（52 个主窗口写控/外连命令强隔离，含 `check_app_update` 更新外连），全部写操作/外连/控制命令均受 `ensure_main_window_caller` 主窗口权限隔离；前端日志入口 `log_frontend_event` 内置单周期限流（60 条/10s）与单条 4096 字节截断防护。
 > **交易所策略组跨组提示**：`Claude-Fixed` 严格隔离且不触碰 `Binance-Proxy` 等独立交易所策略组；人机盾（`challenges.cloudflare.com`）与 Stripe 支付（`stripe.com` / `stripe.network`）已内置常驻锁定至 `Claude-Fixed`（不可关闭），若浏览器或 `Binance.exe` 触发的第三方验证码遇地区限制，建议为交易所使用独立浏览器环境或单独配置分流规则。
 
 ---
@@ -98,6 +98,8 @@
    - [`src-tauri/src/account_audit/local_scan.rs`](./src-tauri/src/account_audit/local_scan.rs) 扫描 `~/.claude/projects/**/*.jsonl` 及桌面端会话索引时，**仅解析时间戳、消息角色计数（用于跨夜机刷节律统计）与子代理占比统计**，不提取、不缓存、不展示也不上传任何对话正文或代码内容。
 2. **桌面端日志消歧边界**：
    - 仅读取客户端运行技术日志中的 HTTP 状态码（如 `403` / `429`）、断连标识与错误码关键字用于 7 类 403 消歧与防封提示；所有展示与导出的日志片段均强制经过脱敏管线处理。
+3. **AGY 推理限区哨兵边界**：
+   - [`src-tauri/src/mihomo/agy_infer_guard.rs`](./src-tauri/src/mihomo/agy_infer_guard.rs) 仅每 15s 增量读取 `%APPDATA%\orca\agy-sessions\*\log\acp-server-*.log` 尾部（冷启动预热至 EOF、单次 ≤256KB），仅匹配 `FAILED_PRECONDITION (400)` / `LOCATION_NOT_ELIGIBLE` 限区错误码与时间戳，不读取、不缓存也不上传任何对话正文；捕获 400 命中时向本地日志记录 `sourceFile` 日志文件名并弹出原生桌面告警，仅将脱敏出口 IP、节点名与浓缩原因码落盘至 `~/.fd-claude-guard/agy-infer-restricted.json`（72h 过期采用读时过滤、写盘惰性裁剪）。
 
 ---
 

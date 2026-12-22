@@ -160,6 +160,11 @@ pub struct ClashRulesBaseline {
     pub original_sniffer_enable_captured: bool,
     #[serde(default)]
     pub original_sniffer_enable: Option<bool>,
+    /// First-Write-Wins：记录用户原有配置中的受管 AGY QUIC 禁流规则，撤回时保留原生项、100% 剥离本工具注入项
+    #[serde(default)]
+    pub original_agy_quic_rules_captured: bool,
+    #[serde(default)]
+    pub original_agy_quic_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,14 +298,22 @@ pub fn baseline_file_path() -> PathBuf {
     base.join("system-baseline.json")
 }
 
+/// 有界安全读取文本并保留 `NotFound` IO 错误语义（供 `obs::tap_io` / `obs::read_opt` 复用）
+fn read_text_bounded_io(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    if let Err(e) = fs::symlink_metadata(path) {
+        if e.kind() == std::io::ErrorKind::NotFound { return Err(e); }
+    }
+    crate::config::read_text_bounded_safe(path, max_bytes).map_err(std::io::Error::other)
+}
+
 /// 从指定路径加载基线快照（文件不存在返回默认基线；若存在但 JSON 损坏则自动备份为 `.corrupt-{ts}` 保留取证）
 pub fn load_baseline_from(path: &Path) -> SystemBaseline {
-    match obs::tap_io("baseline_read_failed", &obs::file_label(path), fs::read_to_string(path)) {
+    match obs::tap_io("baseline_read_failed", &obs::file_label(path), read_text_bounded_io(path, 8 * 1024 * 1024)) {
         Ok(raw) => match serde_json::from_str::<SystemBaseline>(raw.trim_start_matches('\u{feff}')) {
             Ok(bl) => bl,
             Err(err) => {
                 let backup = path.with_extension(format!("json.corrupt-{}", now_ms()));
-                obs::swallow("baseline_corrupt_backup_failed", &obs::file_label(path), fs::copy(path, &backup));
+                obs::swallow("baseline_corrupt_backup_failed", &obs::file_label(path), crate::config::backup_file_safe(path, &backup, 16 * 1024 * 1024));
                 crate::logger::log_warn(
                     "rollback",
                     format!(
@@ -1070,102 +1083,61 @@ pub fn capture_clash_wininet_proxy_enable_if_needed(orig_enable: u32) {
     });
 }
 
+/// 旧版基线补采 `original_agy_quic_rules`：
+/// 仅当 `Script.js` 正常读取或明确 `NotFound` 时才置位 `original_agy_quic_rules_captured = true`；
+/// 若发生权限/文件占用等非 `NotFound` IO 错误，则留痕并保留 `false` 等待下次重试，严禁永久锁定基线采集。
+fn try_backfill_agy_quic_rules_baseline(
+    existing: &mut ClashRulesBaseline,
+    dir: &Path,
+    runtime_doc: Option<&serde_yaml::Value>,
+) -> bool {
+    if existing.original_agy_quic_rules_captured || runtime_doc.is_none() {
+        return false;
+    }
+    let script_raw = match obs::tap_io("baseline_capture_failed", "Script.js", read_text_bounded_io(&dir.join("profiles").join("Script.js"), 16 * 1024 * 1024)) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return false,
+    };
+    existing.original_agy_quic_rules =
+        crate::preflight::agy_quic_rules::safe_backfill_original_agy_quic_rules(
+            runtime_doc,
+            script_raw.as_deref(),
+        );
+    existing.original_agy_quic_rules_captured = true;
+    true
+}
+
 /// 首次写入 Clash Verge 策略组/覆写脚本/`verge.yaml`/`config.yaml` 前捕获原始状态
 pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
     update_baseline(|bl| {
-        let current_config_ipv6 = obs::read_opt("baseline_capture_failed", "config.yaml", fs::read_to_string(dir.join("config.yaml")))
+        let current_config_ipv6 = obs::read_opt("baseline_capture_failed", "config.yaml", read_text_bounded_io(&dir.join("config.yaml"), 16 * 1024 * 1024))
             .and_then(|raw| read_top_level_yaml_bool(&raw, "ipv6"));
-        let runtime_doc = obs::read_opt("baseline_capture_failed", "clash-verge.yaml", fs::read_to_string(dir.join("clash-verge.yaml")))
+        let runtime_doc = obs::read_opt("baseline_capture_failed", "clash-verge.yaml", read_text_bounded_io(&dir.join("clash-verge.yaml"), 16 * 1024 * 1024))
             .and_then(|raw| {
                 obs::tap("baseline_capture_failed", "clash-verge.yaml(parse)", serde_yaml::from_str::<serde_yaml::Value>(raw.trim_start_matches('\u{feff}'))).ok()
             });
-        let current_dns_fallback: Option<Vec<String>> = runtime_doc
-            .as_ref()
-            .and_then(|doc| doc.get("dns"))
-            .and_then(|d| d.get("fallback"))
-            .and_then(|v| v.as_sequence())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty());
-        let current_dns_ipv6: Option<bool> = runtime_doc
-            .as_ref()
-            .and_then(|doc| doc.get("dns"))
-            .and_then(|d| d.get("ipv6"))
-            .and_then(|v| v.as_bool());
-        let current_dns_enhanced_mode: Option<String> = runtime_doc
-            .as_ref()
-            .and_then(|doc| doc.get("dns"))
-            .and_then(|d| d.get("enhanced-mode"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let current_find_process_mode: Option<String> = runtime_doc
-            .as_ref()
-            .and_then(|doc| doc.get("find-process-mode"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let current_google_fixed_group_yaml: Option<String> = runtime_doc
-            .as_ref()
-            .and_then(|doc| doc.get("proxy-groups"))
-            .and_then(|v| v.as_sequence())
-            .and_then(|seq| {
-                seq.iter().find(|g| {
-                    g.get("name")
-                        .and_then(|n| n.as_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("google-fixed"))
-                })
-            })
+        let dns_val = |k: &str| runtime_doc.as_ref().and_then(|d| d.get("dns")).and_then(|dns| dns.get(k));
+        let str_seq = |v: &serde_yaml::Value| v.as_sequence().map(|seq| seq.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>());
+        let current_dns_fallback = dns_val("fallback").and_then(str_seq).filter(|v| !v.is_empty());
+        let current_dns_ipv6 = dns_val("ipv6").and_then(|v| v.as_bool());
+        let current_dns_enhanced_mode = dns_val("enhanced-mode").and_then(|v| v.as_str()).map(String::from);
+        let current_find_process_mode = runtime_doc.as_ref().and_then(|d| d.get("find-process-mode")).and_then(|v| v.as_str()).map(String::from);
+        let current_google_fixed_group_yaml = runtime_doc.as_ref()
+            .and_then(|doc| doc.get("proxy-groups")).and_then(|v| v.as_sequence())
+            .and_then(|seq| seq.iter().find(|g| g.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.eq_ignore_ascii_case("google-fixed"))))
             .and_then(|g| obs::tap("baseline_capture_failed", "google-fixed-group(serialize)", serde_yaml::to_string(g)).ok());
-        let current_google_fixed_rules: Vec<String> = runtime_doc
-            .as_ref()
-            .and_then(|doc| doc.get("rules"))
-            .and_then(|v| v.as_sequence())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|r| r.as_str())
-                    .filter(|s| crate::mihomo::rule_references_group(s, "Google-Fixed"))
-                    .map(|s| s.to_string())
-                    .collect()
-            })
+        let rules_seq = runtime_doc.as_ref().and_then(|d| d.get("rules")).and_then(|v| v.as_sequence());
+        let current_google_fixed_rules: Vec<String> = rules_seq
+            .map(|seq| seq.iter().filter_map(|r| r.as_str()).filter(|s| crate::mihomo::rule_references_group(s, "Google-Fixed")).map(String::from).collect())
             .unwrap_or_default();
-        let current_has_loopback_direct: bool = runtime_doc
-            .as_ref()
-            .and_then(|doc| doc.get("rules"))
-            .and_then(|v| v.as_sequence())
-            .map(|seq| {
-                seq.iter().any(|r| {
-                    r.as_str().is_some_and(|s| {
-                        let t = s.trim();
-                        t.eq_ignore_ascii_case("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve")
-                            || t.eq_ignore_ascii_case("IP-CIDR6,::1/128,DIRECT,no-resolve")
-                    })
-                })
-            })
-            .unwrap_or(false);
-        let current_dns_fake_ip_filter_mode: Option<String> = runtime_doc
-            .as_ref()
-            .and_then(|doc| doc.get("dns"))
-            .and_then(|d| d.get("fake-ip-filter-mode"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let current_dns_fallback_filter_domain: Option<Vec<String>> = runtime_doc
-            .as_ref()
-            .and_then(|doc| doc.get("dns"))
-            .and_then(|d| d.get("fallback-filter"))
-            .and_then(|ff| ff.get("domain"))
-            .and_then(|v| v.as_sequence())
-            .map(|seq| {
-                seq.iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>()
-            });
-        let current_sniffer_enable: Option<bool> = runtime_doc
-            .as_ref()
-            .and_then(|doc| doc.get("sniffer"))
-            .and_then(|s| s.get("enable"))
-            .and_then(|v| v.as_bool());
+        let current_has_loopback_direct = rules_seq.is_some_and(|seq| seq.iter().any(|r| r.as_str().is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve") || t.eq_ignore_ascii_case("IP-CIDR6,::1/128,DIRECT,no-resolve")
+        })));
+        let current_dns_fake_ip_filter_mode = dns_val("fake-ip-filter-mode").and_then(|v| v.as_str()).map(String::from);
+        let current_dns_fallback_filter_domain = dns_val("fallback-filter").and_then(|ff| ff.get("domain")).and_then(str_seq);
+        let current_sniffer_enable = runtime_doc.as_ref().and_then(|d| d.get("sniffer")).and_then(|s| s.get("enable")).and_then(|v| v.as_bool());
 
         if let Some(ref mut existing) = bl.clash_rules {
             let mut changed = false;
@@ -1229,16 +1201,19 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
                 existing.original_sniffer_enable_captured = true;
                 changed = true;
             }
+            if try_backfill_agy_quic_rules_baseline(existing, dir, runtime_doc.as_ref()) {
+                changed = true;
+            }
             return changed;
         }
         let script_path = dir.join("profiles").join("Script.js");
         let script_existed = script_path.exists();
         let original_script = if script_existed {
-            obs::read_opt("baseline_capture_failed", "Script.js", fs::read_to_string(&script_path))
+            obs::read_opt("baseline_capture_failed", "Script.js", read_text_bounded_io(&script_path, 16 * 1024 * 1024))
         } else {
             None
         };
-        let profiles_had_script_uid = obs::read_opt("baseline_capture_failed", "profiles.yaml", fs::read_to_string(dir.join("profiles.yaml")))
+        let profiles_had_script_uid = obs::read_opt("baseline_capture_failed", "profiles.yaml", read_text_bounded_io(&dir.join("profiles.yaml"), 16 * 1024 * 1024))
             .and_then(|raw| obs::tap("baseline_capture_failed", "profiles.yaml(parse)", serde_yaml::from_str::<serde_yaml::Value>(&raw)).ok())
             .and_then(|doc| {
                 doc.get("items").and_then(|v| v.as_sequence()).map(|seq| {
@@ -1258,7 +1233,7 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
             .map(|s| s.trim().to_string())
             .filter(|s| matches!(s.to_ascii_lowercase().as_str(), "rule" | "global" | "direct" | "script"));
 
-        let (original_verge_tun, original_verge_sysproxy) = obs::read_opt("baseline_capture_failed", "verge.yaml", fs::read_to_string(dir.join("verge.yaml")))
+        let (original_verge_tun, original_verge_sysproxy) = obs::read_opt("baseline_capture_failed", "verge.yaml", read_text_bounded_io(&dir.join("verge.yaml"), 16 * 1024 * 1024))
             .map(|raw| {
                 let mut tun = None;
                 let mut sysp = None;
@@ -1302,6 +1277,8 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
             original_dns_fallback_filter_domain: current_dns_fallback_filter_domain,
             original_sniffer_enable_captured: runtime_doc.is_some(),
             original_sniffer_enable: current_sniffer_enable,
+            original_agy_quic_rules_captured: runtime_doc.is_some(),
+            original_agy_quic_rules: crate::preflight::agy_quic_rules::extract_agy_quic_rules_from_yaml(runtime_doc.as_ref()),
         });
         true
     });
@@ -1594,20 +1571,15 @@ pub fn strip_claude_from_clash_yaml_with_baseline(
         let strip_guard_loopback = baseline
             .map(|b| !b.original_had_loopback_direct_rules)
             .unwrap_or(true);
+        let orig_agy_quic = baseline.map(|b| b.original_agy_quic_rules.as_slice()).unwrap_or(&[]);
         let before = rules.len();
         rules.retain(|r| {
-            let Some(line) = r.as_str() else {
-                return true;
-            };
+            let Some(line) = r.as_str() else { return true; };
             let trimmed = line.trim();
-            // ND-01 + P1-A7 + v5：同步精准剥离本工具注入的 Claude / 自定义域 QUIC 规则与 AGY 精准遥测拦截规则
-            if crate::mihomo::is_guard_quic_reject_rule(trimmed)
+            // ND-01 + P1-A7 + v5：同步精准剥离本工具注入的 QUIC（保留基线原生 AGY QUIC 项）与 AGY 遥测拦截规则
+            if crate::preflight::agy_quic_rules::should_strip_guard_quic_on_rollback(trimmed, orig_agy_quic)
                 || crate::mihomo::is_guard_agy_telemetry_reject_rule(trimmed)
-                || custom_claudes.iter().any(|d| {
-                    trimmed.eq_ignore_ascii_case(&format!(
-                        "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT"
-                    ))
-                })
+                || custom_claudes.iter().any(|d| trimmed.eq_ignore_ascii_case(&format!("AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,{d})),REJECT")))
             {
                 return false;
             }
@@ -1841,8 +1813,8 @@ pub async fn inspect_rollback_status() -> RollbackOverview {
         let (helper_ready, _, _) = crate::killswitch::check_firewall_helper_ready();
         let (has_script_or_group, dns_deadlock) = clash_verge_config_dir()
             .map(|d| {
-                let runtime_raw = obs::read_opt("inspect_read_failed", "clash-verge.yaml", fs::read_to_string(d.join("clash-verge.yaml")));
-                let script_raw = obs::read_opt("inspect_read_failed", "Script.js", fs::read_to_string(d.join("profiles").join("Script.js")));
+                let runtime_raw = obs::read_opt("inspect_read_failed", "clash-verge.yaml", read_text_bounded_io(&d.join("clash-verge.yaml"), 16 * 1024 * 1024));
+                let script_raw = obs::read_opt("inspect_read_failed", "Script.js", read_text_bounded_io(&d.join("profiles").join("Script.js"), 16 * 1024 * 1024));
                 let has_group = runtime_raw
                     .as_deref()
                     .map(|s| s.contains("Claude-Fixed"))
@@ -2111,7 +2083,7 @@ pub(crate) fn safe_rollback_script_js_file(
     script_path: &Path,
     cfg: Option<&ClashRulesBaseline>,
 ) -> Result<Option<String>, String> {
-    let current_raw_opt = obs::read_opt("script_js_read_failed", "Script.js", fs::read_to_string(script_path));
+    let current_raw_opt = obs::read_opt("script_js_read_failed", "Script.js", read_text_bounded_io(script_path, 16 * 1024 * 1024));
     let save_pre_rollback_bak = |raw_content: &str| -> Result<(), String> {
         let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
         let bak_path = script_path.with_file_name(format!("Script.js.pre-rollback-{ts}.bak"));
@@ -2164,7 +2136,7 @@ pub(crate) fn safe_rollback_script_js_file(
                     ));
                 }
             }
-            fs::remove_file(script_path).map_err(|e| {
+            crate::config::remove_file_safe(script_path).map_err(|e| {
                 format!("移除本工具写入的 Script.js 失败（请确认未被占用后重试）: {e}")
             })?;
             return Ok(Some("已移除本工具写入的 Script.js（已备份 .pre-rollback.bak）".into()));
@@ -2184,7 +2156,7 @@ pub(crate) fn safe_rollback_script_js_file(
                     ));
                 }
             }
-            fs::remove_file(script_path)
+            crate::config::remove_file_safe(script_path)
                 .map_err(|e| format!("移除含 Claude-Fixed 的全局 Script.js 失败: {e}"))?;
             return Ok(Some("已移除含 Claude-Fixed 的全局 Script.js（已备份 .pre-rollback.bak）".into()));
         }
@@ -2207,7 +2179,7 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
 
     // 2. 精准清理 profiles.yaml（绝不整文件覆盖，100% 保留用户后续新增订阅）
     let profiles_path = dir.join("profiles.yaml");
-    if let Ok(raw) = fs::read_to_string(&profiles_path) {
+    if let Ok(raw) = crate::config::read_text_bounded_safe(&profiles_path, 16 * 1024 * 1024) {
         let remove_uid = cfg.map(|c| !c.profiles_had_script_uid).unwrap_or(true);
         let (updated, changed) = strip_claude_from_profiles_yaml(&raw, remove_uid)?;
         if changed {
@@ -2223,7 +2195,7 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
     // 3. 精准剥离 clash-verge.yaml 中的 Claude-Fixed 策略组与规则、排雷 DNS 死锁并还原被改动字段，热重载 Mihomo
     let runtime_yaml = dir.join("clash-verge.yaml");
     let mut reloaded = false;
-    if let Ok(raw) = fs::read_to_string(&runtime_yaml) {
+    if let Ok(raw) = crate::config::read_text_bounded_safe(&runtime_yaml, 16 * 1024 * 1024) {
         let (mut updated, mut changed) = strip_claude_from_clash_yaml_with_baseline(&raw, cfg)?;
         if let Some(orig_v6) = cfg.and_then(|c| c.original_config_ipv6) {
             if read_top_level_yaml_bool(&updated, "ipv6") != Some(orig_v6) {
@@ -2262,7 +2234,7 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
     // 4. 若基线记录了 config.yaml 原始顶层 ipv6 值，精准还原并确保内核一致
     if let Some(orig_v6) = cfg.and_then(|c| c.original_config_ipv6) {
         let cfg_yaml = dir.join("config.yaml");
-        if let Ok(raw) = fs::read_to_string(&cfg_yaml) {
+        if let Ok(raw) = crate::config::read_text_bounded_safe(&cfg_yaml, 16 * 1024 * 1024) {
             if read_top_level_yaml_bool(&raw, "ipv6") != Some(orig_v6) {
                 let restored = patch_top_level_yaml_bool(&raw, "ipv6", orig_v6);
                 crate::config::atomic_write_text_safe(
@@ -2285,7 +2257,7 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
     let orig_sp_opt = cfg.and_then(|c| c.original_verge_sysproxy);
     if orig_tun_opt.is_some() || orig_sp_opt.is_some() {
         let verge_yaml = dir.join("verge.yaml");
-        if let Ok(raw) = fs::read_to_string(&verge_yaml) {
+        if let Ok(raw) = crate::config::read_text_bounded_safe(&verge_yaml, 16 * 1024 * 1024) {
             let mut next = raw.clone();
             if let Some(orig_tun) = orig_tun_opt {
                 if read_top_level_yaml_bool(&next, "enable_tun_mode") != Some(orig_tun) {
@@ -2334,12 +2306,12 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
     }
 
     // 6. 还原模式并防止撤回移除 Claude-Fixed 后 GLOBAL 策略组跌落为 DIRECT（导致看似开代理实则全直连）
+    let mut mode_disk_sync_ok = true;
     if let Some(ep) = discover_endpoint().await {
         if let Some(orig_mode) = cfg.and_then(|c| c.original_mode.as_deref()) {
             let body = serde_json::json!({ "mode": orig_mode });
             obs::swallow("clash_mode_patch_failed", "mihomo_mode", crate::mihomo::patch_configs_json(&ep, &body).await);
-            obs::swallow("clash_mode_disk_sync_failed", "config.yaml(mode)", crate::preflight::sync_clash_mode_to_disk_without_baseline(orig_mode));
-            actions.push(format!("已还原 Clash 代理模式为 {orig_mode}"));
+            mode_disk_sync_ok &= sync_mode_to_disk_or_note(orig_mode, format!("已还原 Clash 代理模式为 {orig_mode}"), &format!("已热还原 Clash 代理模式为 {orig_mode}"), &mut actions);
         }
         // 复核当前运行态：若处于 global 模式且 GLOBAL 跌落到 DIRECT，自动切回用户原主 Selector 组或安全切到 rule
         if let Ok(m_cfg) = fetch_configs(&ep).await {
@@ -2357,8 +2329,7 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
                                 ));
                             }
                         } else if patch_clash_mode_rule(&ep).await.is_ok() {
-                            obs::swallow("clash_mode_disk_sync_failed", "config.yaml(mode)", crate::preflight::sync_clash_mode_to_disk_without_baseline("rule"));
-                            actions.push("检测到 GLOBAL 跌落为 DIRECT 且无主策略组，已安全切回 rule 模式防全直连".into());
+                            mode_disk_sync_ok &= sync_mode_to_disk_or_note("rule", "检测到 GLOBAL 跌落为 DIRECT 且无主策略组，已安全切回 rule 模式防全直连".into(), "检测到 GLOBAL 跌落为 DIRECT，已热切回 rule 模式", &mut actions);
                         }
                     }
                 }
@@ -2366,20 +2337,29 @@ async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, Strin
         }
     }
 
-    // 清理基线中的 clash_rules 标记
-    update_baseline(|b| {
-        if b.clash_rules.is_some() {
-            b.clash_rules = None;
-            true
-        } else {
-            false
-        }
-    });
+    // 仅在磁盘模式同步全部成功时清理基线；同步失败则保留 clash_rules 基线以防失步且丢基线
+    if mode_disk_sync_ok {
+        update_baseline(|b| if b.clash_rules.is_some() { b.clash_rules = None; true } else { false });
+    } else {
+        actions.push("因磁盘 mode 同步失败，已保留 clash_rules 撤回基线以便重试".into());
+    }
 
     if actions.is_empty() {
         Ok("Clash 配置中未发现需要撤回的本工具痕迹。".into())
     } else {
         Ok(actions.join("；") + "。")
+    }
+}
+
+/// 同步磁盘 Clash `mode:` 并向动作列表追加成功或明确失败提示（不再静默吞错）
+fn sync_mode_to_disk_or_note(mode: &str, ok_note: String, fail_prefix: &str, notes: &mut Vec<String>) -> bool {
+    match crate::preflight::sync_clash_mode_to_disk_without_baseline(mode) {
+        Ok(()) => { notes.push(ok_note); true }
+        Err(e) => {
+            obs::fail("clash_mode_disk_sync_failed", "config.yaml(mode)", &e);
+            notes.push(format!("{fail_prefix}（磁盘同步失败：{e}）"));
+            false
+        }
     }
 }
 
@@ -2874,7 +2854,7 @@ fn rollback_claude_settings_inner(bl: &SystemBaseline) -> Result<String, String>
                 })
                 .unwrap_or(false);
             if is_empty_env_only {
-                obs::swallow("file_remove_failed", "settings.json", fs::remove_file(&settings_path));
+                obs::swallow("file_remove_failed", "settings.json", crate::config::remove_file_safe(&settings_path));
             } else {
                 crate::config::atomic_write_text_safe(
                     &settings_path,
@@ -2892,11 +2872,11 @@ fn rollback_claude_settings_inner(bl: &SystemBaseline) -> Result<String, String>
     }
 
     if bl.original_claude_statusline.is_some() {
-        obs::swallow("file_remove_failed", "statusline_chain", fs::remove_file(
-            crate::account_audit::statusline_bridge::default_statusline_chain_path(),
+        obs::swallow("file_remove_failed", "statusline_chain", crate::config::remove_file_safe(
+            &crate::account_audit::statusline_bridge::default_statusline_chain_path(),
         ));
-        obs::swallow("file_remove_failed", "statusline_quota", fs::remove_file(
-            crate::account_audit::statusline_bridge::default_statusline_quota_path(),
+        obs::swallow("file_remove_failed", "statusline_quota", crate::config::remove_file_safe(
+            &crate::account_audit::statusline_bridge::default_statusline_quota_path(),
         ));
     }
 
@@ -3277,7 +3257,7 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
         if let Some(dir) = clash_verge_config_dir() {
             // 4a. 若磁盘 Script.js 仍含旧版强注海外 DoH fallback 代码，原地无损升级至最新版
             let script_path = dir.join("profiles").join("Script.js");
-            if let Ok(raw_js) = fs::read_to_string(&script_path) {
+            if let Ok(raw_js) = crate::config::read_text_bounded_safe(&script_path, 16 * 1024 * 1024) {
                 if crate::preflight::detect_script_js_dns_deadlock(&raw_js) {
                     let cfg = crate::config::load_config(&crate::config::default_config_path());
                     match crate::preflight::write_clash_override_script_with_custom(
@@ -3296,7 +3276,7 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
 
             // 4b. 若 clash-verge.yaml 残留旧版毒瘤 dns.fallback 且无 proxy-server-nameserver，精准剥离并热重载 Mihomo
             let runtime_yaml = dir.join("clash-verge.yaml");
-            if let Ok(raw_yaml) = fs::read_to_string(&runtime_yaml) {
+            if let Ok(raw_yaml) = crate::config::read_text_bounded_safe(&runtime_yaml, 16 * 1024 * 1024) {
                 if crate::preflight::detect_clash_yaml_dns_deadlock(&raw_yaml) {
                     match serde_yaml::from_str::<serde_yaml::Value>(
                         raw_yaml.trim_start_matches('\u{feff}'),
@@ -3359,20 +3339,18 @@ pub async fn run_network_emergency_rescue() -> NetworkRescueReport {
             let still_global_direct = is_mihomo_global_direct_trap(&ep).await;
             if still_global_direct {
                 if patch_clash_mode_rule(&ep).await.is_ok() {
-                    obs::swallow("clash_mode_disk_sync_failed", "config.yaml(mode)", crate::preflight::sync_clash_mode_to_disk_without_baseline("rule"));
-                    fixed_notes.push(
-                        "检测到 Clash 处于 GLOBAL→DIRECT 跌落陷阱，已自动切回规则模式 (rule) 恢复代理".into(),
-                    );
+                    if !sync_mode_to_disk_or_note("rule", "检测到 Clash 处于 GLOBAL→DIRECT 跌落陷阱，已自动切回规则模式 (rule) 恢复代理".into(), "检测到 GLOBAL→DIRECT 跌落并已热切回 rule", &mut fixed_notes) {
+                        step_ok = false;
+                    }
                 } else {
                     step_ok = false;
                     fixed_notes.push("检测到 Clash 处于 GLOBAL→DIRECT 跌落陷阱，但切回 rule 模式失败".into());
                 }
             } else if pre_reload_global_direct_trap {
                 // 4b 热重载已将运行态覆回 rule，仍需同步磁盘 config.yaml 防 Clash 重启回弹 global
-                obs::swallow("clash_mode_disk_sync_failed", "config.yaml(mode)", crate::preflight::sync_clash_mode_to_disk_without_baseline("rule"));
-                fixed_notes.push(
-                    "检测到 Clash 处于 GLOBAL→DIRECT 跌落陷阱，已随热重载切回并同步规则模式 (rule) 恢复代理".into(),
-                );
+                if !sync_mode_to_disk_or_note("rule", "检测到 Clash 处于 GLOBAL→DIRECT 跌落陷阱，已随热重载切回并同步规则模式 (rule) 恢复代理".into(), "检测到 GLOBAL→DIRECT 跌落并已热切回 rule", &mut fixed_notes) {
+                    step_ok = false;
+                }
             }
         }
 
@@ -4407,5 +4385,28 @@ rules:
         assert_ne!(sanitize_powershell_error_output(&wrong), "拒绝访问");
         let decoded_err = crate::startup_audit::decode_windows_cmd_output(&utf16le_bytes);
         assert_eq!(sanitize_powershell_error_output(&decoded_err), "拒绝访问");
+    }
+
+    #[test]
+    fn agy_quic_backfill_does_not_lock_captured_flag_on_non_not_found_script_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let profiles = dir.path().join("profiles");
+        fs::create_dir_all(&profiles).unwrap();
+        let script_path = profiles.join("Script.js");
+        let native_rule = "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,gemini.google.com)),REJECT";
+        let doc: serde_yaml::Value = serde_yaml::from_str(&format!("rules:\n  - \"{native_rule}\"\n")).unwrap();
+
+        // 将 Script.js 建为目录制造非 NotFound 读错：不得将 captured 置为 true 永久锁死
+        fs::create_dir(&script_path).unwrap();
+        let mut bl = ClashRulesBaseline::default();
+        assert!(!try_backfill_agy_quic_rules_baseline(&mut bl, dir.path(), Some(&doc)));
+        assert!(!bl.original_agy_quic_rules_captured);
+        assert!(bl.original_agy_quic_rules.is_empty());
+
+        // 恢复为 NotFound（移除目录）后，再次补采应成功并锁定基线
+        fs::remove_dir(&script_path).unwrap();
+        assert!(try_backfill_agy_quic_rules_baseline(&mut bl, dir.path(), Some(&doc)));
+        assert!(bl.original_agy_quic_rules_captured);
+        assert_eq!(bl.original_agy_quic_rules, vec![native_rule.to_string()]);
     }
 }

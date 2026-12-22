@@ -965,7 +965,7 @@ fn load_audit_cache_store_unlocked(path: &Path) -> AuditCacheStore {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "account-audit-cache.json".into())
             ));
-            obs::swallow("cache_corrupt_backup_failed", fs::copy(path, &corrupt_backup));
+            obs::swallow("cache_corrupt_backup_failed", crate::config::backup_file_safe(path, &corrupt_backup, 16 * 1024 * 1024));
             crate::logger::log_warn(
                 "account_audit",
                 format!("账户审计缓存 JSON 解析失败({e})，已保留损坏副本 {:?} 并以空态降级恢复", corrupt_backup),

@@ -1,4 +1,4 @@
-import { formatCleanNodeName } from "@/lib/protocol";
+import { asSafeStr, formatCleanNodeName } from "@/lib/protocol";
 import type { PreflightItem } from "@/types/guard";
 
 export interface EvidenceKvRow {
@@ -7,9 +7,11 @@ export interface EvidenceKvRow {
   tone?: "bad" | "warn" | "ok";
 }
 
-/** 剥离 Windows WebView2 下退化为灰色小字母 us/cn 的国旗 Emoji，保持控制台摘要整洁可读 */
+/** 剥离国旗 Emoji、Unicode Bidi 双向控制符与不可见格式控制符（保留普通换行），保持控制台摘要整洁安全 */
 export function stripFlagEmoji(text: string): string {
-  return (text || "").replace(/[\u{1F1E6}-\u{1F1FF}]{2}\s*/gu, "");
+  return asSafeStr(text)
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+    .replace(/[\u{1F1E6}-\u{1F1FF}]{2}\s*/gu, "");
 }
 
 /** 判断探针 KV 值是否属于长路径 / 命名管道 / 长技术字符串，需采用上下两行左对齐展示以避免右列拥挤 */
@@ -88,7 +90,7 @@ export const EVIDENCE_KEY_ZH_MAP: Record<string, string> = {
 
 /** 将底层探针全部英文键名 100% 映射为自然易读的中文标签（覆盖 19 项预检与 Rust 真实探针） */
 export function formatEvidenceKeyZh(rawKey: string): string {
-  const k = rawKey.trim().replace(/^\d+\.\s+/, "");
+  const k = asSafeStr(rawKey).trim().replace(/^\d+\.\s+/, "");
   if (EVIDENCE_KEY_ZH_MAP[k]) return EVIDENCE_KEY_ZH_MAP[k];
   if (/^Port\s+\d+/i.test(k)) return k.replace(/^Port\s+/i, "代理端口 ");
   if (/^Conflict Ports/i.test(k)) return "冲突端口";
@@ -121,7 +123,7 @@ const EVIDENCE_VAL_ZH_MAP: Record<string, string> = {
 
 /** 将常见底层英文探针值转为温和简洁中文（查看原始探针代码时仍保留 100% 原文） */
 export function formatEvidenceValueZh(rawVal: string): string {
-  const v = rawVal.trim();
+  const v = asSafeStr(rawVal).trim();
   if (EVIDENCE_VAL_ZH_MAP[v]) return EVIDENCE_VAL_ZH_MAP[v];
   if (/^\\\\\.\\pipe\\verge-mihomo/i.test(v)) return "Mihomo 命名管道（在线）";
   if (/^Named Pipe\s+/i.test(v)) return v.replace(/^Named Pipe\s+/i, "命名管道 ");
@@ -155,6 +157,8 @@ export function splitEvidencePair(part: string): [string, string] | null {
 
 /** 判断预检项是否支持由一键修复按钮自动修复 */
 export function isAutoFixableByOneClick(item: PreflightItem): boolean {
+  const summary = asSafeStr(item.summary);
+  const evidence = asSafeStr(item.evidence);
   switch (item.id) {
     case "node_group":
     case "node_dns":
@@ -163,9 +167,9 @@ export function isAutoFixableByOneClick(item: PreflightItem): boolean {
     case "claude_tel":
       return true;
     case "node_proxy":
-      return !item.summary.includes("占用");
+      return !summary.includes("占用");
     case "node_tun":
-      return !item.summary.includes("未安装") && !item.evidence.includes("Not Installed");
+      return !summary.includes("未安装") && !evidence.includes("Not Installed");
     case "node_geo":
       return item.status === "warn";
     case "sys_ipv6":
@@ -184,8 +188,9 @@ export function isAutoFixableByOneClick(item: PreflightItem): boolean {
  * 仅对无法解析的纯堆栈/长代码串降级由折叠代码框承载。
  */
 export function parseEvidenceKv(evidence: string): EvidenceKvRow[] | null {
-  if (!evidence) return null;
-  const rawParts = evidence.split(/\r?\n|\s+\|\s+/).map((s) => s.trim()).filter(Boolean);
+  const safeEvidence = asSafeStr(evidence);
+  if (!safeEvidence) return null;
+  const rawParts = safeEvidence.split(/\r?\n|\s+\|\s+/).map((s) => s.trim()).filter(Boolean);
   if (rawParts.length < 1) return null;
 
   const rows: EvidenceKvRow[] = [];
@@ -260,10 +265,10 @@ export interface ConfirmedConsoleAccount {
  */
 export function extractConfirmedConsoleAccount(item?: PreflightItem): ConfirmedConsoleAccount | null {
   if (!item || item.id !== "claude_acct" || item.status !== "ok") return null;
-  const ev = item.evidence || "";
+  const ev = asSafeStr(item.evidence);
   const curLine = ev.match(/^当前号:\s*(.+)$/m)?.[1]?.trim();
   const surfaceLine = ev.match(/^登录端:\s*(.+)$/m)?.[1]?.trim();
-  const summaryMatch = item.summary.match(/已确认继续使用当前号[（(](.+?)[）)]/)?.[1]?.trim();
+  const summaryMatch = asSafeStr(item.summary).match(/已确认继续使用当前号[（(](.+?)[）)]/)?.[1]?.trim();
   const displayName =
     curLine && curLine !== "未登录"
       ? curLine
@@ -367,8 +372,10 @@ export function buildConsoleGuardStatusPill(opts: {
  */
 export function isNodeGeoRetestPrimary(item: PreflightItem): boolean {
   if (item.id !== "node_geo" || item.status !== "fail") return false;
-  if (item.mode === "深度核验中" || item.evidence.includes("Deep Audit Running")) return false;
-  const hay = `${item.summary}\n${item.evidence}`;
+  const evidence = asSafeStr(item.evidence);
+  const summary = asSafeStr(item.summary);
+  if (asSafeStr(item.mode) === "深度核验中" || evidence.includes("Deep Audit Running")) return false;
+  const hay = `${summary}\n${evidence}`;
   if (
     /本地代理未就绪|FD_ERR_PROXY_OFFLINE|策略组尚未锁死|落入禁区|FD_ERR_RULE_DRIFT|Cloudflare 403 拉黑|高危 IP 风险/i.test(
       hay

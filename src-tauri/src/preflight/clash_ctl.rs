@@ -3,31 +3,131 @@
 use super::obs::{self, LogErr};
 use super::*;
 
-/// 同步更新 Clash Verge 磁盘配置中的 mode 字段（config.yaml / clash-verge.yaml），剥离 UTF-8 BOM 并原子落盘（不触发基线写入，供撤回与急救复用）
+/// 提取 YAML 标量值后的行尾 `#` 注释片段（避开单/双引号内部 `#`，保留原注释前导空白；若紧贴冒号则返回裸 `#...`）
+fn extract_yaml_inline_comment(rest: &str) -> Option<&str> {
+    let bytes = rest.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => {
+                let mut ws_start = i;
+                while ws_start > 0 && (bytes[ws_start - 1] == b' ' || bytes[ws_start - 1] == b'\t') {
+                    ws_start -= 1;
+                }
+                return Some(&rest[ws_start..]);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 纯函数：精准更新 YAML 顶层标量字段（如 `mode: rule`），剥离 UTF-8 BOM、保留原 `\r\n`/`\n` 换行风格与该行尾 `#` 注释，
+/// 且严格仅匹配第 0 列顶层键（绝不触碰缩进子键、注释行或同前缀键）
+pub fn patch_top_level_yaml_scalar(raw: &str, key: &str, value: &str) -> String {
+    let clean = raw.trim_start_matches('\u{feff}');
+    let eol = if clean.contains("\r\n") { "\r\n" } else { "\n" };
+    let prefix = format!("{key}:");
+    let mut replaced = false;
+    let mut out: Vec<String> = clean
+        .lines()
+        .map(|line| {
+            let is_top_level_key = !replaced
+                && line.starts_with(&prefix)
+                && matches!(
+                    line[prefix.len()..].chars().next(),
+                    None | Some(' ') | Some('\t') | Some('#')
+                );
+            if is_top_level_key {
+                replaced = true;
+                match extract_yaml_inline_comment(&line[prefix.len()..]) {
+                    Some(comment) if comment.starts_with(' ') || comment.starts_with('\t') => {
+                        format!("{key}: {value}{comment}")
+                    }
+                    Some(comment) => format!("{key}: {value} {comment}"),
+                    None => format!("{key}: {value}"),
+                }
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !replaced {
+        out.push(format!("{key}: {value}"));
+    }
+    out.join(eol) + eol
+}
+
+/// 双 YAML 写入中途失败时，按逆序原子还原已写入的前置文件快照，返回追加错误说明
+fn rollback_written_yaml_snapshots(snapshots: &[(PathBuf, String)], event: &str) -> String {
+    if snapshots.is_empty() {
+        return String::new();
+    }
+    let mut rb_errs = Vec::new();
+    for (prev_path, prev_raw) in snapshots.iter().rev() {
+        if let Err(rb_e) = atomic_write_text(prev_path, prev_raw) {
+            let name = prev_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "yaml".into());
+            obs::fail(event, obs::classify_reason(&rb_e), None, format!("回滚 {name} 失败: {rb_e}"), None);
+            rb_errs.push(format!("{name}: {rb_e}"));
+        }
+    }
+    if rb_errs.is_empty() {
+        "（已自动回滚前置已写配置文件）".into()
+    } else {
+        format!("（且回滚前置配置文件失败: {}）", rb_errs.join("; "))
+    }
+}
+
+/// 同步更新 Clash Verge 磁盘配置中的 mode 字段（config.yaml / clash-verge.yaml），剥离 UTF-8 BOM 并原子落盘（写后一文件失败时自动回滚前一文件）
 pub fn sync_clash_mode_to_disk_without_baseline(mode: &str) -> Result<(), String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
+    let mut written: Vec<(PathBuf, String)> = Vec::new();
     for file_name in ["config.yaml", "clash-verge.yaml"] {
         let path = dir.join(file_name);
-        if let Some(raw) = obs::read_opt("sync_mode_read_failed", fs::read_to_string(&path)) {
-            let clean = raw.trim_start_matches('\u{feff}');
-            let mut replaced = false;
-            let mut out: Vec<String> = clean
-                .lines()
-                .map(|line| {
-                    if !replaced && line.starts_with("mode:") {
-                        replaced = true;
-                        format!("mode: {mode}")
-                    } else {
-                        line.to_string()
-                    }
-                })
-                .collect();
-            if !replaced {
-                out.push(format!("mode: {mode}"));
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                let rb_note = rollback_written_yaml_snapshots(&written, "sync_mode_rollback_failed");
+                let msg = format!("读取 {file_name} 失败: {e}{rb_note}");
+                obs::fail("sync_mode_read_failed", obs::classify_reason(&msg), None, &msg, None);
+                return Err(msg);
             }
-            obs::swallow("sync_mode_write_failed", atomic_write_text(&path, &(out.join("\n") + "\n")));
+        };
+        let updated = patch_top_level_yaml_scalar(&raw, "mode", mode);
+        if let Err(e) = atomic_write_text(&path, &updated) {
+            let rb_note = rollback_written_yaml_snapshots(&written, "sync_mode_rollback_failed");
+            let msg = format!("写入 {file_name} 失败: {e}{rb_note}");
+            obs::fail("sync_mode_write_failed", obs::classify_reason(&e), None, &msg, None);
+            return Err(msg);
         }
+        written.push((path, raw));
     }
     Ok(())
 }
@@ -41,33 +141,49 @@ pub(super) fn sync_clash_mode_to_disk(mode: &str) -> Result<(), String> {
 }
 
 /// 同步更新 Clash Verge 磁盘配置（config.yaml / clash-verge.yaml）顶层 ipv6 字段：
-/// 先执行 First-Write-Wins 基线捕获，再仅改顶层 `ipv6:` 行，绝不触碰缩进子键 `dns.ipv6`。
+/// 先执行 First-Write-Wins 基线捕获，再仅改顶层 `ipv6:` 行，绝不触碰缩进子键 `dns.ipv6`（写后一文件失败时自动回滚前一文件）。
 pub(super) fn sync_clash_ipv6_to_disk(ipv6_enabled: bool) -> Result<(), String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
     crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
+    let mut written: Vec<(PathBuf, String)> = Vec::new();
     for file_name in ["config.yaml", "clash-verge.yaml"] {
         let path = dir.join(file_name);
-        if let Some(raw) = obs::read_opt("sync_ipv6_read_failed", fs::read_to_string(&path)) {
-            if crate::rollback::read_top_level_yaml_bool(&raw, "ipv6") != Some(ipv6_enabled) {
-                let updated =
-                    crate::rollback::patch_top_level_yaml_bool(&raw, "ipv6", ipv6_enabled);
-                obs::swallow("sync_ipv6_write_failed", atomic_write_text(&path, &updated));
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                let rb_note = rollback_written_yaml_snapshots(&written, "sync_ipv6_rollback_failed");
+                let msg = format!("读取 {file_name} 失败: {e}{rb_note}");
+                obs::fail("sync_ipv6_read_failed", obs::classify_reason(&msg), None, &msg, None);
+                return Err(msg);
             }
+        };
+        if crate::rollback::read_top_level_yaml_bool(&raw, "ipv6") != Some(ipv6_enabled) {
+            let updated =
+                crate::rollback::patch_top_level_yaml_bool(&raw, "ipv6", ipv6_enabled);
+            if let Err(e) = atomic_write_text(&path, &updated) {
+                let rb_note = rollback_written_yaml_snapshots(&written, "sync_ipv6_rollback_failed");
+                let msg = format!("写入 {file_name} 失败: {e}{rb_note}");
+                obs::fail("sync_ipv6_write_failed", obs::classify_reason(&e), None, &msg, None);
+                return Err(msg);
+            }
+            written.push((path, raw));
         }
     }
     Ok(())
 }
 
-/// 纯函数：更新 verge.yaml 的 enable_tun_mode，并在开启 TUN 时同步关闭 enable_system_proxy 防止双开
+/// 纯函数：更新 verge.yaml 的 enable_tun_mode，并在开启 TUN 时同步关闭 enable_system_proxy 防止双开（先剥离 UTF-8 BOM）
 pub fn patch_verge_yaml_tun_and_sysproxy(
     raw: &str,
     tun_enabled: bool,
     disable_sysproxy: bool,
 ) -> String {
+    let clean = raw.trim_start_matches('\u{feff}');
     let mut tun_replaced = false;
     let mut sys_replaced = false;
-    let mut out: Vec<String> = raw
+    let mut out: Vec<String> = clean
         .lines()
         .map(|line| {
             if !tun_replaced && line.starts_with("enable_tun_mode:") {
@@ -111,16 +227,37 @@ pub(super) fn disable_windows_system_proxy_registry() {
     }
 }
 
+/// 同步更新指定目录下 verge.yaml 中的 enable_tun_mode（仅 `NotFound` 跳过，其余 IO 错误留痕并返回 `Err`）
+fn sync_verge_yaml_tun_in_dir(dir: &Path, enabled: bool) -> Result<bool, String> {
+    let path = dir.join("verge.yaml");
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let updated = patch_verge_yaml_tun_and_sysproxy(&raw, enabled, enabled);
+            atomic_write_text(&path, &updated)
+                .map_err(|e| format!("更新 verge.yaml 失败: {e}"))?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => {
+            let msg = e.to_string();
+            obs::fail(
+                "verge_yaml_read_failed",
+                obs::classify_reason(&msg),
+                None,
+                &msg,
+                None,
+            );
+            Err(format!("读取 verge.yaml 失败: {e}"))
+        }
+    }
+}
+
 /// 同步更新 Clash Verge verge.yaml 中的 enable_tun_mode（开启 TUN 时同步关闭系统代理防双开）
 pub(super) fn sync_clash_verge_tun_yaml(enabled: bool) -> Result<(), String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
     crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
-    let path = dir.join("verge.yaml");
-    if let Some(raw) = obs::read_opt("verge_yaml_read_failed", fs::read_to_string(&path)) {
-        let updated = patch_verge_yaml_tun_and_sysproxy(&raw, enabled, enabled);
-        atomic_write_text(&path, &updated).map_err(|e| format!("更新 verge.yaml 失败: {e}"))?;
-    }
+    let _ = sync_verge_yaml_tun_in_dir(&dir, enabled)?; // swallow-ok: 返回 bool 表示 verge.yaml 是否存在并已写入
     if enabled {
         disable_windows_system_proxy_registry();
     }
@@ -366,5 +503,88 @@ pub(super) fn bring_clash_verge_to_front() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_top_level_yaml_scalar_updates_only_top_level_key_and_strips_bom() {
+        let raw = "\u{feff}# mode: global\nproxies:\n  - name: n1\n    mode: gun\nmode: direct\nmode_extra: keep\n";
+        let out = patch_top_level_yaml_scalar(raw, "mode", "rule");
+        assert!(!out.starts_with('\u{feff}'));
+        assert!(out.contains("# mode: global\n"), "注释行不得被篡改: {out}");
+        assert!(out.contains("    mode: gun\n"), "缩进子键不得被篡改: {out}");
+        assert!(out.contains("\nmode: rule\n"), "顶层 mode 必须更新: {out}");
+        assert!(out.contains("mode_extra: keep\n"), "同前缀其他键不得被篡改: {out}");
+
+        // 缺少顶层 mode 键时（仅有注释与缩进子键），在末尾安全追加
+        let without_top = "# mode: direct\nproxies:\n  - name: n1\n    mode: gun\n";
+        let appended = patch_top_level_yaml_scalar(without_top, "mode", "rule");
+        assert!(appended.contains("    mode: gun\n"));
+        assert!(appended.ends_with("mode: rule\n"), "缺顶层键时应追加到末尾: {appended}");
+    }
+
+    #[test]
+    fn patch_top_level_yaml_scalar_preserves_crlf_and_inline_comment() {
+        let raw = "port: 7890\r\nmode: direct   # 用户原注释\r\nallow-lan: false\r\n";
+        let out = patch_top_level_yaml_scalar(raw, "mode", "rule");
+        assert_eq!(
+            out,
+            "port: 7890\r\nmode: rule   # 用户原注释\r\nallow-lan: false\r\n"
+        );
+
+        let tight_comment = "mode:#贴紧注释\r\n";
+        assert_eq!(
+            patch_top_level_yaml_scalar(tight_comment, "mode", "rule"),
+            "mode: rule #贴紧注释\r\n"
+        );
+    }
+
+    #[test]
+    fn patch_verge_yaml_tun_and_sysproxy_updates_both_fields() {
+        let raw = "enable_tun_mode: false\nenable_system_proxy: true\n";
+        let out = patch_verge_yaml_tun_and_sysproxy(raw, true, true);
+        assert!(out.contains("enable_tun_mode: true\n"));
+        assert!(out.contains("enable_system_proxy: false\n"));
+    }
+
+    #[test]
+    fn patch_verge_yaml_tun_and_sysproxy_strips_utf8_bom_without_duplicate_keys() {
+        let raw_tun_first = "\u{feff}enable_tun_mode: false\nenable_system_proxy: true\n";
+        let out_tun = patch_verge_yaml_tun_and_sysproxy(raw_tun_first, true, true);
+        assert!(!out_tun.starts_with('\u{feff}'), "写回结果不得残留 UTF-8 BOM: {out_tun}");
+        assert_eq!(out_tun.matches("enable_tun_mode:").count(), 1, "不得重复写入 enable_tun_mode: {out_tun}");
+        assert_eq!(out_tun.matches("enable_system_proxy:").count(), 1, "不得重复写入 enable_system_proxy: {out_tun}");
+        assert_eq!(out_tun, "enable_tun_mode: true\nenable_system_proxy: false\n");
+
+        let raw_sys_first = "\u{feff}enable_system_proxy: true\nenable_tun_mode: false\n";
+        let out_sys = patch_verge_yaml_tun_and_sysproxy(raw_sys_first, true, true);
+        assert!(!out_sys.starts_with('\u{feff}'));
+        assert_eq!(out_sys, "enable_system_proxy: false\nenable_tun_mode: true\n");
+    }
+
+    #[test]
+    fn sync_verge_yaml_tun_in_dir_skips_not_found_and_errors_on_io_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // 不存在 verge.yaml 时正常跳过
+        assert!(!sync_verge_yaml_tun_in_dir(dir.path(), true).unwrap());
+
+        // 将 verge.yaml 建为目录制造非 NotFound 读取错误，必须返回 Err
+        let verge_path = dir.path().join("verge.yaml");
+        fs::create_dir(&verge_path).unwrap();
+        let err = sync_verge_yaml_tun_in_dir(dir.path(), true)
+            .expect_err("非 NotFound 读取错误不得静默跳过");
+        assert!(err.contains("读取 verge.yaml 失败"), "实际错误={err}");
+
+        // 替换为正常文件后正确更新并返回 Ok(true)
+        fs::remove_dir(&verge_path).unwrap();
+        fs::write(&verge_path, "enable_tun_mode: false\nenable_system_proxy: true\n").unwrap();
+        assert!(sync_verge_yaml_tun_in_dir(dir.path(), true).unwrap());
+        let updated = fs::read_to_string(&verge_path).unwrap();
+        assert!(updated.contains("enable_tun_mode: true\n"));
+        assert!(updated.contains("enable_system_proxy: false\n"));
     }
 }

@@ -183,7 +183,9 @@ describe("v0.5.7 三项交互与视觉优化 + 红队 P0/P1/P2 负例回归", ()
     });
 
     render(<NodesTrafficPage />);
-    expect(screen.getByTestId("chip-current-node-unavailable")).toHaveTextContent("当前不可用");
+    // 操作列不再额外塞第 3 个芯片导致向左溢出，不可用态由行首红框、评分副行与危险样式重测按钮明确提示
+    expect(screen.queryByTestId("chip-current-node-unavailable")).toBeNull();
+    expect(screen.getAllByText("当前不可用").length).toBeGreaterThanOrEqual(1);
     const retestBtn = screen.getByTestId("btn-retest-current-node");
     expect(retestBtn).toHaveClass("guard-btn-danger-soft");
 

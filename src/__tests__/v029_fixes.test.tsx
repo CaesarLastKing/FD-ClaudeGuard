@@ -238,7 +238,7 @@ describe("v0.2.9 真机回归：熔断与盯防联动、无锁文案清理与出
     render(<NodesTrafficPage />);
     expect(screen.getByTestId("nodes-usable-count")).toHaveTextContent("1");
     expect(screen.getByTestId("nodes-blocked-count")).toHaveTextContent("1");
-    expect(screen.getByTestId("nodes-blocked-breakdown")).toHaveTextContent("落地禁区 1 · 拉黑/超时 0");
+    expect(screen.getByTestId("nodes-blocked-breakdown")).toHaveTextContent("落地禁区 1 · 拉黑/异常 0");
     // 可用节点列表中不包含落地禁区节点
     expect(screen.getByTestId("nodes-eval-table")).not.toHaveTextContent("台湾1|流媒体AI");
 

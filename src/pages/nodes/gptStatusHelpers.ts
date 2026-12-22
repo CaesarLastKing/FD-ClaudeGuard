@@ -1,3 +1,4 @@
+import { asSafeStr } from "@/lib/protocol";
 import type { ClaudeConn, NodeItem } from "@/types/guard";
 
 export type AiPlatformKind = "claude" | "gemini" | "gpt";
@@ -20,9 +21,9 @@ export function resolveGptDisplayState(
   opts?: { isCurUnavailable?: boolean }
 ): GptDisplayState {
   const isCurUnavailable = Boolean(opts?.isCurUnavailable);
-  const status = (n.gptStatus ?? "unknown").trim().toLowerCase();
-  const rawLabel = (n.gptLabel ?? "").trim();
-  const detail = (n.gptProbeDetail ?? "").trim();
+  const status = (asSafeStr(n.gptStatus) || "unknown").trim().toLowerCase();
+  const rawLabel = asSafeStr(n.gptLabel).trim();
+  const detail = asSafeStr(n.gptProbeDetail).trim();
   const detailSuffix = detail ? `\n实测明细：${detail}` : "";
 
   if (isCurUnavailable) {
@@ -107,10 +108,10 @@ export function resolveConnAiPlatform(c: ClaudeConn): AiPlatformKind {
   if (c.aiPlatform === "claude" || c.aiPlatform === "gemini" || c.aiPlatform === "gpt") {
     return c.aiPlatform;
   }
-  const hostOnly = (c.host || "").replace(/:\d+$/, "").trim().toLowerCase();
+  const hostOnly = asSafeStr(c.host).replace(/:\d+$/, "").trim().toLowerCase();
   if (GPT_HOST_RE.test(hostOnly)) return "gpt";
   if (GEMINI_HOST_RE.test(hostOnly)) return "gemini";
-  const proc = (c.process || "").replace(/\s*\(网页端\)\s*$/u, "").trim();
+  const proc = asSafeStr(c.process).replace(/\s*\(网页端\)\s*$/u, "").trim();
   if (GPT_PROC_RE.test(proc)) return "gpt";
   if (GEMINI_PROC_RE.test(proc)) return "gemini";
   return "claude";

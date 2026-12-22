@@ -6,13 +6,13 @@
 //! - 锁定节点已不在订阅或落入禁区时保留锁定值不覆盖，仅提醒用户重新选择。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::killswitch::obs;
-use crate::mihomo::is_blocked_node_name;
+use crate::mihomo::is_unsafe_mihomo_terminal_node;
 
 /// 节点锁定子系统失败留痕（节流：同 event|reason|scope 60 秒一次）；`err` 为 mihomo/preflight 返回的 String 错误
 fn lock_fail(event: &str, scope: &str, err: &str) {
@@ -31,31 +31,26 @@ static LAST_INTENTIONAL_NODE_SWITCH: OnceLock<Mutex<Option<(String, Instant)>>> 
 static FIX_TX_NODE_SWITCH: OnceLock<Mutex<(bool, Option<String>)>> = OnceLock::new();
 /// 仅当当前修复事务确实会改写 `Script.js` 或触发 Clash 热重载/重启时置为 `true`（与节点切换追踪解耦，防止 `node_geo` 等无重载项丢失追踪或误开宽限）
 static FIX_RELOAD_TX_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 任意修复切点事务活跃计数与结束时刻（含 `node_geo` 等无 Clash 重载项），仅供弱网主动切点延长豁免，绝不扩大 `is_internal_reload_exempt()`
+static FIX_SWITCH_TX_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static FIX_SWITCH_TX_LAST_END: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 
-fn intentional_slot() -> &'static Mutex<Option<(String, Instant)>> {
-    LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| Mutex::new(None))
-}
-
-fn fix_tx_slot() -> &'static Mutex<(bool, Option<String>)> {
-    FIX_TX_NODE_SWITCH.get_or_init(|| Mutex::new((false, None)))
-}
+fn fix_switch_tx_end_slot() -> &'static Mutex<Option<Instant>> { FIX_SWITCH_TX_LAST_END.get_or_init(|| Mutex::new(None)) }
+fn intentional_slot() -> &'static Mutex<Option<(String, Instant)>> { LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| Mutex::new(None)) }
+fn fix_tx_slot() -> &'static Mutex<(bool, Option<String>)> { FIX_TX_NODE_SWITCH.get_or_init(|| Mutex::new((false, None))) }
 
 /// 修复事务作用域守卫（Drop 自动复位，防异常/提前返回残留状态）
-pub struct FixNodeSwitchTxGuard {
-    grant_reload_grace: bool,
-}
+pub struct FixNodeSwitchTxGuard { grant_reload_grace: bool }
 
 impl Drop for FixNodeSwitchTxGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = fix_tx_slot().lock() {
-            *guard = (false, None);
-        }
+        if let Ok(mut guard) = fix_tx_slot().lock() { *guard = (false, None); }
+        if FIX_SWITCH_TX_ACTIVE.fetch_sub(1, Ordering::SeqCst) == 0 { FIX_SWITCH_TX_ACTIVE.store(0, Ordering::SeqCst); }
+        if let Ok(mut sw_end) = fix_switch_tx_end_slot().lock() { *sw_end = Some(Instant::now()); }
         if self.grant_reload_grace {
             FIX_RELOAD_TX_ACTIVE.store(false, Ordering::SeqCst);
             // 事务结束时登记时间戳：Clash 热重载后的节点抖动/回落可能晚于事务返回数百毫秒才被 1s 雷达看到
-            if let Ok(mut end) = fix_tx_end_slot().lock() {
-                *end = Some(Instant::now());
-            }
+            if let Ok(mut end) = fix_tx_end_slot().lock() { *end = Some(Instant::now()); }
         }
     }
 }
@@ -223,61 +218,58 @@ pub fn is_internal_reload_exempt() -> bool {
 
 /// 开启修复事务内的节点切换追踪，并按需决定是否同时授予 ND-02 Clash 热重载 10s 宽限（须在持有 `preflight_gate` 时调用）
 pub fn begin_fix_node_switch_tx_with_reload_grace(grant_reload_grace: bool) -> FixNodeSwitchTxGuard {
-    if let Ok(mut guard) = fix_tx_slot().lock() {
-        *guard = (true, None);
-    }
-    if grant_reload_grace {
-        FIX_RELOAD_TX_ACTIVE.store(true, Ordering::SeqCst);
-    }
+    if let Ok(mut guard) = fix_tx_slot().lock() { *guard = (true, None); }
+    FIX_SWITCH_TX_ACTIVE.fetch_add(1, Ordering::SeqCst);
+    if grant_reload_grace { FIX_RELOAD_TX_ACTIVE.store(true, Ordering::SeqCst); }
     FixNodeSwitchTxGuard { grant_reload_grace }
 }
 
 /// 开启修复事务内的节点切换追踪并授予 Clash 热重载宽限（默认用于 `one_click_fix_all` 与重载类修复）
-pub fn begin_fix_node_switch_tx() -> FixNodeSwitchTxGuard {
-    begin_fix_node_switch_tx_with_reload_grace(true)
-}
+pub fn begin_fix_node_switch_tx() -> FixNodeSwitchTxGuard { begin_fix_node_switch_tx_with_reload_grace(true) }
 
 /// 读取当前修复事务内已记录的主动切换目标（若存在，优先级高于尚未落盘的磁盘旧锁）
 pub fn current_fix_tx_switched_node() -> Option<String> {
-    fix_tx_slot()
-        .lock()
-        .ok()
-        .and_then(|g| if g.0 { g.1.clone() } else { None })
+    fix_tx_slot().lock().ok().and_then(|g| if g.0 { g.1.clone() } else { None })
 }
 
 /// 记录本工具主动把 `Claude-Fixed` 切到 `node_name`（切换前调用）
 pub fn record_intentional_node_switch(node_name: &str) {
-    if let Ok(mut guard) = intentional_slot().lock() {
-        *guard = Some((node_name.to_string(), Instant::now()));
-    }
-    if let Ok(mut tx) = fix_tx_slot().lock() {
-        if tx.0 {
-            tx.1 = Some(node_name.to_string());
-        }
-    }
+    if let Ok(mut guard) = intentional_slot().lock() { *guard = Some((node_name.to_string(), Instant::now())); }
+    if let Ok(mut tx) = fix_tx_slot().lock() { if tx.0 { tx.1 = Some(node_name.to_string()); } }
 }
 
 /// 当主动切换目标节点失败时清理被污染的豁免槽与修复事务记录，避免残余错误目标阻断后续校验或误落盘
 pub fn clear_intentional_node_switch_if(node_name: &str) {
     if let Ok(mut guard) = intentional_slot().lock() {
-        if guard.as_ref().map(|(n, _)| n.as_str()) == Some(node_name) {
-            *guard = None;
-        }
+        if guard.as_ref().map(|(n, _)| n.as_str()) == Some(node_name) { *guard = None; }
     }
     if let Ok(mut tx) = fix_tx_slot().lock() {
-        if tx.1.as_deref() == Some(node_name) {
-            tx.1 = None;
-        }
+        if tx.1.as_deref() == Some(node_name) { tx.1 = None; }
     }
 }
 
+/// 纯函数：判断同一目标节点的主动切换是否仍在有效窗口（15s 常规 TTL，或修复事务/宽限复核期且距事务结束 ≤ 60s）
+pub(crate) fn is_intentional_switch_within_window(
+    elapsed: Duration, tx_active: bool, since_tx_end: Option<Duration>,
+) -> bool {
+    if elapsed <= Duration::from_secs(15) { return true; }
+    if tx_active { return elapsed <= Duration::from_secs(60); }
+    since_tx_end.is_some_and(|after| {
+        elapsed >= after && after <= Duration::from_secs(INTERNAL_RELOAD_GRACE_SECS + 5) && elapsed.saturating_sub(after) <= Duration::from_secs(60)
+    })
+}
+
 pub fn is_recent_intentional_node_switch(node_name: &str) -> bool {
-    if let Ok(guard) = intentional_slot().lock() {
-        if let Some((ref target, ts)) = *guard {
-            return target == node_name && ts.elapsed() <= Duration::from_secs(15);
-        }
-    }
-    false
+    let elapsed = match intentional_slot().lock() {
+        Ok(g) => match *g { Some((ref t, ts)) if t == node_name => ts.elapsed(), _ => return false },
+        Err(_) => return false,
+    };
+    let tx_active = FIX_SWITCH_TX_ACTIVE.load(Ordering::SeqCst) > 0
+        || FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst);
+    let sw_end = match fix_switch_tx_end_slot().lock() { Ok(g) => g.map(|t| t.elapsed()), Err(_) => None };
+    let rl_end = match fix_tx_end_slot().lock() { Ok(g) => g.map(|t| t.elapsed()), Err(_) => None };
+    let since_end = match (sw_end, rl_end) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+    is_intentional_switch_within_window(elapsed, tx_active, since_end)
 }
 
 pub fn is_any_recent_intentional_node_switch() -> bool {
@@ -303,13 +295,7 @@ pub enum NodeLockDecision {
 }
 
 fn is_adoptable_node(name: &str) -> bool {
-    let n = name.trim();
-    !n.is_empty()
-        && !is_blocked_node_name(n)
-        && !n.eq_ignore_ascii_case("DIRECT")
-        && !n.eq_ignore_ascii_case("REJECT")
-        && !n.eq_ignore_ascii_case("REJECT-DROP")
-        && !n.eq_ignore_ascii_case("COMPATIBLE")
+    !is_unsafe_mihomo_terminal_node(name)
 }
 
 /// 纯函数：根据锁定值、`Claude-Fixed` 当前节点、组内候选与锁定节点测速连通性，决定对账动作。
@@ -966,3 +952,34 @@ fn notify_locked_unavailable(
 #[cfg(test)]
 #[path = "node_lock_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod nd02_window_tests {
+    use super::*;
+    #[test]
+    fn intentional_switch_covers_fix_tx_and_grace_recheck() {
+        let s = Duration::from_secs;
+        assert!(is_intentional_switch_within_window(s(14), false, None) && !is_intentional_switch_within_window(s(16), false, None));
+        assert!(is_intentional_switch_within_window(s(35), true, None) && is_intentional_switch_within_window(s(35), false, Some(s(11))));
+        assert!(!is_intentional_switch_within_window(s(90), false, Some(s(5))) && !is_intentional_switch_within_window(s(35), false, Some(s(30))));
+    }
+
+    #[test]
+    fn node_geo_switch_tx_tracks_active_without_widening_reload_grace() {
+        let prev_rl = FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst);
+        let guard = begin_fix_node_switch_tx_with_reload_grace(false);
+        assert!(FIX_SWITCH_TX_ACTIVE.load(Ordering::SeqCst) >= 1);
+        assert_eq!(FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst), prev_rl);
+        drop(guard);
+        assert_eq!(FIX_SWITCH_TX_ACTIVE.load(Ordering::SeqCst), 0);
+        assert!(fix_switch_tx_end_slot().lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn unsafe_terminal_nodes_including_pass_are_not_adoptable() {
+        for bad in ["", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "香港 01"] {
+            assert!(!is_adoptable_node(bad), "不应采纳不安全终端节点: {bad}");
+        }
+        assert!(is_adoptable_node("US-Native-01"));
+    }
+}

@@ -3,6 +3,7 @@ import { Pin, X } from "lucide-react";
 import { DEFAULT_CONFIG, FALLBACK_SNAPSHOT, ipc, isTauriRuntime } from "@/lib/ipc";
 import { resolveNextSnapshotByRev } from "@/stores/snapshotRev";
 import {
+  asSafeStr,
   extractRegionCode,
   formatRegionGeoLabel,
   FIVE_HOUR_RESET_MAX_MS,
@@ -362,14 +363,20 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
               const cur = dragStateRef.current;
               if (cur.pressSeq !== capturedSeq) return;
               if (!cur.pointerHeld) {
+                // 快拖松手发生在脱靠 IPC 返回前：补调归位将窗口展开至 open_x，防滞留半隐坐标
+                void ipc.setHudEdgeDocked(false, true, undefined, false).catch((e) => console.warn("[HudCard] 快拖松手补归位失败:", e));
                 scheduleSuppressClickReset(260);
                 return;
               }
               void ipc.startDraggingCurrentWindow().then(undefined, onNativeDragErr("[HudCard] 脱靠后启动窗口原生拖拽失败:"));
             };
             void ipc.setHudEdgeDocked(false, true, undefined, true).then(afterUndock, (err) => {
-              console.warn("[HudCard] 拖拽前取消靠边状态失败:", err);
-              afterUndock();
+              console.warn("[HudCard] 拖拽前取消靠边状态失败，已回滚靠边状态:", err);
+              if (dragStateRef.current.pressSeq !== capturedSeq) return;
+              prevEdgeDockedRef.current = true;
+              setConfig((c) => ({ ...c, hudEdgeDocked: true }));
+              dragStateRef.current.tauriDragInPress = false;
+              scheduleSuppressClickReset(260);
             });
           } else {
             void ipc.startDraggingCurrentWindow().then(undefined, onNativeDragErr("[HudCard] 启动窗口原生拖拽失败:"));
@@ -460,7 +467,8 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
     if (e.button !== 0) return;
     clearSuppressClickTimer();
     if ((e.target as HTMLElement).closest("button")) {
-      // 防止 Tauri 原生拖拽遗留 suppressClick 吞掉拖拽后首次点击 Pin / 关闭按钮
+      // 防止 Tauri 原生拖拽遗留 suppressClick 吞掉拖拽后首次点击 Pin / 关闭按钮，同时递增 pressSeq 隔离晚到异步回调
+      dragStateRef.current.pressSeq += 1;
       dragStateRef.current.suppressClick = false;
       dragStateRef.current.pointerHeld = false;
       dragStateRef.current.tauriDragInPress = false;
@@ -684,7 +692,7 @@ export function HudCard({ initialConfig, initialSnapshot, onGoConsole }: HudCard
   const orbOuterCirc = 2 * Math.PI * orbOuterR;
   const orbInnerCirc = 2 * Math.PI * orbInnerR;
   const orbLatMatch = !isDanger && snapshot.clashOnline
-    ? snapshot.latencyLabel.trim().match(/^(\d+)\s*(ms)$/i)
+    ? asSafeStr(snapshot.latencyLabel).trim().match(/^(\d+)\s*(ms)$/i)
     : null;
   const orbLatencyNum = orbLatMatch ? orbLatMatch[1] : "—";
   const orbLatencyUnit = orbLatMatch ? orbLatMatch[2].toLowerCase() : "";

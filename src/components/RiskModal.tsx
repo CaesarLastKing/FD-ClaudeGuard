@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, ArrowRight, CheckCircle2, Loader2, ShieldAlert, X } from "lucide-react";
+import { formatCleanNodeName } from "@/lib/protocol";
 import { useGuardStore } from "@/stores/guardStore";
 
 /**
@@ -215,7 +216,7 @@ export function RiskModal() {
                 </div>
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div
-                    title={modal.routeCompare.fromName}
+                    title={formatCleanNodeName(modal.routeCompare.fromName)}
                     style={{
                       fontSize: 12.5,
                       fontWeight: 500,
@@ -225,7 +226,7 @@ export function RiskModal() {
                       textOverflow: "ellipsis",
                     }}
                   >
-                    {modal.routeCompare.fromName}
+                    {formatCleanNodeName(modal.routeCompare.fromName)}
                   </div>
                   <div
                     style={{
@@ -250,7 +251,7 @@ export function RiskModal() {
                 </div>
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div
-                    title={modal.routeCompare.toName}
+                    title={formatCleanNodeName(modal.routeCompare.toName)}
                     style={{
                       fontSize: 12.5,
                       fontWeight: 500,
@@ -260,7 +261,7 @@ export function RiskModal() {
                       textOverflow: "ellipsis",
                     }}
                   >
-                    {modal.routeCompare.toName}
+                    {formatCleanNodeName(modal.routeCompare.toName)}
                   </div>
                   <div
                     style={{
@@ -290,7 +291,7 @@ export function RiskModal() {
           >
             {modal.rows.map((r, idx) => (
               <div
-                key={r.label}
+                key={`${r.label}-${idx}`}
                 style={{
                   display: "grid",
                   gridTemplateColumns: "68px 1fr",

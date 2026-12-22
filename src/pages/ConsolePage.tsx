@@ -7,6 +7,8 @@ import { resolveKillSwitchUiCopy } from "@/components/settings/securityPolicies"
 import { ipc, isTauriRuntime } from "@/lib/ipc";
 import { evaluateConsolePreflightGate } from "@/lib/preflightGate";
 import {
+  asSafeStr,
+  formatCleanNodeName,
   FULL_AUDIT_INTERVAL_MS,
   OFFICIAL_ANTHROPIC_STATUS_URL,
 } from "@/lib/protocol";
@@ -286,7 +288,7 @@ export function ConsolePage() {
       setNodesSubTab("quality");
       if (item.fixLabel?.includes("切回同区")) {
         setNodesQualityFilter("same");
-      } else if (item.fixLabel?.includes("固定单 IP")) {
+      } else if (asSafeStr(item.fixLabel).includes("固定单 IP")) {
         setNodesQualityFilter("fixed");
       } else {
         setNodesQualityFilter("usable");
@@ -294,7 +296,7 @@ export function ConsolePage() {
       return;
     }
     if (item.id === "claude_ban") {
-      if (item.status === "warn" && item.fixLabel?.includes("节点流量")) {
+      if (item.status === "warn" && asSafeStr(item.fixLabel).includes("节点流量")) {
         setActiveTab("nodes");
         setNodesSubTab("quality");
         return;
@@ -308,7 +310,7 @@ export function ConsolePage() {
     if (item.id === "claude_acct") {
       if (
         item.status === "warn" &&
-        (item.fixLabel?.includes("确认继续使用当前号") || item.summary.includes("确认"))
+        (asSafeStr(item.fixLabel).includes("确认继续使用当前号") || asSafeStr(item.summary).includes("确认"))
       ) {
         void handleConfirmCurrentAccount();
         return;
@@ -1052,7 +1054,7 @@ export function ConsolePage() {
                               userSelect: "text",
                             }}
                           >
-                            {selectedItem.evidence}
+                            {asSafeStr(selectedItem.evidence)}
                           </div>
                         )}
                       </div>
@@ -1064,7 +1066,7 @@ export function ConsolePage() {
                 <div className="guard-card" style={{ padding: "12px 14px" }}>
                   <div className="c-det-hd">
                     <span className="c-det-title">处理方式与验证说明</span>
-                    <span className="c-det-meta">{selectedItem.mode}</span>
+                    <span className="c-det-meta">{asSafeStr(selectedItem.mode)}</span>
                   </div>
                   <div
                     data-testid="guide-plaintext"
@@ -1075,7 +1077,7 @@ export function ConsolePage() {
                       userSelect: "text",
                     }}
                   >
-                    {selectedItem.guide || "该项已通过真实探针验证。"}
+                    {asSafeStr(selectedItem.guide) || "该项已通过真实探针验证。"}
                   </div>
                 </div>
 
@@ -1089,7 +1091,7 @@ export function ConsolePage() {
                       <div style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 11.5, color: "var(--text-2)", lineHeight: 1.5 }}>
                         <span className="guard-dot" style={{ width: 5, height: 5, marginTop: 6 }} />
                         <span>
-                          {selectedItem.id === "claude_ban" && selectedItem.fixLabel?.includes("节点流量")
+                          {selectedItem.id === "claude_ban" && asSafeStr(selectedItem.fixLabel).includes("节点流量")
                             ? "本地封号与认证记录已清理通过（不阻断启动；可按需顺手更换节点）。"
                             : selectedItem.id === "claude_acct" && confirmedAccount
                             ? `已确认沿用 ${confirmedAccount.displayName}；若准备登录其他账号，请先清理当前登录态。`
@@ -1097,7 +1099,7 @@ export function ConsolePage() {
                         </span>
                       </div>
                       {selectedItem.id === "claude_ban" &&
-                        selectedItem.fixLabel?.includes("节点流量") && (
+                        asSafeStr(selectedItem.fixLabel).includes("节点流量") && (
                           <button
                             type="button"
                             data-testid="btn-ban-advisory-switch-node"
@@ -1163,7 +1165,7 @@ export function ConsolePage() {
                     <>
                       {(selectedItem.id === "opt_exit_geo" || selectedItem.id === "node_geo") &&
                       selectedItem.status === "warn" &&
-                      selectedItem.evidence.includes("DRIFT DETECTED") ? (
+                      asSafeStr(selectedItem.evidence).includes("DRIFT DETECTED") ? (
                         <>
                           <button
                             type="button"
@@ -1274,8 +1276,8 @@ export function ConsolePage() {
                       ) : selectedItem.id === "claude_acct" ? (
                         <>
                           {selectedItem.status === "warn" &&
-                          (selectedItem.fixLabel?.includes("确认继续使用当前号") ||
-                            selectedItem.summary.includes("确认")) ? (
+                          (asSafeStr(selectedItem.fixLabel).includes("确认继续使用当前号") ||
+                            asSafeStr(selectedItem.summary).includes("确认")) ? (
                             <>
                               <button
                                 type="button"
@@ -1320,20 +1322,20 @@ export function ConsolePage() {
                                 })
                               }
                             >
-                              <span>{selectedItem.fixLabel || "清理登录状态（先备份）"}</span>
+                              <span>{asSafeStr(selectedItem.fixLabel) || "清理登录状态（先备份）"}</span>
                             </button>
                           )}
                         </>
                       ) : selectedItem.id === "opt_exit_geo" &&
                         selectedItem.status === "warn" &&
-                        Boolean(snapshot.currentNode.trim()) &&
+                        Boolean(asSafeStr(snapshot.currentNode).trim()) &&
                         snapshot.clashOnline &&
-                        !selectedItem.evidence.includes("跨组冲突提示:") &&
+                        !asSafeStr(selectedItem.evidence).includes("跨组冲突提示:") &&
                         Boolean(
-                          selectedItem.fixLabel &&
-                            (selectedItem.fixLabel.includes("切回同区节点") ||
-                              selectedItem.fixLabel.includes("更换属地一致节点") ||
-                              selectedItem.fixLabel.includes("更换固定单 IP 节点"))
+                          asSafeStr(selectedItem.fixLabel) &&
+                            (asSafeStr(selectedItem.fixLabel).includes("切回同区节点") ||
+                              asSafeStr(selectedItem.fixLabel).includes("更换属地一致节点") ||
+                              asSafeStr(selectedItem.fixLabel).includes("更换固定单 IP 节点"))
                         ) ? (
                         <>
                           <button
@@ -1344,7 +1346,7 @@ export function ConsolePage() {
                             style={{ width: "100%" }}
                             onClick={() => handleFixItemClick(selectedItem)}
                           >
-                            <span>{selectedItem.fixLabel}</span>
+                            <span>{asSafeStr(selectedItem.fixLabel)}</span>
                           </button>
                           <button
                             type="button"
@@ -1353,7 +1355,7 @@ export function ConsolePage() {
                             disabled={fixing || checking || ackingExitNode}
                             style={{ width: "100%" }}
                             onClick={async () => {
-                              const rawNode = snapshot.currentNode;
+                              const rawNode = asSafeStr(snapshot.currentNode);
                               if (!rawNode.trim()) return;
                               setAckingExitNode(true);
                               try {
@@ -1364,7 +1366,7 @@ export function ConsolePage() {
                                 await refreshPreflight(true);
                                 pushToast(
                                   "已确认继续使用当前节点",
-                                  `已静默「${rawNode.trim()}」的非禁区动态换 IP 提醒（若出口落入禁区仍保持 0ms 自动熔断）。`,
+                                  `已静默「${formatCleanNodeName(rawNode)}」的非禁区动态换 IP 提醒（若出口落入禁区仍保持 0ms 自动熔断）。`,
                                   "ok"
                                 );
                               } catch (err) {
@@ -1386,7 +1388,7 @@ export function ConsolePage() {
                         </>
                       ) : selectedItem.id === "node_geo" &&
                         selectedItem.status === "fail" &&
-                        selectedItem.fixLabel ? (
+                        asSafeStr(selectedItem.fixLabel) ? (
                         <NodeGeoFailActions
                           item={selectedItem}
                           checking={checking || retestingCurrentNode}
@@ -1396,7 +1398,7 @@ export function ConsolePage() {
                           onRetestSecondary={() => void refreshPreflight()}
                           onGotoNodes={() => handleFixItemClick(selectedItem)}
                         />
-                      ) : selectedItem.fixLabel ? (
+                      ) : asSafeStr(selectedItem.fixLabel) ? (
                         <button
                           type="button"
                           className="guard-btn guard-btn-primary"
@@ -1410,7 +1412,7 @@ export function ConsolePage() {
                           <span>
                             {fixing && fixingItemId === selectedItem.id
                               ? "正在执行并实测验收..."
-                              : selectedItem.fixLabel}
+                              : asSafeStr(selectedItem.fixLabel)}
                           </span>
                         </button>
                       ) : (

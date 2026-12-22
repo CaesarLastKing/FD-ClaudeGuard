@@ -1,17 +1,14 @@
 /**
- * FD Claude Guard — Clash Verge Rev 全局扩展覆写脚本标准模板
- * // FD-CLAUDE-GUARD-SCHEMA: v7
- * 作用：
- * 1. 创建固定手动选择策略组 Claude-Fixed (type: select)，自动剔除禁区节点 (HK/MO/CN/RU/BY/KP/IR/SY/CU) 且绝不误杀 🇨🇳台湾 与国内运营商海外专线合规节点
- * 2. 优先级铁律：Claude 核心安全策略（QUIC 禁流 / 第 3 层纯遥测拦截 / 官方全家桶与 KYC / 可选 CF·Stripe·OAuth / 出口监测 / Claude 进程）永远绝对置顶第一顺位
- * 3. 在 Claude 安全策略与回环保护之后，依次将 ChatGPT / OpenAI / Codex（QUIC 禁流 + 核心域 + 进程兜底）、AGY（精准进程遥测拦截 + 核心 AI 域 + 进程兜底）与 Google 全系统一并入 Claude-Fixed，并严格保留 Binance-Proxy 与原订阅主策略组零冲突
- * 4. 关闭内核与 DNS IPv6，加固 Fake-IP（清洗 stun.* 与通配绕过），开启安全版 Mihomo 域名嗅探反制 DoH，严禁给无 fallback 订阅强注海外 DoH fallback
+ * FD Claude Guard — Clash Verge Rev 全局扩展覆写脚本标准模板（// FD-CLAUDE-GUARD-SCHEMA: v7）
+ * 1. 创建固定手动策略组 Claude-Fixed，剔除禁区节点且放行 🇨🇳台湾 与国内运营商海外专线合规节点
+ * 2. 优先级铁律：Claude 核心安全策略置顶第一顺位；其后依次覆盖 ChatGPT/OpenAI/Codex、AGY（遥测拦截+QUIC禁流+核心域）与 Google 全系，并保留 Binance-Proxy 与原主组零冲突
+ * 3. 关闭内核与 DNS IPv6，加固 Fake-IP 与安全版 Mihomo 嗅探反制 DoH，严禁向无 fallback 订阅强注海外 DoH fallback
  */
 
 // === FD-CLAUDE-GUARD:BLOCKED-REGION:BEGIN ===
 const BLOCKED_REGION_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))/i;
 const BLOCKED_CITY_OR_FLAG_RE = /(🇨🇳|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus)/i;
-const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\\d|澳\\d|俄\\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$)|(?-i:(?:^|[^A-Za-z])BY(?:[^A-Za-z]|$)|(?:^|[^A-Za-z])CU(?:$|[^A-Za-z49\\s_-]|[\\s_-]+(?:$|[^49Vv]))|(?:^|[^Ss][\\s_-]|[^A-Za-z\\s_-])MO(?:[^A-Za-z]|$)))";
+const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\\d|澳\\d|俄\\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$)|(?-i:(?:^|[^A-Za-z])BY(?:[^A-Za-z]|$)|(?:^|[^A-Za-z])CU(?:$|[^A-Za-z49\\s_-]|[\\s_-]+(?:$|[^49Vv]))|(?:^|[^A-Za-z\\s_-]|(?:^|[^Ss]|(?:^|[^Uu]|[A-Za-z][Uu])[Ss])[\\s_-])MO(?:[^A-Za-z]|$)))";
 const TAIWAN_SAFE_RE = /(台湾|臺灣|Taiwan|🇹🇼)/i;
 const CARRIER_PREFIX_RE = /(中国移动|中國移動|中国联通|中國聯通|中国电信|中國電信|中国广电|中國廣電|CU(?:\s|-)?(?:9929|4837|VIP))/gi;
 const SAFE_OVERSEAS_HINT_RE = /(新加坡|Singapore|🇸🇬|美国|美國|United\s*States|USA|🇺🇸|日本|Japan|🇯🇵|台湾|臺灣|Taiwan|🇹🇼|韩国|韓國|Korea|🇰🇷|英国|英國|United\s*Kingdom|🇬🇧|德国|德國|Germany|🇩🇪|澳大利亚|澳大利亞|澳洲|Australia|🇦🇺|加拿大|Canada|🇨🇦|法国|法國|France|🇫🇷|荷兰|荷蘭|Netherlands|🇳🇱|印度|India|🇮🇳|泰国|泰國|Thailand|🇹🇭|马来|馬來|Malaysia|🇲🇾|越南|Vietnam|🇻🇳|印尼|Indonesia|🇮🇩|菲律宾|菲律賓|Philippines|🇵🇭|(?:^|[^a-z])(SG|US|JP|TW|KR|GB|UK|DE|AU|CA|FR|NL|IN|TH|MY|VN|ID|PH)(?:[^a-z]|$))/i;
@@ -203,6 +200,21 @@ const CLAUDE_RULES = [
   "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,agy.exe)),REJECT",
   "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,language_server.exe)),REJECT",
   "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,language_server_windows_x64.exe)),REJECT",
+  // 【第 2.5 优先级 · Google / AGY QUIC (UDP 443) 禁流】强制回落 TCP/TLS 1.3，与 Rust agy_quic_rules.rs 1:1 同步
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,cloudcode-pa.googleapis.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,daily-cloudcode-pa.sandbox.googleapis.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,aicode.googleapis.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,generativelanguage.googleapis.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,gemini.google.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,aistudio.google.com)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,agy.exe)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Antigravity.exe)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,antigravity.exe)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Gemini.exe)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,gemini.exe)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,language_server.exe)),REJECT",
+  "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,language_server_windows_x64.exe)),REJECT",
   // 【第 3 优先级 · Google 防漏直连覆写 + AGY / Google AI + Google 全系 & YouTube & 开发者云生态】统一并入 Claude-Fixed
   "DOMAIN-SUFFIX,mtalk.google.com,Claude-Fixed",
   "DOMAIN-SUFFIX,dl.google.com,Claude-Fixed",
@@ -213,7 +225,9 @@ const CLAUDE_RULES = [
   "DOMAIN-SUFFIX,googletraveladservices.com,Claude-Fixed",
   "DOMAIN-SUFFIX,antigravity.google,Claude-Fixed",
   "DOMAIN-SUFFIX,cloudcode-pa.googleapis.com,Claude-Fixed",
+  "DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,Claude-Fixed",
   "DOMAIN-SUFFIX,daily-cloudcode-pa.sandbox.googleapis.com,Claude-Fixed",
+  "DOMAIN-SUFFIX,aicode.googleapis.com,Claude-Fixed",
   "DOMAIN-SUFFIX,generativelanguage.googleapis.com,Claude-Fixed",
   "DOMAIN-SUFFIX,aistudio.google.com,Claude-Fixed",
   "DOMAIN-SUFFIX,gemini.google.com,Claude-Fixed",
@@ -453,20 +467,16 @@ function main(config) {
     config.tun["dns-hijack"] = mergedHijack;
   }
   // === FD-CLAUDE-GUARD:TUN-HARDEN:END ===
-
   const proxies = Array.isArray(config.proxies) ? config.proxies : [];
   const safeNodes = proxies
     .map((p) => p && p.name)
     .filter((name) => typeof name === "string" && !isBlockedClaudeNodeName(name));
-
   const providerNames =
     config["proxy-providers"] && typeof config["proxy-providers"] === "object"
       ? Object.keys(config["proxy-providers"]).filter((k) => typeof k === "string" && k.length > 0)
       : [];
-
   config["proxy-groups"] = Array.isArray(config["proxy-groups"]) ? config["proxy-groups"] : [];
   const existingIdx = config["proxy-groups"].findIndex((g) => g && g.name === "Claude-Fixed");
-
   const claudeGroup = {
     name: "Claude-Fixed",
     type: "select"

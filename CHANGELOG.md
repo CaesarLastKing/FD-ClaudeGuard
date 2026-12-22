@@ -7,6 +7,38 @@
 
 ---
 
+## [0.5.26] - 2026-12-21
+
+### [重要][体验] 全维度防封评分系统重构（28/28/18/14/12）、工程诚实契约闭环（出口证据/稳定性/切点清退与读回）、AGY 跨区分流与最小推理验真、UI 窄视口自适应与 22 维安全门禁
+- **工程诚实契约与切点事务闭环（`mihomo` + `node_health_policy` + `killswitch::conn_close` + `lib` + `ipcSanitize` + `NodesTrafficPage` + `guardStore` + `updater` + `diag-worker`）**：
+  - **出口证据完整性单一真源**：区分 `claude.ai/cdn-cgi/trace` 成功采样轮数（`exitTraceSuccessCount`）与去重 IP 数（`multiIpSampleCount`），新增 `exitIntegrityVerified` 真源；采样不足（`< 3` 次）或 AGY 归属国未知时不再设 `integrity_verified=true`、不计入「固定单 IP」筛选、不按验证通过计出口满分（0 次封顶 ≤82、部分/AGY 未知封顶 ≤86）且前端诚实展示「出口待复核」/「单 IP · AGY 未知」。
+  - **稳定性与抖动数据诚实性**：彻底移除 RTT 样本不足两轮时的 `4ms` 假抖动回退，新增 `stabilitySampleCount`/`jitterSampleCount`/`jitterSource`；零样本显示灰字「待测」（绝不伪造 `±4 ms` 或误标「超时」），单样本显示「单次采样」，2+ 轮按来源如实说明样本数与抖动（保留真实 `±0 ms` 与 `0.0%`），不再从短时样本推断完整 24 小时稳定。
+  - **缺字段 Fail-Closed 防假绿**：`ipcSanitize` 与 `nodeRowViewModel` 严格白名单校验 `claudeStatus`/`riskLevel`，缺失、空串、非法类型与 `offline` 无文案时一律绝不回退 `"ok"`/`"Claude ✓"`/「固定单 IP」/「可用」。
+  - **切点清退残留拦截与读回一致性**：普通确认「先清零 Claude 进程并切换」校验 `killClaudeProcesses(true)` 返回的 `afterCount` 与异常，残留或失败立即 `danger` 拦停绝不复用强制切换，清零后严格以 `forceIgnoreRisk=false` 发起切点；后端 `conn_close` 区分查询/删除失败（`Err`）与无残留（`Ok(0)`），`switch_locked_node` 捕获同步/写盘/清理失败并在切点后读回核验实际节点，前端 `guardStore.switchNode` 严格核对 `switched`、快照与节点列表读回一致性，读回不一致必报 `danger`、写盘/清理降级单列告警。
+  - **验签日志时序与服务端 IP 兜底脱敏**：`updater` 下载完成回调日志改为「下载完成，正在执行 Ed25519 签名校验与安装」，仅在 `download_and_install` 返回成功后记录签名通过；`diag-worker/src/sanitize.js` 补齐线性零 ReDoS 的 IPv4/IPv6 服务端兜底遮盖（`<REDACTED:IP>`，不误杀版本号、回环与时间戳）。
+- **全维度防封安全优先评分体系、抗毛刺抖动与选路/排序全面对齐（`mihomo::node_health_policy` + `protocol` + `NodesTrafficPage` + `HoverTooltip`）**：
+  - 将节点健康策略与评分纯函数外迁至 `node_health_policy.rs` 并外迁 `quic_audit.rs` 保持核心模块瘦身；三端同步升级为**五维防封安全优先评分体系**（出口固定/分流一致 **28%** + IP 纯净 **28%** + 平台准入 **18%** + 断连稳定 **14%** + 延迟抖动 **12%** [延迟 6% + 抖动 6%]）：
+    - **ISP 住宅 vs 常规机房硬档差**：`ISP 住宅 = 100 (28.0分)`、`常规机房 = 60 (16.8分)`（拉开 11.2 分硬档差），且常规机房非隔离总分硬封顶 **86 分**（最高称「常规固定」，「固定首选」专留 ISP 住宅），彻底根除常规机房反超 ISP 住宅倒挂；
+    - **消除旧配额缓存倒挂**：仅真实通过最小推理验真（`agy_infer_verified = true`）得平台准入满分 100，旧版仅配额快照与普通连通统一为 92，并在前端明确区分「旧配额缓存」与「AGY 推理✓」；
+    - **高抖动惩罚、抗冷毛刺与视觉预警**：取消抖动 20 分保底（`>250ms → 0`）、缺失延迟 `None` 降至 `30` 分；`jitter ≥ 150ms` 封顶 **78 分**标「抖动偏高」且前端标红、`≥ 50ms` 封顶 **88 分**标黄并禁「固定首选」；`compute_real_jitter_ms` 样本 `≥ 4` 时过滤单点极端冷启动毛刺同时保留持续高抖动敏感度；
+    - **动态池与 24h 漂移统一封顶**：同区动态池封顶 **82 分**、跨区动态解锁池封顶 **78 分**、固定单 IP 24h 单次漂移封顶 **86 分** / ≥2 次封顶 **76 分**，彻底消除动态池豁免漂移反超固定单 IP；
+    - **断链连续单调扣分与 `dropSeverity` 单一真源**：解耦「安全红线硬隔离」与「断连连续单调扣分」，修复 `1/12 = 8.3%` 偶发误隔离，已自愈保留 60% 历史风险折减、`≥ 20%` 历史高断连封顶 **85 分/80 分**并标黄取消「固定首选」，引入 24h 时间衰减与阶梯连续成功自愈；
+    - **选路、排序与 Tooltip 对齐**：`pick_best_verified_node` 纳入历史高断连/抖动/无延迟分档；前后端节点列表统一按「当前置顶 → 同区优先 → **综合安全分降序** → 延迟升序」排列；`HoverTooltip` 升级 `useLayoutEffect` 实测真实宽高双向夹紧，彻底消除右栏浮窗贴边裁切。
+- **AGY 服务端分流落地检测、事前最小推理验真与 400 被动哨兵闭环（`mihomo::agy_probe` + `agy_infer_probe` + `agy_auth_verify` + `agy_infer_guard`）**：
+  - 新增流式有界提取 `www.youtube.com/premium` 的 `INNERTUBE_CONTEXT_GL` 归属国码与欧洲 GDPR 同意页识别，精准发现节点后台跨区分流并在节点列表醒目展示，同时排除出「固定单 IP」筛选；匿名探针去假绿，移除“未见送中”误导文案，改为中性「AGY 连通」。
+  - 手动点击「验 AGY」且配额与 Mihomo `/connections` 出口对账通过后，追加本地沙盒 1 次事前最小推理验真（固定无隐私提示词 `"Reply OK only."`，429 限流绝不误判为 400 限区，启动静默模式零推理调用）。
+  - 新增 `agy_infer_guard` 增量只读日志哨兵，每 15s 增量扫描本机最近活跃的 `acp-server-*.log`（冷启动预热至 EOF、单次 ≤ 256KB、截断自动重置 offset、支持跨年及闰年 02/29 与无时区 ISO 本地时区解析），捕获 `FAILED_PRECONDITION (code 400)` / `LOCATION_NOT_ELIGIBLE` 并经 `preflight_gate` / 探测单飞锁 / Mihomo 实时 `Claude-Fixed` 锁点双重复核一致后落盘且弹出原生桌面告警；同出口 IP 限区记录关联 72h 并在出口 IP 变更时失效，封堵旧缓存洗白推理限区路径。
+- **Google / AGY QUIC (UDP 443) 禁流规则与 Killswitch 零真空期防泄漏（`preflight::agy_quic_rules` + `mihomo::quic_audit` + `killswitch` + `claude-verge-override.js`）**：
+  - 补齐 Google / AGY 核心推理域与客户端进程 14 条 QUIC (UDP 443) 禁流规则及 `daily-cloudcode-pa.googleapis.com` / `aicode.googleapis.com` 独立分流规则，与 `claude-verge-override.js`（含 RE2 兼容 `US-MO` 放行）1:1 同步，撤回中心支持 100% 干净剥离。
+  - 修复 QUIC 审计连字符剥离域名碰撞假绿（域名段严格保留 `-`）、补齐 JS `\xHH`/`\uHHHH`/`\u{H+}` 转义解码与 `+` 拼接检测防绕过，并扩充安全非 AI 规则集白名单降低误报。
+  - `switch_locked_node` 切点成功后紧贴清理非新节点残留 Claude/Google/AGY 长连接（先止血再写盘同步配置），对 AGY 核心域/专属进程直连（`DIRECT`）非回环泄漏不再跳过清理；`apply_defender_block_rule` 升级零 Fail-Open 真空期两阶段原子替换（`_SwapTmp` 保护盾），确保防火墙更新期间永无断档。
+- **全链路系统性安全加固与 22 维永久静态门禁（`config::fs_safe` + `win_job` + `diag-worker` + `ipcSanitize` + `check-contracts.mjs`）**：
+  - **进程、沙盒与高权限文件原语**：引入 Win32 Job Object 原子清理子进程树、`BCryptGenRandom` 128-bit 独占目录与 `AbortOnDrop`；在 `config::fs_safe` 收口安全文件原语（含 Win32 `GetFileInformationByHandle` 硬链接句柄校验接入 `statusline_bridge` & `fd-quota-bridge`），清空 `rollback`/`logger`/`agy_infer_guard`/`agy_auth_verify` 生产路径裸 `fs::read_to_string` 与裸删除。
+  - **并发缓存与探针防绕过**：`dual_ai_cache` 升级毫秒级单调护栏拒绝同刻/旧 `unknown` 覆写确定态，`verified_geo_cache`/`runtime_integrity_cache` 补齐时间戳单调保护；`extract_region_code` 补词边界、`resolve_final_proxy_node` 补环路 `visited`、`mihomo` 9 处代理读体统一流式有界 `read_resp_text_capped`；URL 解码 3 轮收敛封堵 4+ 重编码。
+  - **云端脱敏、滑动限流与前端纵深**：`diag-worker` 拆出 `sanitize.js` 与 `rate_limit.js`，修复词法 Header 冒号空白与反斜杠奇偶性转义边界、补齐订阅/邮箱/代理/`sk-proj-` 脱敏，升级两窗滑动限流 + 原子字节预扣 + 畸形包独立防洪桶保护共享 NAT 正常用户；前端 `ipcSanitize.ts` 过滤原型污染键、限制列表上限 2000 并全字段剥离 Bidi 控制符（保留原始节点主键）；`check-contracts.mjs` 升级至 **22 维永久静态门禁**（新增前端 IPC 边界、DOM/`eval` 禁令、Worker `DELETE` SQL、生产裸 `fs::read_to_string` 基线与 `Cargo.lock` 版本守卫）。
+
+---
+
 ## [0.5.20] - 2026-12-20
 
 ### [重要][稳定性][体验] HUD 主线程零死锁与拖拽防抖加固、靠边脱靠交互修复、ND-02 热重载宽限与 DNS 瞬态抖动复核

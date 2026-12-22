@@ -518,27 +518,33 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     set({ fixing: true, switchingNodeName: name });
     try {
       const res = await ipc.switchLockedNode(name, forceIgnoreRisk);
+      const ext = res as typeof res & { configPersisted?: boolean; cleanupFailed?: boolean; warnings?: string[] };
       set((state) => ({
-        preflight:
-          seqPre === preflightReqSeq && preflightEventGen === startPreEventGen
-            ? res.report
-            : state.preflight,
+        preflight: seqPre === preflightReqSeq && preflightEventGen === startPreEventGen ? res.report : state.preflight,
         snapshot: resolveNextSnapshotByRev(state.snapshot, res.snapshot),
       }));
       const [nodeRes] = await Promise.allSettled([ipc.getNodesAndQuality()]);
       set((state) => ({
-        nodeReport:
-          nodeRes.status === "fulfilled" && seqNode === nodesReqSeq
-            ? nodeRes.value
-            : state.nodeReport,
+        nodeReport: nodeRes.status === "fulfilled" && seqNode === nodesReqSeq ? nodeRes.value : state.nodeReport,
         fixing: false,
         switchingNodeName: null,
       }));
-      get().pushToast(
-        "已切换锁定节点",
-        appendSideRefreshNote(res.message, { nodesFailed: nodeRes.status === "rejected" }),
-        "ok"
-      );
+      const snapNode = (res.snapshot?.currentNode ?? "").trim();
+      const reportVal = nodeRes.status === "fulfilled" ? nodeRes.value : null;
+      const reportNode = (reportVal?.currentNode ?? "").trim();
+      const reportMatches = reportVal !== null && (reportNode === name || (Array.isArray(reportVal.nodes) && reportVal.nodes.some((n) => n.name === name && n.isCurrent)));
+      const warnings = Array.isArray(ext.warnings) ? ext.warnings.filter(Boolean) : [];
+      const hasWarn = ext.configPersisted === false || ext.cleanupFailed === true || warnings.length > 0;
+      if (res.switched === false || (snapNode !== "" && snapNode !== name) || (reportVal !== null && !reportMatches)) {
+        const detail = `期望锁定 ${name}，快照读回 ${snapNode || "空"}，节点列表读回 ${reportVal ? reportNode || "空" : "刷新失败"}${res.message ? `（${res.message}）` : ""}`;
+        get().pushToast("切换未生效或读回不一致", detail, "danger");
+      } else if (!snapNode && nodeRes.status === "rejected") {
+        get().pushToast("切换结果待确认", res.message || `尚未读回 ${name} 的最新状态，请刷新确认。`, "info");
+      } else if (hasWarn) {
+        get().pushToast("节点已切换（存在部分告警）", appendSideRefreshNote(warnings.join("；") || res.message, { nodesFailed: nodeRes.status === "rejected" }), "info");
+      } else {
+        get().pushToast("已切换锁定节点", appendSideRefreshNote(res.message, { nodesFailed: nodeRes.status === "rejected" }), "ok");
+      }
       void get().refreshAccountAudit(true);
     } catch (err) {
       set({ fixing: false, switchingNodeName: null });

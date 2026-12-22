@@ -1,11 +1,6 @@
 //! 桌面悬浮窗（HUD）窗口样式、主线程安全调度、尺寸缩放、靠边动画与显隐辅助模块。
-//!
-//! 1. **无任务栏工具窗样式**：Windows 上 Tauri v2 (`tao`) 的 `skipTaskbar: true` 仅在初始化时调用一次
-//!    `ITaskbarList::DeleteTab`，窗口本身仍保留 `WS_EX_APPWINDOW`。通过 Win32 原生 `WS_EX_TOOLWINDOW`
-//!    并移除 `WS_EX_APPWINDOW`，从根源阻止悬浮窗进入任务栏与 Alt+Tab 列表。
-//! 2. **主线程串行调度防死锁**：在 Windows 上，工作线程直接调用 `WebviewWindow::set_position` / `set_size`
-//!    等内部走同步 `SendMessageW` 的 API，若与 UI 主线程持锁或原生拖拽模态消息循环相遇，会引发跨线程消息泵死锁。
-//!    本模块将所有后台与异步悬浮窗几何/动画操作统一投递至 `AppHandle::run_on_main_thread` 非阻塞执行。
+//! - Win32 `WS_EX_TOOLWINDOW` 移除 `WS_EX_APPWINDOW`，阻止悬浮窗进入任务栏与 Alt+Tab。
+//! - 所有后台/异步几何与动画操作统一经 `AppHandle::run_on_main_thread` 非阻塞投递，杜绝跨线程 `SendMessageW` 死锁。
 
 #[path = "hud_geometry.rs"]
 mod geometry;
@@ -14,9 +9,9 @@ pub(crate) use geometry::*;
 use crate::config::AppConfig;
 use crate::logger;
 use crate::state::AppState;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(windows)]
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicIsize, AtomicU32};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Size, WebviewWindow};
 
@@ -33,6 +28,20 @@ static HUD_CACHED_HWND: AtomicIsize = AtomicIsize::new(0);
 #[cfg(windows)]
 static HUD_CACHED_DPI: AtomicU32 = AtomicU32::new(0);
 static UI_MAIN_THREAD_ID: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+/// 最近一次靠边动画结束的单调毫秒戳（0=未记录），用于抑制尾帧延迟到达的 WM_MOVE
+static HUD_DOCK_ANIM_T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static LAST_HUD_DOCK_ANIM_END_MS: AtomicU64 = AtomicU64::new(0);
+
+fn hud_dock_anim_now_ms() -> u64 {
+    (HUD_DOCK_ANIM_T0.get_or_init(Instant::now).elapsed().as_millis() as u64).max(1)
+}
+pub(crate) fn record_hud_dock_anim_end() {
+    LAST_HUD_DOCK_ANIM_END_MS.store(hud_dock_anim_now_ms(), Ordering::SeqCst);
+}
+pub(crate) fn is_within_hud_dock_anim_settle(window_ms: u64) -> bool {
+    let last = LAST_HUD_DOCK_ANIM_END_MS.load(Ordering::SeqCst);
+    last != 0 && hud_dock_anim_now_ms().saturating_sub(last) < window_ms
+}
 
 fn mark_current_thread_as_ui_main() {
     UI_MAIN_THREAD_ID.get_or_init(|| std::thread::current().id());
@@ -132,8 +141,6 @@ pub(crate) fn sync_hud_visibility_on_startup(hud: &WebviewWindow, show_hud: bool
         crate::cmd_obs::swallow("hud_window", "position_hud_on_startup", "hide", hud.hide());
     }
 }
-
-
 
 /// 读取 Windows「辅助功能 → 文本大小」缩放倍率（带 3 秒内存缓存，防止高频窗口事件反复读注册表阻塞 UI 线程）。
 #[cfg(windows)]
@@ -281,8 +288,6 @@ pub(crate) fn apply_hud_fold_size_on_main(app: &AppHandle, folded: bool) {
         );
     }
 }
-
-
 
 #[cfg(windows)]
 pub(crate) fn is_left_mouse_button_down() -> bool {
@@ -445,22 +450,14 @@ pub(crate) fn resolve_hud_monitors(hud: &WebviewWindow) -> Option<(MonitorRect, 
     Some((cur, all_list))
 }
 
-
-
 fn apply_hud_x_instant_on_main(app: &AppHandle, seq: u64, target_x: i32, fixed_y: i32) {
     if let Some(st) = app.try_state::<AppState>() {
-        if st.hud_dock_anim_seq.load(Ordering::SeqCst) != seq {
-            return;
-        }
+        if st.hud_dock_anim_seq.load(Ordering::SeqCst) != seq { return; }
         st.hud_dock_animating.store(true, Ordering::SeqCst);
     }
     if let Some(win) = app.get_webview_window("hud") {
-        crate::cmd_obs::swallow(
-            "hud_window",
-            "animate_hud_x_to",
-            "set_position",
-            win.set_position(PhysicalPosition::new(target_x, fixed_y)),
-        );
+        crate::cmd_obs::swallow("hud_window", "animate_hud_x_to", "set_position", win.set_position(PhysicalPosition::new(target_x, fixed_y)));
+        record_hud_dock_anim_end();
     }
     if let Some(st) = app.try_state::<AppState>() {
         if st.hud_dock_anim_seq.load(Ordering::SeqCst) == seq {
@@ -550,23 +547,19 @@ pub(crate) fn animate_hud_x_to(
 
     let app_clone = app.clone();
     tauri::async_runtime::spawn(async move {
-        /// P2-1 RAII 守卫：唯一所有权贯穿动画循环与尾帧主线程闭包。
-        /// 仅当 `hud_dock_anim_seq == seq` 时复位 `hud_dock_animating = false`；
-        /// 尾帧由主线程 `set_position` 完成后 drop 复位；若中途打断、取消或主线程投递失败则自动兜底复位，永不卡死。
-        struct AnimatingResetGuard {
-            app: AppHandle,
-            seq: u64,
-        }
+        /// P2-1 RAII 守卫：同 seq 复位 animating，仅尾帧完成 set_position（completed=true）时记录动画结束戳。
+        struct AnimatingResetGuard { app: AppHandle, seq: u64, completed: bool }
         impl Drop for AnimatingResetGuard {
             fn drop(&mut self) {
                 if let Some(st) = self.app.try_state::<AppState>() {
                     if st.hud_dock_anim_seq.load(Ordering::SeqCst) == self.seq {
                         st.hud_dock_animating.store(false, Ordering::SeqCst);
+                        if self.completed { record_hud_dock_anim_end(); }
                     }
                 }
             }
         }
-        let anim_guard = AnimatingResetGuard { app: app_clone.clone(), seq };
+        let anim_guard = AnimatingResetGuard { app: app_clone.clone(), seq, completed: false };
 
         let start = Instant::now();
         let total = Duration::from_millis(duration_ms);
@@ -636,19 +629,13 @@ pub(crate) fn animate_hud_x_to(
 
         let ah_final = app_clone.clone();
         dispatch_to_main_thread(&app_clone, "animate_hud_x_to_final", move || {
-            let _anim_reset = anim_guard;
+            let mut anim_reset = anim_guard;
             if let Some(st) = ah_final.try_state::<AppState>() {
-                if st.hud_dock_anim_seq.load(Ordering::SeqCst) != seq {
-                    return;
-                }
+                if st.hud_dock_anim_seq.load(Ordering::SeqCst) != seq { return; }
             }
             if let Some(win) = ah_final.get_webview_window("hud") {
-                crate::cmd_obs::swallow(
-                    "hud_window",
-                    "animate_hud_x_to",
-                    "set_position",
-                    win.set_position(PhysicalPosition::new(target_x, fixed_y)),
-                );
+                crate::cmd_obs::swallow("hud_window", "animate_hud_x_to", "set_position", win.set_position(PhysicalPosition::new(target_x, fixed_y)));
+                anim_reset.completed = true;
             }
         });
     });
@@ -697,28 +684,19 @@ pub(crate) fn spawn_hud_dock_hover_watcher(app: &AppHandle) {
                 }
             }
         }
-        let _reset = WatcherReset(app_clone.clone());
+        let mut watcher_reset = Some(WatcherReset(app_clone.clone()));
 
         let mut outside_since: Option<Instant> = None;
         loop {
             tokio::time::sleep(Duration::from_millis(110)).await;
-            let Some(st) = app_clone.try_state::<AppState>() else {
-                break;
-            };
-            let cfg = match st.config.read() {
-                Ok(g) => g.clone(),
-                Err(_) => break,
-            };
-            if !cfg.hud_edge_docked || !st.hud_dock_expanded.load(Ordering::SeqCst) {
-                break;
-            }
+            let Some(st) = app_clone.try_state::<AppState>() else { break; };
+            let Ok(cfg) = st.config.read().map(|g| g.clone()) else { break; };
+            if !cfg.hud_edge_docked || !st.hud_dock_expanded.load(Ordering::SeqCst) { break; }
             if st.hud_dock_animating.load(Ordering::SeqCst) || is_left_mouse_button_down() {
                 outside_since = None;
                 continue;
             }
-            let Some(hud) = app_clone.get_webview_window("hud") else {
-                break;
-            };
+            let Some(hud) = app_clone.get_webview_window("hud") else { break; };
             let Some(inside) = is_cursor_in_hud_dock_zone(&hud, &cfg.hud_dock_side) else {
                 outside_since = None;
                 continue;
@@ -728,15 +706,23 @@ pub(crate) fn spawn_hud_dock_hover_watcher(app: &AppHandle) {
             } else {
                 let first_out = outside_since.get_or_insert_with(Instant::now);
                 if first_out.elapsed() >= Duration::from_millis(320) {
+                    drop(watcher_reset.take());
                     let ah_dock = app_clone.clone();
                     dispatch_to_main_thread(&app_clone, "hud_dock_hover_collapse", move || {
-                        apply_hud_edge_dock_on_main(&ah_dock, &cfg, true, false, true, false);
-                        crate::cmd_obs::swallow(
-                            "hud_window",
-                            "spawn_hud_dock_hover_watcher",
-                            "guard://hud-dock-hover",
-                            ah_dock.emit("guard://hud-dock-hover", false),
-                        );
+                        let Some(latest_st) = ah_dock.try_state::<AppState>() else { return };
+                        let Ok(latest_cfg) = latest_st.config.read().map(|g| g.clone()) else { return };
+                        if !latest_cfg.hud_edge_docked || !latest_st.hud_dock_expanded.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let cursor_reentered = ah_dock
+                            .get_webview_window("hud")
+                            .is_some_and(|h| is_cursor_in_hud_dock_zone(&h, &latest_cfg.hud_dock_side) == Some(true));
+                        if latest_st.hud_dock_animating.load(Ordering::SeqCst) || is_left_mouse_button_down() || cursor_reentered {
+                            spawn_hud_dock_hover_watcher(&ah_dock);
+                            return;
+                        }
+                        apply_hud_edge_dock_on_main(&ah_dock, &latest_cfg, true, false, true, false);
+                        crate::cmd_obs::swallow("hud_window", "spawn_hud_dock_hover_watcher", "guard://hud-dock-hover", ah_dock.emit("guard://hud-dock-hover", false));
                     });
                     break;
                 }
@@ -794,6 +780,7 @@ pub(crate) fn apply_hud_edge_dock_on_main(
             spawn_hud_dock_hover_watcher(app);
         }
     } else {
+        LAST_HUD_DOCK_ANIM_END_MS.store(0, Ordering::SeqCst);
         if let Some(st) = app.try_state::<AppState>() {
             st.hud_dock_anim_seq.fetch_add(1, Ordering::SeqCst);
             st.hud_dock_expanded.store(false, Ordering::SeqCst);

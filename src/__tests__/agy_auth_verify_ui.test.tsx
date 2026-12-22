@@ -6,6 +6,7 @@ import {
   buildAgyVerifyOutcomeToast,
   canAutoVerifyAgyOnBootstrap,
   formatRelativeVerifyTime,
+  hasAgyInferProof,
   resolveAgyDisplayState,
 } from "@/pages/nodes/agyStatusHelpers";
 import { useGuardStore } from "@/stores/guardStore";
@@ -115,8 +116,8 @@ describe("AGY 真实登录验证交互、状态区分与辅助函数单测", () 
     expect(verified).toHaveTextContent("AGY");
     fireEvent.mouseEnter(verified);
     const verifiedTip = screen.getByTestId("node-hover-tooltip");
-    expect(verifiedTip).toHaveTextContent("已通过真实登录验证");
-    expect(verifiedTip).toHaveTextContent("与灰色打勾的区别");
+    expect(verifiedTip).toHaveTextContent("已通过配额登录验证");
+    expect(verifiedTip).toHaveTextContent("请点右侧「验 AGY」复核");
     fireEvent.mouseLeave(verified);
 
     const reachable = screen.getByTestId("agy-status-reachable");
@@ -124,8 +125,9 @@ describe("AGY 真实登录验证交互、状态区分与辅助函数单测", () 
     expect(reachable).toHaveTextContent("AGY");
     fireEvent.mouseEnter(reachable);
     const reachableTip = screen.getByTestId("node-hover-tooltip");
-    expect(reachableTip).toHaveTextContent("仅匿名接口可达");
-    expect(reachableTip).toHaveTextContent("未走本机 AGY 真实登录验证");
+    expect(reachableTip).toHaveTextContent("仅匿名网络可达");
+    expect(reachableTip).toHaveTextContent("未验 AGY 推理准入");
+    expect(reachableTip).not.toHaveTextContent("未见送中");
     fireEvent.mouseLeave(reachable);
   });
 
@@ -295,7 +297,22 @@ describe("AGY 真实登录验证交互、状态区分与辅助函数单测", () 
     );
     expect(okToast.ok).toBe(true);
     expect(okToast.type).toBe("ok");
-    expect(okToast.body).toContain("绿勾");
+    expect(okToast.title).toBe("AGY 配额登录验证通过");
+    expect(okToast.body).toContain("→ 绿勾 ✓ AGY");
+    expect(okToast.body).not.toContain("✓ AGY 推理");
+
+    const inferToast = buildAgyVerifyOutcomeToast(
+      makeNode({
+        agyAuthStatus: "verified_ok",
+        agyInferVerified: true,
+        agyAuthExitChain: "Claude-Fixed → UnitedStates 04",
+      }),
+      "UnitedStates 04"
+    );
+    expect(inferToast.ok).toBe(true);
+    expect(inferToast.type).toBe("ok");
+    expect(inferToast.title).toBe("AGY 推理准入验证通过");
+    expect(inferToast.body).toContain("→ 绿勾 ✓ AGY 推理");
 
     const restricted = buildAgyVerifyOutcomeToast(
       makeNode({ agyAuthStatus: "verified_restricted", agyAuthRegion: "CN" }),
@@ -330,11 +347,13 @@ describe("AGY 真实登录验证交互、状态区分与辅助函数单测", () 
     expect(err.type).toBe("danger");
     expect(err.body).toContain("子进程超时");
 
-    // 启动静默验真门禁：拒绝断网、离线与禁区节点，仅放行健康在线锁定节点
+    // 启动静默验真门禁：拒绝断网、离线、禁区与已知 AGY 推理限区节点，仅放行健康在线锁定节点
     expect(canAutoVerifyAgyOnBootstrap({ connected: true, currentNode: "US 04", nodes: [makeNode({ isCurrent: true, delayMs: 120 })] }, false, false)).toBe(true);
     expect(canAutoVerifyAgyOnBootstrap({ connected: true, currentNode: "US 04", nodes: [makeNode({ isCurrent: true, delayMs: 120 })] }, true, false)).toBe(false);
     expect(canAutoVerifyAgyOnBootstrap({ connected: true, currentNode: "US 04", nodes: [makeNode({ isCurrent: true, blocked: true, delayMs: 120 })] }, false, false)).toBe(false);
     expect(canAutoVerifyAgyOnBootstrap({ connected: true, currentNode: "US 04", nodes: [makeNode({ isCurrent: true, claudeStatus: "offline", delayMs: null })] }, false, false)).toBe(false);
+    expect(canAutoVerifyAgyOnBootstrap({ connected: true, currentNode: "US 04", nodes: [makeNode({ isCurrent: true, delayMs: 120, agyInferRestricted: true })] }, false, false)).toBe(false);
+    expect(canAutoVerifyAgyOnBootstrap({ connected: true, currentNode: "US 04", nodes: [makeNode({ isCurrent: true, delayMs: 120, agyAuthStatus: "infer_restricted" })] }, false, false)).toBe(false);
   });
 
   it("在途验 AGY 期间调用 refreshPreflight 绝不递推 nodesReqSeq 吞掉刚验出的绿勾", async () => {
@@ -414,7 +433,7 @@ describe("AGY 真实登录验证交互、状态区分与辅助函数单测", () 
     const ok = await verifyPromise;
     expect(ok).toBe(true);
     // 手动触发绝不静默丢弃反馈 toast
-    expect(useGuardStore.getState().toasts.some((t) => t.title.includes("AGY 真实登录验证通过"))).toBe(true);
+    expect(useGuardStore.getState().toasts.some((t) => t.title.includes("AGY 配额登录验证通过"))).toBe(true);
     // finally 触发补刷新拉取最新落盘状态
     await vi.waitFor(() => {
       expect(getNodesSpy).toHaveBeenCalledTimes(2);
@@ -432,5 +451,88 @@ describe("AGY 真实登录验证交互、状态区分与辅助函数单测", () 
     expect(ok).toBe(false);
     expect(verifySpy).toHaveBeenCalledWith(false, true);
     expect(useGuardStore.getState().toasts).toHaveLength(0);
+  });
+
+  it("hostingNote 独立覆盖仅 hosting、仅 aicode.googleapis.com 与非当前节点主语区分，ISP+cloudcode-pa 不冗余提示", () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const hostingOnlyCurrent = resolveAgyDisplayState(
+      makeNode({
+        isCurrent: true,
+        riskLevel: "hosting",
+        agyAuthStatus: "verified_ok",
+        agyAuthDetail: "Mihomo 确认 daily-cloudcode-pa.googleapis.com 经由 Claude-Fixed → US-Host",
+        agyAuthVerifiedAtUnix: nowSec - 30,
+      })
+    );
+    expect(hostingOnlyCurrent.kind).toBe("verified_ok");
+    expect(hostingOnlyCurrent.tip).toContain("当前节点为机房/共享 IP 或仅命中配额域");
+    expect(hostingOnlyCurrent.tip).toContain("若报 400 请换选 ISP 住宅节点");
+    expect(hostingOnlyCurrent.tip).toContain("ISP 住宅");
+
+    const quotaHostOnlyCurrent = resolveAgyDisplayState(
+      makeNode({
+        isCurrent: true,
+        riskLevel: "isp",
+        agyAuthStatus: "verified_ok",
+        agyAuthDetail: "Mihomo 确认 aicode.googleapis.com 经由 Claude-Fixed → US-ISP",
+        agyAuthVerifiedAtUnix: nowSec - 30,
+      })
+    );
+    expect(quotaHostOnlyCurrent.kind).toBe("verified_ok");
+    expect(quotaHostOnlyCurrent.tip).toContain("当前节点为机房/共享 IP 或仅命中配额域");
+
+    const nonCurrentHosting = resolveAgyDisplayState(
+      makeNode({
+        isCurrent: false,
+        riskLevel: "hosting",
+        agyAuthStatus: "verified_ok",
+        agyAuthDetail: "Mihomo 确认 daily-cloudcode-pa.googleapis.com 经由 Claude-Fixed → US-Host-02",
+        agyAuthVerifiedAtUnix: nowSec - 60,
+      })
+    );
+    expect(nonCurrentHosting.kind).toBe("verified_ok");
+    expect(nonCurrentHosting.tip).toContain("该节点为机房/共享 IP 或仅命中配额域");
+    expect(nonCurrentHosting.tip).not.toContain("当前节点为机房/共享 IP");
+
+    const ispState = resolveAgyDisplayState(
+      makeNode({
+        isCurrent: true,
+        riskLevel: "isp",
+        agyAuthStatus: "verified_ok",
+        agyAuthDetail: "配额 + 最小推理实测通过（4.2s）；Mihomo 确认 daily-cloudcode-pa.googleapis.com 经由 Claude-Fixed → US-01",
+        agyAuthVerifiedAtUnix: nowSec - 30,
+      })
+    );
+    expect(ispState.kind).toBe("verified_ok");
+    expect(ispState.label).toBe("AGY 推理");
+    expect(ispState.tip).toContain("已通过配额 + 最小推理真实验证");
+    expect(ispState.tip).not.toContain("若报 400 请换选 ISP 住宅节点");
+
+    // OPT-P2-14：结构化 agyInferVerified: true（无中文子串）仍亮「AGY 推理」绿勾；显式 false 时优先信任结构化布尔值
+    const structuredInferTrue = makeNode({
+      isCurrent: true,
+      riskLevel: "hosting",
+      agyAuthStatus: "verified_ok",
+      agyInferVerified: true,
+      agyAuthDetail: "Mihomo confirmed via Claude-Fixed -> US-Structured",
+      agyAuthVerifiedAtUnix: nowSec - 15,
+    });
+    expect(hasAgyInferProof(structuredInferTrue)).toBe(true);
+    const structuredState = resolveAgyDisplayState(structuredInferTrue, nowSec * 1000);
+    expect(structuredState.kind).toBe("verified_ok");
+    expect(structuredState.label).toBe("AGY 推理");
+    expect(structuredState.tip).toContain("已通过配额 + 最小推理真实验证");
+    expect(structuredState.tip).not.toContain("若报 400 请换选 ISP 住宅节点");
+
+    const structuredInferFalse = makeNode({
+      isCurrent: true,
+      agyAuthStatus: "verified_ok",
+      agyInferVerified: false,
+      agyAuthDetail: "历史缓存包含最小推理实测通过关键字",
+      agyAuthVerifiedAtUnix: nowSec - 15,
+    });
+    expect(hasAgyInferProof(structuredInferFalse)).toBe(false);
+    expect(resolveAgyDisplayState(structuredInferFalse, nowSec * 1000).label).toBe("AGY");
+    expect(buildAgyVerifyOutcomeToast(structuredInferFalse, "US-01").title).toBe("AGY 配额登录验证通过");
   });
 });

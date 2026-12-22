@@ -2,6 +2,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { buildMockArchivedSummaryList, buildMockHistoryReport, buildMockVerifiedCloudSnapshot } from "@/lib/mockAccountAudit";
+import {
+  normalizeGuardSnapshot,
+  normalizeLiveConns,
+  normalizeNodeReport,
+  normalizePreflightReport,
+} from "@/lib/ipcSanitize";
 import { DIAG_MANIFEST_MAGIC, FULL_AUDIT_INTERVAL_MS } from "@/lib/protocol";
 import type { InstallUpdateOutcome } from "@/stores/guardHelpers";
 import type {
@@ -126,7 +132,7 @@ export const FALLBACK_SNAPSHOT: GuardSnapshot = {
 };
 export const FALLBACK_PREFLIGHT: PreflightReport = {
   checkedAt: "",
-  stage: "v0.5.20",
+  stage: "v0.5.26",
   items: [
     // 1. 代理与节点（改 Clash 配置 · 5 项）
     {
@@ -641,12 +647,12 @@ export const ipc = {
 
   async getSnapshot(): Promise<GuardSnapshot> {
     if (!isTauriRuntime()) return FALLBACK_SNAPSHOT;
-    return invoke<GuardSnapshot>("get_snapshot");
+    return normalizeGuardSnapshot(await invoke<GuardSnapshot>("get_snapshot"));
   },
 
   async runPreflightChecks(force = true): Promise<PreflightReport> {
     if (!isTauriRuntime()) return FALLBACK_PREFLIGHT;
-    return invoke<PreflightReport>("run_preflight_checks", { force });
+    return normalizePreflightReport(await invoke<PreflightReport>("run_preflight_checks", { force }));
   },
 
   async fixPreflightItem(itemId: string): Promise<FixResult> {
@@ -660,7 +666,8 @@ export const ipc = {
         snapshot: FALLBACK_SNAPSHOT,
       };
     }
-    return invoke<FixResult>("fix_preflight_item", { itemId });
+    const res = await invoke<FixResult>("fix_preflight_item", { itemId });
+    return { ...res, report: normalizePreflightReport(res.report), snapshot: normalizeGuardSnapshot(res.snapshot) };
   },
 
   async oneClickFixAll(): Promise<BatchFixResult> {
@@ -673,7 +680,8 @@ export const ipc = {
         snapshot: FALLBACK_SNAPSHOT,
       };
     }
-    return invoke<BatchFixResult>("one_click_fix_all");
+    const res = await invoke<BatchFixResult>("one_click_fix_all");
+    return { ...res, report: normalizePreflightReport(res.report), snapshot: normalizeGuardSnapshot(res.snapshot) };
   },
 
   async safeLaunchClaude(): Promise<string> {
@@ -832,14 +840,15 @@ export const ipc = {
         nodes: [],
       };
     }
-    return invoke<NodeReport>("get_nodes_and_quality", { force });
+    return normalizeNodeReport(await invoke<NodeReport>("get_nodes_and_quality", { force }));
   },
 
   async switchLockedNode(name: string, forceIgnoreRisk = false): Promise<SwitchNodeResult> {
     if (!isTauriRuntime()) {
       throw new Error("预览模式无法切换节点");
     }
-    return invoke<SwitchNodeResult>("switch_locked_node", { name, forceIgnoreRisk });
+    const res = await invoke<SwitchNodeResult>("switch_locked_node", { name, forceIgnoreRisk });
+    return { ...res, report: normalizePreflightReport(res.report), snapshot: normalizeGuardSnapshot(res.snapshot) };
   },
 
   async getLiveConnections(): Promise<ClaudeConn[]> {
@@ -984,7 +993,7 @@ export const ipc = {
       }
       return [];
     }
-    return invoke<ClaudeConn[]>("get_live_connections");
+    return normalizeLiveConns(await invoke<ClaudeConn[]>("get_live_connections"));
   },
 
   async ackFlowAnomalies(ids: string[]): Promise<GuardSnapshot> {
@@ -995,7 +1004,7 @@ export const ipc = {
         activeFlowAnomalies: FALLBACK_SNAPSHOT.nodeDown || FALLBACK_SNAPSHOT.nodeDriftWarn ? 1 : 0,
       };
     }
-    return invoke<GuardSnapshot>("ack_flow_anomalies", { ids });
+    return normalizeGuardSnapshot(await invoke<GuardSnapshot>("ack_flow_anomalies", { ids }));
   },
 
   async closeConnection(id: string): Promise<void> {
@@ -1162,7 +1171,7 @@ export const ipc = {
         unreadLogWarnings: 0,
       };
     }
-    return invoke<GuardSnapshot>("ack_log_events", { ids });
+    return normalizeGuardSnapshot(await invoke<GuardSnapshot>("ack_log_events", { ids }));
   },
 
   async ackAllLogEvents(excludeCritical?: boolean): Promise<GuardSnapshot> {
@@ -1171,7 +1180,7 @@ export const ipc = {
       const crit = excludeCritical ? FALLBACK_SNAPSHOT.unreadLogCritical ?? 0 : 0;
       return { ...FALLBACK_SNAPSHOT, unreadLogAnomalies: crit, unreadLogCritical: crit, unreadLogWarnings: 0 };
     }
-    return invoke<GuardSnapshot>("ack_all_log_events", { excludeCritical });
+    return normalizeGuardSnapshot(await invoke<GuardSnapshot>("ack_all_log_events", { excludeCritical }));
   },
 
   async previewAnonymousFeedbackPayload(): Promise<string> {
@@ -1305,7 +1314,7 @@ export const ipc = {
 
   async confirmPrimaryOrgBinding(orgId: string): Promise<PreflightReport> {
     if (!isTauriRuntime()) return FALLBACK_PREFLIGHT;
-    return invoke<PreflightReport>("confirm_primary_org_binding", { orgId });
+    return normalizePreflightReport(await invoke<PreflightReport>("confirm_primary_org_binding", { orgId }));
   },
 
   async confirmCurrentAccount(): Promise<PreflightReport> {
@@ -1324,7 +1333,7 @@ export const ipc = {
         ),
       };
     }
-    return invoke<PreflightReport>("confirm_current_account");
+    return normalizePreflightReport(await invoke<PreflightReport>("confirm_current_account"));
   },
 
   async acknowledgeBanWarnSession(): Promise<PreflightReport> {
@@ -1343,7 +1352,7 @@ export const ipc = {
         ),
       };
     }
-    return invoke<PreflightReport>("acknowledge_ban_warn_session");
+    return normalizePreflightReport(await invoke<PreflightReport>("acknowledge_ban_warn_session"));
   },
 
   async listBackups(): Promise<BackupInfo[]> {
@@ -1605,12 +1614,12 @@ export const ipc = {
 
   async listenSnapshot(cb: (snap: GuardSnapshot) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
-    return listen<GuardSnapshot>("guard://snapshot", (e) => cb(e.payload));
+    return listen<GuardSnapshot>("guard://snapshot", (e) => cb(normalizeGuardSnapshot(e.payload)));
   },
 
   async listenPreflightUpdated(cb: (rep: PreflightReport) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
-    return listen<PreflightReport>("guard://preflight-updated", (e) => cb(e.payload));
+    return listen<PreflightReport>("guard://preflight-updated", (e) => cb(normalizePreflightReport(e.payload)));
   },
 
   async listenConfigChanged(cb: (cfg: AppConfig) => void): Promise<UnlistenFn> {
@@ -1725,7 +1734,7 @@ export const ipc = {
     if (!isTauriRuntime()) {
       return this.getNodesAndQuality(true);
     }
-    return invoke<NodeReport>("retest_current_locked_node");
+    return normalizeNodeReport(await invoke<NodeReport>("retest_current_locked_node"));
   },
 
   async verifyAgyForCurrentNode(force = true, autoSilent = false): Promise<NodeReport> {
@@ -1749,7 +1758,14 @@ export const ipc = {
         ),
       };
     }
-    return invoke<NodeReport>("verify_agy_for_current_node", { force, autoSilent });
+    return normalizeNodeReport(await invoke<NodeReport>("verify_agy_for_current_node", { force, autoSilent }));
+  },
+
+  async clearAgyInferRestriction(nodeName: string, exitIp: string): Promise<boolean> {
+    if (!isTauriRuntime()) {
+      return true;
+    }
+    return invoke<boolean>("clear_agy_infer_restriction", { nodeName, exitIp });
   },
 
   async cancelDeepNodeAudit(): Promise<DeepAuditProgress> {

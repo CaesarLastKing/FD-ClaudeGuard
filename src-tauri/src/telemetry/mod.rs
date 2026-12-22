@@ -168,6 +168,36 @@ pub fn anonymous_install_short_id() -> String {
         .clone()
 }
 
+/// 校验并归一化匿名设备标识（严格对齐服务端 `^[0-9a-f]{8,64}$`，非法/空串返回 None 绝不兜底 "anonymous"）
+pub fn resolve_valid_install_id_hash(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    ((8..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
+}
+
+/// 统一规范化遥测幂等键 `client_event_id`（严格对齐服务端 `^[A-Za-z0-9:._-]{3,96}$`，非法字符/超长折叠为 `{prefix}:h-{fnv1a:016x}`）
+pub fn normalize_client_event_id(raw: &str) -> String {
+    let t = raw.trim();
+    let valid = (3..=96).contains(&t.len())
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'));
+    if valid {
+        return t.to_string();
+    }
+    let prefix = t
+        .split_once(':')
+        .map(|(p, _)| p)
+        .filter(|p| {
+            (1..=24).contains(&p.len())
+                && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+        .unwrap_or("ev");
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in if t.is_empty() { b"empty".as_slice() } else { t.as_bytes() } {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{prefix}:h-{hash:016x}")
+}
+
 /// 官方默认脱敏诊断日志与排障单号接收服务（Cloudflare Worker + D1，强脱敏长期留存，随时可一键关闭）
 pub const DEFAULT_DIAG_TELEMETRY_API_URL: &str = "https://diag.rookiebird.org";
 
@@ -405,7 +435,7 @@ fn filter_events_with_quota(
     let mut selected = Vec::new();
     let mut batch_seen = std::collections::HashSet::new();
 
-    for ev in candidates {
+    for mut ev in candidates {
         let is_resolve = incidents::is_resolution_telemetry_event(&ev);
         if is_resolve {
             if rem_resolve == 0 {
@@ -414,13 +444,26 @@ fn filter_events_with_quota(
         } else if rem_fail == 0 {
             continue;
         }
-        let cid = ev
+        let raw_cid = ev
             .get("client_event_id")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .trim()
-            .to_string();
-        if !cid.is_empty() && (store.reported.contains_key(&cid) || !batch_seen.insert(cid)) {
+            .trim();
+        let fallback_cid = if raw_cid.is_empty() {
+            format!(
+                "{}:{}:{}",
+                ev.get("event_type").and_then(|v| v.as_str()).unwrap_or("ev"),
+                ev.get("tag").and_then(|v| v.as_str()).unwrap_or(""),
+                ev.get("signature").and_then(|v| v.as_str()).unwrap_or("")
+            )
+        } else {
+            raw_cid.to_string()
+        };
+        let cid = normalize_client_event_id(&fallback_cid);
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("client_event_id".to_string(), Value::String(cid.clone()));
+        }
+        if store.reported.contains_key(&cid) || !batch_seen.insert(cid) {
             continue;
         }
         if is_resolve {
@@ -627,11 +670,7 @@ pub fn build_anonymized_feedback_payload(
         })
         .collect();
 
-    let normalized_install_id = if install_id_short.is_empty() {
-        "anonymous"
-    } else {
-        install_id_short
-    };
+    let normalized_install_id = resolve_valid_install_id_hash(install_id_short).unwrap_or_default();
     let raw_payload = json!({
         "schemaVersion": 2,
         "appVersion": env!("CARGO_PKG_VERSION"),
@@ -673,6 +712,10 @@ pub async fn submit_anonymous_feedback_report(
     let base = derive_worker_base_url(api_endpoint).ok_or_else(|| {
         "当前版本未配置云端遥测服务地址，请改用「导出脱敏 AI 诊断包」手动发送。".to_string()
     })?;
+    let Some(valid_install_id) = resolve_valid_install_id_hash(install_id_short) else {
+        crate::cmd_obs::note("telemetry", "submit_anonymous_feedback_report", "invalid_install_id", "匿名设备标识无效，跳过主动上报");
+        return Err("匿名设备标识异常，已跳过本次上报，请重启客户端后重试。".to_string());
+    };
 
     // 防连点与并发双发保护：同进程 60 秒内不重复生成相同排障工单（失败不锁冷却）
     let _in_flight_guard = FeedbackInFlightGuard::try_acquire()
@@ -691,7 +734,7 @@ pub async fn submit_anonymous_feedback_report(
     let url = format!("{base}/api/v1/feedback/report");
 
     // 重磁盘日志扫描移入 spawn_blocking，不阻塞 async 工作线程
-    let install_owned = install_id_short.to_string();
+    let install_owned = valid_install_id;
     let snap_owned = snapshot.clone();
     let report_owned = report.clone();
     let logs_owned = logs.to_vec();
@@ -872,6 +915,10 @@ pub async fn flush_telemetry_events_if_enabled(
     let Some(base) = derive_worker_base_url(api_endpoint) else {
         return;
     };
+    let Some(valid_install_id) = resolve_valid_install_id_hash(install_id_short) else {
+        crate::cmd_obs::note("telemetry", "flush_telemetry_events", "invalid_install_id", "匿名设备标识无效，跳过批量遥测上报");
+        return;
+    };
 
     let mut candidates: Vec<Value> = Vec::new();
 
@@ -921,7 +968,7 @@ pub async fn flush_telemetry_events_if_enabled(
                         "driftWarn": snapshot.node_drift_warn,
                         "uniqueOrgHashCount": org_cnt,
                     },
-                    "client_event_id": format!("claude:{}", ev.id),
+                    "client_event_id": normalize_client_event_id(&format!("claude:{}", ev.id)),
                 })));
             }
         }
@@ -963,7 +1010,7 @@ pub async fn flush_telemetry_events_if_enabled(
 
     let url = format!("{base}/api/v1/telemetry/batch");
     let body = json!({
-        "install_id_hash": if install_id_short.is_empty() { "anonymous" } else { install_id_short },
+        "install_id_hash": valid_install_id,
         "app_version": env!("CARGO_PKG_VERSION"),
         "events": batch,
     });
@@ -1293,8 +1340,9 @@ pub fn build_heartbeat_payload_with_metrics(
         "start" | "tick" | "stop" => event,
         _ => "tick",
     };
+    let normalized_install_id = resolve_valid_install_id_hash(install_id_short).unwrap_or_default();
     json!({
-        "install_id_hash": if install_id_short.trim().is_empty() { "anonymous" } else { install_id_short.trim() },
+        "install_id_hash": normalized_install_id,
         "app_version": env!("CARGO_PKG_VERSION"),
         "os_arch": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
         "event": safe_event,
@@ -1570,10 +1618,10 @@ pub fn build_wake_preblock_exit_telemetry_event(p: &WakePreblockExitTelemetryPar
             "clashPort": p.clash_port,
             "region": p.region_code,
         },
-        "client_event_id": format!(
+        "client_event_id": normalize_client_event_id(&format!(
             "wake_exit:{}:{}:{}:{}",
             p.trigger_source, p.stage, outcome_tag, p.utc_hour_key
-        ),
+        )),
     }))
 }
 
@@ -1591,10 +1639,14 @@ pub(crate) async fn send_anonymous_heartbeat(
         return false;
     };
     let install_id = anonymous_install_short_id();
+    let Some(valid_install_id) = resolve_valid_install_id_hash(&install_id) else {
+        crate::cmd_obs::note("telemetry", "send_anonymous_heartbeat", "invalid_install_id", "匿名设备标识无效，跳过活跃心跳上报");
+        return false;
+    };
     let snap = current_activity_surface_minutes();
     let preflight_latency = current_preflight_latency_percentiles();
     let payload =
-        build_heartbeat_payload_with_metrics(&install_id, event, snap, preflight_latency);
+        build_heartbeat_payload_with_metrics(&valid_install_id, event, snap, preflight_latency);
     let url = format!("{}/api/v1/heartbeat", base.trim_end_matches('/'));
     let timeout = Duration::from_millis(timeout_ms.clamp(600, 6000));
 
@@ -1960,3 +2012,7 @@ mod tests {
 #[cfg(test)]
 #[path = "quota_tests.rs"]
 mod quota_tests;
+
+#[cfg(test)]
+#[path = "id_normalize_tests.rs"]
+mod id_normalize_tests;

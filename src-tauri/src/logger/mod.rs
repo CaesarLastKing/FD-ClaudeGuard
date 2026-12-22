@@ -169,12 +169,16 @@ pub fn cleanup_old_logs_in(dir: &Path, retention_days: i64) -> usize {
         if ext != Some("jsonl") && ext != Some("log") {
             continue;
         }
-        if let Ok(meta) = fs::metadata(&path) {
-            if let Ok(modified) = meta.modified() {
-                let dt: chrono::DateTime<chrono::Local> = modified.into();
-                if dt < cutoff && fs::remove_file(&path).is_ok() {
-                    removed += 1;
-                }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::config::is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+            continue;
+        }
+        if let Ok(modified) = meta.modified() {
+            let dt: chrono::DateTime<chrono::Local> = modified.into();
+            if dt < cutoff && crate::config::remove_file_safe(&path).is_ok() {
+                removed += 1;
             }
         }
     }
@@ -246,15 +250,19 @@ pub fn collect_recent_jsonl_files_in(dir: &Path, days: i64) -> Vec<(String, Stri
         if !file_name.starts_with("guard-runtime-") {
             continue;
         }
-        if let Ok(meta) = fs::metadata(&path) {
-            if let Ok(modified) = meta.modified() {
-                let dt: chrono::DateTime<chrono::Local> = modified.into();
-                if dt < cutoff {
-                    continue;
-                }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::config::is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+            continue;
+        }
+        if let Ok(modified) = meta.modified() {
+            let dt: chrono::DateTime<chrono::Local> = modified.into();
+            if dt < cutoff {
+                continue;
             }
         }
-        if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(raw) = crate::config::read_text_bounded_safe(&path, 8 * 1024 * 1024) {
             // 二次保险结构化 JSONL 强脱敏：逐行按 JSON 值递归脱敏再序列化，确保 100% 合法 JSONL 语法零损坏
             let sanitized = raw
                 .lines()
@@ -370,5 +378,23 @@ mod tests {
         let lines = read_recent_logs_in(dir.path(), 20);
         assert_eq!(lines.len(), 3, "8 次相同高频 WARN 应压缩为首条 + 1 条合并汇总 + 新日志");
         assert!(lines[1].contains("[高频重复日志已合并 ×7]"), "实得: {}", lines[1]);
+    }
+
+    #[test]
+    fn cleanup_old_logs_removes_expired_regular_files_and_skips_dirs() {
+        let dir = tempdir().unwrap();
+        let old_log = dir.path().join("guard-runtime-20200101.jsonl");
+        let keep_txt = dir.path().join("notes.txt");
+        let fake_dir = dir.path().join("subdir.jsonl");
+        fs::write(&old_log, "{\"msg\":\"old\"}\n").unwrap();
+        fs::write(&keep_txt, "keep").unwrap();
+        fs::create_dir(&fake_dir).unwrap();
+
+        // retention_days = -1 使得 cutoff 在未来（now + 1 day），刚创建的普通日志文件即视为已过期
+        let removed = cleanup_old_logs_in(dir.path(), -1);
+        assert_eq!(removed, 1, "仅应安全删除过期的普通 .jsonl/.log 文件");
+        assert!(!old_log.exists(), "过期日志文件应已被 remove_file_safe 删除");
+        assert!(keep_txt.exists(), "非日志后缀文件必须保留");
+        assert!(fake_dir.exists(), "同名 .jsonl 目录必须跳过不得误删");
     }
 }

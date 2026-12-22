@@ -10,108 +10,12 @@ import {
   safeParseEventJson,
 } from "./resolution_matcher.js";
 
-/**
- * 基于 `Math.floor(nowUnix / windowSecs)` 的时间窗桶不可逆哈希键（彻底消除跨 UTC 零点瞬时清零漏洞，且绝不落盘明文 IP）
- */
-export async function hashWindowRateBucketKey(scope, rawKey, windowSecs, salt = "", nowUnix = null) {
-  const now = typeof nowUnix === "number" ? nowUnix : Math.floor(Date.now() / 1000);
-  const win = Math.max(1, Number(windowSecs) || 3600);
-  const slot = Math.floor(now / win);
-  const input = new TextEncoder().encode(`fd-rl-v2:${salt}:${win}:${slot}:${scope}:${rawKey}`);
-  const digest = await crypto.subtle.digest("SHA-256", input);
-  const hex = Array.from(new Uint8Array(digest))
-    .slice(0, 12)
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  return `${scope}:${hex}`;
-}
-
-/**
- * 细粒度设备级限流校验（供前置已通过 `${scopePrefix}_ip` 单 IP 粗限流且完成 JSON 解析后调用，避免同请求重复扣两次 `*_ip` 桶）
- */
-export async function checkDeviceTierRateLimit(
-  db,
-  checkRateLimitFn,
-  scopePrefix,
-  ip,
-  installHash,
-  deviceMaxPerHour,
-  windowSecs,
-  salt = ""
-) {
-  const normInst = typeof installHash === "string" && installHash.trim() ? installHash.trim() : "anonymous";
-  return await checkRateLimitFn(
-    db,
-    `${scopePrefix}_dev`,
-    `${ip}:${normInst}`,
-    deviceMaxPerHour,
-    windowSecs,
-    salt
-  );
-}
-
-/**
- * 写入接口前置单出口 IP 粗限流 + 受限 JSON 读取（防大包/畸形 JSON 在限流超限后继续白耗 Worker CPU）
- */
-export async function readJsonAfterIpRateLimit(
-  request,
-  db,
-  checkRateLimitFn,
-  readJsonWithLimitFn,
-  { scopePrefix, ip, ipMaxPerHour = 200, windowSecs = 3600, salt = "", maxBytes, rateLimitMessage }
-) {
-  const ipAllowed = await checkRateLimitFn(
-    db,
-    `${scopePrefix}_ip`,
-    ip,
-    ipMaxPerHour,
-    windowSecs,
-    salt
-  );
-  if (!ipAllowed) {
-    return { error: rateLimitMessage, status: 429 };
-  }
-  return await readJsonWithLimitFn(request, maxBytes);
-}
-
-/**
- * 二级限流校验（对齐 heartbeat.js）：
- * 1) 粗粒度单出口 IP 阈值（默认 200/h），防止同机场热门节点多用户共用出口 IP 误触发 429；
- * 2) 细粒度 `ip:installHash` 阈值（如 fb=15/h、tel=30/h、wish=20/h），精准拦截单设备高频刷接口。
- */
-export async function checkTwoTierRateLimit(
-  db,
-  checkRateLimitFn,
-  scopePrefix,
-  ip,
-  installHash,
-  ipMaxPerHour,
-  deviceMaxPerHour,
-  windowSecs,
-  salt = ""
-) {
-  const ipAllowed = await checkRateLimitFn(
-    db,
-    `${scopePrefix}_ip`,
-    ip,
-    ipMaxPerHour,
-    windowSecs,
-    salt
-  );
-  if (!ipAllowed) {
-    return false;
-  }
-  return await checkDeviceTierRateLimit(
-    db,
-    checkRateLimitFn,
-    scopePrefix,
-    ip,
-    installHash,
-    deviceMaxPerHour,
-    windowSecs,
-    salt
-  );
-}
+export {
+  checkDeviceTierRateLimit,
+  checkTwoTierRateLimit,
+  hashWindowRateBucketKey,
+  readJsonAfterIpRateLimit,
+} from "./rate_limit.js";
 
 /**
  * 1) `?kind=event&id=<id>`（或 `&client_event_id=<cid>&install_id=<hash>`）：

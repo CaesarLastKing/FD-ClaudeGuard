@@ -159,8 +159,10 @@ describe("ND-05 未收录新域收编/拦截 & ND-06 正交 7 列出口属性与
         riskDetail: "无代理标记",
         claudeStatus: "ok",
         geminiStatus: "ok",
+        agyCountryCode: "US",
         multiIpPool: false,
         multiIpSampleCount: 1,
+        exitTraceSuccessCount: 3,
         ipv6LeakRisk: false,
         ipv6LeakDetail: "",
       },
@@ -242,12 +244,12 @@ describe("ND-05 未收录新域收编/拦截 & ND-06 正交 7 列出口属性与
     expect(within(evalTable).getByText("网络质量")).toBeInTheDocument();
 
     // 专属「出口属性」列准确展示三种拓扑，不污染第 3 列与第 5 列
-    expect(within(evalTable).getByText("直出一致")).toBeInTheDocument();
+    expect(within(evalTable).getByText("直出一致 (US)")).toBeInTheDocument();
     expect(within(evalTable).getByText("动态轮询池")).toBeInTheDocument();
     expect(within(evalTable).getByText("同区多 IP (3 个)")).toBeInTheDocument();
     expect(within(evalTable).getByText("动态解锁池")).toBeInTheDocument();
     expect(within(evalTable).getByText("Claude 分流 → TW")).toBeInTheDocument();
-    expect(within(evalTable).getByText("抖动 ±11 ms · 0 漂移")).toBeInTheDocument();
+    expect(within(evalTable).getByText("抖动 ±11 ms")).toBeInTheDocument();
     expect(within(evalTable).queryByText("远程 IPv6 逃逸")).toBeNull();
 
     // 点击「固定单 IP」筛选胶囊应精确过滤掉动态轮询池与跨区动态解锁池，仅保留直出固定单 IP 节点

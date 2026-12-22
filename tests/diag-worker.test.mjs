@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker from "../diag-worker/src/index.js";
+import worker, {
+  checkRateLimit,
+  checkWeightedRateLimit,
+  scrubSensitiveHeaders,
+  scrubSensitiveText,
+  scrubSensitiveValue,
+} from "../diag-worker/src/index.js";
 
 /** 构造最小可控 D1 mock，支持模拟未执行 003 迁移时的缺列异常或通用数据库异常 */
 function createHeartbeatMockDb({ missingLatencyCols = false, failAlways = null } = {}) {
@@ -22,7 +28,8 @@ function createHeartbeatMockDb({ missingLatencyCols = false, failAlways = null }
           return { hits: next };
         }
         if (/SELECT hits, expires_at_unix FROM rate_limits/i.test(sql)) {
-          return null;
+          const cur = rateHits.get(args[0]);
+          return cur ? { hits: cur, expires_at_unix: null } : null;
         }
         if (/SELECT COUNT/i.test(sql)) {
           return { cnt: 1 };
@@ -85,7 +92,7 @@ test("F6: 已执行 003 迁移时心跳直接写入 preflight_p50_ms / preflight
   const db = createHeartbeatMockDb({ missingLatencyCols: false });
   const resp = await worker.fetch(
     makeHeartbeatRequest({
-      install_id_hash: "inst_normal_001",
+      install_id_hash: "a1b2c3d4",
       app_version: "0.5.4",
       guard_minutes: 12,
       preflight_p50_ms: 420,
@@ -111,7 +118,7 @@ test("F6: 线上 D1 未执行 003 迁移时心跳自动回退不含新列的 INS
   try {
     const resp = await worker.fetch(
       makeHeartbeatRequest({
-        install_id_hash: "inst_legacy_002",
+        install_id_hash: "b2c3d4e5",
         app_version: "0.5.4",
         guard_minutes: 30,
         web_minutes: 10,
@@ -146,7 +153,7 @@ test("F6: 非缺列 SQL 故障时记录错误日志并返回 500，不静默吞�
   try {
     const resp = await worker.fetch(
       makeHeartbeatRequest({
-        install_id_hash: "inst_err_003",
+        install_id_hash: "c3d4e5f6",
         app_version: "0.5.4",
         event: "tick",
       }),
@@ -208,7 +215,8 @@ function createWishlistMockDb(rows) {
           return { hits: next };
         }
         if (/SELECT hits, expires_at_unix FROM rate_limits/i.test(sql)) {
-          return null;
+          const cur = rateHits.get(args[0]);
+          return cur ? { hits: cur, expires_at_unix: null } : null;
         }
         if (/SELECT COUNT\(\*\) AS total_submissions FROM wishlist_submissions/i.test(sql)) {
           return { total_submissions: sortedDesc.length };
@@ -475,7 +483,8 @@ function createAdminDiagMockDb({
           return { hits: next };
         }
         if (/SELECT hits, expires_at_unix FROM rate_limits/i.test(sql)) {
-          return null;
+          const cur = rateHits.get(args[0]);
+          return cur ? { hits: cur, expires_at_unix: null } : null;
         }
         if (/FROM telemetry_events WHERE id = \?/i.test(sql)) {
           return eventsStore.find((r) => r.id === Number(args[0])) || null;
@@ -624,8 +633,9 @@ test("DIAG-01: 二级限流允许同机场出口 IP 多独立设备正常上报�
   const db = createAdminDiagMockDb();
   const sharedIp = "203.0.113.88";
 
-  // 1. 同一出口 IP 下 18 台不同设备各自提交 1 次 feedback（原纯 IP 10/h 会误杀后 8 台；二级限流 200/h 全部 200 放行）
+  // 1. 同一出口 IP 下 18 台不同设备各自提交 1 次 feedback（原纯 IP 10/h 会误杀后 8 台；二级限流 40/h 全部 200 放行）
   for (let i = 1; i <= 18; i++) {
+    const devHex = i.toString(16).padStart(8, "0");
     const req = new Request("https://diag.example.test/api/v1/feedback/report", {
       method: "POST",
       headers: {
@@ -633,7 +643,7 @@ test("DIAG-01: 二级限流允许同机场出口 IP 多独立设备正常上报�
         "CF-Connecting-IP": sharedIp,
       },
       body: JSON.stringify({
-        install_id_hash: `airport_user_${i}`,
+        install_id_hash: devHex,
         app_version: "0.5.8",
         note: "normal diagnostic",
       }),
@@ -651,7 +661,7 @@ test("DIAG-01: 二级限流允许同机场出口 IP 多独立设备正常上报�
         "CF-Connecting-IP": sharedIp,
       },
       body: JSON.stringify({
-        install_id_hash: "spammer_dev_01",
+        install_id_hash: "deadbeef",
         app_version: "0.5.8",
       }),
     });
@@ -666,7 +676,7 @@ test("DIAG-01: 二级限流允许同机场出口 IP 多独立设备正常上报�
         "CF-Connecting-IP": sharedIp,
       },
       body: JSON.stringify({
-        install_id_hash: "spammer_dev_01",
+        install_id_hash: "deadbeef",
         app_version: "0.5.8",
       }),
     }),
@@ -1035,18 +1045,20 @@ test("P1-3: ?kind=events 超过 50 台独立设备时分块查询恢复记录，
   assert.equal(unresolvedCount, 0, "全部 75 台独立设备的故障均应配对到恢复状态，第 51~75 台不得丢失");
 });
 
-test("P2-4: 3 个写入接口均在读取 JSON 请求体前执行单出口 IP 200/h 粗限流，且同请求不重复扣两次 *_ip 桶", async () => {
+test("P2-4: 3 个写入接口均在读取 JSON 请求体前执行单出口 IP 粗限流（feedback 40/h，其余 200/h），且同请求不重复扣两次 *_ip 桶", async () => {
   const endpoints = [
     {
       path: "/api/v1/feedback/report",
       ip: "203.0.113.201",
-      makeValidBody: (i) => ({ install_id_hash: `fb_dev_${i}`, app_version: "0.5.8" }),
+      ipLimit: 40,
+      makeValidBody: (i) => ({ install_id_hash: `aa${i.toString(16).padStart(6, "0")}`, app_version: "0.5.8" }),
     },
     {
       path: "/api/v1/telemetry/batch",
       ip: "203.0.113.202",
+      ipLimit: 200,
       makeValidBody: (i) => ({
-        install_id_hash: `tel_dev_${i}`,
+        install_id_hash: `bb${i.toString(16).padStart(6, "0")}`,
         app_version: "0.5.8",
         events: [{ client_event_id: `ev_${i}`, category: "tool_diag", event_type: "test" }],
       }),
@@ -1054,8 +1066,9 @@ test("P2-4: 3 个写入接口均在读取 JSON 请求体前执行单出口 IP 20
     {
       path: "/api/v1/wishlist",
       ip: "203.0.113.203",
+      ipLimit: 200,
       makeValidBody: (i) => ({
-        install_id_hash: `wish_dev_${i}`,
+        install_id_hash: `cc${i.toString(16).padStart(6, "0")}`,
         selected_items: ["multi_account"],
       }),
     },
@@ -1063,8 +1076,8 @@ test("P2-4: 3 个写入接口均在读取 JSON 请求体前执行单出口 IP 20
 
   for (const ep of endpoints) {
     const db = createAdminDiagMockDb();
-    // 前 200 次独立设备合法请求必须全部 200（证明单次请求只扣 1 次 *_ip 桶而非 2 次）
-    for (let i = 1; i <= 200; i++) {
+    // 前 ipLimit 次独立设备合法请求必须全部 200（证明单次请求只扣 1 次 *_ip 桶而非 2 次）
+    for (let i = 1; i <= ep.ipLimit; i++) {
       const r = await worker.fetch(
         new Request(`https://diag.example.test${ep.path}`, {
           method: "POST",
@@ -1073,10 +1086,10 @@ test("P2-4: 3 个写入接口均在读取 JSON 请求体前执行单出口 IP 20
         }),
         { DB: db }
       );
-      assert.equal(r.status, 200, `${ep.path} 第 ${i}/200 次合法请求不应提前触发 IP 限流`);
+      assert.equal(r.status, 200, `${ep.path} 第 ${i}/${ep.ipLimit} 次合法请求不应提前触发 IP 限流`);
     }
 
-    // 第 201 次传入一旦读取 body 即抛错的毒化请求：前置 IP 粗限流必须在 readJsonWithLimit 之前直接拦截返回 429
+    // 第 ${ep.ipLimit + 1} 次传入一旦读取 body 即抛错的毒化请求：前置 IP 粗限流必须在 readJsonWithLimit 之前直接拦截返回 429
     let bodyReadAttempted = false;
     const poisonedRequest = {
       url: `https://diag.example.test${ep.path}`,
@@ -1097,7 +1110,7 @@ test("P2-4: 3 个写入接口均在读取 JSON 请求体前执行单出口 IP 20
       },
     };
     const blocked = await worker.fetch(poisonedRequest, { DB: db });
-    assert.equal(blocked.status, 429, `${ep.path} 第 201 次请求必须被前置 IP 粗限流 429 拦截`);
+    assert.equal(blocked.status, 429, `${ep.path} 第 ${ep.ipLimit + 1} 次请求必须被前置 IP 粗限流 429 拦截`);
     assert.equal(bodyReadAttempted, false, `${ep.path} 超出 IP 粗限流后严禁读取或解析请求体`);
   }
 });
@@ -1695,4 +1708,859 @@ test("B3: 同事故周期多次尝试 failedClientEventIds 全部精确配对并
     assert.deepEqual(dJson.event.resolution, listById.get(id).resolution);
     assert.deepEqual(devById.get(id).resolution, listById.get(id).resolution);
   }
+});
+
+/** 构造支持真实加权限流、rate_limits 桶明细追踪与 device_daily_activity 当日查重的红队验证 D1 mock */
+function createSecurityAuditMockDb() {
+  const rateBuckets = new Map();
+  const rateLimitWrites = [];
+  const feedbackPayloads = [];
+  const telemetryEvents = [];
+  const dailyActivityKeys = new Set();
+  const deviceInstalls = new Set();
+
+  function makeStmt(sql, args = []) {
+    return {
+      sql,
+      args,
+      bind(...bound) {
+        return makeStmt(sql, bound);
+      },
+      async first() {
+        if (/INSERT INTO rate_limits/i.test(sql)) {
+          const isWeighted = /VALUES\s*\(\s*\?\s*,\s*\?\s*,\s*\?\s*\)/i.test(sql);
+          const hasWhereLimit = /WHERE\s+expires_at_unix\s*<=\s*\?\s+OR\s+hits\s*\+/i.test(sql);
+          const key = args[0];
+          const inc = isWeighted ? Number(args[1]) : 1;
+          const exp = isWeighted ? Number(args[2]) : Number(args[1]);
+          const now = isWeighted ? Number(args[3]) : Number(args[2]);
+          const limit = hasWhereLimit ? Number(args[args.length - 1]) : Number.POSITIVE_INFINITY;
+          const prev = rateBuckets.get(key);
+          const expired = !prev || prev.exp <= now;
+          if (!expired && prev.hits + inc > limit) {
+            return null;
+          }
+          const next = expired ? inc : prev.hits + inc;
+          const nextExp = expired ? exp : prev.exp;
+          rateBuckets.set(key, { hits: next, exp: nextExp });
+          rateLimitWrites.push({ key, inc, hits: next });
+          return { hits: next };
+        }
+        if (/SELECT hits, expires_at_unix FROM rate_limits/i.test(sql)) {
+          const prev = rateBuckets.get(args[0]);
+          return prev ? { hits: prev.hits, expires_at_unix: prev.exp } : null;
+        }
+        if (/SELECT 1 AS seen FROM device_daily_activity/i.test(sql)) {
+          return dailyActivityKeys.has(`${args[0]}|${args[1]}`) ? { seen: 1 } : null;
+        }
+        return null;
+      },
+      async run() {
+        if (/INSERT INTO feedback_reports/i.test(sql)) {
+          feedbackPayloads.push(args[3]);
+        }
+        return { success: true };
+      },
+      async all() {
+        return { results: [] };
+      },
+    };
+  }
+
+  return {
+    rateBuckets,
+    rateLimitWrites,
+    feedbackPayloads,
+    telemetryEvents,
+    dailyActivityKeys,
+    deviceInstalls,
+    prepare(sql) {
+      return makeStmt(sql);
+    },
+    async batch(stmts) {
+      return stmts.map((s) => {
+        if (/INSERT INTO telemetry_events/i.test(s.sql)) {
+          telemetryEvents.push({ cid: s.args[0], installHash: s.args[1], eventJson: s.args[8] });
+          return { success: true, results: [{ repeat_count: 1 }] };
+        }
+        if (/INSERT INTO device_daily_activity/i.test(s.sql)) {
+          dailyActivityKeys.add(`${s.args[0]}|${s.args[1]}`);
+          return { success: true, results: [] };
+        }
+        if (/INSERT INTO device_installs/i.test(s.sql)) {
+          deviceInstalls.add(s.args[0]);
+          return { success: true, results: [] };
+        }
+        return { success: true, results: [] };
+      });
+    },
+  };
+}
+
+test("RT-P1-9: 结构化 JSON 敏感键明文值（含对象/数组/驼峰/Unicode转义键）强制脱敏为 [REDACTED]，且保留合法统计元数据", async () => {
+  const db = createSecurityAuditMockDb();
+  const rawBody =
+    '{"install_id_hash":"9f2a8c1d","app_version":"0.5.21","token_count":42,"tokenCount":7,"has_secret":true,"secret_configured":false,"uniqueOrgHashCount":3,"repeat_count":2,' +
+    '"password":"plainPassword123","passwd":"plainPasswd","pwd":"plainPwd","client_secret":"myPlainClientSecret","clashSecret":"plainClashSecret",' +
+    '"token":"rawOpaqueToken","refresh_token":"rawRefreshVal","access_key":"rawAccessKey","private_key":"rawPrivateKey","credential":"rawCred",' +
+    '"session_id":"rawSessId","api_key":"rawApiKey","apikey":"rawApikey","Authorization":"CustomRawAuth","\\u0070assword":"unicodeEscapedPass",' +
+    '"cookie":{"session":"nestedCookieVal"},"Set-Cookie":["sid=cookieA; Path=/","tok=cookieB"],' +
+    '"nested":{"proxy_authorization":"Basic rawNested","userPassword":"nestedUserPass","safe_note":"keep_me_ok"}}';
+
+  const resp = await worker.fetch(
+    new Request("https://diag.example.test/api/v1/feedback/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.70" },
+      body: rawBody,
+    }),
+    { DB: db }
+  );
+  assert.equal(resp.status, 200);
+  assert.equal(db.feedbackPayloads.length, 1);
+
+  const dumped = db.feedbackPayloads[0];
+  const saved = JSON.parse(dumped);
+  for (const leak of [
+    "plainPassword123",
+    "plainPasswd",
+    "plainPwd",
+    "myPlainClientSecret",
+    "plainClashSecret",
+    "rawOpaqueToken",
+    "rawRefreshVal",
+    "rawAccessKey",
+    "rawPrivateKey",
+    "rawCred",
+    "rawSessId",
+    "rawApiKey",
+    "rawApikey",
+    "CustomRawAuth",
+    "unicodeEscapedPass",
+    "nestedCookieVal",
+    "cookieA",
+    "cookieB",
+    "rawNested",
+    "nestedUserPass",
+  ]) {
+    assert.equal(dumped.includes(leak), false, `敏感键明文值不得落盘泄露: ${leak}`);
+  }
+
+  // 验证字符串/对象/数组形态的敏感键值统一替换为 "[REDACTED]"
+  assert.equal(saved.password, "[REDACTED]");
+  assert.equal(saved.client_secret, "[REDACTED]");
+  assert.equal(saved.clashSecret, "[REDACTED]");
+  assert.equal(saved.cookie, "[REDACTED]");
+  assert.equal(saved["Set-Cookie"], "[REDACTED]");
+  assert.equal(saved.nested.proxy_authorization, "[REDACTED]");
+  assert.equal(saved.nested.userPassword, "[REDACTED]");
+
+  // 验证合法非敏感统计元数据与普通字段不被误杀
+  assert.equal(saved.install_id_hash, "9f2a8c1d");
+  assert.equal(saved.token_count, 42);
+  assert.equal(saved.tokenCount, 7);
+  assert.equal(saved.has_secret, true);
+  assert.equal(saved.secret_configured, false);
+  assert.equal(saved.uniqueOrgHashCount, 3);
+  assert.equal(saved.repeat_count, 2);
+  assert.equal(saved.nested.safe_note, "keep_me_ok");
+});
+
+test("RT-P1-9 & P2 #14: 字符串脱敏覆盖前缀拼接 KV、下划线拼接 sk- 密钥、Cookie/Set-Cookie 整值至行尾与 URL 编码 Bearer", async () => {
+  const db = createSecurityAuditMockDb();
+  const payload = {
+    install_id_hash: "750339fc",
+    app_version: "0.5.21",
+    kvLog: "client_secret=super_secret_val_999 my_api_key=raw_api_key_888 user_password=plainpass777",
+    skLog: "prefix my_sk-1234567890abcdef1234 and _sk-ant-api03-abcdef123456 and _ghp_1234567890abcdefghij12345 keep disk-safe0000000000000000",
+    headerLog1: "Cookie: theme=dark; sessionKey=real_cookie_secret_1; cf_clearance=real_cf_secret_2",
+    headerLog2: "Set-Cookie: sid=first_val; Path=/; HttpOnly; token=second_val\r\nX-Trace-Id: trace-ok-123",
+    rawJsonLog: '{"Cookie":"a=1; secret_ck=hidden_val","keep":"visible_ok"}',
+    urlAuthLog: "h1=Bearer%20secretUrlEncodedTok123 h2=bearer+plusEncodedTok456 h3=Basic%20dXNlcjpwYXNz",
+    bigClean: "x".repeat(100_000),
+  };
+
+  const t0 = performance.now();
+  const resp = await worker.fetch(
+    new Request("https://diag.example.test/api/v1/feedback/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.71" },
+      body: JSON.stringify(payload),
+    }),
+    { DB: db }
+  );
+  const elapsedMs = performance.now() - t0;
+  assert.equal(resp.status, 200);
+  assert.ok(elapsedMs < 80, `100KB 文本脱敏必须保持线性耗时，实际=${elapsedMs.toFixed(1)}ms`);
+
+  const dumped = db.feedbackPayloads[0];
+  const saved = JSON.parse(dumped);
+  for (const leak of [
+    "super_secret_val_999",
+    "raw_api_key_888",
+    "plainpass777",
+    "sk-1234567890abcdef1234",
+    "sk-ant-api03-abcdef123456",
+    "ghp_1234567890abcdefghij12345",
+    "real_cookie_secret_1",
+    "real_cf_secret_2",
+    "first_val",
+    "second_val",
+    "hidden_val",
+    "secretUrlEncodedTok123",
+    "plusEncodedTok456",
+    "dXNlcjpwYXNz",
+  ]) {
+    assert.equal(dumped.includes(leak), false, `字符串攻击向量不得逃逸落盘: ${leak}`);
+  }
+  assert.ok(saved.skLog.includes("my_<REDACTED:SK>"), "下划线拼接 sk- 密钥必须被脱敏");
+  assert.ok(saved.skLog.includes("disk-safe0000000000000000"), "普通单词 disk- 不得被误杀");
+  assert.equal(saved.headerLog1, "Cookie: <REDACTED:HEADER>", "Cookie 头必须整值脱敏，绝不在第一个分号处截断");
+  assert.ok(saved.headerLog2.includes("Set-Cookie: <REDACTED:HEADER>"), "Set-Cookie 头必须整值至换行符脱敏");
+  assert.ok(saved.headerLog2.includes("X-Trace-Id: trace-ok-123"), "Set-Cookie 应在换行符处结束，保留下一行头");
+  assert.ok(saved.rawJsonLog.includes('"keep":"visible_ok"'), "JSON 内嵌 Cookie 脱敏不得吞噬后续字段");
+  assert.ok(saved.urlAuthLog.includes("Bearer <REDACTED:TOKEN>"), "Bearer%20 必须被脱敏");
+  assert.ok(saved.urlAuthLog.includes("bearer <REDACTED:TOKEN>"), "bearer+ 必须被脱敏");
+  assert.ok(saved.urlAuthLog.includes("Basic <REDACTED:TOKEN>"), "Basic%20 必须被脱敏");
+});
+
+test("RT-P1-10: 全写接口严格校验 install_id_hash（兼容真实 8~64 位 hex），非法标识在写设备 rate_limits 前 400 拦截", async () => {
+  const endpoints = [
+    {
+      path: "/api/v1/feedback/report",
+      makeBody: (id) => ({ install_id_hash: id, app_version: "0.5.21" }),
+    },
+    {
+      path: "/api/v1/telemetry/batch",
+      makeBody: (id) => ({
+        install_id_hash: id,
+        app_version: "0.5.21",
+        events: [{ client_event_id: "fix:node_dns:202612211000", category: "tool_diag", event_type: "fix_item_failed" }],
+      }),
+    },
+    {
+      path: "/api/v1/wishlist",
+      makeBody: (id) => ({ install_id_hash: id, selected_items: ["multi_account"] }),
+    },
+    {
+      path: "/api/v1/heartbeat",
+      makeBody: (id) => ({ install_id_hash: id, app_version: "0.5.21", event: "tick" }),
+    },
+  ];
+
+  // 1. 合法真实客户端 8 位、16 位、64 位十六进制（含大写归一化）全部 200 放行
+  for (const ep of endpoints) {
+    const db = createSecurityAuditMockDb();
+    for (const validId of ["9f2a8c1d", "ABCDEF0123456789", "a".repeat(64)]) {
+      const resp = await worker.fetch(
+        new Request(`https://diag.example.test${ep.path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.72" },
+          body: JSON.stringify(ep.makeBody(validId)),
+        }),
+        { DB: db }
+      );
+      assert.equal(resp.status, 200, `${ep.path} 应放行合法 hex install_id_hash=${validId}`);
+    }
+  }
+
+  // 2. 非法 install_id_hash 全部 400 拒绝，且绝不写入任何设备级 rate_limits 桶（fb_dev/tel_dev/wish_dev/hb/hb_dau_ip）
+  const badIds = ["", "anonymous", "dev1", "inst_bad_001", "zzzzzzzz", "../etc/passwd", "a".repeat(65), {}, 12345678];
+  for (const ep of endpoints) {
+    const db = createSecurityAuditMockDb();
+    for (const badId of badIds) {
+      const resp = await worker.fetch(
+        new Request(`https://diag.example.test${ep.path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.73" },
+          body: JSON.stringify(ep.makeBody(badId)),
+        }),
+        { DB: db }
+      );
+      assert.equal(resp.status, 400, `${ep.path} 必须 400 拒绝非法 install_id_hash=${JSON.stringify(badId)}`);
+    }
+    const devBucketWrites = db.rateLimitWrites.filter((w) => /^(?:fb_dev|tel_dev|wish_dev|hb|hb_dau_ip):/.test(w.key));
+    assert.equal(
+      devBucketWrites.length,
+      0,
+      `${ep.path} 非法 install_id_hash 不得写入设备级 rate_limits 桶，实际=${JSON.stringify(devBucketWrites)}`
+    );
+    // 同一 IP 下即使轮换 9 个非法 ID，rate_limits 表中最多只有 1 个按 IP 聚合的粗限流桶
+    assert.ok(db.rateBuckets.size <= 1, `${ep.path} 同 IP 非法轮换不得灌爆 rate_limits 行数`);
+  }
+});
+
+test("RT-P1-10: telemetry/batch 拒绝缺失或非法 client_event_id（禁随机 UUID 灌库），并按单 IP 事件配额防轮换刷库", async () => {
+  const db = createSecurityAuditMockDb();
+
+  // 1. 缺失、空串、过短、含非法字符、非字符串的 client_event_id 全部 400 拦截，不写库且不写 tel_dev 桶
+  for (const badCid of [undefined, "", "  ", "ab", "bad cid!", "a".repeat(97), {}, 12345]) {
+    const ev = { category: "tool_diag", event_type: "fix_item_failed" };
+    if (badCid !== undefined) ev.client_event_id = badCid;
+    const resp = await worker.fetch(
+      new Request("https://diag.example.test/api/v1/telemetry/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.74" },
+        body: JSON.stringify({
+          install_id_hash: "ae34313f",
+          app_version: "0.5.21",
+          events: [ev],
+        }),
+      }),
+      { DB: db }
+    );
+    assert.equal(resp.status, 400, `非法 client_event_id=${JSON.stringify(badCid)} 必须 400 拒绝`);
+  }
+  assert.equal(db.telemetryEvents.length, 0, "非法 client_event_id 绝不得生成 srv:UUID 写入 telemetry_events");
+  assert.equal(
+    db.rateLimitWrites.filter((w) => w.key.startsWith("tel_dev:")).length,
+    0,
+    "非法 client_event_id 不得消耗或写入 tel_dev 桶"
+  );
+
+  // 2. 真实客户端各前缀 client_event_id 全部 200 放行
+  const validCids = [
+    "claude:ev-1001",
+    "fix:node_dns:202612211030",
+    "oneclick:node_tun:202612211031",
+    "pf_persist:node_dns:2026122110",
+    "wake_exit:net_shift:probe_204_timeout:warn:2026122110",
+    "resolved:inc:node_dns:1797150000:abcd1234",
+  ];
+  const okResp = await worker.fetch(
+    new Request("https://diag.example.test/api/v1/telemetry/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.75" },
+      body: JSON.stringify({
+        install_id_hash: "e2bb3c9b",
+        app_version: "0.5.21",
+        events: validCids.map((cid) => ({ client_event_id: cid, category: "tool_diag", event_type: "test" })),
+      }),
+    }),
+    { DB: db }
+  );
+  assert.equal(okResp.status, 200);
+  assert.equal(db.telemetryEvents.length, validCids.length);
+
+  // 3. 单 IP 轮换不同合法 hex install_id_hash 满载 15 条/批刷库：前 20 批（300 条）通过，第 21 批触发单 IP 事件配额 429
+  const floodDb = createSecurityAuditMockDb();
+  const attackerIp = "198.51.100.76";
+  for (let b = 1; b <= 20; b++) {
+    const devHex = b.toString(16).padStart(8, "0");
+    const events = Array.from({ length: 15 }, (_, idx) => ({
+      client_event_id: `fix:node_dns:${b}_${idx}`,
+      category: "tool_diag",
+      event_type: "fix_item_failed",
+    }));
+    const r = await worker.fetch(
+      new Request("https://diag.example.test/api/v1/telemetry/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": attackerIp },
+        body: JSON.stringify({ install_id_hash: devHex, app_version: "0.5.21", events }),
+      }),
+      { DB: floodDb }
+    );
+    assert.equal(r.status, 200, `第 ${b}/20 批满载事件应在 300 条/小时配额内`);
+  }
+  const blockedBatch = await worker.fetch(
+    new Request("https://diag.example.test/api/v1/telemetry/batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": attackerIp },
+      body: JSON.stringify({
+        install_id_hash: "000000ff",
+        app_version: "0.5.21",
+        events: [{ client_event_id: "fix:node_dns:overflow", category: "tool_diag", event_type: "fix_item_failed" }],
+      }),
+    }),
+    { DB: floodDb }
+  );
+  assert.equal(blockedBatch.status, 429, "单 IP 轮换 install_id_hash 超过每小时 300 条事件配额必须 429 拦截");
+});
+
+test("RT-P1-10: heartbeat 单 IP 每日新增设备配额拦截轮换 hex 污染 DAU，且不误杀当日已有设备的后续心跳", async () => {
+  const db = createSecurityAuditMockDb();
+  const sharedIp = "198.51.100.77";
+
+  // 1. 单 IP 轮换 30 个不同合法 hex 设备首次心跳全部 200
+  for (let i = 1; i <= 30; i++) {
+    const devHex = `aa${i.toString(16).padStart(6, "0")}`;
+    const r = await worker.fetch(
+      new Request("https://diag.example.test/api/v1/heartbeat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": sharedIp },
+        body: JSON.stringify({ install_id_hash: devHex, app_version: "0.5.21", event: "start" }),
+      }),
+      { DB: db }
+    );
+    assert.equal(r.status, 200, `同 IP 第 ${i}/30 台当日新设备应放行`);
+  }
+  assert.equal(db.deviceInstalls.size, 30);
+
+  // 2. 第 31 个新 hex 设备被 hb_dau_ip 拦截返回 429，不污染 device_installs
+  const blockedNew = await worker.fetch(
+    new Request("https://diag.example.test/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": sharedIp },
+      body: JSON.stringify({ install_id_hash: "aa0000ff", app_version: "0.5.21", event: "start" }),
+    }),
+    { DB: db }
+  );
+  assert.equal(blockedNew.status, 429, "单 IP 当日新增设备超过 30 台必须 429 拦截防污染 DAU");
+  assert.equal(db.deviceInstalls.size, 30, "被拦截的伪造设备绝不得写入 device_installs");
+
+  // 3. 当日已上报过的老设备继续发后续 tick 心跳不受新设备配额拦截
+  const existingTick = await worker.fetch(
+    new Request("https://diag.example.test/api/v1/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": sharedIp },
+      body: JSON.stringify({ install_id_hash: "aa000001", app_version: "0.5.21", event: "tick", guard_minutes: 30 }),
+    }),
+    { DB: db }
+  );
+  assert.equal(existingTick.status, 200, "当日已活跃老设备的后续心跳不应受新设备 DAU 配额误杀");
+});
+
+test("红队复审 P1-1: SAFE_META_KEY_RE 仅放行布尔/数字值，且封堵分号/内嵌引号后的 Cookie Header 逃逸", async () => {
+  const saved = [];
+  const db = {
+    prepare(sql) {
+      let args = [];
+      return {
+        bind(...b) { args = b; return this; },
+        async first() { return sql.includes("INSERT INTO rate_limits") ? { hits: 1 } : null; },
+        async run() { if (sql.includes("INSERT INTO feedback_reports")) saved.push(args[3]); return { success: true }; },
+      };
+    },
+  };
+  const res = await worker.fetch(
+    new Request("https://diag.example.test/api/v1/feedback/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.219" },
+      body: JSON.stringify({
+        install_id_hash: "cafe4321",
+        app_version: "0.5.21",
+        has_password: true,
+        token_count: 5,
+        is_password: "RealPlainPassword999",
+        password_present: "AnotherPlainSecret888",
+        trace1: "url=https://x/?a=1;Cookie: sid=9f8e7d6c5b4a; connect.sid=xyz123",
+        trace2: 'wrapped "x":"Cookie: sid=7a6b5c4d3e2f"',
+      }),
+    }),
+    { DB: db }
+  );
+  assert.equal(res.status, 200);
+  const stored = JSON.parse(saved[0]);
+  assert.equal(stored.has_password, true, "合法布尔状态键应保留");
+  assert.equal(stored.token_count, 5, "合法数值统计键应保留");
+  assert.equal(stored.is_password, "[REDACTED]", "字符串值严禁借 SAFE_META_KEY_RE 逃逸");
+  assert.equal(stored.password_present, "[REDACTED]", "字符串值严禁借 _present 后缀逃逸");
+  assert.equal(saved[0].includes("RealPlainPassword999"), false);
+  assert.equal(saved[0].includes("AnotherPlainSecret888"), false);
+  assert.equal(saved[0].includes("9f8e7d6c5b4a"), false, "分号后紧邻的 Cookie Header 必须整值脱敏");
+  assert.equal(saved[0].includes("xyz123"), false, "Cookie 多段值不得残留");
+  assert.equal(saved[0].includes("7a6b5c4d3e2f"), false, "内嵌引号中的 Cookie Header 必须脱敏");
+});
+
+test("R2-P1-1 & P2 #12: 词法级 Header 脱敏封堵引号/单引号/转义引号/Digest 多引号，并覆盖扩展敏感词根、数字后缀与 500KB 零 ReDoS", async () => {
+  const db = createSecurityAuditMockDb();
+  const payload = {
+    install_id_hash: "dead1234",
+    app_version: "0.5.22",
+    hDouble: 'Set-Cookie: "session=abc123; Path=/"',
+    hLogDouble: 'cookie: "a=1; b=2"',
+    hLogSingle: "cookie: 'a=1; b=2'",
+    hDigest: 'Authorization: Digest username="alice", response="deadbeef12345678"',
+    hEscapedJson: '{"cookie": "a=1; \\"b\\"=LEAKED", "keep": "ok_field"}',
+    kvExtended:
+      "db_pass=secretDbPass1 apiKey2=secretApiKey2 token1=secretTok1 secret1=secretSec1 cookie1=secretCk1 " +
+      "anthropic_key=secretAnth1 openai_key=secretOai1 claude_key=secretClaude1 jwt=secretJwt1 sid=secretSid1 pat=secretPat1 " +
+      "X-Claude-Session: secretXClaudeSess auth=secretAuth1",
+    db_pass: "jsonDbPassVal",
+    apiKey2: "jsonApiKey2Val",
+    token1: "jsonToken1Val",
+    secret1: "jsonSecret1Val",
+    cookie1: "jsonCookie1Val",
+    anthropic_key: "jsonAnthropicKeyVal",
+    openai_key: "jsonOpenaiKeyVal",
+    claude_key: "jsonClaudeKeyVal",
+    jwt: "jsonJwtVal",
+    sid: "jsonSidVal",
+    pat: "jsonPatVal",
+    "X-Claude-Session": "jsonXClaudeSessionVal",
+    // 安全字段绝不误杀
+    mustPassed: 12,
+    zipPath: "C:/safe/diag.zip",
+    has_secret: true,
+    token_count: 9,
+    // 约 460KB 紧贴 512KB 上限的恶意转义引号 + 长行头值，验证 O(N) 线性无 ReDoS
+    redosPayload: 'Set-Cookie: "' + '\\"'.repeat(55_000) + 'TAIL_LEAK"\nCookie: ' + "x".repeat(220_000),
+  };
+
+  const t0 = performance.now();
+  const resp = await worker.fetch(
+    new Request("https://diag.example.test/api/v1/feedback/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.220" },
+      body: JSON.stringify(payload),
+    }),
+    { DB: db }
+  );
+  const elapsedMs = performance.now() - t0;
+  assert.equal(resp.status, 200);
+  assert.ok(elapsedMs < 150, `接近 500KB 恶意转义引号载荷脱敏必须保持 O(N) 线性耗时，实际=${elapsedMs.toFixed(1)}ms`);
+
+  const dumped = db.feedbackPayloads[0];
+  const saved = JSON.parse(dumped);
+  for (const leak of [
+    "session=abc123",
+    "a=1; b=2",
+    "deadbeef12345678",
+    'username="alice"',
+    "LEAKED",
+    "TAIL_LEAK",
+    "secretDbPass1",
+    "secretApiKey2",
+    "secretTok1",
+    "secretSec1",
+    "secretCk1",
+    "secretAnth1",
+    "secretOai1",
+    "secretClaude1",
+    "secretJwt1",
+    "secretSid1",
+    "secretPat1",
+    "secretXClaudeSess",
+    "secretAuth1",
+    "jsonDbPassVal",
+    "jsonApiKey2Val",
+    "jsonToken1Val",
+    "jsonSecret1Val",
+    "jsonCookie1Val",
+    "jsonAnthropicKeyVal",
+    "jsonOpenaiKeyVal",
+    "jsonClaudeKeyVal",
+    "jsonJwtVal",
+    "jsonSidVal",
+    "jsonPatVal",
+    "jsonXClaudeSessionVal",
+  ]) {
+    assert.equal(dumped.includes(leak), false, `红队敏感凭据不得泄露落盘: ${leak}`);
+  }
+
+  assert.equal(saved.hDouble, 'Set-Cookie: "<REDACTED:HEADER>"');
+  assert.equal(saved.hLogDouble, 'cookie: "<REDACTED:HEADER>"');
+  assert.equal(saved.hLogSingle, "cookie: '<REDACTED:HEADER>'");
+  assert.equal(saved.hDigest, "Authorization: <REDACTED:HEADER>");
+  assert.equal(saved.hEscapedJson, '{"cookie": "<REDACTED:HEADER>", "keep": "ok_field"}');
+  assert.equal(saved.db_pass, "[REDACTED]");
+  assert.equal(saved.apiKey2, "[REDACTED]");
+  assert.equal(saved.anthropic_key, "[REDACTED]");
+  assert.equal(saved.jwt, "[REDACTED]");
+  assert.equal(saved.sid, "[REDACTED]");
+  assert.equal(saved["X-Claude-Session"], "[REDACTED]");
+  assert.equal(saved.mustPassed, 12);
+  assert.equal(saved.zipPath, "C:/safe/diag.zip");
+  assert.equal(saved.has_secret, true);
+  assert.equal(saved.token_count, 9);
+});
+
+test("P1-D1: 词法 Header 脱敏覆盖键名与冒号间空白、双反斜杠闭合后 Cookie 续段与三层转义防错位", () => {
+  // 1. 键名与冒号之间存在空格/Tab
+  assert.equal(
+    scrubSensitiveHeaders("cookie : a=1; custom_sid=secret"),
+    "cookie : <REDACTED:HEADER>"
+  );
+  assert.equal(
+    scrubSensitiveHeaders("Authorization\t :\t Bearer topsecret123"),
+    "Authorization\t :\t <REDACTED:HEADER>"
+  );
+
+  // 2. 裸 Header 中引号内以 \\ 结尾再闭合后紧跟 `; sid=leak`（bs=2 偶数真实闭合，但裸 Header 续段一并脱敏防泄露）
+  const dblBsCookie = scrubSensitiveHeaders('Set-Cookie: "foo=bar\\\\"; sid=leak');
+  assert.equal(dblBsCookie.includes("foo=bar"), false);
+  assert.equal(dblBsCookie.includes("sid=leak"), false);
+  assert.equal(dblBsCookie, "Set-Cookie: <REDACTED:HEADER>");
+
+  // 3. JSON 串中偶数反斜杠 (bs=2, bs=4) 为真实闭合引号，绝不吞噬后续安全字段
+  assert.equal(
+    scrubSensitiveHeaders('{"cookie": "a=1\\\\", "keep": "ok_2bs"}'),
+    '{"cookie": "<REDACTED:HEADER>", "keep": "ok_2bs"}'
+  );
+  assert.equal(
+    scrubSensitiveHeaders('{"cookie": "a=1\\\\\\\\", "keep": "ok_4bs"}'),
+    '{"cookie": "<REDACTED:HEADER>", "keep": "ok_4bs"}'
+  );
+
+  // 4. 三层转义 \\\" (bs=3 奇数) 仍属被转义引号，不提前闭合，彻底消除错位漏脱敏
+  const tripleEsc = scrubSensitiveHeaders('{"cookie": "a=1\\\\\\"b=LEAK_TRIPLE", "keep": "ok_3bs"}');
+  assert.equal(tripleEsc.includes("LEAK_TRIPLE"), false, "三层转义后的内容绝不得错位漏脱敏");
+  assert.equal(tripleEsc, '{"cookie": "<REDACTED:HEADER>", "keep": "ok_3bs"}');
+
+  // 5. 外层已转义一层 (开启符为 \") 时：\\\" (bs=3) 为内部转义引号不闭合，\" (bs=1) / \\\\\" (bs=5) 为真实闭合
+  const outerEsc1 = scrubSensitiveHeaders('{\\"cookie\\": \\"a=1; \\\\\\"b\\\\\\"=LEAK_OUTER\\", \\"keep\\": \\"ok_outer\\"}');
+  assert.equal(outerEsc1.includes("LEAK_OUTER"), false);
+  assert.equal(outerEsc1, '{\\"cookie\\": \\"<REDACTED:HEADER>\\", \\"keep\\": \\"ok_outer\\"}');
+  const outerEsc5 = scrubSensitiveHeaders('{\\"cookie\\": \\"a=1\\\\\\\\\\", \\"keep\\": \\"ok_outer5\\"}');
+  assert.equal(outerEsc5, '{\\"cookie\\": \\"<REDACTED:HEADER>\\", \\"keep\\": \\"ok_outer5\\"}');
+});
+
+test("P1-D2: SENSITIVE_KEY_RE 补齐 email/sub_url/subscription/proxy_url/webhook/dsn 且拦截带前导 '-' 的 sk-proj/sk-svcacct/sk-ant", () => {
+  const scrubbed = scrubSensitiveValue({
+    email: "alice@example.com",
+    userEmail: "bob@example.com",
+    sub_url: "https://sub.airport.example/v1/abc",
+    subUrl: "https://sub2.airport.example/v1/def",
+    clashSubscription: "https://sub3.airport.example/profile",
+    proxy_url: "http://user:pass@127.0.0.1:7897",
+    proxyUrl: "socks5://127.0.0.1:7897",
+    discordWebhook: "https://discord.com/api/webhooks/123456/secret",
+    sentryDsn: "https://key@o123.ingest.sentry.io/456",
+    // 安全布尔/计数元数据键保持放行
+    email_count: 2,
+    has_webhook: false,
+    proxy_url_configured: true,
+    note:
+      "prefix key-sk-proj-1234567890abcdef12 and foo-sk-svcacct-abcdef1234567890 and bar-sk-ant-1234567890abcdef keep disk-safe0000000000000000",
+  });
+
+  for (const k of [
+    "email",
+    "userEmail",
+    "sub_url",
+    "subUrl",
+    "clashSubscription",
+    "proxy_url",
+    "proxyUrl",
+    "discordWebhook",
+    "sentryDsn",
+  ]) {
+    assert.equal(scrubbed[k], "[REDACTED]", `敏感键 ${k} 必须脱敏为 [REDACTED]`);
+  }
+  assert.equal(scrubbed.email_count, 2);
+  assert.equal(scrubbed.has_webhook, false);
+  assert.equal(scrubbed.proxy_url_configured, true);
+
+  const note = scrubbed.note;
+  assert.equal(note.includes("sk-proj-"), false, "带前导 '-' 的 sk-proj- 必须脱敏");
+  assert.equal(note.includes("sk-svcacct-"), false, "带前导 '-' 的 sk-svcacct- 必须脱敏");
+  assert.equal(note.includes("sk-ant-"), false, "带前导 '-' 的 sk-ant- 必须脱敏");
+  assert.ok(note.includes("key-<REDACTED:SK>"));
+  assert.ok(note.includes("foo-<REDACTED:SK>"));
+  assert.ok(note.includes("bar-<REDACTED:SK>"));
+  assert.ok(note.includes("disk-safe0000000000000000"), "普通连字符词 disk- 不得被误杀");
+  assert.equal(scrubSensitiveText("x-sk-proj-0123456789abcdef"), "x-<REDACTED:SK>");
+});
+
+test("P1-D3: 滑动窗限流拦截跨整点双倍突发，且 fb_bytes_ip 单步原子预扣拒绝超限并不污染已用配额", async () => {
+  const db = createSecurityAuditMockDb();
+  const origNow = Date.now;
+  try {
+    // 1. 在窗口 0 末尾 (t = 3590s, 距整点 10s) 打满 10 次上限
+    Date.now = () => 3590 * 1000;
+    for (let i = 1; i <= 10; i++) {
+      const ok = await checkRateLimit(db, "slide_test", "198.51.100.90", 10, 3600, "salt-s");
+      assert.equal(ok, true, `窗口末尾第 ${i}/10 次应放行`);
+    }
+    assert.equal(
+      await checkRateLimit(db, "slide_test", "198.51.100.90", 10, 3600, "salt-s"),
+      false,
+      "同窗第 11 次必须拒绝"
+    );
+
+    // 2. 跨过整点到 t = 3610s (新窗仅过 10s，前一窗加权 10 * (3590/3600) ≈ 9.972)：原固定窗会放行 10 次形成双倍突发，滑动窗必须直接拦截！
+    Date.now = () => 3610 * 1000;
+    assert.equal(
+      await checkRateLimit(db, "slide_test", "198.51.100.90", 10, 3600, "salt-s"),
+      false,
+      "跨窗整点后 10s 内不得放行双倍突发"
+    );
+
+    // 3. 推进到 t = 3960s (新窗已过 10%，前一窗衰减至 9.0)：允许恰好释放 1 次，第 2 次拦截
+    Date.now = () => 3960 * 1000;
+    assert.equal(
+      await checkRateLimit(db, "slide_test", "198.51.100.90", 10, 3600, "salt-s"),
+      true,
+      "新窗推进 10% 后应释放 1 次配额"
+    );
+    assert.equal(
+      await checkRateLimit(db, "slide_test", "198.51.100.90", 10, 3600, "salt-s"),
+      false,
+      "超出滑动窗加权配额的第 2 次必须拦截"
+    );
+
+    // 4. 原子字节预扣（8 MB/h）：已扣 7.8 MB 后，500 KB 超限请求被原子拒绝且不污染桶计数，随后 150 KB 合法小包仍可精准通过
+    Date.now = () => 10_000 * 1000;
+    const MB = 1024 * 1024;
+    const ok78 = await checkWeightedRateLimit(db, "fb_bytes_ip", "198.51.100.91", Math.floor(7.8 * MB), 8 * MB, 3600, "salt-b");
+    assert.equal(ok78, true);
+    const rej500k = await checkWeightedRateLimit(db, "fb_bytes_ip", "198.51.100.91", 500 * 1024, 8 * MB, 3600, "salt-b");
+    assert.equal(rej500k, false, "7.8MB + 500KB > 8MB 必须单步原子拒绝");
+    const ok150k = await checkWeightedRateLimit(db, "fb_bytes_ip", "198.51.100.91", 150 * 1024, 8 * MB, 3600, "salt-b");
+    assert.equal(ok150k, true, "超限预扣被拒后不得污染已用配额，剩余 ~204KB 空间内的 150KB 请求必须仍可通过");
+  } finally {
+    Date.now = origNow;
+  }
+});
+
+test("P1-D4: 共享 NAT 下畸形 JSON 与非法 install_id_hash 走独立 bad_req_ip 桶，绝不耗尽 telemetry/wishlist/heartbeat 正常业务桶", async () => {
+  const endpoints = [
+    {
+      path: "/api/v1/telemetry/batch",
+      scopePrefix: "tel",
+      validBody: {
+        install_id_hash: "a1b2c3d4",
+        app_version: "0.5.23",
+        events: [{ client_event_id: "fix:node_dns:nat_ok_1", category: "tool_diag", event_type: "fix_item_failed" }],
+      },
+    },
+    {
+      path: "/api/v1/wishlist",
+      scopePrefix: "wish",
+      validBody: {
+        install_id_hash: "a1b2c3d4",
+        selected_items: ["multi_account"],
+      },
+    },
+    {
+      path: "/api/v1/heartbeat",
+      scopePrefix: "hb",
+      validBody: {
+        install_id_hash: "a1b2c3d4",
+        app_version: "0.5.23",
+        event: "tick",
+      },
+    },
+  ];
+
+  for (const ep of endpoints) {
+    const db = createSecurityAuditMockDb();
+    const sharedNatIp = "203.0.113.240";
+
+    // 同一共享 NAT IP 发送 70 次畸形 JSON 与非法 install_id_hash（超过 bad_req_ip=60 上限）
+    let saw400 = 0;
+    let saw429 = 0;
+    for (let i = 0; i < 70; i++) {
+      const badBody = i % 2 === 0 ? "{not-valid-json" : JSON.stringify({ install_id_hash: "bad_id" });
+      const r = await worker.fetch(
+        new Request(`https://diag.example.test${ep.path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": sharedNatIp },
+          body: badBody,
+        }),
+        { DB: db }
+      );
+      if (r.status === 400) saw400++;
+      else if (r.status === 429) saw429++;
+      else assert.fail(`${ep.path} 畸形请求应返回 400 或 429，实际=${r.status}`);
+    }
+    assert.equal(saw400, 60, `${ep.path} 前 60 次畸形包应进 bad_req_ip 并返回 400`);
+    assert.equal(saw429, 10, `${ep.path} 第 61~70 次畸形包应触发 bad_req_ip 429 防洪`);
+
+    // 断言正常业务 IP 桶 (*_ip) 写入次数为 0
+    const bizIpWrites = db.rateLimitWrites.filter((w) => w.key.startsWith(`${ep.scopePrefix}_ip:`));
+    assert.equal(bizIpWrites.length, 0, `${ep.path} 畸形包绝不得消耗正常业务桶 ${ep.scopePrefix}_ip`);
+
+    // 同共享 NAT 出口 IP 下的正常合法设备发请求必须依然 200 放行！
+    const goodResp = await worker.fetch(
+      new Request(`https://diag.example.test${ep.path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": sharedNatIp },
+        body: JSON.stringify(ep.validBody),
+      }),
+      { DB: db }
+    );
+    assert.equal(goodResp.status, 200, `${ep.path} 畸形包防洪触发后，同 NAT 正常用户的合法业务请求必须仍可 200 放行`);
+  }
+});
+
+test("P2-B: 服务端兜底 IPv4/IPv6 脱敏覆盖反馈与遥测入库，且不误杀版本号、回环与时间戳", async () => {
+  const sample =
+    "v0.5.24 at 2026-12-21T18:30:00Z local=127.0.0.1 bind=0.0.0.0 lo=::1 masked=64.178.xx.xx time=12:34:56 leak4=203.0.113.71 leak6=2001:db8:1::14 cf=2606:4700:4700::1111 ll=fe80::1";
+  const scrubbed = scrubSensitiveText(sample);
+  assert.ok(!scrubbed.includes("203.0.113.71"), "明文 IPv4 必须被遮盖");
+  assert.ok(!scrubbed.includes("2001:db8:1::14"), "压缩 IPv6 必须被遮盖");
+  assert.ok(!scrubbed.includes("2606:4700:4700::1111"), "公网 IPv6 必须被遮盖");
+  assert.ok(!scrubbed.includes("fe80::1"), "链路本地 IPv6 必须被遮盖");
+  assert.equal((scrubbed.match(/<REDACTED:IP>/g) || []).length, 4);
+  assert.ok(scrubbed.includes("v0.5.24"), "三段版本号不得误杀");
+  assert.ok(scrubbed.includes("127.0.0.1"), "回环 IPv4 不得误杀");
+  assert.ok(scrubbed.includes("0.0.0.0"), "0.0.0.0 不得误杀");
+  assert.ok(scrubbed.includes("::1"), "回环 IPv6 ::1 不得误杀");
+  assert.ok(scrubbed.includes("64.178.xx.xx"), "已脱敏 IP 不得误杀");
+  assert.ok(scrubbed.includes("2026-12-21T18:30:00Z"), "ISO 时间戳不得误杀");
+  assert.ok(scrubbed.includes("12:34:56"), "普通时间不得误杀");
+
+  // 端到端验证：反馈上报与遥测批量入库的 payload 均自动触发服务端 IP 兜底脱敏
+  const insertedFeedbackPayloads = [];
+  const baseDb = createAdminDiagMockDb();
+  const captureDb = {
+    ...baseDb,
+    prepare(sql) {
+      const stmt = baseDb.prepare(sql);
+      if (/INSERT INTO feedback_reports/i.test(sql)) {
+        return {
+          ...stmt,
+          bind(...args) {
+            insertedFeedbackPayloads.push(args);
+            return stmt.bind(...args);
+          },
+        };
+      }
+      return stmt;
+    },
+  };
+
+  const fbResp = await worker.fetch(
+    new Request("https://diag.example.test/api/v1/feedback/report", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.77",
+      },
+      body: JSON.stringify({
+        install_id_hash: "a1b2c3d4",
+        app_version: "0.5.24",
+        msg: "ver 0.5.24 ts 2026-12-21T18:30:00Z loopback 127.0.0.1 exit 203.0.113.71 v6 2001:db8:1::14",
+      }),
+    }),
+    { DB: captureDb }
+  );
+  assert.equal(fbResp.status, 200);
+  const fbSerialized = JSON.stringify(insertedFeedbackPayloads);
+  assert.ok(!fbSerialized.includes("203.0.113.71"), "反馈入库不得保留明文 IPv4");
+  assert.ok(!fbSerialized.includes("2001:db8:1::14"), "反馈入库不得保留明文 IPv6");
+  assert.ok(fbSerialized.includes("<REDACTED:IP>"), "反馈入库必须写入 <REDACTED:IP>");
+  assert.ok(fbSerialized.includes("0.5.24") && fbSerialized.includes("127.0.0.1") && fbSerialized.includes("2026-12-21T18:30:00Z"));
+
+  const telResp = await worker.fetch(
+    new Request("https://diag.example.test/api/v1/telemetry/batch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.78",
+      },
+      body: JSON.stringify({
+        install_id_hash: "a1b2c3d4",
+        app_version: "0.5.24",
+        events: [
+          {
+            client_event_id: "p2b:ip:20261221",
+            category: "tool_diag",
+            event_type: "node_probe_failed",
+            env: {
+              msg: "v0.5.24 127.0.0.1 2026-12-21T18:30:00Z egress 203.0.113.71 ipv6 2001:db8:1::14",
+            },
+          },
+        ],
+      }),
+    }),
+    { DB: captureDb }
+  );
+  assert.equal(telResp.status, 200);
+  assert.equal(baseDb.eventsStore.length, 1);
+  const storedEventJson = baseDb.eventsStore[0].event_json;
+  assert.ok(!storedEventJson.includes("203.0.113.71"), "遥测入库不得保留明文 IPv4");
+  assert.ok(!storedEventJson.includes("2001:db8:1::14"), "遥测入库不得保留明文 IPv6");
+  assert.ok(storedEventJson.includes("<REDACTED:IP>"), "遥测入库必须写入 <REDACTED:IP>");
+  assert.ok(storedEventJson.includes("0.5.24") && storedEventJson.includes("127.0.0.1") && storedEventJson.includes("2026-12-21T18:30:00Z"));
 });

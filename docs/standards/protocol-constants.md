@@ -39,14 +39,27 @@
 
 ## 4. 节点质量评分权重与临界阈值
 
-节点综合质量分（0 ~ 100）按以下四维固定权重加权计算（权重之和严格为 `1.00`）：
+节点综合质量分（0 ~ 100）采用「防封安全优先、网络体验为辅」五维固定权重加权计算（权重之和严格为 `1.00`）：
 
-- **延迟权重（`WEIGHT_LATENCY`）**：`0.37`
-- **抖动权重（`WEIGHT_JITTER`）**：`0.25`
-- **24h 断连率权重（`WEIGHT_DROP_RATE`）**：`0.24`
-- **连续稳定权重（`WEIGHT_STABILITY`）**：`0.14`
-- **高延迟预警阈值（`LATENCY_WARN_MS`）**：`133` ms
-- **高断连不推荐红线（`DROP_RATE_REDLINE`）**：`7.8`%
+- **出口固定与分流一致性权重（`WEIGHT_EXIT_TOPOLOGY`）**：`0.28`（固定单 IP 直出一致 `100` > 同区动态池 `68` > 跨区分流 / 未深度核验 `60` > 跨区动态解锁池 `55`，叠加 AGY 跨区分流 `-12` 与非动态池 24h 漂移扣分 `1次 -20 / ≥2次 -40`，下限 `20`；**动态池（`multi_ip_pool`）已计入拓扑扣分，不重复叠加 24h 漂移扣分与漂移封顶**）
+- **IP 纯净度与类型权重（`WEIGHT_IP_PURITY`）**：`0.28`（ISP 原生住宅 `100` > 常规纯净机房 `60` > 未知待验 `50`，ISP `28.0` vs 机房 `16.8` 拉开 `11.2` 分硬档差；高危滥用/共享代理/落地禁区直接硬隔离）
+- **平台准入与可用性权重（`WEIGHT_PLATFORM_ACCESS`）**：`0.18`（仅真实通过 AGY 最小推理验真 `agy_infer_verified` 取 `100`，其余双通/旧配额缓存统一 `92` 消除倒挂，未核验 `70`，AGY 匿名限区 `55`，AGY 实锤 400 推理限区 / 首次超时待复测 `40`，网页弹盾再扣 `-35` 下限 `20`）
+- **断连稳定表现权重（`WEIGHT_DROP_STABILITY`）**：`0.14`（解耦「隔离资格」与「连续单调扣分」，与 24h 衰减和阶梯自愈联动）：
+  - 连续单调子分公式 `calculate_drop_stability_score(rate, tier)`（`rate = clamp(drop_rate_pct, 0, 100)`，非有限值按 `0` 处理；基础分 `base = clamp(100 - rate * 2, 20, 100)`）：
+    - `Healthy` 且 `rate <= 0.0`：`100.0`（满分 `14.0/14`）；
+    - `Healthy` 且 `rate > 0.0`（已连续成功自愈但 24h 窗口内仍有历史断连）：保留 `DROP_HEALED_PENALTY_RETENTION = 0.6`（60%）历史扣分，即 `100.0 - (100.0 - base) * 0.6`（如 `8.3% → 90.04`、`33.3% → 60.04`）；
+    - `FlakyWarn`（观察期）：`min(base, DROP_FLAKY_SCORE_CAP = 82.0)`，确保观察期严格低于同断连率已自愈分且随断连率单调下降；
+    - `SevereIsolate`（严重隔离）：`0.0`（进硬隔离区）。
+- **延迟与抖动体验权重（`WEIGHT_NET_QUALITY`）**：`0.12`（其中延迟 `WEIGHT_NET_LATENCY = 0.06`、抖动 `WEIGHT_NET_JITTER = 0.06`；抖动警戒线 `JITTER_WARN_MS = 50` ms、高抖动红线 `JITTER_BAD_MS = 150` ms）
+- **网络体验分段公式（`calculate_network_experience_score` / `calculateNetworkExperienceScore`，返回 `(lat, jit)` 区间 `0 ~ 100`）**：
+  - 延迟子分 `lat`（毫秒 `ms`）：`≤ 80` 为 `100.0`；`(80, 150]` 线性 `100.0 → 88.0`（`100 - (ms - 80) / 70 * 12`）；`(150, 220]` 线性 `88.0 → 70.0`（`88 - (ms - 150) / 70 * 18`）；`(220, 300]` 线性 `70.0 → 50.0`（`70 - (ms - 220) / 80 * 20`）；`(300, 500]` 线性 `50.0 → 25.0`（`50 - (ms - 300) / 200 * 25`）；`> 500` 为 `15.0`；缺失延迟样本（`None` / `null`）兜底 `30.0`（不再高于 300ms 实测节点）
+  - 抖动子分 `jit`（`j = max(jitter_ms, 0)`，取消 20 分保底）：`≤ 15` 为 `100.0`；`(15, 50]` 线性 `100.0 → 65.0`（`100 - (j - 15) / 35 * 35`）；`(50, 100]` 线性 `65.0 → 30.0`（`65 - (j - 50) / 50 * 35`）；`(100, 150]` 线性 `30.0 → 10.0`（`30 - (j - 100) / 50 * 20`）；`(150, 250]` 线性 `10.0 → 0.0`（`10 - (j - 150) / 100 * 10`）；`> 250` 为 `0.0`
+- **评分上下限与封顶边界（`NODE_SCORE_*`）**：
+  - 非隔离节点总分区间：`[NODE_SCORE_NON_ISOLATED_MIN = 36, NODE_SCORE_NON_ISOLATED_MAX = 100]`（高于隔离封顶线且保留低分段区分度；叠加场景封顶：首次超时待复测 ≤ `52`、网页弹盾 ≤ `75`、非动态池 24h 漂移 ≥ 2 次 ≤ `76` / 1 次 ≤ `NODE_SCORE_DRIFT_ONCE_CAP = 86`、常规机房 ≤ `NODE_SCORE_HOSTING_CAP = 86`、同区动态池 ≤ `NODE_SCORE_SAME_REGION_POOL_CAP = 82`、跨区动态池 ≤ `NODE_SCORE_CROSS_REGION_POOL_CAP = 78`、抖动警戒 `>= 50ms` ≤ `NODE_SCORE_JITTER_WARN_CAP = 88`、高抖动 `>= 150ms` ≤ `NODE_SCORE_JITTER_BAD_CAP = 78`、未深度核验流媒体池命名 ≤ `76` / 其他未核验 ≤ `80`；**历史高断连 `rate >= DROP_SEVERE_PCT`（20%）未隔离封顶：已自愈 `NODE_SCORE_HIGH_HISTORICAL_DROP_CAP = 85`、观察期 `NODE_SCORE_HIGH_FLAKY_DROP_CAP = 80`**）
+  - 推荐语降级边界：仅固定单 IP ISP 住宅且 `rate < DROP_PREFERRED_MAX_PCT = 10.0`% 且 `jitter_ms < JITTER_WARN_MS` 允许授予「固定首选」；`jitter_ms >= JITTER_BAD_MS` 降级「抖动偏高」，`>= JITTER_WARN_MS` 降级「偶发抖动」；常规机房固定单 IP 最高授予「常规固定」绝不标「固定首选」
+  - 硬隔离节点封顶值：常规隔离（拉黑 / 高断连 / 连续离线 / 高危滥用 / 共享代理）`NODE_SCORE_ISOLATED_CAP = 35`；禁区或双栈禁区隔离 `NODE_SCORE_ISOLATED_BLOCKED_CAP = 25`
+- **断链分级视觉阈值与单一真源（`resolve_drop_severity`）**：不严重偶发标黄下限 `DROP_WARN_MIN_PCT = 0.5`%、严重断连标红线 `DROP_SEVERE_PCT = 20.0`%（且样本 ≥ 6、失败 ≥ 3 或连续失败 ≥ 2）；`SevereIsolate → "bad"`、`FlakyWarn → "warn"`、`Healthy` 且 `rate >= 20.0% → "warn"`（历史高断连已自愈仍标黄提示），其余（含 `8.3%` 低比例已自愈）为 `"ok"`
+- **历史兼容常量**（保留供既有单测与网络参考基准）：`WEIGHT_LATENCY = 0.37`、`WEIGHT_JITTER = 0.25`、`WEIGHT_DROP_RATE = 0.24`、`WEIGHT_STABILITY = 0.14`、`LATENCY_WARN_MS = 133` ms、`DROP_RATE_REDLINE = 7.8`%
 
 ---
 

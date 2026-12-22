@@ -47,7 +47,7 @@ function makeNode(overrides: Partial<NodeItem>): NodeItem {
 }
 
 describe("节点列表排序与异常标黄收敛", () => {
-  it("排序遵循：当前锁定置顶 → 同区优先 → 速度（延迟升序）→ 综合评分（降序）", () => {
+  it("排序遵循：当前锁定置顶 → 同区优先 → 综合评分（降序）→ 速度（延迟升序）", () => {
     const cur = makeNode({ name: "US-Current", regionCode: "US", isCurrent: true, delayMs: 260, score: 68 });
     const sameSlowHighScore = makeNode({ name: "US-Slow", regionCode: "US", delayMs: 280, score: 92 });
     const sameFastLowScore = makeNode({ name: "US-Fast-Low", regionCode: "US", delayMs: 180, score: 58 });
@@ -64,10 +64,10 @@ describe("节点列表排序与异常标黄收敛", () => {
 
     expect(sorted.map((n) => n.name)).toEqual([
       "US-Current",
-      "US-Fast-High",
-      "US-Fast-Low",
       "US-Slow",
       "US-Timeout",
+      "US-Fast-High",
+      "US-Fast-Low",
       "JP-Fast",
       "SG-Slow",
     ]);
@@ -90,12 +90,12 @@ describe("节点列表排序与异常标黄收敛", () => {
     ]);
   });
 
-  it("常规节点（≤300ms、0 漂移、中低分动态池）去掉黄色杂色；仅 >300ms 延迟与 >0 漂移标黄", () => {
+  it("常规节点（≤220ms、抖动 <50ms、0 漂移）无黄色杂色；>220ms 延迟、≥50ms 抖动与 >0 漂移标黄", () => {
     const noop = vi.fn();
     const normalNode = makeNode({
       name: "US-Normal",
-      delayMs: 226,
-      jitterMs: 99,
+      delayMs: 180,
+      jitterMs: 12,
       driftCount24h: 0,
       score: 65,
       recommendation: "合规动态池",
@@ -119,15 +119,15 @@ describe("节点列表排序与异常标黄收敛", () => {
       />
     );
 
-    expect(screen.getByText("226 ms")).toHaveStyle({ color: "var(--text-1)" });
-    expect(screen.getByText("抖动 ±99 ms · 0 漂移")).toHaveStyle({ color: "var(--text-3)" });
+    expect(screen.getByText("180 ms")).toHaveStyle({ color: "var(--text-1)" });
+    expect(screen.getByText("抖动 ±12 ms")).toHaveStyle({ color: "var(--text-3)" });
     expect(screen.getByText("合规动态池")).toHaveStyle({ color: "var(--text-3)" });
     expect(screen.getByText("同区多 IP (2 个)")).toHaveStyle({ color: "var(--text-3)" });
 
     const warnNode = makeNode({
       name: "US-Warn",
-      delayMs: 342,
-      jitterMs: 31,
+      delayMs: 242,
+      jitterMs: 68,
       driftCount24h: 2,
       score: 62,
       recommendation: "固定首选",
@@ -152,8 +152,8 @@ describe("节点列表排序与异常标黄收敛", () => {
       />
     );
 
-    expect(screen.getByText("342 ms")).toHaveStyle({ color: "var(--warning-fg)" });
-    expect(screen.getByText("抖动 ±31 ms")).not.toHaveStyle({ color: "var(--warning-fg)" });
+    expect(screen.getByText("242 ms")).toHaveStyle({ color: "var(--warning-fg)" });
+    expect(screen.getByText("抖动 ±68 ms")).toHaveStyle({ color: "var(--warning-fg)" });
     expect(screen.getByText("2 漂移")).toHaveStyle({ color: "var(--warning-fg)" });
     expect(screen.getByText("固定首选")).toHaveStyle({ color: "var(--text-3)" });
   });

@@ -384,7 +384,7 @@ async fn tool_diag_disabled_sends_zero_and_writes_zero_dedup_without_blocking_cl
     let snapshot = sample_snapshot("JP-Tokyo-01", false);
 
     // ① 仅传 tool_events：零连接、零发送、零去重写入
-    flush_telemetry_events_if_enabled(&cfg, Some(&endpoint), "testinst01", &snapshot, &[], vec![dns_failed_ev.clone()]).await;
+    flush_telemetry_events_if_enabled(&cfg, Some(&endpoint), "a1b2c301", &snapshot, &[], vec![dns_failed_ev.clone()]).await;
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     // ② 同配置下传入高危 claude fail 事件 + tool_diag 事件：仅发送 claude_error，0 条 tool_diag
@@ -406,7 +406,7 @@ async fn tool_diag_disabled_sends_zero_and_writes_zero_dedup_without_blocking_cl
         collapsed_ids: vec![],
         attribution_clue: None,
     };
-    flush_telemetry_events_if_enabled(&cfg, Some(&endpoint), "testinst01", &snapshot, &[claude_fail_ev], vec![dns_failed_ev]).await;
+    flush_telemetry_events_if_enabled(&cfg, Some(&endpoint), "a1b2c301", &snapshot, &[claude_fail_ev], vec![dns_failed_ev]).await;
 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let body_str = payloads.lock().expect("lock").first().cloned().expect("captured body");
@@ -467,7 +467,7 @@ async fn end_to_end_synthetic_markers_redacted_across_snapshot_round_log_and_out
         ..Default::default()
     };
     let snap = sample_snapshot(synth_node, false);
-    flush_telemetry_events_if_enabled(&cfg, Some(&endpoint), "synthinst9", &snap, &[], vec![tev]).await;
+    flush_telemetry_events_if_enabled(&cfg, Some(&endpoint), "a1b2c309", &snap, &[], vec![tev]).await;
 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     let outbound_bytes_str = payloads.lock().expect("lock").first().cloned().expect("outbound body");

@@ -9,13 +9,20 @@ import {
   DIAG_MANIFEST_MAGIC,
   DIAG_MANIFEST_MAGIC_HEX,
   DROP_RATE_REDLINE,
+  DROP_SEVERE_PCT,
+  DROP_WARN_MIN_PCT,
   EVENT_DEDUP_WINDOW_MS,
   FD_ERRORS,
   FULL_AUDIT_INTERVAL_MS,
+  JITTER_BAD_MS,
+  JITTER_WARN_MS,
   LATENCY_WARN_MS,
   LOCAL_HEARTBEAT_MS,
+  NODE_SAFETY_SCORE_WEIGHTS,
+  NODE_SCORE_BOUNDS,
   NODE_SCORE_WEIGHTS,
   REDACT_PLACEHOLDER,
+  calculateNetworkExperienceScore,
   extractRegionCode,
   isSameRegionSwitch,
 } from "@/lib/protocol";
@@ -57,6 +64,58 @@ describe("docs/standards/protocol-constants.md 100% 协议常量与 v1.5 增量�
     expect(EVENT_DEDUP_WINDOW_MS).toBe(60489);
     expect(LOCAL_HEARTBEAT_MS).toBe(29121);
     expect(FULL_AUDIT_INTERVAL_MS).toBe(904543);
+
+    expect(NODE_SAFETY_SCORE_WEIGHTS.EXIT_TOPOLOGY).toBe(0.28);
+    expect(NODE_SAFETY_SCORE_WEIGHTS.IP_PURITY).toBe(0.28);
+    expect(NODE_SAFETY_SCORE_WEIGHTS.PLATFORM_ACCESS).toBe(0.18);
+    expect(NODE_SAFETY_SCORE_WEIGHTS.DROP_STABILITY).toBe(0.14);
+    expect(NODE_SAFETY_SCORE_WEIGHTS.NET_QUALITY).toBe(0.12);
+    expect(NODE_SAFETY_SCORE_WEIGHTS.NET_LATENCY).toBe(0.06);
+    expect(NODE_SAFETY_SCORE_WEIGHTS.NET_JITTER).toBe(0.06);
+    expect(
+      Number(
+        (
+          NODE_SAFETY_SCORE_WEIGHTS.NET_LATENCY +
+          NODE_SAFETY_SCORE_WEIGHTS.NET_JITTER
+        ).toFixed(2)
+      )
+    ).toBe(NODE_SAFETY_SCORE_WEIGHTS.NET_QUALITY);
+    expect(
+      Number(
+        (
+          NODE_SAFETY_SCORE_WEIGHTS.EXIT_TOPOLOGY +
+          NODE_SAFETY_SCORE_WEIGHTS.IP_PURITY +
+          NODE_SAFETY_SCORE_WEIGHTS.PLATFORM_ACCESS +
+          NODE_SAFETY_SCORE_WEIGHTS.DROP_STABILITY +
+          NODE_SAFETY_SCORE_WEIGHTS.NET_QUALITY
+        ).toFixed(2)
+      )
+    ).toBe(1.0);
+    expect(JITTER_WARN_MS).toBe(50);
+    expect(JITTER_BAD_MS).toBe(150);
+    expect(DROP_WARN_MIN_PCT).toBe(0.5);
+    expect(DROP_SEVERE_PCT).toBe(20.0);
+    expect(NODE_SCORE_BOUNDS.NON_ISOLATED_MIN).toBe(36);
+    expect(NODE_SCORE_BOUNDS.NON_ISOLATED_MAX).toBe(100);
+    expect(NODE_SCORE_BOUNDS.ISOLATED_CAP).toBe(35);
+    expect(NODE_SCORE_BOUNDS.ISOLATED_BLOCKED_CAP).toBe(25);
+    expect(NODE_SCORE_BOUNDS.HOSTING_CAP).toBe(86);
+    expect(NODE_SCORE_BOUNDS.DRIFT_ONCE_CAP).toBe(86);
+    expect(NODE_SCORE_BOUNDS.SAME_REGION_POOL_CAP).toBe(82);
+    expect(NODE_SCORE_BOUNDS.CROSS_REGION_POOL_CAP).toBe(78);
+    expect(NODE_SCORE_BOUNDS.JITTER_WARN_CAP).toBe(88);
+    expect(NODE_SCORE_BOUNDS.JITTER_BAD_CAP).toBe(78);
+    expect(NODE_SCORE_BOUNDS.HIGH_HISTORICAL_DROP_CAP).toBe(85);
+    expect(NODE_SCORE_BOUNDS.HIGH_FLAKY_DROP_CAP).toBe(80);
+
+    expect(calculateNetworkExperienceScore(80, 15)).toEqual([100, 100]);
+    expect(calculateNetworkExperienceScore(150, 50)).toEqual([88, 65]);
+    expect(calculateNetworkExperienceScore(220, 100)).toEqual([70, 30]);
+    expect(calculateNetworkExperienceScore(300, 150)).toEqual([50, 10]);
+    expect(calculateNetworkExperienceScore(400, 200)).toEqual([37.5, 5]);
+    expect(calculateNetworkExperienceScore(500, 250)).toEqual([25, 0]);
+    expect(calculateNetworkExperienceScore(800, 300)).toEqual([15, 0]);
+    expect(calculateNetworkExperienceScore(null, 0)).toEqual([30, 100]);
 
     expect(NODE_SCORE_WEIGHTS.LATENCY).toBe(0.37);
     expect(NODE_SCORE_WEIGHTS.JITTER).toBe(0.25);

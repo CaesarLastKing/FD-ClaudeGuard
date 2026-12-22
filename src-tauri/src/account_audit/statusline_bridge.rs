@@ -118,11 +118,28 @@ pub fn record_statusline_same_value_skip_at(path: &Path) {
         return;
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.len() >= STATUSLINE_SKIP_COUNTER_MAX_BYTES {
+        if crate::config::is_reparse_or_symlink_meta(&meta)
+            || !meta.is_file()
+            || meta.len() >= STATUSLINE_SKIP_COUNTER_MAX_BYTES
+        {
             return;
         }
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        if !crate::config::is_safe_append_file_handle(
+            &f,
+            STATUSLINE_SKIP_COUNTER_MAX_BYTES.saturating_sub(1),
+        ) {
+            crate::logger::log_failure(
+                "statusline_bridge",
+                "skip_counter_unsafe_handle",
+                "security_rejected",
+                None,
+                "statusLine 同值跳过计数文件句柄安全复检未通过（硬链接/重解析点/超限），已拒绝写入",
+                None,
+            );
+            return;
+        }
         let _ = f.write_all(b"1"); // 热路径独立进程：不记日志（见模块级说明），丢一次计数仅影响统计
     }
 }
@@ -147,9 +164,7 @@ pub fn read_and_compact_default_statusline_skip_count() -> (u64, bool) {
     let path = default_statusline_skip_counter_path();
     let count = read_statusline_same_value_skip_count_at(&path);
     if count >= STATUSLINE_SKIP_COUNTER_COMPACT_BYTES
-        && crate::config::ensure_no_reparse_point_in_path(&path, "轮转清理 statusLine 计数路径异常")
-            .is_ok()
-        && fs::remove_file(&path).is_ok()
+        && crate::config::remove_file_safe(&path).is_ok()
     {
         return (count, true);
     }
@@ -338,12 +353,14 @@ fn forward_chained_statusline(raw_stdin: &str, chain_path: &Path) {
     };
 
     // P2-1 + P1-B7 + Zone-B P2-2：通过有界 sync_channel + recv_timeout 异步排空 stdout，免疫后台派生子进程继承持有 stdout 句柄导致 join() 永久卡死
-    let stdout_rx = child.stdout.take().map(|out| {
+    let stdout_rx = child.stdout.take().map(|mut out| {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = out.take(64 * 1024).read_to_end(&mut buf); // 热路径：链式子进程读失败按空输出透传，不记日志
+            // 收集前 64KB 返回给 statusLine，并继续排空丢弃剩余输出，防子进程输出 >64KB 时管道写满死锁拖满 8s 超时
+            let _ = (&mut out).take(64 * 1024).read_to_end(&mut buf); // 热路径：链式子进程读失败按空输出透传，不记日志
             let _ = tx.send(buf); // 接收端已超时放弃时发送必然失败，属预期
+            let _ = std::io::copy(&mut out, &mut std::io::sink()); // 热路径：排空超 64KB 剩余 stdout 防管道写满死锁，失败无须记日志
         });
         rx
     });
@@ -706,8 +723,8 @@ pub fn set_claude_statusline_quota_bridge(
         }
 
         let quota_path = default_statusline_quota_path();
-        let _ = super::obs::tap_io("statusline_cleanup_failed", &chain_path, fs::remove_file(&chain_path));
-        let _ = super::obs::tap_io("statusline_cleanup_failed", &quota_path, fs::remove_file(&quota_path));
+        let _ = super::obs::tap_io("statusline_cleanup_failed", &chain_path, crate::config::remove_file_safe(&chain_path));
+        let _ = super::obs::tap_io("statusline_cleanup_failed", &quota_path, crate::config::remove_file_safe(&quota_path));
         crate::rollback::clear_claude_statusline_baseline();
         Ok("已关闭 Claude Code 实时额度桥接，并精准还原 ~/.claude/settings.json 原配置。".into())
     }
@@ -754,14 +771,9 @@ pub fn run_uninstall_cleanup_cli() {
             }
         }
     }
-    let _ = fs::remove_file(default_statusline_chain_path()); // 卸载清理：文件不存在属正常，其余失败无日志通道
-    let _ = fs::remove_file(default_statusline_quota_path()); // 同上
-    let skip_path = default_statusline_skip_counter_path();
-    if crate::config::ensure_no_reparse_point_in_path(&skip_path, "卸载清理 statusLine 计数路径异常")
-        .is_ok()
-    {
-        let _ = fs::remove_file(&skip_path); // 同上
-    }
+    let _ = crate::config::remove_file_safe(&default_statusline_chain_path()); // 卸载清理：文件不存在属正常，其余失败无日志通道
+    let _ = crate::config::remove_file_safe(&default_statusline_quota_path()); // 同上
+    let _ = crate::config::remove_file_safe(&default_statusline_skip_counter_path()); // 同上
 }
 
 #[cfg(test)]
@@ -927,5 +939,16 @@ mod tests {
         record_statusline_same_value_skip_at(&skip_file);
         record_statusline_same_value_skip_at(&skip_file);
         assert_eq!(read_statusline_same_value_skip_count_at(&skip_file), 3);
+
+        // 硬链接防追加验证：为计数文件建立硬链接后必须被句柄级校验拒绝追加
+        let alias = tmp.path().join("metrics").join("statusline-skip-alias.cnt");
+        if fs::hard_link(&skip_file, &alias).is_ok() {
+            record_statusline_same_value_skip_at(&skip_file);
+            assert_eq!(
+                read_statusline_same_value_skip_count_at(&skip_file),
+                3,
+                "存在硬链接的计数文件必须被拒绝追加写入"
+            );
+        }
     }
 }

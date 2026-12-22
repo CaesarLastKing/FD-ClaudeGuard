@@ -577,12 +577,20 @@ fn forward_to_original_chain(chain_path: &Path, raw_stdin: &str) -> Option<Vec<u
         .spawn()
         .ok()?;
     // P2-1 + P1-B7 + Zone-B P2-2：通过有界 sync_channel + recv_timeout 异步排空 stdout，即使外层 cmd.exe 退出后其派生的后台子进程继承持有 stdout 句柄不关闭，也绝不卡死在 join()
-    let stdout_rx = child.stdout.take().map(|out| {
+    let stdout_rx = child.stdout.take().map(|mut out| {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = out.take(64 * 1024).read_to_end(&mut buf);
-            let _ = tx.send(buf);
+            // 收集前 64KB 返回给 statusLine，并继续排空丢弃剩余输出，防子进程输出 >64KB 时管道写满死锁拖满 8s 超时
+            if let Err(err) = (&mut out).take(64 * 1024).read_to_end(&mut buf) {
+                eprintln!("[fd-quota-bridge] 读取原状态栏 stdout 失败: {err}");
+            }
+            if let Err(err) = tx.send(buf) {
+                eprintln!("[fd-quota-bridge] 回传原状态栏 stdout 失败: {err}");
+            }
+            if let Err(err) = io::copy(&mut out, &mut io::sink()) {
+                eprintln!("[fd-quota-bridge] 排空原状态栏剩余 stdout 失败: {err}");
+            }
         });
         rx
     });
@@ -666,8 +674,66 @@ fn load_existing_quota(path: &Path) -> Option<StatusLineQuotaFile> {
 /// 同值跳过计数文件最大字节上限（1 MiB），与主程序 statusline_bridge.rs 保持 100% 契约一致
 const SKIP_COUNTER_MAX_BYTES: u64 = 1024 * 1024;
 
+/// 校验已打开追加句柄非重解析点/目录、无硬链接（Windows nNumberOfLinks <= 1）且体积未超上限（防硬链接追加攻击与 TOCTOU）
+fn is_safe_append_file_handle(file: &fs::File) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct FileTime {
+            dw_low_date_time: u32,
+            dw_high_date_time: u32,
+        }
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            dw_file_attributes: u32,
+            ft_creation_time: FileTime,
+            ft_last_access_time: FileTime,
+            ft_last_write_time: FileTime,
+            dw_volume_serial_number: u32,
+            n_file_size_high: u32,
+            n_file_size_low: u32,
+            n_number_of_links: u32,
+            n_file_index_high: u32,
+            n_file_index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandle(
+                h_file: *mut core::ffi::c_void,
+                lp_file_information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return false;
+        }
+        if (info.dw_file_attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+            return false;
+        }
+        let size = ((info.n_file_size_high as u64) << 32) | (info.n_file_size_low as u64);
+        info.n_number_of_links <= 1 && size < SKIP_COUNTER_MAX_BYTES
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return false;
+            }
+        }
+        meta.is_file() && meta.len() < SKIP_COUNTER_MAX_BYTES
+    }
+}
+
 /// 记录一次 statusLine 同值跳过：向 `metrics/statusline-skip.cnt` 追加 1 字节
-/// （放在子目录中可避免触发主进程非递归 FindFirstChangeNotificationW 假唤醒，拒绝重解析点）
+/// （放在子目录中可避免触发主进程非递归 FindFirstChangeNotificationW 假唤醒，拒绝重解析点与硬链接）
 fn record_same_value_skip_at(path: &Path) {
     if is_reparse_or_symlink_path(path) {
         return;
@@ -681,18 +747,44 @@ fn record_same_value_skip_at(path: &Path) {
         return;
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.len() >= SKIP_COUNTER_MAX_BYTES {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() >= SKIP_COUNTER_MAX_BYTES {
             return;
         }
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        if !is_safe_append_file_handle(&f) {
+            return;
+        }
         let _ = f.write_all(b"1");
     }
 }
 
+/// stdin 载荷单次读取上限（256 KB）
+const STDIN_MAX_BYTES: usize = 256 * 1024;
+
 fn main() {
-    let mut raw = String::new();
-    let _ = io::stdin().take(256 * 1024).read_to_string(&mut raw);
+    let mut raw_bytes = Vec::new();
+    if let Err(err) = io::stdin()
+        .take((STDIN_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)
+    {
+        eprintln!("[fd-quota-bridge] 读取 stdin 失败: {err}");
+        return;
+    }
+    if raw_bytes.len() > STDIN_MAX_BYTES {
+        eprintln!(
+            "[fd-quota-bridge] stdin 载荷超过 {} 字节上限已截断，跳过解析与链式转发以防透传残缺 JSON",
+            STDIN_MAX_BYTES
+        );
+        return;
+    }
+    let raw = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[fd-quota-bridge] stdin 非有效 UTF-8，跳过解析与链式转发: {err}");
+            return;
+        }
+    };
     let data_dir = app_data_dir();
     let quota_path = data_dir.join("statusline-quota.json");
     let chain_path = data_dir.join("statusline-chain.json");

@@ -33,6 +33,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod dns_probe;
+pub mod agy_quic_rules;
 pub mod gpt_rules;
 mod clash_ctl;
 mod fix_flows;
@@ -1036,12 +1037,8 @@ fn probe_group_and_rules_with_script(
                 g.now = audit_prog.original_node;
             }
             let is_selector = g.group_type.eq_ignore_ascii_case("Selector");
-            let blocked = is_blocked_node_name(&g.now)
-                || g.now.eq_ignore_ascii_case("DIRECT")
-                || g.now.eq_ignore_ascii_case("REJECT")
-                || g.now.eq_ignore_ascii_case("REJECT-DROP")
-                || g.now.eq_ignore_ascii_case("COMPATIBLE")
-                || g.now.eq_ignore_ascii_case("PASS");
+            let blocked = !g.now.trim().is_empty()
+                && crate::mihomo::is_unsafe_mihomo_terminal_node(&g.now);
 
             // 严格策略组与全量规则门禁（根治旧脚本假绿灯）：
             // 1) Direct 模式直接禁行（全直连裸奔）；
@@ -6317,9 +6314,7 @@ async fn run_clash_and_node_fix_branch(
                             .iter()
                             .filter(|n| {
                                 n.as_str() != g.now.as_str()
-                                    && !is_blocked_node_name(n)
-                                    && !n.eq_ignore_ascii_case("DIRECT")
-                                    && !n.eq_ignore_ascii_case("REJECT")
+                                    && !crate::mihomo::is_unsafe_mihomo_terminal_node(n)
                             })
                             .cloned()
                             .collect();
@@ -6831,6 +6826,21 @@ const FD_CLAUDE_FIXED_RULES: &[&str] = &[
     "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,agy.exe)),REJECT",
     "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,language_server.exe)),REJECT",
     "AND,((DOMAIN,businessaicode.googleapis.com),(PROCESS-NAME,language_server_windows_x64.exe)),REJECT",
+    // 【第 2.5 优先级 · Google / AGY QUIC (UDP 443) 禁流】强制回落 TCP/TLS 1.3，与 agy_quic_rules.rs 1:1 同步
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,cloudcode-pa.googleapis.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,daily-cloudcode-pa.sandbox.googleapis.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,aicode.googleapis.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,generativelanguage.googleapis.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,gemini.google.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(DOMAIN-SUFFIX,aistudio.google.com)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,agy.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Antigravity.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,antigravity.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,Gemini.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,gemini.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,language_server.exe)),REJECT",
+    "AND,((NETWORK,UDP),(DST-PORT,443),(PROCESS-NAME,language_server_windows_x64.exe)),REJECT",
     // 【第 3 优先级 · Google 防漏直连覆写 + AGY / Google AI + Google 全系 & YouTube & 开发者云生态】统一并入 Claude-Fixed
     "DOMAIN-SUFFIX,mtalk.google.com,Claude-Fixed",
     "DOMAIN-SUFFIX,dl.google.com,Claude-Fixed",
@@ -6841,7 +6851,9 @@ const FD_CLAUDE_FIXED_RULES: &[&str] = &[
     "DOMAIN-SUFFIX,googletraveladservices.com,Claude-Fixed",
     "DOMAIN-SUFFIX,antigravity.google,Claude-Fixed",
     "DOMAIN-SUFFIX,cloudcode-pa.googleapis.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,Claude-Fixed",
     "DOMAIN-SUFFIX,daily-cloudcode-pa.sandbox.googleapis.com,Claude-Fixed",
+    "DOMAIN-SUFFIX,aicode.googleapis.com,Claude-Fixed",
     "DOMAIN-SUFFIX,generativelanguage.googleapis.com,Claude-Fixed",
     "DOMAIN-SUFFIX,aistudio.google.com,Claude-Fixed",
     "DOMAIN-SUFFIX,gemini.google.com,Claude-Fixed",
@@ -6943,7 +6955,7 @@ pub fn build_claude_fixed_rules_full(
     );
     let mut seen = std::collections::HashSet::<String>::new();
     let mut push_unique = |rule: String| {
-        if seen.insert(rule.clone()) {
+        if seen.insert(agy_quic_rules::rule_dedup_key(&rule)) {
             rules.push(rule);
         }
     };
@@ -7025,6 +7037,7 @@ pub fn build_claude_fixed_rules_full(
             ));
         }
     }
+    agy_quic_rules::append_agy_quic_reject_rules(&mut push_unique);
     // 3. Google 防漏直连覆写 + AGY / Google AI 核心域 + Google 全系 & YouTube & 云/开发者生态
     for &d in GOOGLE_ANTI_DIRECT_DOMAINS
         .iter()
@@ -7068,7 +7081,7 @@ fn render_blocked_region_js_block() -> String {
         r#"{SCRIPT_BLOCKED_BEGIN}
 const BLOCKED_REGION_RE = /(香港|Hong\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\d|澳\d|俄\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$))/i;
 const BLOCKED_CITY_OR_FLAG_RE = /(🇨🇳|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus)/i;
-const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\\d|澳\\d|俄\\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$)|(?-i:(?:^|[^A-Za-z])BY(?:[^A-Za-z]|$)|(?:^|[^A-Za-z])CU(?:$|[^A-Za-z49\\s_-]|[\\s_-]+(?:$|[^49Vv]))|(?:^|[^Ss][\\s_-]|[^A-Za-z\\s_-])MO(?:[^A-Za-z]|$)))";
+const BLOCKED_EXCLUDE_FILTER = "(?i)(香港|Hong\\s*Kong|🇭🇰|澳门|澳門|Macau|Macao|🇲🇴|中国|中國|国内|回国|回國|China|深港|广港|廣港|沪港|滬港|粤港|粵港|京港|港\\d|澳\\d|俄\\d|俄区|毛熊|俄罗斯|俄羅斯|俄国|Russia|🇷🇺|莫斯科|圣彼得堡|聖彼得堡|克里米亚|克里米亞|Crimea|白俄|Belarus|🇧🇾|朝鲜|朝鮮|North\\s*Korea|🇰🇵|伊朗|Iran|🇮🇷|叙利亚|敘利亞|Syria|🇸🇾|古巴|Cuba|🇨🇺|北京|上海|广州|廣州|深圳|杭州|南京|成都|重庆|重慶|武汉|武漢|Beijing|Shanghai|Shenzhen|Guangzhou|Moscow|Tehran|Pyongyang|Minsk|Havana|Damascus|(?:^|[^a-z])(HK|HKG|MFM|CHN|PRC|RU|RUS|BLR|KP|PRK|DPRK|IR|IRN|SY|SYR|CUB|PEK|PVG|SZX|SVO)(?:[^a-z]|$)|(?:^|[^a-z])CN(?:[^a-z2]|$)|(?-i:(?:^|[^A-Za-z])BY(?:[^A-Za-z]|$)|(?:^|[^A-Za-z])CU(?:$|[^A-Za-z49\\s_-]|[\\s_-]+(?:$|[^49Vv]))|(?:^|[^A-Za-z\\s_-]|(?:^|[^Ss]|(?:^|[^Uu]|[A-Za-z][Uu])[Ss])[\\s_-])MO(?:[^A-Za-z]|$)))";
 const TAIWAN_SAFE_RE = /(台湾|臺灣|Taiwan|🇹🇼)/i;
 const CARRIER_PREFIX_RE = /(中国移动|中國移動|中国联通|中國聯通|中国电信|中國電信|中国广电|中國廣電|CU(?:\s|-)?(?:9929|4837|VIP))/gi;
 const SAFE_OVERSEAS_HINT_RE = /(新加坡|Singapore|🇸🇬|美国|美國|United\s*States|USA|🇺🇸|日本|Japan|🇯🇵|台湾|臺灣|Taiwan|🇹🇼|韩国|韓國|Korea|🇰🇷|英国|英國|United\s*Kingdom|🇬🇧|德国|德國|Germany|🇩🇪|澳大利亚|澳大利亞|澳洲|Australia|🇦🇺|加拿大|Canada|🇨🇦|法国|法國|France|🇫🇷|荷兰|荷蘭|Netherlands|🇳🇱|印度|India|🇮🇳|泰国|泰國|Thailand|🇹🇭|马来|馬來|Malaysia|🇲🇾|越南|Vietnam|🇻🇳|印尼|Indonesia|🇮🇩|菲律宾|菲律賓|Philippines|🇵🇭|(?:^|[^a-z])(SG|US|JP|TW|KR|GB|UK|DE|AU|CA|FR|NL|IN|TH|MY|VN|ID|PH)(?:[^a-z]|$))/i;
@@ -7335,15 +7348,8 @@ pub fn detect_script_js_drift(script_raw: Option<&str>, lock_cf_and_stripe: bool
     let Some(raw) = script_raw.filter(|s| !s.trim().is_empty()) else {
         return Some("全局覆写脚本 Script.js 尚未写入（更新订阅后规则会丢失）".into());
     };
-    // 剥离单行与块注释行，防止注释文字欺骗关键字检测或触发误报
-    let code_only: String = raw
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            !trimmed.starts_with("//") && !trimmed.starts_with('*') && !trimmed.starts_with("/*")
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    // 词法安全剥离整行/行尾 // 与块注释（保留字符串字面量内的 //），防止注释文字欺骗检测
+    let code_only = strip_js_comments_preserving_strings(raw);
 
     let mut missing = Vec::new();
     for needle in [
@@ -7406,6 +7412,9 @@ pub fn detect_script_js_drift(script_raw: Option<&str>, lock_cf_and_stripe: bool
     }
     if !(code_only.contains("NETWORK,UDP") && code_only.contains("DST-PORT,443") && code_only.contains("claude.ai")) {
         missing.push("禁用 QUIC UDP 443 防双出口分裂");
+    }
+    if let Some(reason) = agy_quic_rules::detect_agy_quic_script_drift(raw) {
+        missing.push(reason);
     }
     // P1-1：检出旧版全局 DOMAIN-SUFFIX 遥测规则（防误杀浏览器 Sentry/Datadog/Intercom），引导升级为精准 Claude 进程限定 AND 规则
     let has_legacy_global_tel = code_only.contains("\"DOMAIN-SUFFIX,sentry.io,REJECT\"")
@@ -7805,9 +7814,7 @@ fn ensure_global_script_registered_in_profiles_yaml(dir: &Path) -> Result<bool, 
     map.insert(items_key, serde_yaml::Value::Sequence(items));
 
     let bak = dir.join("profiles.yaml.fd-bak");
-    if !bak.exists() {
-        obs::swallow("profiles_yaml_backup_failed", fs::copy(&profiles_yaml_path, &bak));
-    }
+    obs::swallow("profiles_yaml_backup_failed", crate::config::backup_file_safe(&profiles_yaml_path, &bak, 16 * 1024 * 1024));
     let serialized = serde_yaml::to_string(&doc)
         .map_err(|e| format!("序列化 profiles.yaml 失败: {e}"))?;
     atomic_write_text(&profiles_yaml_path, &serialized)
@@ -7899,7 +7906,7 @@ fn write_clash_override_script_with_custom_and_geosite(
         ScriptMergeMode::MarkerUpdated | ScriptMergeMode::CustomPreservedInPlace => {
             let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let backup_path = profiles_dir.join(format!("Script.js.bak-{ts}"));
-            obs::swallow("script_backup_copy_failed", fs::copy(&target, &backup_path));
+            obs::swallow("script_backup_copy_failed", crate::config::backup_file_safe(&target, &backup_path, 16 * 1024 * 1024));
             atomic_write_text(&target, &script_content)
                 .map_err(|e| format!("更新 Script.js 失败: {e}"))?;
             let mode_desc = if mode == ScriptMergeMode::CustomPreservedInPlace {
@@ -7914,7 +7921,7 @@ fn write_clash_override_script_with_custom_and_geosite(
         ScriptMergeMode::FallbackReplaced => {
             let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let backup_path = profiles_dir.join(format!("Script.js.bak-{ts}"));
-            fs::copy(&target, &backup_path).map_err(|e| format!("备份原 Script.js 失败: {e}"))?;
+            crate::config::backup_file_safe(&target, &backup_path, 16 * 1024 * 1024).map_err(|e| format!("备份原 Script.js 失败: {e}"))?;
             atomic_write_text(&target, &script_content)
                 .map_err(|e| format!("写入 Script.js 失败: {e}"))?;
             Ok(format!(
@@ -7924,71 +7931,9 @@ fn write_clash_override_script_with_custom_and_geosite(
     }
 }
 
-/// 词法安全地剥离 JS 单行/块级注释（跳过字符串字面量，防止误截断 `https://...` URL）
+/// 词法安全地剥离 JS 单行/块级注释（委托单真源 `agy_quic_rules::strip_js_comments_safe`）
 fn strip_js_comments_preserving_strings(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push('\\');
-                i += 1;
-                if let Some(next_ch) = src[i..].chars().next() {
-                    out.push(next_ch);
-                    i += next_ch.len_utf8();
-                }
-                continue;
-            }
-            if b == q {
-                quote = None;
-                out.push(b as char);
-                i += 1;
-                continue;
-            }
-            if let Some(ch) = src[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\'' || b == b'"' || b == b'`' {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        // 安全推进 UTF-8 字符
-        if let Some(ch) = src[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
+    agy_quic_rules::strip_js_comments_safe(src)
 }
 
 /// 检测损坏的订阅级扩展脚本（例如空模板 `function main(config) {}` 漏写 `return config;` 会吞掉全局 Script.js 导致 Claude-Fixed 彻底失效）
@@ -8071,9 +8016,7 @@ fn repair_broken_active_profile_script(dir: &Path) -> (Option<String>, Option<St
     };
     if let Some(fixed) = repair_broken_script_text(&script_raw) {
         let bak = dir.join("profiles").join(format!("{file_name}.fd-bak"));
-        if !bak.exists() {
-            obs::swallow("repair_script_backup_failed", fs::copy(&script_path, &bak));
-        }
+        obs::swallow("repair_script_backup_failed", crate::config::backup_file_safe(&script_path, &bak, 16 * 1024 * 1024));
         if atomic_write_text(&script_path, &fixed).log_ok("repair_script_write_failed").is_some() {
             return (
                 Some(format!("已自动修复当前订阅损坏的空脚本 {file_name}（补全 return config）")),
@@ -8286,8 +8229,7 @@ pub fn inject_claude_fixed_into_yaml_value_full(
         custom_reject_domains,
         include_google_geosite,
     );
-    let desired_set: std::collections::HashSet<&str> =
-        desired_rules.iter().map(String::as_str).collect();
+    let desired_set: std::collections::HashSet<String> = desired_rules.iter().map(|r| agy_quic_rules::rule_dedup_key(r)).collect();
     // 仅清理原订阅中与 Google 防漏直连 7 域冲突的旧规则（如原订阅前置 DIRECT），保留机场原有代理分流与 Binance-Proxy 保障完全可逆
     let mut managed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for &d in GOOGLE_ANTI_DIRECT_DOMAINS {
@@ -8324,19 +8266,13 @@ pub fn inject_claude_fixed_into_yaml_value_full(
             }
         }
     }
-    let mut new_rules: Vec<serde_yaml::Value> = desired_rules
-        .iter()
-        .map(|r| serde_yaml::Value::String(r.clone()))
-        .collect();
-    let mut emitted_rules: std::collections::HashSet<String> =
-        desired_rules.iter().cloned().collect();
+    let mut new_rules: Vec<serde_yaml::Value> = desired_rules.iter().map(|r| serde_yaml::Value::String(r.clone())).collect();
+    let mut emitted_rules: std::collections::HashSet<String> = desired_set.clone();
     for r in existing_rules {
         if let Some(s) = r.as_str() {
-            let (normalized, _) =
-                crate::mihomo::rewrite_clash_rule_target_group(s, "Google-Fixed", "Claude-Fixed");
-            if desired_set.contains(normalized.as_str())
-                || removable_rules.contains(normalized.as_str())
-            {
+            let (normalized, _) = crate::mihomo::rewrite_clash_rule_target_group(s, "Google-Fixed", "Claude-Fixed");
+            let dedup_key = agy_quic_rules::rule_dedup_key(&normalized);
+            if desired_set.contains(&dedup_key) || removable_rules.contains(normalized.as_str()) {
                 continue;
             }
             let is_binance_rule = crate::mihomo::rule_references_group(&normalized, "Binance-Proxy");
@@ -8351,7 +8287,7 @@ pub fn inject_claude_fixed_into_yaml_value_full(
                     continue;
                 }
             }
-            if !emitted_rules.insert(normalized.clone()) {
+            if !emitted_rules.insert(dedup_key) {
                 continue;
             }
             new_rules.push(serde_yaml::Value::String(normalized));
@@ -8424,43 +8360,53 @@ pub fn inject_claude_fixed_into_yaml_value_full(
     Ok(safe_count)
 }
 
-/// T-102：从合规候选节点中挑选最佳节点（优先深度核验最优，其次按原生/ISP 与合规地区打分，绝不盲抄其他策略组旧节点）
-pub fn pick_best_compliant_node(candidates: &[String]) -> Option<String> {
-    if let Some(best) = crate::mihomo::pick_best_verified_node(candidates) {
-        if !best.is_empty() && !is_blocked_node_name(&best) {
-            return Some(best);
-        }
+/// 读取磁盘稳定性缓存快照供启发式回退排除已知重度断连隔离节点（读/解析异常留痕并回退空表）
+fn load_node_stability_snapshot_for_fallback() -> HashMap<String, crate::mihomo::NodeStabilityRecord> {
+    let Some(path) = dirs::home_dir().map(|h| h.join(".fd-claude-guard").join("node-stability-v2.json")) else { return HashMap::new(); };
+    let Some(raw) = obs::read_opt("node_stability_read_failed", fs::read_to_string(&path)) else { return HashMap::new(); };
+    match serde_json::from_str::<HashMap<String, crate::mihomo::NodeStabilityRecord>>(raw.trim_start_matches('\u{feff}')) {
+        Ok(m) => m,
+        Err(e) => { obs::swallow_err("node_stability_parse_failed", &e); HashMap::new() }
     }
-    let mut best_score = i32::MIN;
-    let mut best_name: Option<String> = None;
+}
+
+/// 纯函数：启发式回退选优（排除已知隔离节点：禁区/CF拉黑/abuser/proxy/`SevereIsolate`，仅全军覆没时兜底）
+fn pick_best_compliant_fallback_with_records<FVer, FStab>(
+    candidates: &[String], now_secs: i64, get_verified: FVer, get_stability: FStab,
+) -> Option<String>
+where
+    FVer: Fn(&str) -> Option<crate::mihomo::VerifiedNodeRecord>,
+    FStab: Fn(&str) -> Option<crate::mihomo::NodeStabilityRecord>,
+{
+    let (mut clean_best, mut fallback_best): ((i32, Option<String>), (i32, Option<String>)) = ((i32::MIN, None), (i32::MIN, None));
     for name in candidates {
-        if name.is_empty()
-            || is_blocked_node_name(name)
-            || name.eq_ignore_ascii_case("DIRECT")
-            || name.eq_ignore_ascii_case("REJECT")
-        {
-            continue;
-        }
+        if crate::mihomo::is_unsafe_mihomo_terminal_node(name) { continue; }
         let lower = name.to_lowercase();
         let mut score = 0i32;
-        if lower.contains("原生") || lower.contains("住宅") || lower.contains("isp") || lower.contains("家宽") {
-            score += 40;
-        }
-        if lower.contains("ai") || lower.contains("claude") || lower.contains("流媒体") {
-            score += 15;
-        }
+        if lower.contains("原生") || lower.contains("住宅") || lower.contains("isp") || lower.contains("家宽") { score += 40; }
+        if lower.contains("ai") || lower.contains("claude") || lower.contains("流媒体") { score += 15; }
         if lower.contains("美国") || lower.contains("us") || lower.contains("日本") || lower.contains("jp")
             || lower.contains("新加坡") || lower.contains("sg") || lower.contains("澳大利亚") || lower.contains("au")
-            || lower.contains("英国") || lower.contains("uk") || lower.contains("德国") || lower.contains("de")
-        {
-            score += 20;
-        }
-        if score > best_score {
-            best_score = score;
-            best_name = Some(name.clone());
-        }
+            || lower.contains("英国") || lower.contains("uk") || lower.contains("德国") || lower.contains("de") { score += 20; }
+        let verified_isolated = get_verified(name).is_some_and(|rec| rec.blocked_country || rec.cf_blocked || matches!(rec.risk_level.as_str(), "abuser" | "proxy"));
+        let drop_isolated = get_stability(name).is_some_and(|s| {
+            let st = crate::mihomo::compute_recent_drop_stats_timed(&s.recent_timed_outcomes, &s.recent_outcomes, s.probe_total, s.probe_failures, now_secs);
+            crate::mihomo::classify_drop_health_with_healing(st) == crate::mihomo::DropHealthTier::SevereIsolate
+        });
+        if score > fallback_best.0 { fallback_best = (score, Some(name.clone())); }
+        if !verified_isolated && !drop_isolated && score > clean_best.0 { clean_best = (score, Some(name.clone())); }
     }
-    best_name
+    clean_best.1.or(fallback_best.1)
+}
+
+/// T-102：从合规候选节点中挑选最佳节点（优先深度核验最优，其次按原生/ISP 与合规地区打分并排除已知隔离节点，仅全军覆没时兜底）
+pub fn pick_best_compliant_node(candidates: &[String]) -> Option<String> {
+    if let Some(best) = crate::mihomo::pick_best_verified_node(candidates) {
+        if !crate::mihomo::is_unsafe_mihomo_terminal_node(&best) { return Some(best); }
+    }
+    let now_secs = chrono::Utc::now().timestamp();
+    let stab_map = load_node_stability_snapshot_for_fallback();
+    pick_best_compliant_fallback_with_records(candidates, now_secs, crate::mihomo::get_fresh_verified_record, |n| stab_map.get(n).cloned())
 }
 
 /// 纯函数（T-102）：更新 Clash Verge `profiles.yaml` 中当前活跃订阅的 `selected` 列表：
@@ -8704,9 +8650,7 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
     }
 
     let bak_yaml = dir.join("clash-verge.yaml.fd-bak");
-    if !bak_yaml.exists() {
-        obs::swallow("apply_rules_backup_yaml_failed", fs::copy(&runtime_yaml, &bak_yaml));
-    }
+    obs::swallow("apply_rules_backup_yaml_failed", crate::config::backup_file_safe(&runtime_yaml, &bak_yaml, 16 * 1024 * 1024));
     let merged_yaml = serde_yaml::to_string(&doc)
         .map_err(|e| format!("序列化 clash-verge.yaml 失败: {e}"))?;
     atomic_write_text(&runtime_yaml, &merged_yaml)
@@ -8759,8 +8703,11 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
             ));
         }
     }
-    // 热重载成功后再持久化关闭 config.yaml 顶层 ipv6: false
-    obs::swallow("apply_rules_sync_ipv6_disk_failed", sync_clash_ipv6_to_disk(false));
+    // 热重载成功后再持久化关闭 config.yaml 顶层 ipv6: false；失败时记录并在提示中如实反馈
+    if let Err(e) = sync_clash_ipv6_to_disk(false) {
+        obs::fail("apply_rules_sync_ipv6_disk_failed", obs::classify_reason(&e), None, &e, None);
+        script_note = format!("{script_note}；磁盘 ipv6:false 持久化失败({e})");
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // 6. 恢复 Claude-Fixed 历史合规节点；若是首次建组，按最佳合规节点算法择优，并同步 Clash 主组与 profiles.yaml selected[0]=Claude-Fixed
@@ -9831,7 +9778,9 @@ rules:
         if orig_mode != "rule" {
             let body = format!(r#"{{"mode":"{orig_mode}"}}"#);
             let _ = crate::mihomo::mihomo_request(&ep, "PATCH", "/configs", Some(&body)).await;
-            let _ = sync_clash_mode_to_disk(&orig_mode);
+            if let Err(e) = sync_clash_mode_to_disk(&orig_mode) {
+                eprintln!("[STAGE3-2] 还原磁盘 mode 失败: {e}");
+            }
         }
 
         // 3) TUN 关闭 → 验证变红 → 一键 execute_fix_item("node_tun") 拉起并同步写 verge.yaml → 验证实测变绿
@@ -11503,6 +11452,9 @@ const failedProbes = results.filter((r) => !r.pass);
 const fip = finalCfg.dns?.["fake-ip-filter"] || [];
 const ffDomain = finalCfg.dns?.["fallback-filter"]?.domain || [];
 const claudeNodes = claudeGroup?.proxies || [];
+const rawSubProxyNames = (subConfig.proxies || []).map((p) => (p && typeof p.name === "string" ? p.name : ""));
+const hasSubTaiwan = rawSubProxyNames.some((n) => n.includes("台湾"));
+const hasSubChinaMobileSG = rawSubProxyNames.some((n) => n.includes("中国移动") && n.includes("新加坡"));
 const checks = {
   subFile: subJsonPath,
   hasSubBinance,
@@ -11511,8 +11463,8 @@ const checks = {
   binanceOk: !hasSubBinance || Boolean(binanceGroup),
   noRedundantGoogleFixed: !groupMap.has("Google-Fixed"),
   claudeNodeCount: claudeNodes.length,
-  keepsTaiwan: claudeNodes.some((n) => n.includes("台湾")),
-  keepsChinaMobileSG: claudeNodes.some((n) => n.includes("中国移动") && n.includes("新加坡")),
+  keepsTaiwan: !hasSubTaiwan || claudeNodes.some((n) => n.includes("台湾")),
+  keepsChinaMobileSG: !hasSubChinaMobileSG || claudeNodes.some((n) => n.includes("中国移动") && n.includes("新加坡")),
   excludesHK: !claudeNodes.some((n) => n.includes("香港")),
   ipv6False: finalCfg.ipv6 === false && finalCfg.dns?.ipv6 === false,
   enhancedFakeIp: finalCfg.dns?.["enhanced-mode"] === "fake-ip",
@@ -11567,6 +11519,40 @@ if (
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn pick_best_compliant_fallback_excludes_isolated_and_falls_back_when_all_isolated() {
+        let now = 1_800_000_000i64;
+        let mk_ver = |blocked: bool, cf: bool, risk: &str| crate::mihomo::VerifiedNodeRecord {
+            country_code: "US".into(), masked_ip: "1.2.*.*".into(), asn_org: String::new(), asn_purity: String::new(),
+            risk_level: risk.into(), risk_detail: String::new(), blocked_country: blocked, claude_status: "ok".into(),
+            claude_label: String::new(), claude_probe_detail: String::new(), gemini_status: String::new(), gemini_label: String::new(),
+            agy_country_code: String::new(), gpt_status: String::new(), gpt_label: String::new(), gpt_probe_detail: String::new(),
+            cf_blocked: cf, web_cf_challenge: false, claude_delay_ms: Some(80), multi_ip_pool: false, multi_ip_sample_count: 0, exit_trace_success_count: 0,
+            ipv6_leak_risk: false, ipv6_leak_detail: String::new(), verified_at_unix: now, probe_schema_version: 3, consecutive_offline_rounds: 0,
+        };
+        let severe_stab = crate::mihomo::NodeStabilityRecord {
+            probe_total: 6, probe_failures: 3, recent_outcomes: vec![true, true, true, false, false, false],
+            recent_timed_outcomes: vec![
+                (now - 60, true), (now - 50, true), (now - 40, true),
+                (now - 30, false), (now - 20, false), (now - 10, false),
+            ],
+            ..Default::default()
+        };
+        let cands = vec!["US-原生-ISP-BadCF".into(), "JP-原生-SevereDrop".into(), "SG-Normal".into()];
+        let picked = pick_best_compliant_fallback_with_records(&cands, now, |n| match n {
+            "US-原生-ISP-BadCF" => Some(mk_ver(false, true, "isp")),
+            _ => None,
+        }, |n| if n == "JP-原生-SevereDrop" { Some(severe_stab.clone()) } else { None });
+        assert_eq!(picked.as_deref(), Some("SG-Normal"));
+        // 全军覆没时兜底返回高分候选
+        let all_bad = vec!["US-原生-ISP-Abuser".into(), "SG-Blocked".into()];
+        let fallback = pick_best_compliant_fallback_with_records(&all_bad, now, |n| match n {
+            "US-原生-ISP-Abuser" => Some(mk_ver(false, false, "abuser")),
+            _ => Some(mk_ver(true, false, "isp")),
+        }, |_| None);
+        assert_eq!(fallback.as_deref(), Some("US-原生-ISP-Abuser"));
     }
 }
 

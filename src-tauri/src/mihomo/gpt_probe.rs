@@ -13,6 +13,25 @@ const GPT_PROBE_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36";
 const GPT_API_MODELS_URL: &str = "https://api.openai.com/v1/models";
 const GPT_WEB_HOME_URL: &str = "https://chatgpt.com/";
+pub(super) const PROBE_BODY_MAX_BYTES: usize = 64 * 1024;
+
+/// 统一有界流式 HTTP 文本读体原语：最多读取 `max_bytes` 字节即停止，按 UTF-8 安全解码，防恶意代理响应流引发 OOM
+pub(super) async fn read_resp_text_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, reqwest::Error> {
+    let mut buf = Vec::with_capacity(max_bytes.min(16 * 1024));
+    while buf.len() < max_bytes {
+        match resp.chunk().await? {
+            Some(chunk) => {
+                let remain = max_bytes.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..chunk.len().min(remain)]);
+            }
+            None => break,
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 /// 单路无状态 GPT 探针分类结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,14 +59,17 @@ fn contains_cf_challenge_marker(cf_mitigated_low: &str, body_low: &str) -> bool 
         || body_low.contains("turnstile")
 }
 
-fn contains_vpn_or_waf_block_marker(body_low: &str) -> bool {
+fn contains_strict_vpn_block_marker(body_low: &str) -> bool {
     body_low.contains("unable to load site")
         || body_low.contains("if you are using a vpn")
         || body_low.contains("you do not have access to chatgpt.com")
         || body_low.contains("sorry, you have been blocked")
-        || body_low.contains("access denied")
         || body_low.contains("error 1020")
         || body_low.contains("cf-error-code")
+}
+
+fn contains_vpn_or_waf_block_marker(body_low: &str) -> bool {
+    contains_strict_vpn_block_marker(body_low) || body_low.contains("access denied")
 }
 
 /// 纯函数：分类路 1 `GET https://api.openai.com/v1/models` 响应
@@ -123,7 +145,13 @@ pub(crate) fn classify_gpt_web_response(
     if contains_region_block_marker(&body_low) || contains_region_block_marker(&loc_low) {
         return GptSignal::Restricted(format!("chatgpt.com 地区不支持 (HTTP {status})"));
     }
-    if contains_vpn_or_waf_block_marker(&body_low) {
+    // P2-6：2xx 正常页面仅认强 VPN/WAF 封禁特征，避免前端 bundle/文案偶含泛化词 "access denied" 误判拉黑
+    let hit_vpn_block = if (200..300).contains(&status) {
+        contains_strict_vpn_block_marker(&body_low)
+    } else {
+        contains_vpn_or_waf_block_marker(&body_low)
+    };
+    if hit_vpn_block {
         return GptSignal::Blocked(format!(
             "chatgpt.com 拦截（疑似 VPN/数据中心 IP，HTTP {status}）"
         ));
@@ -246,46 +274,195 @@ pub(crate) fn unknown_dual_ai_result(detail: &str) -> super::DualAiProbeResult {
         claude_probe_detail: detail.into(),
         gemini_status: "unknown".into(),
         gemini_label: "AGY 待测".into(),
+        agy_country_code: String::new(),
         gpt_status: "unknown".into(),
         gpt_label: "GPT 待测".into(),
         gpt_probe_detail: String::new(),
         cf_blocked: false,
         web_cf_challenge: false,
         claude_delay_ms: None,
+        verified_at_unix: 0,
+        probed_at_ms: 0,
         probed_at: Instant::now(),
     }
 }
 
-/// 将实时多平台探针结果同步回写到既有持久化节点记录
-pub(crate) fn apply_live_dual_ai_to_record(
+/// 将实时多平台探针结果同步回写到既有持久化节点记录（写入真实 `probe_ts` 而非落盘延迟时刻；`force_reprobe=true` 时允许覆写/清空旧脏 `agy_country_code`）
+pub(crate) fn apply_live_dual_ai_to_record_with_force(
     rec: &mut super::VerifiedNodeRecord,
     live: &super::DualAiProbeResult,
+    probe_ts: i64,
+    force_reprobe: bool,
 ) {
     rec.claude_status = live.claude_status.clone();
     rec.claude_label = live.claude_label.clone();
     rec.claude_probe_detail = live.claude_probe_detail.clone();
     rec.gemini_status = live.gemini_status.clone();
     rec.gemini_label = live.gemini_label.clone();
+    if force_reprobe || !live.agy_country_code.is_empty() {
+        rec.agy_country_code = live.agy_country_code.clone();
+    }
     rec.gpt_status = live.gpt_status.clone();
     rec.gpt_label = live.gpt_label.clone();
     rec.gpt_probe_detail = live.gpt_probe_detail.clone();
     rec.cf_blocked = live.cf_blocked;
     rec.web_cf_challenge = live.web_cf_challenge;
     rec.claude_delay_ms = live.claude_delay_ms;
-    rec.verified_at_unix = chrono::Utc::now().timestamp();
+    rec.verified_at_unix = probe_ts;
 }
 
-/// 读取节点既有的 AGY / GPT 实测字段（优先磁盘，其次内存，默认待测）
+/// 纯状态机核心：在已持有的磁盘缓存与稳定性缓存一致状态内校验单调护栏并合并双平台探测结果。
+/// - 返回 `(accepted, stab_dirty, effective_rec)`：
+///   - 命中磁盘已有更新记录或并发恢复护栏时：`accepted = false, stab_dirty = false`，绝不推进稳定性离线轮次，返回磁盘最新记录；
+///   - 护栏通过时：在同临界区内推进稳定性离线轮次（或优先使用 `latest_stab_offline_rounds`），写入真实 `probe_ts` 并返回最新合并记录。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_dual_ai_into_maps_guarded(
+    disk_map: &mut std::collections::HashMap<String, super::VerifiedNodeRecord>,
+    stab_map: Option<&mut std::collections::HashMap<String, super::NodeStabilityRecord>>,
+    node_name: &str,
+    probe_ts: i64,
+    now_secs: i64,
+    fallback_base: super::VerifiedNodeRecord,
+    live: &super::DualAiProbeResult,
+    updated_offline_rounds: Option<u8>,
+    force_reprobe: bool,
+) -> (bool, bool, Option<super::VerifiedNodeRecord>) {
+    let latest_stab_offline_rounds = stab_map
+        .as_deref()
+        .and_then(|m| m.get(node_name))
+        .map(|r| super::effective_offline_rounds(r, now_secs));
+    let existing = disk_map.get(node_name);
+    if !super::node_health_policy::should_accept_dual_ai_disk_merge(
+        existing,
+        probe_ts,
+        &live.claude_status,
+        latest_stab_offline_rounds,
+    ) {
+        return (false, false, existing.cloned());
+    }
+    let mut stab_dirty = false;
+    let advanced_rounds = if updated_offline_rounds.is_none() {
+        if let Some(smap) = stab_map {
+            if matches!(live.claude_status.as_str(), "ok" | "cf_challenge" | "offline") {
+                let entry = smap.entry(node_name.to_string()).or_default();
+                if entry.last_offline_round_unix > probe_ts
+                    && entry.last_offline_round_unix <= now_secs.max(probe_ts)
+                {
+                    None
+                } else {
+                    stab_dirty = true;
+                    Some(super::apply_offline_round_to_record(
+                        entry,
+                        live.claude_status == "offline",
+                        probe_ts,
+                    ))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut merged = existing.cloned().unwrap_or(fallback_base);
+    let mut adjusted_live = live.clone();
+    if !merged.country_code.is_empty() {
+        (adjusted_live.gemini_status, adjusted_live.gemini_label) =
+            super::agy_probe::apply_country_restriction_to_agy(
+                &merged.country_code,
+                adjusted_live.gemini_status,
+                adjusted_live.gemini_label,
+            );
+    }
+    apply_live_dual_ai_to_record_with_force(&mut merged, &adjusted_live, probe_ts, force_reprobe);
+    // 优先使用稳定性缓存权威最新离线轮次（锁内刚推进的或已有最新值），仅在缺失时回退调用方传入值
+    if let Some(rounds) = advanced_rounds
+        .or(latest_stab_offline_rounds)
+        .or(updated_offline_rounds)
+    {
+        merged.consecutive_offline_rounds = rounds;
+    }
+    disk_map.insert(node_name.to_string(), merged.clone());
+    (true, stab_dirty, Some(merged))
+}
+
+/// 带单调时间戳护栏与 `force_reprobe` 语义的磁盘合并回写（严格锁序 `verified_disk_cache` → `stability_cache` 消除 TOCTOU）：
+/// - 命中磁盘已有更新记录的护栏时，不推进稳定性离线轮次、不覆写磁盘，直接返回磁盘最新记录而非过时的 `live`。
+pub(crate) fn persist_dual_ai_with_monotonic_guard_force(
+    node_name: &str,
+    probe_ts: i64,
+    fallback_base: super::VerifiedNodeRecord,
+    live: &super::DualAiProbeResult,
+    updated_offline_rounds: Option<u8>,
+    force_reprobe: bool,
+) -> Option<super::VerifiedNodeRecord> {
+    if node_name.trim().is_empty() {
+        return None;
+    }
+    let now_secs = chrono::Utc::now().timestamp();
+    let (accepted, effective_rec) = match super::verified_disk_cache().write() {
+        Ok(mut disk_map) => {
+            let mut stab_guard = match super::stability_cache().write() {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    crate::logger::log_swallow("mihomo", "stability_cache_write_poisoned", &e);
+                    None
+                }
+            };
+            let (accepted, stab_dirty, rec) = merge_dual_ai_into_maps_guarded(
+                &mut disk_map,
+                stab_guard.as_deref_mut(),
+                node_name,
+                probe_ts,
+                now_secs,
+                fallback_base,
+                live,
+                updated_offline_rounds,
+                force_reprobe,
+            );
+            if stab_dirty {
+                if let Some(smap) = stab_guard.as_deref() {
+                    super::persist_stability_map(smap);
+                }
+            }
+            if accepted {
+                super::persist_verified_disk_map(&disk_map);
+            }
+            (accepted, rec)
+        }
+        Err(e) => {
+            crate::logger::log_swallow("mihomo", "verified_disk_cache_write_poisoned", &e);
+            (false, None)
+        }
+    };
+    if accepted {
+        if let Some(ref rec) = effective_rec {
+            super::sync_verified_memory_caches(node_name, rec);
+        }
+    }
+    effective_rec
+}
+
+/// 读取节点既有的 AGY / GPT 实测字段（优先磁盘，其次内存，默认待测；保留内存 `agy_country_code` 不擦除）
 pub(crate) fn existing_non_claude_ai_fields(
     disk: Option<super::VerifiedNodeRecord>,
     mem: Option<super::DualAiProbeResult>,
-) -> (String, String, String, String, String) {
+) -> (String, String, String, String, String, String) {
+    let agy_cc = disk
+        .as_ref()
+        .map(|r| r.agy_country_code.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| mem.as_ref().map(|d| d.agy_country_code.clone()).filter(|s| !s.is_empty()))
+        .unwrap_or_default();
     disk.map(|r| {
         let (gs, gl) = normalize_gpt_status_and_label(r.gpt_status, r.gpt_label);
-        (r.gemini_status, r.gemini_label, gs, gl, r.gpt_probe_detail)
+        (r.gemini_status, r.gemini_label, gs, gl, r.gpt_probe_detail, agy_cc.clone())
     })
     .or_else(|| {
-        mem.map(|d| (d.gemini_status, d.gemini_label, d.gpt_status, d.gpt_label, d.gpt_probe_detail))
+        mem.map(|d| (d.gemini_status, d.gemini_label, d.gpt_status, d.gpt_label, d.gpt_probe_detail, agy_cc.clone()))
     })
     .unwrap_or_else(|| {
         (
@@ -294,6 +471,7 @@ pub(crate) fn existing_non_claude_ai_fields(
             "unknown".to_string(),
             "GPT 待测".to_string(),
             String::new(),
+            agy_cc,
         )
     })
 }
@@ -310,12 +488,15 @@ pub(crate) fn dual_ai_from_verified_record(
         claude_probe_detail: rec.claude_probe_detail.clone(),
         gemini_status: rec.gemini_status.clone(),
         gemini_label: rec.gemini_label.clone(),
+        agy_country_code: rec.agy_country_code.clone(),
         gpt_status,
         gpt_label,
         gpt_probe_detail: rec.gpt_probe_detail.clone(),
         cf_blocked: rec.cf_blocked,
         web_cf_challenge: rec.web_cf_challenge,
         claude_delay_ms: rec.claude_delay_ms,
+        verified_at_unix: rec.verified_at_unix,
+        probed_at_ms: rec.verified_at_unix.saturating_mul(1000),
         probed_at: Instant::now(),
     }
 }
@@ -359,14 +540,16 @@ async fn run_single_gpt_probe_attempt(
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 let cf_mit = header_str(&resp, "cf-mitigated");
-                let body = resp.text().await.unwrap_or_else(|e| {
-                    super::log_throttle::swallow_reqwest(
-                        "gpt_api_probe_body",
-                        &e,
-                        Some(t0.elapsed().as_millis() as u64),
-                    );
-                    String::new()
-                });
+                let body = read_resp_text_capped(resp, PROBE_BODY_MAX_BYTES)
+                    .await
+                    .unwrap_or_else(|e| {
+                        super::log_throttle::swallow_reqwest(
+                            "gpt_api_probe_body",
+                            &e,
+                            Some(t0.elapsed().as_millis() as u64),
+                        );
+                        String::new()
+                    });
                 let snippet: String = body.chars().take(1500).collect();
                 classify_gpt_api_response(status, &cf_mit, &snippet)
             }
@@ -393,14 +576,16 @@ async fn run_single_gpt_probe_attempt(
                 let status = resp.status().as_u16();
                 let loc = header_str(&resp, "location");
                 let cf_mit = header_str(&resp, "cf-mitigated");
-                let body = resp.text().await.unwrap_or_else(|e| {
-                    super::log_throttle::swallow_reqwest(
-                        "gpt_web_probe_body",
-                        &e,
-                        Some(t0.elapsed().as_millis() as u64),
-                    );
-                    String::new()
-                });
+                let body = read_resp_text_capped(resp, PROBE_BODY_MAX_BYTES)
+                    .await
+                    .unwrap_or_else(|e| {
+                        super::log_throttle::swallow_reqwest(
+                            "gpt_web_probe_body",
+                            &e,
+                            Some(t0.elapsed().as_millis() as u64),
+                        );
+                        String::new()
+                    });
                 let snippet: String = body.chars().take(2400).collect();
                 classify_gpt_web_response(status, &loc, &cf_mit, &snippet)
             }
@@ -538,17 +723,21 @@ mod tests {
             classify_gpt_api_response(401, "", "Unauthorized: Unable to load site. If you are using a VPN"),
             GptSignal::Blocked(_)
         ));
-        // 2xx 正常页面内嵌 turnstile / challenge-platform 脚本引用绝不得误判为 CF 弹盾
+        // 2xx 正常页面内嵌 turnstile / challenge-platform 脚本引用或泛化词 "access denied" 绝不得误判为弹盾或拉黑
         let ok_with_turnstile = classify_gpt_web_response(
             200,
             "",
             "",
-            r#"<html><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></html>"#,
+            r#"<html><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script><script>const MSG="Access denied";</script></html>"#,
         );
         assert!(
             matches!(ok_with_turnstile, GptSignal::Ok(_)),
-            "200 正常页内嵌 turnstile 脚本不得误判弹盾: {ok_with_turnstile:?}"
+            "200 正常页内嵌 turnstile 脚本或泛化词 access denied 不得误判弹盾/拉黑: {ok_with_turnstile:?}"
         );
+        assert!(matches!(
+            classify_gpt_web_response(403, "", "", "<html>Access Denied</html>"),
+            GptSignal::Blocked(_)
+        ));
     }
 
     #[test]
@@ -560,5 +749,169 @@ mod tests {
         assert!(!needs_gpt_backfill("ok", "blocked"));
         assert!(!needs_gpt_backfill("blocked", "unknown"));
         assert!(!needs_gpt_backfill("unknown", "unknown"));
+    }
+
+    #[test]
+    fn force_reprobe_overwrites_stale_agy_country_code_while_backfill_preserves_it() {
+        let mut rec = super::super::VerifiedNodeRecord {
+            country_code: "US".into(),
+            masked_ip: "1.2.xx.xx".into(),
+            asn_org: "Test".into(),
+            asn_purity: "ISP".into(),
+            risk_level: "isp".into(),
+            risk_detail: String::new(),
+            blocked_country: false,
+            claude_status: "ok".into(),
+            claude_label: "Claude ✓".into(),
+            claude_probe_detail: String::new(),
+            gemini_status: "ok".into(),
+            gemini_label: "AGY 连通".into(),
+            agy_country_code: "SG".into(),
+            gpt_status: "ok".into(),
+            gpt_label: "GPT ✓".into(),
+            gpt_probe_detail: String::new(),
+            cf_blocked: false,
+            web_cf_challenge: false,
+            claude_delay_ms: Some(120),
+            multi_ip_pool: false,
+            multi_ip_sample_count: 1,
+            exit_trace_success_count: 3,
+            ipv6_leak_risk: false,
+            ipv6_leak_detail: String::new(),
+            verified_at_unix: 1000,
+            probe_schema_version: 3,
+            consecutive_offline_rounds: 0,
+        };
+        let empty_live = unknown_dual_ai_result("");
+        // 非强制补测：live.agy_country_code 为空时保留旧值，且写入真实 probe_ts 而非延迟时刻
+        apply_live_dual_ai_to_record_with_force(&mut rec, &empty_live, 1234, false);
+        assert_eq!(rec.agy_country_code, "SG");
+        assert_eq!(rec.verified_at_unix, 1234);
+        // 强制重测：允许清空旧脏跨区国码
+        apply_live_dual_ai_to_record_with_force(&mut rec, &empty_live, 1500, true);
+        assert_eq!(rec.agy_country_code, "");
+        assert_eq!(rec.verified_at_unix, 1500);
+    }
+
+    #[test]
+    fn rt_p1_2_monotonic_guard_returns_newer_disk_record_prevents_toctou_and_prefers_latest_stab_rounds() {
+        use std::collections::HashMap;
+
+        let make_rec = |ts: i64, status: &str, rounds: u8| super::super::VerifiedNodeRecord {
+            country_code: "US".into(),
+            masked_ip: "1.2.xx.xx".into(),
+            asn_org: "Test".into(),
+            asn_purity: "ISP".into(),
+            risk_level: "isp".into(),
+            risk_detail: String::new(),
+            blocked_country: false,
+            claude_status: status.into(),
+            claude_label: if status == "ok" { "Claude ✓" } else { "Claude 超时" }.into(),
+            claude_probe_detail: String::new(),
+            gemini_status: "ok".into(),
+            gemini_label: "AGY 连通".into(),
+            agy_country_code: "US".into(),
+            gpt_status: "ok".into(),
+            gpt_label: "GPT ✓".into(),
+            gpt_probe_detail: String::new(),
+            cf_blocked: false,
+            web_cf_challenge: false,
+            claude_delay_ms: Some(120),
+            multi_ip_pool: false,
+            multi_ip_sample_count: 1,
+            exit_trace_success_count: 3,
+            ipv6_leak_risk: false,
+            ipv6_leak_detail: String::new(),
+            verified_at_unix: ts,
+            probe_schema_version: 3,
+            consecutive_offline_rounds: rounds,
+        };
+
+        let mut disk_map = HashMap::new();
+        let mut stab_map = HashMap::new();
+        // 磁盘已有更新时间戳 ts=2000 的 ok 记录
+        disk_map.insert("node-a".into(), make_rec(2000, "ok", 0));
+        let mut stale_offline = unknown_dual_ai_result("timeout");
+        stale_offline.claude_status = "offline".into();
+        stale_offline.claude_label = "Claude 超时".into();
+
+        // 1) 较早 probe_ts=1900 落盘被护栏拒绝：不推进 stability_cache，且返回磁盘最新 ok 记录而非过时 live
+        let (accepted, stab_dirty, effective) = merge_dual_ai_into_maps_guarded(
+            &mut disk_map,
+            Some(&mut stab_map),
+            "node-a",
+            1900,
+            2050,
+            make_rec(1800, "ok", 0),
+            &stale_offline,
+            None,
+            false,
+        );
+        assert!(!accepted);
+        assert!(!stab_dirty, "护栏拒绝时绝不得推进 stability_cache 离线轮次");
+        assert!(!stab_map.contains_key("node-a"));
+        let ret = effective.expect("护栏拒绝时应返回磁盘最新记录");
+        assert_eq!(ret.claude_status, "ok");
+        assert_eq!(ret.verified_at_unix, 2000);
+
+        // 2) 护栏通过但调用方传入过时 updated_offline_rounds=Some(3)，而 stability_cache 最新有效轮次为 0 -> 优先用 0，且保留真实 probe_ts=2100（不以 now_secs=2600 覆写）
+        let mut stab_rec = super::super::NodeStabilityRecord::default();
+        super::super::apply_offline_round_to_record(&mut stab_rec, false, 2090);
+        stab_map.insert("node-a".into(), stab_rec);
+        let mut ok_live = unknown_dual_ai_result("");
+        ok_live.claude_status = "ok".into();
+        ok_live.claude_label = "Claude ✓".into();
+        ok_live.gemini_status = "ok".into();
+        ok_live.gemini_label = "AGY 连通".into();
+        let (accepted2, _, effective2) = merge_dual_ai_into_maps_guarded(
+            &mut disk_map,
+            Some(&mut stab_map),
+            "node-a",
+            2100,
+            2600,
+            make_rec(2000, "ok", 0),
+            &ok_live,
+            Some(3),
+            false,
+        );
+        assert!(accepted2);
+        let ret2 = effective2.expect("写盘通过应返回合并记录");
+        assert_eq!(ret2.consecutive_offline_rounds, 0, "必须优先采用 latest_stab_offline_rounds=0 而非过时传参 3");
+        assert_eq!(ret2.verified_at_unix, 2100, "必须写入真实 probe_ts，不得以落盘延迟时刻 now_secs=2600 覆写");
+
+        // 3) P2 #6：stab_map 已有较新 last_offline_round_unix=2200，乱序旧 probe_ts=2150 不得误重置或推进离线轮次
+        let mut stale_stab = super::super::NodeStabilityRecord {
+            consecutive_offline_rounds: 2,
+            last_offline_round_unix: 2200,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::super::apply_offline_round_to_record(&mut stale_stab, true, 2150),
+            2,
+            "更早 probe_ts 不得重置已有更新的离线轮次"
+        );
+        assert_eq!(stale_stab.last_offline_round_unix, 2200);
+        assert_eq!(
+            super::super::apply_offline_round_to_record(&mut stale_stab, false, 2150),
+            2,
+            "更早 probe_ts 的恢复信号也不得清零更新的离线轮次"
+        );
+        let mut disk_map2 = HashMap::new();
+        let mut stab_map2 = HashMap::new();
+        stab_map2.insert("node-b".into(), stale_stab);
+        let (acc3, dirty3, _) = merge_dual_ai_into_maps_guarded(
+            &mut disk_map2,
+            Some(&mut stab_map2),
+            "node-b",
+            2150,
+            2250,
+            make_rec(2000, "offline", 2),
+            &stale_offline,
+            None,
+            false,
+        );
+        assert!(acc3);
+        assert!(!dirty3, "entry.last_offline_round_unix > probe_ts 时不得脏写 stability_cache");
+        assert_eq!(stab_map2.get("node-b").unwrap().consecutive_offline_rounds, 2);
     }
 }

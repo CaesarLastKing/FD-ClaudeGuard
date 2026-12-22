@@ -16,6 +16,16 @@ import {
   checkNsisHooksSafety,
   findDirectUtf8OnWinBytes,
 } from "../scripts/contract-lexer.mjs";
+import {
+  findUnsafeFsCalls,
+  findUnboundedRespTextCalls,
+  findDirectTauriInvokeInFrontend,
+  findUnsafeDomOrEvalInFrontend,
+  findInvalidWorkerDeleteSql,
+  extractCargoLockPackageVersion,
+  findBareReadToStringCalls,
+  checkBareReadToStringBudget,
+} from "../scripts/check-contracts.mjs";
 import { extractChangelogSection } from "../scripts/extract-release-notes.mjs";
 import worker from "../diag-worker/src/index.js";
 
@@ -339,7 +349,7 @@ test("负例证伪 9：diag-worker adm_fail 10 次/小时防爆破熔断生效 +
     new Request("https://diag.rookiebird.org/api/v1/telemetry/batch", {
       method: "POST",
       headers: { "CF-Connecting-IP": "198.51.100.8" },
-      body: '{"install_id_hash":"dev1","app_version":"0.4.29","events":[{"event_type":"err","msg":"sk-ant-\\u0061bcdefgh12345678","path":"C:\\\\Users\\\\John Doe\\\\secret.txt"}]}',
+      body: '{"install_id_hash":"deadbeef","app_version":"0.4.29","events":[{"client_event_id":"err:escape:1","event_type":"err","msg":"sk-ant-\\u0061bcdefgh12345678","path":"C:\\\\Users\\\\John Doe\\\\secret.txt"}]}',
     }),
     env
   );
@@ -355,7 +365,7 @@ test("负例证伪 9：diag-worker adm_fail 10 次/小时防爆破熔断生效 +
     new Request("https://diag.rookiebird.org/api/v1/telemetry/batch", {
       method: "POST",
       headers: { "CF-Connecting-IP": "198.51.100.9" },
-      body: JSON.stringify({ install_id_hash: "dev1", events: [null, 123] }),
+      body: JSON.stringify({ install_id_hash: "deadbeef", events: [null, 123] }),
     }),
     env
   );
@@ -465,7 +475,7 @@ test("负例证伪 11：diag-worker 超深嵌套 JSON (>32层) 截断脱敏，�
     new Request("https://diag.rookiebird.org/api/v1/feedback/report", {
       method: "POST",
       headers: { "CF-Connecting-IP": "198.51.100.22" },
-      body: JSON.stringify({ install_id_hash: "dev1", app_version: "0.4.29", deep }),
+      body: JSON.stringify({ install_id_hash: "cafe1234", app_version: "0.4.29", deep }),
     }),
     { DB: fakeDb, RATE_LIMIT_SALT: "salt-3" }
   );
@@ -526,11 +536,14 @@ test("负例证伪 12：R3 反斜杠 URL 变体、HTML5 无引号含引号状态
   };
   const env = { DB: fakeDb, RATE_LIMIT_SALT: "salt-r3" };
   const cases = [
-    ["/api/v1/feedback/report", { install_id_hash: {}, app_version: {} }, 200],
-    ["/api/v1/telemetry/batch", { install_id_hash: {}, events: [{ category: {}, event_type: {} }] }, 200],
-    ["/api/v1/wishlist", { install_id_hash: {}, selected_items: [{}, "ok"], device_info: {} }, 200],
-    ["/api/v1/heartbeat", { install_id_hash: "dev-ok", guard_minutes: {}, claude_minutes: {}, web_minutes: {}, desktop_minutes: {}, cli_minutes: {}, event: {} }, 200],
-    ["/api/v1/heartbeat", { install_id_hash: "dev-surf", guard_minutes: 60, claude_minutes: 30, web_minutes: 25, desktop_minutes: 10, cli_minutes: 5, event: "tick" }, 200],
+    ["/api/v1/feedback/report", { install_id_hash: {}, app_version: {} }, 400],
+    ["/api/v1/feedback/report", { install_id_hash: "11223344", app_version: {} }, 200],
+    ["/api/v1/telemetry/batch", { install_id_hash: {}, events: [{ category: {}, event_type: {} }] }, 400],
+    ["/api/v1/telemetry/batch", { install_id_hash: "11223344", events: [{ client_event_id: "malformed:obj:1", category: {}, event_type: {} }] }, 200],
+    ["/api/v1/wishlist", { install_id_hash: {}, selected_items: [{}, "ok"], device_info: {} }, 400],
+    ["/api/v1/wishlist", { install_id_hash: "11223344", selected_items: [{}, "ok"], device_info: {} }, 200],
+    ["/api/v1/heartbeat", { install_id_hash: "aabbcc01", guard_minutes: {}, claude_minutes: {}, web_minutes: {}, desktop_minutes: {}, cli_minutes: {}, event: {} }, 200],
+    ["/api/v1/heartbeat", { install_id_hash: "aabbcc02", guard_minutes: 60, claude_minutes: 30, web_minutes: 25, desktop_minutes: 10, cli_minutes: 5, event: "tick" }, 200],
     ["/api/v1/heartbeat", { install_id_hash: {}, guard_minutes: {} }, 400],
   ];
   for (const [ep, payload, expectedStatus] of cases) {
@@ -877,4 +890,173 @@ test("NSIS 守卫：SetShellVarContext current 下禁子目录 Delete 与任何 
     'RMDir "$SMPROGRAMS\\$AppStartMenuFolder"',
   ].join("\n");
   assert.deepEqual(checkNsisHooksSafety(good), []);
+});
+
+test("负例证伪 18：UnsafeFsGuard 拦截生产代码裸调 fs::copy/fs::remove_file/fs::remove_dir_all，且不误报注释、字符串与 #[cfg(test)]", () => {
+  const sample = `
+use std::fs::remove_file;
+fn prod_bad(a: &Path, b: &Path, d: &Path) {
+    // 注释中的 fs::copy(a, b) 与 fs::remove_dir_all(d) 不得误报
+    let doc = "fs::remove_file(a) std::fs::copy(a, b)";
+    let _ = fs::copy(a, b);
+    let _ = std::fs::remove_file(a);
+    let _ = fs::remove_dir_all(d);
+    // 安全原语不得误报
+    let _ = crate::config::backup_file_safe(a, b, 1024);
+    let _ = crate::config::remove_file_safe(a);
+    let _ = crate::config::remove_dir_safe(d);
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_only(a: &Path, b: &Path, d: &Path) {
+        let _ = fs::copy(a, b);
+        let _ = fs::remove_file(a);
+        let _ = fs::remove_dir_all(d);
+    }
+}
+`;
+  const hits = findUnsafeFsCalls(sample);
+  assert.deepEqual(
+    hits.map((h) => h.api),
+    ["use fs::remove_file", "fs::copy", "fs::remove_file", "fs::remove_dir_all"],
+    `UnsafeFsGuard 必须精准拦截 4 处生产违规且对注释/字符串/单测零误报，实际=${JSON.stringify(hits)}`
+  );
+
+  const clean = `
+fn prod_good(a: &Path, b: &Path, d: &Path) {
+    let _ = crate::config::backup_file_safe(a, b, 1024);
+    let _ = crate::config::remove_file_safe(a);
+    let _ = crate::config::remove_dir_safe(d);
+}
+`;
+  assert.deepEqual(findUnsafeFsCalls(clean), [], "全部改用安全原语时 UnsafeFsGuard 必须零报错");
+});
+
+test("负例证伪 19：UnboundedRespTextGuard 拦截 mihomo 生产代码裸调 .text().await（含跨行），且不误报注释、字符串与 #[cfg(test)]", () => {
+  const sample = `
+async fn probe(resp: reqwest::Response, resp2: reqwest::Response) {
+    // resp.text().await 在注释中不得误报
+    let msg = "resp.text().await";
+    let a = resp.text().await;
+    let b = resp2
+        .text()
+        .await;
+    let ok = read_resp_text_capped(resp, 64 * 1024).await;
+}
+
+#[cfg(test)]
+mod tests {
+    async fn test_only(r: reqwest::Response) {
+        let _ = r.text().await;
+    }
+}
+`;
+  const hits = findUnboundedRespTextCalls(sample);
+  assert.equal(
+    hits.length,
+    2,
+    `UnboundedRespTextGuard 必须精准拦截 2 处生产 .text().await（含跨行），且对注释/字符串/单测零误报，实际=${JSON.stringify(hits)}`
+  );
+  assert.deepEqual(
+    hits.map((h) => h.snippet),
+    [".text().await", ".text().await"]
+  );
+});
+
+test("负例证伪 20：P2-5 前端 IPC 边界守卫、DOM/eval 守卫、Worker DELETE SQL 守卫、裸 fs::read_to_string 基线守卫与 Cargo.lock 版本守卫", () => {
+  // (a) src/ 除 src/lib/ipc.ts 外禁直接导入 @tauri-apps/api/core 或调用 invoke(
+  const badFrontendIpc = `
+// 注释里的 import { invoke } from "@tauri-apps/api/core" 与 invoke("ok") 不得误报
+const doc = "invoke('ok') @tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
+const dyn = () => import("@tauri-apps/api/core");
+async function run() {
+  await invoke<string>("get_config");
+  const ok = helper.invoke("method_ok");
+}
+`;
+  const ipcHits = findDirectTauriInvokeInFrontend(badFrontendIpc, "src/pages/ConsolePage.tsx");
+  assert.deepEqual(
+    ipcHits.map((h) => h.kind),
+    ["import_tauri_core", "import_tauri_core", "direct_invoke"],
+    `FrontendIpcBoundaryGuard 必须精准拦截 3 处违规，实际=${JSON.stringify(ipcHits)}`
+  );
+  assert.deepEqual(
+    findDirectTauriInvokeInFrontend(badFrontendIpc, "src/lib/ipc.ts"),
+    [],
+    "src/lib/ipc.ts 为合法收口文件，必须豁免"
+  );
+
+  // (b) src/ 禁 dangerouslySetInnerHTML / .innerHTML = / eval( / new Function(
+  const badDomEval = `
+// 注释 dangerouslySetInnerHTML / el.innerHTML = "" / eval("1") / new Function("x") 不误报
+const tip = "dangerouslySetInnerHTML .innerHTML = eval( new Function(";
+function Comp({ el }: { el: HTMLElement }) {
+  el.innerHTML = "<b>x</b>";
+  const a = eval("1+1");
+  const b = new Function("return 1");
+  return <div dangerouslySetInnerHTML={{ __html: "" }} />;
+}
+`;
+  const domHits = findUnsafeDomOrEvalInFrontend(badDomEval);
+  assert.deepEqual(
+    domHits.map((h) => h.kind),
+    ["innerHTML_assign", "eval_call", "new_Function", "dangerouslySetInnerHTML"],
+    `FrontendUnsafeDomEvalGuard 必须精准拦截 4 类不安全原语，实际=${JSON.stringify(domHits)}`
+  );
+
+  // (c) Worker SQL DELETE FROM 表名校验
+  const tableCols = new Map([["rate_limits", new Set(["bucket_key", "hits", "expires_at_unix"])]]);
+  assert.deepEqual(
+    findInvalidWorkerDeleteSql("DELETE FROM rate_limits WHERE expires_at_unix < ?", tableCols),
+    []
+  );
+  const badDeletes = findInvalidWorkerDeleteSql("DELETE FROM ghost_table WHERE id = 1", tableCols);
+  assert.equal(badDeletes.length, 1);
+  assert.match(badDeletes[0], /ghost_table/);
+
+  // (d) src-tauri/src/ 裸 fs::read_to_string 词法扫描与只降不升基线守卫
+  const rustReadSample = `
+use std::fs::read_to_string;
+fn prod(p: &Path) {
+    // fs::read_to_string(p) 注释不误报
+    let s = "std::fs::read_to_string(p)";
+    let _ = fs::read_to_string(p);
+    let _ = std::fs::read_to_string(p);
+}
+#[cfg(test)]
+mod tests {
+    fn t(p: &Path) { let _ = fs::read_to_string(p); }
+}
+`;
+  const rtsHits = findBareReadToStringCalls(rustReadSample);
+  assert.equal(rtsHits.length, 3, `应精准检出 use + 2 处生产调用，实际=${JSON.stringify(rtsHits)}`);
+  const budget = checkBareReadToStringBudget(
+    {
+      "src-tauri/src/brand_new.rs": 1,
+      "src-tauri/src/mihomo/mod.rs": 4,
+      "src-tauri/src/rollback/mod.rs": 10,
+    },
+    {
+      "src-tauri/src/mihomo/mod.rs": 3,
+      "src-tauri/src/rollback/mod.rs": 16,
+    }
+  );
+  assert.equal(budget.errors.length, 2, "新增文件与超基线膨胀必须拦截");
+  assert.equal(budget.hints.length, 1, "基线下降文件应放行并输出收紧提示");
+
+  // (e) Cargo.lock fd-claude-guard 版本提取校验
+  const fakeLock = `
+[[package]]
+name = "other-pkg"
+version = "1.0.0"
+
+[[package]]
+name = "fd-claude-guard"
+version = "0.5.23"
+dependencies = []
+`;
+  assert.equal(extractCargoLockPackageVersion(fakeLock, "fd-claude-guard"), "0.5.23");
+  assert.equal(extractCargoLockPackageVersion(fakeLock, "missing-pkg"), null);
 });

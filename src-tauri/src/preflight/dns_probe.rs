@@ -532,6 +532,44 @@ pub(crate) fn should_recheck_single_transient_jitter(probes: &[DomainProbe]) -> 
             .any(|p| matches!(p.outcome, DnsOutcome::RealIpv6(_) | DnsOutcome::Timeout))
 }
 
+/// 记录常规单轮探测命中瞬态抖动但复核全绿的结构化 WARN 留痕（保留首轮公网 IPv4 泄漏线索与复核耗时，供排查 Split-DNS / 双网卡轮询间歇泄漏）
+fn log_single_transient_jitter_recovered(
+    first_probes: &[DomainProbe],
+    rechecked: &[DomainProbe],
+    recheck_ms: u64,
+    total_ms: u64,
+) {
+    let real_ipv4_hosts: Vec<&'static str> = first_probes
+        .iter()
+        .filter(|p| matches!(p.outcome, DnsOutcome::RealIp(_)))
+        .map(|p| p.host)
+        .collect();
+    let first_failed_hosts: Vec<&'static str> = first_probes
+        .iter()
+        .filter(|p| !p.outcome.is_pass())
+        .map(|p| p.host)
+        .collect();
+    let event_name = if !real_ipv4_hosts.is_empty() {
+        "dns_transient_real_ipv4_jitter"
+    } else {
+        "dns_transient_jitter_recovered"
+    };
+    let msg = format!(
+        "DNS 首轮探测出现瞬态抖动但复核全绿（疑似 Split-DNS 或双网卡轮询间歇泄漏）: realIpv4Hosts=[{}] firstFailed=[{}] recheckMs={recheck_ms} totalMs={total_ms}",
+        real_ipv4_hosts.join(", "),
+        first_failed_hosts.join(", "),
+    );
+    let data = json!({
+        "realIpv4Hosts": real_ipv4_hosts,
+        "firstFailedHosts": first_failed_hosts,
+        "recheckMs": recheck_ms,
+        "totalMs": total_ms,
+        "firstProbes": sanitized_probes_json(first_probes),
+        "recheckedProbes": sanitized_probes_json(rechecked),
+    });
+    crate::logger::log_event("WARN", "preflight", event_name, Some(recheck_ms), msg, Some(data));
+}
+
 /// 可注入时钟与单轮查询的探测入口：仅当当前 `DNS_FIX_SCOPE` 持有待消费 `armed_attempt_id` 时进入 8s 复测循环；
 /// 常规预检若命中部分域已落入 Fake-IP、个别域因 `BYPASS_CACHE` 并发竞态瞬时回退的抖动，短延迟 250ms 执行最多 1 次全三域复核并完整留痕。
 pub(crate) async fn probe_core_domains_with<C, L, Fut>(clock: &C, mut lookup_round: L) -> Vec<DomainProbe>
@@ -550,7 +588,12 @@ where C: ProbeClock, L: FnMut(u64) -> Fut, Fut: Future<Output = Vec<DomainProbe>
             clock.sleep(Duration::from_millis(SINGLE_TRANSIENT_RECHECK_DELAY_MS)).await;
             let r1 = clock.elapsed_ms();
             let rechecked = lookup_round(SINGLE_TRANSIENT_RECHECK_TIMEOUT_MS).await;
-            log_round(2, "single_transient_recheck", &rechecked, clock.elapsed_ms().saturating_sub(r1));
+            let recheck_ms = clock.elapsed_ms().saturating_sub(r1);
+            log_round(2, "single_transient_recheck", &rechecked, recheck_ms);
+            if all_passed(&rechecked) {
+                let total_ms = clock.elapsed_ms().saturating_sub(r0);
+                log_single_transient_jitter_recovered(&probes, &rechecked, recheck_ms, total_ms);
+            }
             return rechecked;
         }
         probes

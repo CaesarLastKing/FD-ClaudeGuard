@@ -83,38 +83,143 @@ pub(super) async fn flush_dns_cache_with_status() -> Result<(), String> {
     }
 }
 
-async fn apply_fake_ip_dns_inner(lock_cf_and_stripe: bool, track_as_dns_fix: bool) -> Result<String, String> {
-    let dir = clash_verge_config_dir().ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
-    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
-    let saved_cfg = crate::config::load_config(&crate::config::default_config_path());
-    let apply_started = std::time::Instant::now();
-    if let Err(e) = write_clash_override_script_with_custom(
-        lock_cf_and_stripe,
-        &saved_cfg.custom_claude_domains,
-        &saved_cfg.custom_reject_domains,
-    ) {
-        crate::logger::log_swallow("preflight", "dns_fix_write_override_script", &e);
+/// 写前单文件快照：用于 `apply_fake_ip_dns_inner` 任意后续步骤失败时原子恢复磁盘原状（覆盖 `Script.js` 与 `profiles.yaml`）
+#[derive(Debug, Clone)]
+struct FileSnapshot {
+    label: &'static str,
+    step_name: &'static str,
+    path: PathBuf,
+    existed: bool,
+    original_content: Option<String>,
+}
+
+impl FileSnapshot {
+    fn capture(path: PathBuf, label: &'static str, step_name: &'static str) -> Result<Self, String> {
+        match fs::read_to_string(&path) {
+            Ok(content) => Ok(Self {
+                label,
+                step_name,
+                path,
+                existed: true,
+                original_content: Some(content),
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                label,
+                step_name,
+                path,
+                existed: false,
+                original_content: None,
+            }),
+            Err(e) => Err(format!("读取原 {label} 快照失败: {e}")),
+        }
     }
 
+    fn rollback_with_log(&self) -> Result<(), String> {
+        let t_rb = std::time::Instant::now();
+        let res = if self.existed {
+            let orig = self.original_content.as_deref().unwrap_or("");
+            atomic_write_text(&self.path, orig)
+        } else {
+            match crate::config::remove_file_safe(&self.path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("删除新建 {} 失败: {e}", self.label)),
+            }
+        };
+        dns_probe::log_fix_step(self.step_name, res.as_ref().map(|_| ()).map_err(String::as_str), t_rb);
+        res
+    }
+}
+
+/// 同步原子回滚 `profiles/Script.js` 与 `profiles.yaml`（即使其中一项失败也绝不跳过另一项）
+fn rollback_override_snapshots(
+    script_snap: &FileSnapshot,
+    profiles_snap: &FileSnapshot,
+) -> Result<(), String> {
+    let mut errs = Vec::new();
+    if let Err(e) = script_snap.rollback_with_log() {
+        errs.push(format!("Script.js: {e}"));
+    }
+    if let Err(e) = profiles_snap.rollback_with_log() {
+        errs.push(format!("profiles.yaml: {e}"));
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+/// 纯函数：向错误文案追加 `Script.js` 与 `profiles.yaml` 原子回滚结果，诚实区分回滚成功与回滚失败
+pub(super) fn append_override_rollback_note(base_err: String, rb: Result<(), &str>) -> String {
+    match rb {
+        Ok(()) => format!("{base_err}（已同步回滚 Script.js 与 profiles.yaml）"),
+        Err(rb_err) => format!("{base_err}（且回滚 Script.js/profiles.yaml 失败: {rb_err}）"),
+    }
+}
+
+async fn apply_fake_ip_dns_inner(lock_cf_and_stripe: bool, track_as_dns_fix: bool) -> Result<String, String> {
+    let dir = clash_verge_config_dir().ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
+    let apply_started = std::time::Instant::now();
+
+    // 1. 纯读/纯内存前置校验与在线探测：任意失败立即返回，零磁盘副作用（绝不提前触碰 Script.js / profiles.yaml）
     let runtime_yaml = dir.join("clash-verge.yaml");
     if !runtime_yaml.exists() {
         return Err("未找到 clash-verge.yaml 生效配置文件".to_string());
     }
-    let raw_yaml = fs::read_to_string(&runtime_yaml).map_err(|e| format!("读取 clash-verge.yaml 失败: {e}"))?;
+    let raw_yaml =
+        fs::read_to_string(&runtime_yaml).map_err(|e| format!("读取 clash-verge.yaml 失败: {e}"))?;
     let mut doc: serde_yaml::Value = serde_yaml::from_str(raw_yaml.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("解析 clash-verge.yaml 失败: {e}"))?;
     let endpoint = discover_endpoint().await;
     dns_probe::log_pre_fix_snapshot(endpoint.as_ref(), &doc).await;
     inject_fake_ip_dns_into_yaml_value(&mut doc)?;
-    let merged_yaml = serde_yaml::to_string(&doc).map_err(|e| format!("序列化 clash-verge.yaml 失败: {e}"))?;
+    let merged_yaml =
+        serde_yaml::to_string(&doc).map_err(|e| format!("序列化 clash-verge.yaml 失败: {e}"))?;
+    let Some(ep) = endpoint else {
+        return Err("Clash Verge 当前未在线，无法热重载 Fake-IP DNS".into());
+    };
+
+    // 2. 落盘前基线捕获与联动快照（profiles/Script.js + profiles.yaml）
+    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
+    let saved_cfg = crate::config::load_config(&crate::config::default_config_path());
+    let script_snap = FileSnapshot::capture(
+        dir.join("profiles").join("Script.js"),
+        "Script.js",
+        "rollback_script_js",
+    )?;
+    let profiles_snap = FileSnapshot::capture(
+        dir.join("profiles.yaml"),
+        "profiles.yaml",
+        "rollback_profiles_yaml",
+    )?;
+
+    let t_script = std::time::Instant::now();
+    if let Err(e) = write_clash_override_script_with_custom(
+        lock_cf_and_stripe,
+        &saved_cfg.custom_claude_domains,
+        &saved_cfg.custom_reject_domains,
+    ) {
+        dns_probe::log_fix_step("write_script_js", Err(e.as_str()), t_script);
+        let rb = rollback_override_snapshots(&script_snap, &profiles_snap);
+        return Err(append_override_rollback_note(
+            format!("写入全局覆写脚本失败: {e}"),
+            rb.as_ref().map(|_| ()).map_err(String::as_str),
+        ));
+    }
+    dns_probe::log_fix_step("write_script_js", Ok(()), t_script);
+
     let t_write = std::time::Instant::now();
     let write_res = atomic_write_text(&runtime_yaml, &merged_yaml);
     dns_probe::log_fix_step("write_yaml", write_res.as_ref().map(|_| ()).map_err(String::as_str), t_write);
-    write_res.map_err(|e| format!("写入 clash-verge.yaml 失败: {e}"))?;
+    if let Err(e) = write_res {
+        let rb = rollback_override_snapshots(&script_snap, &profiles_snap);
+        return Err(append_override_rollback_note(
+            format!("写入 clash-verge.yaml 失败: {e}"),
+            rb.as_ref().map(|_| ()).map_err(String::as_str),
+        ));
+    }
 
-    let Some(ep) = endpoint else {
-        return Err("已将 Fake-IP DNS 写入磁盘配置，但 Clash Verge 当前未在线，无法热重载".into());
-    };
     // P1-A5：热重载前快照当前 Claude-Fixed 锁定节点，重载后立即恢复，防止节点静默跳回首项
     let prev_selected = fetch_proxies_raw(&ep)
         .await
@@ -130,7 +235,11 @@ async fn apply_fake_ip_dns_inner(lock_cf_and_stripe: bool, track_as_dns_fix: boo
         let rb_res = atomic_write_text(&runtime_yaml, &raw_yaml);
         let rb_str = rb_res.as_ref().map(|_| ()).map_err(String::as_str);
         dns_probe::log_fix_step("rollback_yaml", rb_str, t_rb);
-        return Err(format_dns_reload_failure(&reload_err, rb_str));
+        let override_rb = rollback_override_snapshots(&script_snap, &profiles_snap);
+        return Err(append_override_rollback_note(
+            format_dns_reload_failure(&reload_err, rb_str),
+            override_rb.as_ref().map(|_| ()).map_err(String::as_str),
+        ));
     }
     crate::engines::node_lock::restore_node_after_dns_reload(&ep, prev_selected.as_deref()).await;
     let flush_res = flush_dns_cache_with_status().await;
@@ -281,14 +390,24 @@ pub(super) async fn node_group(item_id: &str, cfg: &AppConfig) -> Result<(String
         let clash_mode = m_cfg.as_ref().map(|c| c.mode.to_ascii_lowercase()).unwrap_or_else(|| "rule".to_string());
         if m_cfg.as_ref().map(|c| c.ipv6).unwrap_or(false) {
             obs::swallow("fix_node_group_patch_ipv6_failed", patch_ipv6_disabled(ep).await);
-            obs::swallow("fix_node_group_sync_ipv6_disk_failed", sync_clash_ipv6_to_disk(false));
-            quick_actions.push("已关闭 Clash ipv6:false 并持久化至 config.yaml".into());
+            match sync_clash_ipv6_to_disk(false) {
+                Ok(()) => quick_actions.push("已关闭 Clash ipv6:false 并持久化至 config.yaml".into()),
+                Err(e) => {
+                    obs::fix_step(item_id, "sync_ipv6_disk_failed", false, None, &e);
+                    quick_actions.push(format!("已热关闭 Clash ipv6:false（磁盘持久化失败：{e}）"));
+                }
+            }
         }
         if clash_mode == "direct" || clash_mode == "global" {
             patch_clash_mode_rule(ep).await?;
-            obs::swallow("fix_node_group_sync_mode_disk_failed", sync_clash_mode_to_disk("rule"));
             let prev_label = if clash_mode == "global" { "全局 (GLOBAL)" } else { "直连 (DIRECT)" };
-            quick_actions.push(format!("已将 Clash 从「{prev_label}」切回「规则 (Rule)」模式"));
+            match sync_clash_mode_to_disk("rule") {
+                Ok(()) => quick_actions.push(format!("已将 Clash 从「{prev_label}」切回「规则 (Rule)」模式")),
+                Err(e) => {
+                    obs::fix_step(item_id, "sync_mode_disk_failed", false, None, &e);
+                    quick_actions.push(format!("已将 Clash 从「{prev_label}」切回「规则 (Rule)」模式（磁盘持久化失败：{e}）"));
+                }
+            }
         }
         if let Ok(proxies) = fetch_proxies_raw(ep).await {
             let rules = fetch_rules_raw(ep).await.log_ok("fix_node_group_fetch_rules_failed");
@@ -772,5 +891,48 @@ mod tests {
         assert!(res.success, "复测已通过时保持 success == item_ok == true");
         assert!(!res.requires_manual_step, "item_ok 为 true 时不走人工指引分支");
         assert_eq!(res.action_ok, Some(false), "action_ok=Some(false) 必须原样透传给前端避免假归功");
+    }
+
+    #[test]
+    fn file_snapshot_restores_script_and_profiles_yaml_atomically() {
+        let base = std::env::temp_dir().join(format!(
+            "fdtools_script_snap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        // 1) 原文件存在（profiles.yaml）+ 原文件不存在（Script.js）-> 联动回滚应精准还原并删除新建文件
+        let profiles_path = base.join("profiles.yaml");
+        fs::write(&profiles_path, "current: p1\nitems: []\n").unwrap();
+        let script_path = base.join("NewScript.js");
+        let script_snap =
+            FileSnapshot::capture(script_path.clone(), "Script.js", "rollback_script_js").unwrap();
+        let profiles_snap =
+            FileSnapshot::capture(profiles_path.clone(), "profiles.yaml", "rollback_profiles_yaml").unwrap();
+        assert!(!script_snap.existed && profiles_snap.existed);
+
+        fs::write(&script_path, "newly generated script").unwrap();
+        fs::write(&profiles_path, "current: p1\nchain: [Script]\n").unwrap();
+        rollback_override_snapshots(&script_snap, &profiles_snap).unwrap();
+        assert!(!script_path.exists(), "原不存在的 Script.js 回滚后必须被删除");
+        assert_eq!(
+            fs::read_to_string(&profiles_path).unwrap(),
+            "current: p1\nitems: []\n"
+        );
+
+        // 2) 文案诚实反馈成功与失败
+        assert!(append_override_rollback_note("热重载失败".into(), Ok(()))
+            .contains("已同步回滚 Script.js 与 profiles.yaml"));
+        let fail_note = append_override_rollback_note("热重载失败".into(), Err("权限拒绝"));
+        assert!(!fail_note.contains("已同步回滚 Script.js 与 profiles.yaml"));
+        assert!(fail_note.contains("回滚 Script.js/profiles.yaml 失败: 权限拒绝"));
+
+        if let Err(e) = fs::remove_dir_all(&base) {
+            eprintln!("清理临时测试目录失败: {e}");
+        }
     }
 }

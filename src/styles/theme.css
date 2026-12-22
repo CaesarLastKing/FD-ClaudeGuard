@@ -96,8 +96,8 @@
   --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
   --shadow-drawer: -12px 0 36px rgba(0, 0, 0, 0.36);
   --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.42);
-  --acct-border: rgba(148, 163, 184, 0.36);
-  --shadow-acct-active: 0 0 0 2.5px rgba(148, 163, 184, 0.08), 0 2px 8px rgba(0, 0, 0, 0.24);
+  --acct-border: rgba(59, 147, 250, 0.52);
+  --shadow-acct-active: 0 0 0 2.5px rgba(59, 147, 250, 0.14), 0 2px 8px rgba(0, 0, 0, 0.24);
 
   --tooltip-bg: #22232b;
   --tooltip-fg: #d5d9e2;
@@ -261,7 +261,7 @@
   --bad-solid-hi: #b53a3a;
 
   --warning-dot: #d98b26;
-  --warning-fg: #b46c15;
+  --warning-fg: #9a580c;
   --warning-soft: rgba(217, 139, 38, 0.08);
   --warning-border: rgba(217, 139, 38, 0.22);
 
@@ -642,7 +642,7 @@ body.hud-window-body,
    ========================================================================= */
 .guard-chip {
   height: 21px;
-  padding: 0 7.5px;
+  padding: 0 5.5px;
   border-radius: var(--r-chip);
   font-size: 11px;
   font-weight: 400;
@@ -902,21 +902,21 @@ body.hud-window-body,
 .node-col-head,
 .node-row-grid {
   display: grid;
-  grid-template-columns: 216px 178px 84px 102px 118px 96px 126px;
+  grid-template-columns: minmax(140px, 1.35fr) minmax(166px, 1.25fr) minmax(66px, 0.52fr) minmax(98px, 0.85fr) minmax(94px, 0.78fr) minmax(74px, 0.6fr) minmax(106px, 0.88fr);
   justify-content: space-between;
   align-items: center;
-  column-gap: 12px;
-  min-width: 992px;
+  column-gap: 10px;
+  min-width: 820px;
 }
 
 .conn-col-head,
 .conn-row-grid {
   display: grid;
-  grid-template-columns: 206px 196px 72px 84px 126px 96px 54px;
+  grid-template-columns: minmax(160px, 1.3fr) minmax(154px, 1.2fr) minmax(64px, 0.5fr) minmax(74px, 0.6fr) minmax(106px, 0.85fr) minmax(84px, 0.65fr) minmax(48px, 0.38fr);
   justify-content: space-between;
   align-items: center;
-  column-gap: 12px;
-  min-width: 906px;
+  column-gap: 10px;
+  min-width: 800px;
 }
 
 .node-col-head,
@@ -1408,7 +1408,7 @@ body.hud-window-body,
    ========================================================================= */
 .fd-hover-tooltip {
   position: fixed;
-  max-width: 288px;
+  max-width: min(304px, calc(100vw - 16px));
   padding: 7.5px 10.5px;
   border-radius: 8px;
   background: var(--tooltip-bg);
@@ -1418,6 +1418,7 @@ body.hud-window-body,
   font-size: 11px;
   line-height: 1.55;
   white-space: pre-line;
+  overflow-wrap: anywhere;
   box-shadow: 0 12px 30px -6px rgba(0, 0, 0, 0.36);
   pointer-events: none;
   z-index: 9999;
@@ -2296,7 +2297,7 @@ body.hud-window-body,
   border-radius: 50%;
   padding: 0;
   background: transparent;
-  color: var(--text-4);
+  color: var(--text-3);
   display: inline-flex;
   align-items: center;
   justify-content: center;
