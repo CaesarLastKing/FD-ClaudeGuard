@@ -791,13 +791,19 @@ fn r2_p1_4_iso_log_level_variants_rejected_and_staged_bucket_not_consumed_on_dis
     assert!(is_agy_infer_400_line("2026-12-21T10:26:24 FAILED_PRECONDITION (code 400): User location is not supported"));
 
     // 3. 二次复核失败丢弃 hits 时不提前消费 seen_minute_buckets，同分钟紧随真实 400 不被吞掉
+    // 注意：使用基于 now_unix 的当前本地分钟构造 glog 时间戳，避免超过 BUCKET_RETENTION_MINUTES（10 分钟）后被自动淘汰
+    let now_local = chrono::TimeZone::timestamp_opt(&chrono::Local, now_unix, 0)
+        .single()
+        .expect("valid local timestamp");
+    let file_stamp = now_local.format("%Y%m%d-%H%M00").to_string();
+    let glog_minute = now_local.format("E%m%d %H:%M").to_string();
     let root = make_temp_sessions_root();
     let log_dir = root.join("sess-staged").join("log");
     fs::create_dir_all(&log_dir).unwrap();
-    let log_file = log_dir.join("acp-server-20261221-200000.log");
+    let log_file = log_dir.join(format!("acp-server-{file_stamp}.log"));
     crate::config::atomic_write_text_safe(
         &log_file,
-        "E1221 20:05:10.000000 1 aicode.go:1] AICode rejected request with LOCATION_NOT_ELIGIBLE\n",
+        &format!("{glog_minute}:10.000000 1 aicode.go:1] AICode rejected request with LOCATION_NOT_ELIGIBLE\n"),
         "写入第一条 400 日志失败",
     )
     .unwrap();
@@ -806,10 +812,10 @@ fn r2_p1_4_iso_log_level_variants_rejected_and_staged_bucket_not_consumed_on_dis
     assert_eq!(staged1.len(), 1);
     assert!(state.seen_minute_buckets.is_empty(), "暂存扫描不得提前消费去重桶");
 
-    // 模拟二次复核失败丢弃 staged1（不调用 commit_seen_minute_buckets），同分钟 20:05 紧随写入真实 400
+    // 模拟二次复核失败丢弃 staged1（不调用 commit_seen_minute_buckets），同分钟紧随写入真实 400
     {
         let mut f = fs::OpenOptions::new().append(true).open(&log_file).unwrap();
-        writeln!(f, "E1221 20:05:42.000000 1 aicode.go:1] AICode rejected request with LOCATION_NOT_ELIGIBLE").unwrap();
+        writeln!(f, "{glog_minute}:42.000000 1 aicode.go:1] AICode rejected request with LOCATION_NOT_ELIGIBLE").unwrap();
     }
     let staged2 = scan_agy_logs_staged_in_roots(std::slice::from_ref(&root), &mut state, now_unix);
     assert_eq!(staged2.len(), 1, "上次丢弃未提交去重桶，同分钟紧随真实 400 必须命中");
@@ -819,7 +825,7 @@ fn r2_p1_4_iso_log_level_variants_rejected_and_staged_bucket_not_consumed_on_dis
     commit_seen_minute_buckets(&mut state, &buckets, now_unix);
     {
         let mut f = fs::OpenOptions::new().append(true).open(&log_file).unwrap();
-        writeln!(f, "E1221 20:05:55.000000 1 aicode.go:1] AICode rejected request with LOCATION_NOT_ELIGIBLE").unwrap();
+        writeln!(f, "{glog_minute}:55.000000 1 aicode.go:1] AICode rejected request with LOCATION_NOT_ELIGIBLE").unwrap();
     }
     let staged3 = scan_agy_logs_staged_in_roots(std::slice::from_ref(&root), &mut state, now_unix);
     assert!(staged3.is_empty(), "已提交去重桶后，同分钟后续重复 400 应被去重");
