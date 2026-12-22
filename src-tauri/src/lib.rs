@@ -13,6 +13,7 @@ pub mod mihomo;
 pub mod preflight;
 pub mod process;
 pub mod protocol;
+mod proxy_profile;
 pub mod rollback;
 pub mod snapshot_store;
 pub mod startup_audit;
@@ -1920,8 +1921,13 @@ async fn safe_launch_claude(
     window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
+    proxy_profile: Option<proxy_profile::ProxyProfile>,
 ) -> Result<String, String> {
     ensure_main_window_caller(&window, "safe_launch_claude")?;
+    if let Some(profile) = proxy_profile {
+        let _gate = state.preflight_gate.lock().await;
+        return proxy_profile::alternate_launch(profile).await;
+    }
     let audit_prog = get_deep_audit_progress();
     if audit_prog.running {
         let msg = format!(
@@ -2048,6 +2054,12 @@ async fn safe_launch_claude(
         release_kill_hold_internal(&app, &state, "安全启动 Claude 复核通过，优雅释放防复活盯防锁");
         Ok("全部必须项复核通过。".into())
     }
+}
+
+#[tauri::command]
+async fn inspect_proxy_profile(window: tauri::WebviewWindow, profile: proxy_profile::ProxyProfile) -> Result<proxy_profile::ProxyReport, String> {
+    ensure_main_window_caller(&window, "inspect_proxy_profile")?;
+    Ok(proxy_profile::inspect(profile).await)
 }
 
 #[tauri::command]
@@ -9441,6 +9453,7 @@ pub fn run() {
             fix_preflight_item,
             one_click_fix_all,
             safe_launch_claude,
+            inspect_proxy_profile,
             get_nodes_and_quality,
             verify_agy_for_current_node,
             clear_agy_infer_restriction,

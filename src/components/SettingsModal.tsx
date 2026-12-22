@@ -24,6 +24,7 @@ import {
   OFFICIAL_GITHUB_REPO_URL,
 } from "@/lib/protocol";
 import { useGuardStore } from "@/stores/guardStore";
+import { ProxyDiagnostics } from "@/components/settings/ProxyDiagnostics";
 import type {
   AppConfig,
   BackupInfo,
@@ -1925,6 +1926,7 @@ export function SettingsModal() {
                     </div>
                   </div>
 
+                  <ProxyDiagnostics />
                   {/* 2. 中间：Clash Verge Rev 代理核心（自动识别已安装/未安装：仅未安装显示「下载安装」，已安装未运行显示「启动 Clash」） */}
                   <div>
                     <div className="s-sec-hd">
