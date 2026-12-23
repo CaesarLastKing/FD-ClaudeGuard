@@ -10,6 +10,7 @@ import {
 } from "@/lib/ipcSanitize";
 import { DIAG_MANIFEST_MAGIC, FULL_AUDIT_INTERVAL_MS } from "@/lib/protocol";
 import type { InstallUpdateOutcome } from "@/stores/guardHelpers";
+import type { ProxyProfile, ProxyReport } from "@/types/proxyProfile";
 import type {
   AccountAuditActionResult,
   AccountAuditReport,
@@ -467,6 +468,9 @@ const MOCK_CLEANED_CATS = new Set<string>();
 const MOCK_ACKED_LOG_IDS = new Set<string>();
 
 export const ipc = {
+  inspectProxyProfile(profile: ProxyProfile): Promise<ProxyReport> {
+    return invoke<ProxyReport>("inspect_proxy_profile", { profile });
+  },
   async getConfig(): Promise<AppConfig> {
     if (!isTauriRuntime()) return { ...memoryConfig };
     return invoke<AppConfig>("get_config");
@@ -684,11 +688,11 @@ export const ipc = {
     return { ...res, report: normalizePreflightReport(res.report), snapshot: normalizeGuardSnapshot(res.snapshot) };
   },
 
-  async safeLaunchClaude(): Promise<string> {
+  async safeLaunchClaude(proxyProfile?: ProxyProfile): Promise<string> {
     if (!isTauriRuntime()) {
       throw new Error("请在桌面客户端中通过全部必须项实测后启动 Claude");
     }
-    return invoke<string>("safe_launch_claude");
+    return invoke<string>("safe_launch_claude", { proxyProfile });
   },
 
   async getNodesAndQuality(force = false): Promise<NodeReport> {

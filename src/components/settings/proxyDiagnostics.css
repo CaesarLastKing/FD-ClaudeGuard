@@ -1,0 +1,56 @@
+.proxy-diagnostics {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.proxy-diagnostics .s-sec-hd {
+  margin-bottom: 0;
+}
+
+.proxy-diagnostics .s-row-desc {
+  margin: 0;
+}
+
+.proxy-diagnostics-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+
+.proxy-diagnostics-fields label {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 140px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.proxy-diagnostics-fields :is(input, select) {
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  color: inherit;
+}
+
+.proxy-diagnostics-results {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.proxy-diagnostics-results li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+}
