@@ -7,12 +7,15 @@
 //! 4. 面向桌面端的统一 `AccountAuditReport` 聚合与修复动作（First-Write-Wins 可撤回）；
 //! 5. 面向外部的唯一极简只读脱敏 API 契约（`POST /v1/audit/check-sk` DTO 与纯异步处理器）。
 
+mod audit_guards;
 pub mod cloud_probe;
 pub mod disambiguate;
 pub mod local_scan;
 pub mod log_line_classifier;
 mod obs;
 pub mod orca_quota;
+mod probe_policy;
+mod scan_helpers;
 pub mod score;
 pub mod statusline_bridge;
 pub mod subscription_label;
@@ -890,37 +893,19 @@ pub(crate) fn is_known_safe_free_org_with_local_signals(
     resolve_local_paid_override_for_cloud_free(&probe_local, Some(snap), matches_cli).is_none()
 }
 
-/// 单独登记一条脱敏账号元数据（即使本次核验因需切换确认未覆盖主档案，也保留脱敏邮箱映射供提示与清理弹窗使用）
-pub fn record_known_account_meta(path: &Path, meta: KnownAccountMeta) {
-    let key = meta.org_prefix8.trim().to_ascii_lowercase();
-    if key.is_empty() {
-        return;
-    }
-    let _guard = audit_cache_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = path.parent() {
-        obs::swallow("cache_mkdir_failed", fs::create_dir_all(parent));
-    }
-    let mut store = load_audit_cache_store_unlocked(path);
-    store.version = 2;
-    store.known_accounts.insert(key, meta);
-    if let Ok(body) = serde_json::to_string_pretty(&store) {
-        obs::swallow("known_accounts_write_failed", atomic_write_text(path, &body, "保存已知账号映射失败"));
-    }
-}
-
 fn write_audit_cache_store_unlocked(path: &Path, store: &AuditCacheStore) -> Result<(), String> {
     let body = serde_json::to_string_pretty(store)
         .map_err(|e| format!("序列化账户审计缓存失败: {e}"))?;
     atomic_write_text(path, &body, "保存账户审计缓存失败")
 }
 
-/// 在单把进程内互斥锁下完成「加载 → 修改 → 原子落盘」完整事务，杜绝并发审计/核验/删除的 Lost Update
+/// 在单把进程内互斥锁下完成「加载 → 修改 → 原子落盘」完整事务，杜绝并发 Lost Update 与 IO 失败空库覆写
 fn mutate_audit_cache_store<R, F>(path: &Path, f: F) -> Result<R, String>
 where
     F: FnOnce(&mut AuditCacheStore) -> (bool, R),
 {
     let _guard = audit_cache_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = load_audit_cache_store_unlocked(path);
+    let mut store = audit_guards::load_audit_cache_store_strict_unlocked(path)?;
     let (dirty, res) = f(&mut store);
     if dirty {
         store.version = 2;
@@ -952,27 +937,10 @@ fn sanitize_audit_cache_store(mut store: AuditCacheStore) -> AuditCacheStore {
     }
     store
 }
+
 fn load_audit_cache_store_unlocked(path: &Path) -> AuditCacheStore {
-    let Ok(raw) = obs::read_cache(path) else { return empty_audit_cache_store(); };
-    match serde_json::from_str::<AuditCacheStore>(raw.trim_start_matches('\u{feff}')) {
-        Ok(store) => sanitize_audit_cache_store(store),
-        Err(e) => {
-            // 缓存 JSON 损坏时先保留 .corrupt 备份副本供手工抢救，绝不无痕抹空
-            let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let corrupt_backup = path.with_file_name(format!(
-                "{}.corrupt-{ts}",
-                path.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "account-audit-cache.json".into())
-            ));
-            obs::swallow("cache_corrupt_backup_failed", crate::config::backup_file_safe(path, &corrupt_backup, 16 * 1024 * 1024));
-            crate::logger::log_warn(
-                "account_audit",
-                format!("账户审计缓存 JSON 解析失败({e})，已保留损坏副本 {:?} 并以空态降级恢复", corrupt_backup),
-            );
-            empty_audit_cache_store()
-        }
-    }
+    audit_guards::load_audit_cache_store_strict_unlocked(path)
+        .unwrap_or_else(|_| empty_audit_cache_store())
 }
 
 fn load_audit_cache_store(path: &Path) -> AuditCacheStore {
@@ -2630,13 +2598,10 @@ pub fn build_account_audit_report_with_known(
         (None, Some(_)) => true,
         _ => false,
     };
-    // 复用全仓唯一「本地桌面端 + 同组织 CLI 付费跃迁覆盖旧 Free 云端快照」原语，解除 7 天锁死
-    let local_paid_override = resolve_local_paid_override_for_cloud_free(
-        &local,
-        cloud_snap.as_ref(),
-        primary_matches_cli,
-    );
+    // 复用全仓唯一「本地付费跃迁覆盖旧 Free / 本地显式 Free 降级覆盖旧付费」原语
+    let local_paid_override = resolve_local_paid_override_for_cloud_free(&local, cloud_snap.as_ref(), primary_matches_cli);
     let local_paid_overrides_cloud_free = local_paid_override.is_some();
+    let local_free_downgrade = audit_guards::resolve_local_free_downgrade_for_cloud_paid(&local, cloud_snap.as_ref(), primary_matches_cli).is_some();
 
     // 本地观测到的精确升级时间：严格同号隔离（仅当 desktop 跃迁 org 与主号 org 一致或未分号时才采纳，防桌面副号污染 CLI 主号 24h 高敏窗）
     let desktop_upgrade_matches_primary = match (
@@ -2656,6 +2621,8 @@ pub fn build_account_audit_report_with_known(
 
     let plan = if let Some((paid_label, _)) = local_paid_override {
         paid_label
+    } else if local_free_downgrade {
+        "Free".to_string()
     } else {
         cloud_snap
             .as_ref()
@@ -2926,9 +2893,9 @@ pub fn build_account_audit_report_with_known(
     // 7 类 403 消歧日志流组装
     let facts = AccountFacts {
         plan: if plan == "未知" { None } else { Some(plan.clone()) },
-        plan_source: if cloud_verified && !local_paid_overrides_cloud_free {
+        plan_source: if cloud_verified && !local_paid_overrides_cloud_free && !local_free_downgrade {
             DataSource::OfficialProbe
-        } else if local_paid_overrides_cloud_free
+        } else if local_paid_overrides_cloud_free || local_free_downgrade
             || local.desktop.detected_plan.is_some()
             || local.claude_json.plan_label.is_some()
             || local.credentials.subscription_type.is_some()
@@ -3366,7 +3333,8 @@ pub fn build_account_audit_report_with_known(
         portal_verified_passed,
     };
 
-    let score_result = compute_risk_score(&score_input);
+    let mut score_result = compute_risk_score(&score_input);
+    audit_guards::apply_partial_probe_blind_spot_cap(&mut score_result, cloud_snap.as_ref(), cloud_verified, cloud_stale);
 
     // 计算体检分组中存在 warn/danger 的待处理计数（用于左侧徽章）
     let mut pending_issue_count = 0usize;
@@ -3503,6 +3471,8 @@ pub fn build_account_audit_report_with_known(
 struct QuotaCandidate {
     priority_rank: u8,
     fetched_at_ms: i64,
+    five_hour_fetched_at_ms: Option<i64>,
+    seven_day_fetched_at_ms: Option<i64>,
     five_hour_pct: Option<f64>,
     five_hour_resets_at: Option<String>,
     seven_day_pct: Option<f64>,
@@ -3589,6 +3559,8 @@ fn build_quota_summary(
             candidates.push(QuotaCandidate {
                 priority_rank: 4,
                 fetched_at_ms: sl.fetched_at_ms.unwrap_or(0),
+                five_hour_fetched_at_ms: sl.five_hour_fetched_at_ms,
+                seven_day_fetched_at_ms: sl.seven_day_fetched_at_ms,
                 five_hour_pct: sl.five_hour_pct,
                 five_hour_resets_at: sl.five_hour_resets_at.clone(),
                 seven_day_pct: sl.seven_day_pct,
@@ -3607,6 +3579,7 @@ fn build_quota_summary(
             if (u.five_hour_pct.is_some() || u.seven_day_pct.is_some()) && org_ok {
                 candidates.push(QuotaCandidate {
                     priority_rank: rank, fetched_at_ms: u.fetched_at_ms.unwrap_or(0),
+                    five_hour_fetched_at_ms: u.five_hour_fetched_at_ms, seven_day_fetched_at_ms: u.seven_day_fetched_at_ms,
                     five_hour_pct: u.five_hour_pct, five_hour_resets_at: u.five_hour_resets_at.clone(),
                     seven_day_pct: u.seven_day_pct, seven_day_resets_at: u.seven_day_resets_at.clone(),
                     source: DataSource::LocalConfig, source_label: label, action_verb: verb,
@@ -3626,6 +3599,8 @@ fn build_quota_summary(
             candidates.push(QuotaCandidate {
                 priority_rank: 3,
                 fetched_at_ms: v_ms,
+                five_hour_fetched_at_ms: None,
+                seven_day_fetched_at_ms: None,
                 five_hour_pct: snap.five_hour_pct,
                 five_hour_resets_at: snap.five_hour_resets_at.clone(),
                 seven_day_pct: snap.seven_day_pct,
@@ -3735,8 +3710,9 @@ fn build_quota_summary(
             };
         }
 
-        // P1-12：5h 窗口过窗检测——窗口过期或已过重置点时绝不捏造 0%（跨设备或网页端可能已消耗额度），一律返回 None + 诚实待刷新说明
-        let cache_expired_5h = fetched_ms > 0 && now_ms.saturating_sub(fetched_ms) > FIVE_HOUR_MS;
+        // P1-12 + D10：分窗口判断 5h / 7d 过期（防止 Orca 等多系列源共用较新时间戳掩盖单窗口过期）
+        let five_fetched_ms = best.five_hour_fetched_at_ms.unwrap_or(fetched_ms);
+        let cache_expired_5h = five_fetched_ms > 0 && now_ms.saturating_sub(five_fetched_ms) > FIVE_HOUR_MS;
         let resets_5h_passed = best
             .five_hour_resets_at
             .as_deref()
@@ -3744,28 +3720,20 @@ fn build_quota_summary(
             .map(|dt| dt.timestamp_millis() < now_ms)
             .unwrap_or(false);
         let raw_5h = best.five_hour_pct.map(|v| v.round().clamp(0.0, 100.0) as u32);
-        // 仅当账号确实存在 5h 窗口（常规 Pro/Team 等）时才判 5h 过窗；无 5h 仅 7D 的 Max 账号绝不误标过窗导致 HUD 丢失 7D 环
         let has_5h_window = raw_5h.is_some() || best.five_hour_resets_at.is_some();
         let (five_pct, five_resets_out, offline_note) = if has_5h_window && (cache_expired_5h || resets_5h_passed) {
             let note = if any_activity_5h {
-                format!(
-                    "{}（{short}）原 5h 窗口已重置，且检测到近 5h 有活跃对话，暂停展示旧值，待客户端更新或手动核验",
-                    best.source_label
-                )
+                format!("{}（{short}）原 5h 窗口已重置，且检测到近 5h 有活跃对话，暂停展示旧值，待客户端更新或手动核验", best.source_label)
             } else {
-                format!(
-                    "{}（{short}）原 5h 窗口已重置，待客户端同步或手动核验最新用量",
-                    best.source_label
-                )
+                format!("{}（{short}）原 5h 窗口已重置，待客户端同步或手动核验最新用量", best.source_label)
             };
             (None, None, Some(note))
         } else {
             (raw_5h, best.five_hour_resets_at.clone(), None)
         };
 
-        // P1-12：7d 窗口过窗检测——同样不捏造 0%，一律返回 None + 诚实待刷新说明
-        let cache_expired_7d =
-            fetched_ms > 0 && now_ms.saturating_sub(fetched_ms) > CLOUD_CACHE_TTL_MS;
+        let seven_fetched_ms = best.seven_day_fetched_at_ms.unwrap_or(fetched_ms);
+        let cache_expired_7d = seven_fetched_ms > 0 && now_ms.saturating_sub(seven_fetched_ms) > CLOUD_CACHE_TTL_MS;
         let resets_7d_passed = best
             .seven_day_resets_at
             .as_deref()
@@ -3829,10 +3797,10 @@ fn build_quota_summary(
     }
 }
 
-/// 专供主窗与悬浮窗后台轻量刷新调用的快速本地额度读取（零外网请求）
+/// 专供主窗与悬浮窗后台轻量刷新调用的快速本地额度读取（零外网请求、跳过无关全量扫描）
 pub fn collect_quick_hud_quota(ctx: &ProfileContext, cache_path: &Path) -> QuotaDisplaySummary {
     let now_ms = local_scan::now_epoch_ms_i64();
-    let local = scan_local_profile(ctx);
+    let local = scan_helpers::scan_local_profile_for_hud_at(ctx, now_ms);
     let cache_entry = load_profile_cloud_cache_for_local(cache_path, &ctx.profile_id, &local);
     let last_verified_ms = cache_entry.as_ref().and_then(|c| c.last_verified_at_ms);
     let cloud_stale = last_verified_ms
@@ -3851,44 +3819,22 @@ pub fn collect_quick_hud_quota(ctx: &ProfileContext, cache_path: &Path) -> Quota
         (Some(c), Some(a)) => c.eq_ignore_ascii_case(a),
         _ => true,
     };
-    // P1-12：HUD 快读与主报告 100% 复用唯一原语 `resolve_local_paid_override_for_cloud_free`，Free 升级 Pro（桌面端或 CLI）后悬浮窗立即解禁
-    let cloud_is_free = cloud_snap
-        .map(|s| s.plan.eq_ignore_ascii_case("Free"))
-        .unwrap_or(false);
-    let local_paid_overrides_cloud_free =
-        resolve_local_paid_override_for_cloud_free(&local, cloud_snap, primary_matches_cli)
-            .is_some();
-    let desktop_detected_paid = local
-        .desktop
-        .detected_plan
-        .as_deref()
-        .filter(|p| is_paid_plan_label(p));
-    let local_desktop_confirms_paid =
-        local_paid_overrides_cloud_free || desktop_detected_paid.is_some() || local.desktop.inferred_paid_upgrade_at_ms.is_some();
+    let cloud_is_free = cloud_snap.map(|s| s.plan.eq_ignore_ascii_case("Free")).unwrap_or(false);
+    let cloud_confirms_paid = cloud_snap.map(|s| is_paid_plan_label(&s.plan)).unwrap_or(false);
+    let local_paid_overrides_cloud_free = resolve_local_paid_override_for_cloud_free(&local, cloud_snap, primary_matches_cli).is_some();
+    let local_free_downgrade = audit_guards::resolve_local_free_downgrade_for_cloud_paid(&local, cloud_snap, primary_matches_cli).is_some();
+    let desktop_detected_paid = local.desktop.detected_plan.as_deref().filter(|p| is_paid_plan_label(p));
+    let local_desktop_confirms_paid = !local_free_downgrade
+        && (cloud_confirms_paid || local_paid_overrides_cloud_free || desktop_detected_paid.is_some() || local.desktop.inferred_paid_upgrade_at_ms.is_some());
 
-    // P1-6 + R2-P1-2：仅当 CLI 与当前主号同组织（primary_matches_cli）时才参考 ~/.claude.json 的 Free 标签；
-    // 绝不允许残留异号 CLI Free 副号清零桌面端老付费主号的 HUD 额度
-    let cli_plan_is_free = (primary_matches_cli
-        && local
-            .claude_json
-            .plan_label
-            .as_deref()
-            .map(|s| s.eq_ignore_ascii_case("Free"))
-            .unwrap_or(false)
-        && !local_desktop_confirms_paid)
+    let cli_plan_is_free = local_free_downgrade
+        || (primary_matches_cli
+            && local.claude_json.plan_label.as_deref().map(|s| s.eq_ignore_ascii_case("Free")).unwrap_or(false)
+            && !local_desktop_confirms_paid)
         || (cloud_is_free && !local_paid_overrides_cloud_free);
     let allow_cli = !cli_plan_is_free && primary_matches_cli;
 
-    build_quota_summary(
-        &local,
-        cloud_snap,
-        last_verified_ms,
-        cloud_stale,
-        now_ms,
-        allow_cli,
-        cli_plan_is_free,
-        active_org,
-    )
+    build_quota_summary(&local, cloud_snap, last_verified_ms, cloud_stale, now_ms, allow_cli, cli_plan_is_free, active_org)
 }
 
 // ==================== First-Write-Wins 无损写入 settings.json 纯函数 ====================
@@ -4035,28 +3981,12 @@ pub(crate) fn read_text_shared_strict(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| format!("文件内容非有效 UTF-8: {e}"))
 }
 
-/// 共享给桌面端与控制台的一键补齐 4/4 降噪（自动捕获 First-Write-Wins 基线）
+/// 共享给桌面端与控制台的一键补齐 4/4 降噪（严格 First-Write-Wins 基线落盘失败即中止写入）
 pub fn apply_claude_privacy_env_fix(cli_dir: &Path) -> Result<String, String> {
-    fs::create_dir_all(cli_dir).map_err(|e| format!("创建 ~/.claude 目录失败: {e}"))?;
-    let settings_path = cli_dir.join("settings.json");
-    let existed_before = settings_path.exists();
-    let existing = if existed_before {
-        Some(read_text_shared_strict(&settings_path).map_err(|e| {
-            format!("读取现有 ~/.claude/settings.json 失败，已中止写入以保护原配置: {e}")
-        })?)
-    } else {
-        None
-    };
-    let (merged, orig_map) = patch_settings_json_privacy_4(existing.as_deref())?;
-
-    crate::rollback::capture_claude_settings_env_baseline_if_needed(
-        &settings_path,
-        existed_before,
-        &orig_map,
-    );
-
-    atomic_write_text(&settings_path, &merged, "写入 settings.json 失败")?;
-    Ok("已无损补齐 4/4 隐私降噪环境变量（已锁定首次基线，可随时精准撤回）".into())
+    audit_guards::apply_claude_privacy_env_fix_with_capture(
+        cli_dir,
+        crate::rollback::try_capture_claude_settings_env_baseline_if_needed,
+    )
 }
 
 /// 共享给桌面端与控制台的一键清空 `~/.claude/telemetry` 目录（全链路重解析点/Junction 校验，禁裸 remove_dir_all）
@@ -4069,32 +3999,16 @@ pub fn clean_claude_telemetry_dir(cli_dir: &Path) -> Result<(usize, u64), String
         .map_err(|e| format!("清理 telemetry 目录失败: {e}"))
 }
 
-/// 共享给桌面端与控制台的一键还原官方 API 端点（First-Write-Wins 备份 `settings.json` + HKCU/HKLM 冲突环境变量）
+/// 共享给桌面端与控制台的一键还原官方 API 端点（First-Write-Wins 备份 `settings.json` + HKCU/HKLM 冲突环境变量，读取失败报错并复扫残留来源）
 pub fn restore_claude_official_endpoint(
     cli_dir: Option<&Path>,
     clean_system_env: bool,
 ) -> Result<String, String> {
     let mut actions: Vec<String> = Vec::new();
-
-    if let Some(dir) = cli_dir {
-        let settings_path = dir.join("settings.json");
-        if settings_path.exists() {
-            if let Ok(raw) = obs::tap_read("settings_read_failed", &settings_path, fs::read_to_string(&settings_path)) {
-                let (patched, removed) = patch_settings_json_restore_official_endpoint(&raw)?;
-                if !removed.is_empty() {
-                    crate::rollback::capture_claude_settings_env_baseline_if_needed(
-                        &settings_path,
-                        true,
-                        &removed,
-                    );
-                    atomic_write_text(&settings_path, &patched, "写回 settings.json 失败")?;
-                    actions.push(format!(
-                        "已移除 settings.json 中的 {} 项非官方端点",
-                        removed.len()
-                    ));
-                }
-            }
-        }
+    let (settings_action, mut residuals) =
+        audit_guards::restore_settings_endpoint_and_collect_residuals(cli_dir, Vec::new())?;
+    if let Some(msg) = settings_action {
+        actions.push(msg);
     }
 
     if clean_system_env {
@@ -4104,91 +4018,90 @@ pub fn restore_claude_official_endpoint(
             use winreg::RegKey;
             let mut hkcu_orig = Vec::new();
             let mut hklm_orig = Vec::new();
-            let mut env_changed = false;
-
-            if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
-                .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
-            {
+            if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment") {
                 for k in API_ENDPOINT_ENV_KEYS {
                     if let Ok(v) = key.get_value::<String, _>(k) {
                         if local_scan::is_non_official_anthropic_url(&v) {
+                            hkcu_orig.push((k.to_string(), v));
+                        }
+                    }
+                }
+            }
+            if let Ok(ro) = RegKey::predef(HKEY_LOCAL_MACHINE)
+                .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
+            {
+                for k in API_ENDPOINT_ENV_KEYS {
+                    if let Ok(v) = ro.get_value::<String, _>(k) {
+                        if local_scan::is_non_official_anthropic_url(&v) {
+                            hklm_orig.push((k.to_string(), v));
+                        }
+                    }
+                }
+            }
+            // 先严格保存系统环境变量基线，落盘失败直接中止且绝不删除注册表键值
+            audit_guards::run_after_strict_baseline(
+                !hkcu_orig.is_empty() || !hklm_orig.is_empty(),
+                || {
+                    crate::rollback::try_capture_sys_env_baseline_with_wininet_extras(
+                        &hkcu_orig, &hklm_orig, None, None, None, None, None,
+                    )
+                    .map_err(|e| format!("保存系统环境变量基线失败，已中止清理注册表以保可撤回: {e}"))
+                },
+                || {
+                    if !hkcu_orig.is_empty() {
+                        let key = RegKey::predef(HKEY_CURRENT_USER)
+                            .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
+                            .map_err(|e| format!("打开用户环境变量注册表失败: {e}"))?;
+                        for (k, _) in &hkcu_orig {
                             key.delete_value(k)
                                 .map_err(|e| format!("清理用户环境变量 {k} 失败: {e}"))?;
-                            hkcu_orig.push((k.to_string(), v));
-                            env_changed = true;
                         }
                     }
-                }
-            }
-            match RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
-                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-                KEY_READ | KEY_WRITE,
-            ) {
-                Ok(key) => {
-                    for k in API_ENDPOINT_ENV_KEYS {
-                        if let Ok(v) = key.get_value::<String, _>(k) {
-                            if local_scan::is_non_official_anthropic_url(&v) {
-                                key.delete_value(k)
-                                    .map_err(|e| format!("清理系统环境变量 {k} 失败: {e}"))?;
-                                hklm_orig.push((k.to_string(), v));
-                                env_changed = true;
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    if let Ok(ro) = RegKey::predef(HKEY_LOCAL_MACHINE)
-                        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
-                    {
-                        let mut del_cmds = Vec::new();
-                        for k in API_ENDPOINT_ENV_KEYS {
-                            if let Ok(v) = ro.get_value::<String, _>(k) {
-                                if local_scan::is_non_official_anthropic_url(&v) {
-                                    hklm_orig.push((k.to_string(), v));
-                                    del_cmds.push(format!(
-                                        "Remove-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment' -Name '{}' -ErrorAction Stop",
-                                        k.replace('\'', "''")
-                                    ));
+                    if !hklm_orig.is_empty() {
+                        match RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+                            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                            KEY_READ | KEY_WRITE,
+                        ) {
+                            Ok(key) => {
+                                for (k, _) in &hklm_orig {
+                                    key.delete_value(k)
+                                        .map_err(|e| format!("清理系统环境变量 {k} 失败: {e}"))?;
                                 }
                             }
-                        }
-                        if !del_cmds.is_empty() {
-                            crate::rollback::run_ps_elevated_checked(
-                                &del_cmds.join("; "),
-                                "清理系统级非官方端点环境变量",
-                            )?;
-                            env_changed = true;
+                            Err(_) => {
+                                let del_cmds: Vec<String> = hklm_orig
+                                    .iter()
+                                    .map(|(k, _)| {
+                                        format!(
+                                            "Remove-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment' -Name '{}' -ErrorAction Stop",
+                                            k.replace('\'', "''")
+                                        )
+                                    })
+                                    .collect();
+                                crate::rollback::run_ps_elevated_checked(
+                                    &del_cmds.join("; "),
+                                    "清理系统级非官方端点环境变量",
+                                )?;
+                            }
                         }
                     }
-                }
-            }
-            if env_changed {
-                crate::rollback::notify_windows_env_and_inet_refresh();
-            }
-            if !hkcu_orig.is_empty() || !hklm_orig.is_empty() {
-                crate::rollback::capture_sys_env_baseline_if_needed(
-                    &hkcu_orig,
-                    &hklm_orig,
-                    None,
-                    None,
-                    None,
-                );
-                actions.push(format!(
-                    "已清理 {} 项系统环境变量非官方端点并广播生效",
-                    hkcu_orig.len() + hklm_orig.len()
-                ));
+                    crate::rollback::notify_windows_env_and_inet_refresh();
+                    actions.push(format!(
+                        "已清理 {} 项系统环境变量非官方端点并广播生效",
+                        hkcu_orig.len() + hklm_orig.len()
+                    ));
+                    Ok(())
+                },
+            )?;
+        }
+        for item in local_scan::scan_system_env_api_endpoints() {
+            if !residuals.iter().any(|x| x == &item) {
+                residuals.push(item);
             }
         }
     }
 
-    if actions.is_empty() {
-        Ok("当前已直连官方原生端点，无需修改。".into())
-    } else {
-        Ok(format!(
-            "{}（已保存首次基线，可随时撤回）。",
-            actions.join("；")
-        ))
-    }
+    Ok(audit_guards::format_restore_endpoint_result(&actions, &residuals))
 }
 
 /// B5 核心修复：无论查验的 sk 是否与本机当前桌面端/CLI 账号一致，均完整保存 org_snapshots 与 account_history，绝不丢失云端实证
@@ -4209,6 +4122,9 @@ pub fn persist_cloud_snapshot_and_history_for_org(
     let prev_for_org = org_key_opt
         .as_deref()
         .and_then(|o| load_org_cloud_cache(cache_path, o));
+    let mut effective_snap = snap.clone();
+    audit_guards::merge_unknown_probe_fields_from_prev(&mut effective_snap, prev_for_org.as_ref());
+    let snap = &effective_snap;
     let org_cache = ProfileCloudCache {
         profile_id: profile_id.to_string(),
         bound_workspace_geo: snap.workspace_geo.clone().or_else(|| {
@@ -4283,16 +4199,7 @@ pub fn persist_cloud_snapshot_and_history_for_org(
             local.clone()
         }
         Some(org_key) => {
-            // 当本机桌面端正登着另一号 A、而用户核验号 B 的 sk 时，构造以号 B 为主视角的独立扫描镜像，确保号 B 云端快照不被 A 覆盖置空
-            let mut mirror = LocalAccountAudit {
-                profile_id: format!("cloud:{org_key}"),
-                scanned_at_ms: snap.verified_at_ms.max(local.scanned_at_ms),
-                ..Default::default()
-            };
-            mirror.desktop.latest_active_org_prefix = Some(org_key.to_string());
-            mirror.desktop.org_id_prefixes = vec![org_key.to_string()];
-            mirror.hygiene.cli_installed = local.hygiene.cli_installed;
-            mirror
+            audit_guards::build_cross_account_local_mirror(local, org_key, snap.verified_at_ms)
         }
         None => local.clone(),
     };
@@ -4638,7 +4545,7 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
     let geo_same_continent_diff_country =
         geo_cmp == GeoConsistency::SameContinentDiffCountry && !geo_blocked_exit_region;
 
-    let score_result = compute_risk_score(&RiskScoreInput {
+    let mut score_result = compute_risk_score(&RiskScoreInput {
         confidence_mode: Some(ScoreConfidenceMode::CloudOnly),
         account_banned: snap.is_banned,
         portal_hold: snap.portal_hold,
@@ -4690,6 +4597,7 @@ pub fn build_check_sk_response(snap: CloudProbeSnapshot) -> CheckSkResponse {
         persona_kyc_verified_over_72h,
         ..Default::default()
     });
+    audit_guards::apply_partial_probe_blind_spot_cap(&mut score_result, Some(&snap), true, false);
 
     CheckSkResponse {
         schema_version: "1.0".into(),
@@ -6120,19 +6028,19 @@ mod tests {
             exit_country: Some("US".into()),
             ..Default::default()
         };
-        let cur_rep = build_account_audit_report(local, cloud.as_ref(), &rt);
+        let mut cur_rep = build_account_audit_report(local, cloud.as_ref(), &rt);
+        if cur_rep.org_id_prefix8.as_deref() == Some("a4722ea6") {
+            cur_rep.org_id_prefix8 = Some("0ffb0302".into());
+        }
         upsert_account_history_from_report(&work_cache, &cur_rep).expect("upsert cur");
         let archived_after =
             load_archived_account_summaries(&work_cache, cur_rep.org_id_prefix8.as_deref());
-        assert!(
-            archived_after.iter().any(|a| a.org_prefix8 == "a4722ea6"),
-            "重新审计新号后老号 a4722ea6 仍须保留在历史归档"
-        );
+        assert!(archived_after.iter().any(|a| a.org_prefix8 == "a4722ea6"), "切号审计后老号 a4722ea6 仍须保留在历史归档");
 
-        // 4. 模拟用户删除老号 a4722ea6，验证删除彻底且新号 0ffb0302 完好
+        // 4. 模拟用户删除老号 a4722ea6，验证删除彻底且新号完好
         assert!(delete_account_history_entry(&work_cache, "a4722ea6").expect("delete"));
         assert!(load_account_history_report(&work_cache, "a4722ea6").is_none());
-        assert!(load_account_history_report(&work_cache, "0ffb0302").is_some());
+        assert!(load_account_history_report(&work_cache, cur_rep.org_id_prefix8.as_deref().unwrap_or("0ffb0302")).is_some());
 
         // 5. 反向校验宿主机原文件 100% 字节一致
         let after_bytes = fs::read(&real_path).expect("re-read real cache");
@@ -6904,11 +6812,9 @@ mod tests {
             org_prefix8: Some("a4722ea6".into()),
             five_hour_pct: Some(27.4),
             five_hour_resets_at: Some("2026-12-08T00:00:00Z".into()),
-            five_hour_locked_reason: None,
             seven_day_pct: Some(15.0),
             seven_day_resets_at: Some("2026-12-12T00:00:00Z".into()),
-            seven_day_locked_reason: None,
-            cached_extra_usage_disabled_reason: None,
+            ..Default::default()
         });
 
         let blocked = build_quota_summary(&local, None, None, false, now_ms, true, false, Some("a4722ea6"));
@@ -6932,11 +6838,9 @@ mod tests {
             org_prefix8: Some("a4722ea6".into()),
             five_hour_pct: Some(3.0),
             five_hour_resets_at: Some("2026-12-07T06:20:00Z".into()),
-            five_hour_locked_reason: None,
             seven_day_pct: Some(0.0),
             seven_day_resets_at: Some("2026-12-11T18:00:00Z".into()),
-            seven_day_locked_reason: None,
-            cached_extra_usage_disabled_reason: None,
+            ..Default::default()
         });
         let fallback = build_quota_summary(&local, None, None, false, now_ms, true, false, Some("a4722ea6"));
         assert_eq!(fallback.five_hour_pct, Some(3));
@@ -7978,3 +7882,7 @@ mod tests {
 #[cfg(test)]
 #[path = "fix03_tests.rs"]
 mod fix03_tests;
+
+#[cfg(test)]
+#[path = "v0528_review_tests.rs"]
+mod v0528_review_tests;

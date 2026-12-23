@@ -100,5 +100,6 @@
     "src/pages/ConsolePage.tsx::ConsolePage": 1387,
     "src/pages/LogAnalysisPage.tsx::LogAnalysisPage": 916,
     "src/pages/NodesTrafficPage.tsx::NodesTrafficPage": 1636
-  }
+  },
+  "exemptions": {}
 }

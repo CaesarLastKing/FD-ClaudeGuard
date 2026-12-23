@@ -214,8 +214,31 @@ describe("v0.4.15 上线前红队深度排查核心回归（P0 / P1 全闭环）
 
   it("P1-17：浅色主题禁用 .guard-btn-flat 拥有独立可见边框且不被暗色 :root 规则污染", () => {
     const css = fs.readFileSync(path.resolve(process.cwd(), "src/styles/theme.css"), "utf8");
-    expect(css).not.toMatch(/:root\s+\.guard-btn-flat:disabled/);
-    expect(css).toMatch(/\[data-theme="light"\]\s+\.guard-btn-flat:disabled\s*\{[\s\S]*?border-color:\s*var\(--divider-strong\)/);
+    const styleEl = document.createElement("style");
+    // 剔除 jsdom 不解析的 @import 行，保留其余完整规则交由浏览器 CSS 引擎做真实层叠计算
+    styleEl.textContent = css.replace(/^\s*@import\s+[^;]+;\s*$/gm, "");
+    document.head.appendChild(styleEl);
+
+    const btn = document.createElement("button");
+    btn.className = "guard-btn-flat";
+    btn.disabled = true;
+    document.body.appendChild(btn);
+
+    try {
+      document.documentElement.setAttribute("data-theme", "dark");
+      const darkBorder = window.getComputedStyle(btn).borderColor;
+
+      document.documentElement.setAttribute("data-theme", "light");
+      const lightBorder = window.getComputedStyle(btn).borderColor;
+
+      expect(darkBorder).toBe("rgba(255, 255, 255, 0.09)");
+      expect(lightBorder).toBe("var(--divider-strong)");
+      expect(lightBorder).not.toBe(darkBorder);
+    } finally {
+      btn.remove();
+      styleEl.remove();
+      document.documentElement.setAttribute("data-theme", "dark");
+    }
   });
 
   it("v0.4.23：RiskModal 取消/关闭触发 onCancel 清空敏感草稿，点确认按钮不误触 onCancel", async () => {

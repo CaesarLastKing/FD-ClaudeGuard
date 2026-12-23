@@ -503,44 +503,58 @@ pub fn is_windows_autostart_task_enabled() -> bool {
     false
 }
 
-/// 100% 只读扫描 Windows 开机启动项（Run 注册表含 StartupApproved 禁用位、用户与公共 Startup 目录、计划任务、MSIX StartupTask、Clash verge.yaml）
-/// 铁律：绝不修改、禁用或删除用户的任何启动项，仅如实汇报顺序竞争风险
-pub fn audit_windows_startup_items(guard_boot_enabled: bool) -> StartupAuditReport {
-    // 并发检测 Clash 与 Claude 自启，且全量计划任务枚举最多执行一次并共享结果，消除双次串行 PowerShell 扫描
-    let (clash_source, claude_enabled) = std::thread::scope(|s| {
+/// A8：快速路径启动项只读扫描结果（<30ms，零 PowerShell，超时慢检时完整保留）
+#[derive(Debug, Clone, Default)]
+pub struct FastStartupProbe {
+    pub clash_source: Option<&'static str>,
+    pub claude_enabled: bool,
+}
+
+/// A8：仅执行快速路径扫描（verge.yaml / Run 注册表 / Startup 目录 / MSIX / 精确任务名）
+pub fn probe_windows_startup_fast() -> FastStartupProbe {
+    std::thread::scope(|s| {
         let clash_fast = s.spawn(detect_clash_autostart_fast);
         let claude_fast = s.spawn(detect_claude_autostart_fast);
-        let clash_fast_res = clash_fast.join().unwrap_or_else(|_| { crate::cmd_obs::note("startup_audit", "detect_autostart", "clash_thread_panic", "Clash 自启探测线程 panic"); None });
-        let claude_fast_res = claude_fast.join().unwrap_or_else(|_| { crate::cmd_obs::note("startup_audit", "detect_autostart", "claude_thread_panic", "Claude 自启探测线程 panic"); false });
-
-        if clash_fast_res.is_some() && claude_fast_res {
-            return (clash_fast_res, true);
-        }
-
-        // 仅当至少一方尚未在快速路径（verge.yaml / Run 注册表 / MSIX / 精确任务名）命中时，才执行唯一一次计划任务全量枚举
-        let boot_tasks = enumerate_enabled_boot_scheduled_tasks();
-        let clash_src = clash_fast_res.or_else(|| {
-            if matches_scheduled_task_lines(&boot_tasks, &["clash-verge", "clash verge"]) {
-                Some("scheduled_task")
-            } else {
-                None
-            }
+        let clash_source = clash_fast.join().unwrap_or_else(|_| {
+            crate::cmd_obs::note("startup_audit", "detect_autostart", "clash_thread_panic", "Clash 自启探测线程 panic");
+            None
         });
-        let claude_on = claude_fast_res
-            || matches_scheduled_task_lines(&boot_tasks, &["claude"]);
-        (clash_src, claude_on)
-    });
+        let claude_enabled = claude_fast.join().unwrap_or_else(|_| {
+            crate::cmd_obs::note("startup_audit", "detect_autostart", "claude_thread_panic", "Claude 自启探测线程 panic");
+            false
+        });
+        FastStartupProbe { clash_source, claude_enabled }
+    })
+}
+
+/// A8：根据快检结果与可选慢检计划任务结果构建审计报告；保留快检结果并回报未完成原因。
+pub fn build_startup_audit_from_parts(
+    guard_boot_enabled: bool,
+    fast: &FastStartupProbe,
+    slow_tasks: Result<Option<&[String]>, &str>,
+) -> (StartupAuditReport, Option<String>) {
+    let (clash_source, claude_enabled, incomplete_reason) = match slow_tasks {
+        Ok(Some(tasks)) => {
+            let clash_src = fast.clash_source.or_else(|| {
+                if matches_scheduled_task_lines(tasks, &["clash-verge", "clash verge"]) {
+                    Some("scheduled_task")
+                } else {
+                    None
+                }
+            });
+            let claude_on = fast.claude_enabled || matches_scheduled_task_lines(tasks, &["claude"]);
+            (clash_src, claude_on, None)
+        }
+        Ok(None) => (fast.clash_source, fast.claude_enabled, None),
+        Err(reason) => (fast.clash_source, fast.claude_enabled, Some(reason.to_string())),
+    };
     let clash_enabled = clash_source.is_some();
 
     let entries = vec![
         StartupEntry {
             app: "FD Claude Guard".into(),
             enabled: guard_boot_enabled,
-            risk_level: if guard_boot_enabled {
-                "ok".into()
-            } else {
-                "neutral".into()
-            },
+            risk_level: if guard_boot_enabled { "ok".into() } else { "neutral".into() },
             detail: if guard_boot_enabled {
                 "已通过 Windows 高权限计划任务注册开机自启（开机自动护航）".into()
             } else {
@@ -550,39 +564,50 @@ pub fn audit_windows_startup_items(guard_boot_enabled: bool) -> StartupAuditRepo
         StartupEntry {
             app: "Clash Verge Rev".into(),
             enabled: clash_enabled,
-            risk_level: if clash_enabled {
-                "ok".into()
-            } else {
-                "warn".into()
-            },
-            detail: match clash_source {
-                Some("scheduled_task") => {
-                    "已通过 Windows 计划任务开启开机自启，有助于确保代理早于应用就绪".into()
-                }
-                Some(_) => "已开启开机自启，有助于确保代理早于应用就绪".into(),
-                None => "未检测到 Clash Verge 开机自启，开机后请先启动代理再打开 Claude".into(),
+            risk_level: if clash_enabled { "ok".into() } else { "warn".into() },
+            detail: match (clash_source, incomplete_reason.as_deref()) {
+                (Some("scheduled_task"), _) => "已通过 Windows 计划任务开启开机自启，有助于确保代理早于应用就绪".into(),
+                (Some(_), _) => "已开启开机自启，有助于确保代理早于应用就绪".into(),
+                (None, Some(r)) => format!("快速扫描未发现 Clash Verge 开机自启，计划任务全量枚举未能核验（{r}）"),
+                (None, None) => "未检测到 Clash Verge 开机自启，开机后请先启动代理再打开 Claude".into(),
             },
         },
         StartupEntry {
             app: "Claude Desktop".into(),
             enabled: claude_enabled,
-            risk_level: if claude_enabled {
-                "warn".into()
-            } else {
-                "ok".into()
-            },
-            detail: if claude_enabled {
-                "风险提示：检测到 Claude 已设开机自启！若早于 Clash 虚拟网卡启动，开机前 5 秒可能裸奔直连；我们绝不擅自删除你的启动项，建议手动关闭".into()
-            } else {
-                "未发现 Claude 开机自启项，无开机抢跑裸奔风险".into()
+            risk_level: if claude_enabled || incomplete_reason.is_some() { "warn".into() } else { "ok".into() },
+            detail: match (claude_enabled, incomplete_reason.as_deref()) {
+                (true, _) => "风险提示：检测到 Claude 已设开机自启！若早于 Clash 虚拟网卡启动，开机前 5 秒可能裸奔直连；我们绝不擅自删除你的启动项，建议手动关闭".into(),
+                (false, Some(r)) => format!("快速扫描未发现 Claude 自启，但计划任务全量枚举未能核验（{r}）"),
+                (false, None) => "未发现 Claude 开机自启项，无开机抢跑裸奔风险".into(),
             },
         },
     ];
 
-    StartupAuditReport {
-        entries,
-        claude_autostart_risk: claude_enabled,
-    }
+    (
+        StartupAuditReport {
+            entries,
+            claude_autostart_risk: claude_enabled,
+        },
+        incomplete_reason,
+    )
+}
+
+/// 100% 只读扫描 Windows 开机启动项（Run 注册表含 StartupApproved 禁用位、用户与公共 Startup 目录、计划任务、MSIX StartupTask、Clash verge.yaml）
+/// 铁律：绝不修改、禁用或删除用户的任何启动项，仅如实汇报顺序竞争风险
+pub fn audit_windows_startup_items(guard_boot_enabled: bool) -> StartupAuditReport {
+    let fast = probe_windows_startup_fast();
+    let slow = if fast.clash_source.is_some() && fast.claude_enabled {
+        Ok(None)
+    } else {
+        enumerate_boot_scheduled_tasks_checked().map(Some)
+    };
+    let (report, _) = match &slow {
+        Ok(Some(v)) => build_startup_audit_from_parts(guard_boot_enabled, &fast, Ok(Some(v.as_slice()))),
+        Ok(None) => build_startup_audit_from_parts(guard_boot_enabled, &fast, Ok(None)),
+        Err(e) => build_startup_audit_from_parts(guard_boot_enabled, &fast, Err(e.as_str())),
+    };
+    report
 }
 
 /// 快速路径检测 Clash Verge 开机自启（零 PowerShell：<30ms）
@@ -662,39 +687,49 @@ fn detect_exact_scheduled_task_names(_exact_names: &[&str]) -> bool {
     false
 }
 
+/// A8：枚举非系统启用态开机/登录计划任务，命令启动失败或返回非 0 退出码时如实返回 `Err`（禁 Fail-Open）。
 #[cfg(windows)]
-fn enumerate_enabled_boot_scheduled_tasks() -> Vec<String> {
+pub fn enumerate_boot_scheduled_tasks_checked() -> Result<Vec<String>, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    // 通用只读枚举所有非系统（排除 \Microsoft\*）且非禁用的计划任务（显式设置 UTF-8 编码防止中文任务名或路径乱码）
     let ps_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-        Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -notlike '\\Microsoft\\*' -and $_.State -ne 'Disabled' } | ForEach-Object { \
+        Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskPath -notlike '\\Microsoft\\*' -and $_.State -ne 'Disabled' } | ForEach-Object { \
             $hasBoot = ($_.Triggers | Where-Object { $_.CimClass.CimClassName -match 'LogonTrigger|BootTrigger' -and $_.Enabled -ne $false }).Count -gt 0; \
             if ($hasBoot) { \
                 $acts = ($_.Actions | ForEach-Object { \"$($_.Execute) $($_.Arguments)\" }) -join ' '; \
                 Write-Output (\"$($_.TaskName) | $acts\").ToLowerInvariant() \
             } \
         }";
-    if let Ok(out) = crate::cmd_obs::tap("startup_audit", "probe_scheduled_task", "powershell_enum", crate::config::system_command("powershell")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
-        .output())
-    {
-        if out.status.success() {
-            return decode_windows_cmd_output(&out.stdout)
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
-        }
+    let out = crate::cmd_obs::tap(
+        "startup_audit",
+        "probe_scheduled_task",
+        "powershell_enum",
+        crate::config::system_command("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_script])
+            .output(),
+    )
+    .map_err(|e| format!("启动 PowerShell 枚举计划任务失败: {e}"))?;
+    if !out.status.success() {
+        let stderr = decode_windows_cmd_output(&out.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("PowerShell 枚举计划任务失败 (exit={})", out.status)
+        } else {
+            format!("PowerShell 枚举计划任务失败: {detail}")
+        });
     }
-    Vec::new()
+    Ok(decode_windows_cmd_output(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
 }
 
 #[cfg(not(windows))]
-fn enumerate_enabled_boot_scheduled_tasks() -> Vec<String> {
-    Vec::new()
+pub fn enumerate_boot_scheduled_tasks_checked() -> Result<Vec<String>, String> {
+    Ok(Vec::new())
 }
 
 /// 解析 Windows 计划任务导出的 XML：确认任务存在登录/开机触发器且未处于禁用状态

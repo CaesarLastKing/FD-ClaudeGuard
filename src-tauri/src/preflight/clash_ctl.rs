@@ -132,20 +132,20 @@ pub fn sync_clash_mode_to_disk_without_baseline(mode: &str) -> Result<(), String
     Ok(())
 }
 
-/// 同步更新 Clash Verge 磁盘配置中的 mode 字段（先执行 First-Write-Wins 基线捕获，防止覆盖原始 mode）
+/// 同步更新 Clash Verge 磁盘配置中的 mode 字段（先执行 First-Write-Wins 严格基线捕获，防止基线未存住仍改配置）
 pub(super) fn sync_clash_mode_to_disk(mode: &str) -> Result<(), String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
-    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
+    crate::rollback::try_capture_clash_rules_baseline_if_needed(&dir)?;
     sync_clash_mode_to_disk_without_baseline(mode)
 }
 
 /// 同步更新 Clash Verge 磁盘配置（config.yaml / clash-verge.yaml）顶层 ipv6 字段：
-/// 先执行 First-Write-Wins 基线捕获，再仅改顶层 `ipv6:` 行，绝不触碰缩进子键 `dns.ipv6`（写后一文件失败时自动回滚前一文件）。
+/// 先执行 First-Write-Wins 严格基线捕获，再仅改顶层 `ipv6:` 行，绝不触碰缩进子键 `dns.ipv6`（写后一文件失败时自动回滚前一文件）。
 pub(super) fn sync_clash_ipv6_to_disk(ipv6_enabled: bool) -> Result<(), String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
-    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
+    crate::rollback::try_capture_clash_rules_baseline_if_needed(&dir)?;
     let mut written: Vec<(PathBuf, String)> = Vec::new();
     for file_name in ["config.yaml", "clash-verge.yaml"] {
         let path = dir.join(file_name);
@@ -174,36 +174,21 @@ pub(super) fn sync_clash_ipv6_to_disk(ipv6_enabled: bool) -> Result<(), String> 
     Ok(())
 }
 
-/// 纯函数：更新 verge.yaml 的 enable_tun_mode，并在开启 TUN 时同步关闭 enable_system_proxy 防止双开（先剥离 UTF-8 BOM）
+/// A12：纯函数：更新 verge.yaml 的 enable_tun_mode 与 enable_system_proxy（统一委托 `patch_top_level_yaml_scalar`，保留原 CRLF/LF 与行尾 `#` 注释）
 pub fn patch_verge_yaml_tun_and_sysproxy(
     raw: &str,
     tun_enabled: bool,
     disable_sysproxy: bool,
 ) -> String {
-    let clean = raw.trim_start_matches('\u{feff}');
-    let mut tun_replaced = false;
-    let mut sys_replaced = false;
-    let mut out: Vec<String> = clean
-        .lines()
-        .map(|line| {
-            if !tun_replaced && line.starts_with("enable_tun_mode:") {
-                tun_replaced = true;
-                format!("enable_tun_mode: {tun_enabled}")
-            } else if disable_sysproxy && !sys_replaced && line.starts_with("enable_system_proxy:") {
-                sys_replaced = true;
-                "enable_system_proxy: false".to_string()
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
-    if !tun_replaced {
-        out.push(format!("enable_tun_mode: {tun_enabled}"));
+    let mut out = patch_top_level_yaml_scalar(
+        raw,
+        "enable_tun_mode",
+        if tun_enabled { "true" } else { "false" },
+    );
+    if disable_sysproxy {
+        out = patch_top_level_yaml_scalar(&out, "enable_system_proxy", "false");
     }
-    if disable_sysproxy && !sys_replaced {
-        out.push("enable_system_proxy: false".to_string());
-    }
-    out.join("\n") + "\n"
+    out
 }
 
 /// 关闭 Windows WinINET 系统代理开关（开启纯 TUN 模式前防系统代理与 TUN 双开残留；先记录原始 ProxyEnable 基线并立即广播刷新）
@@ -252,11 +237,11 @@ fn sync_verge_yaml_tun_in_dir(dir: &Path, enabled: bool) -> Result<bool, String>
     }
 }
 
-/// 同步更新 Clash Verge verge.yaml 中的 enable_tun_mode（开启 TUN 时同步关闭系统代理防双开）
+/// 同步更新 Clash Verge verge.yaml 中的 enable_tun_mode（开启 TUN 时同步关闭系统代理防双开；基线落盘失败立即中止）
 pub(super) fn sync_clash_verge_tun_yaml(enabled: bool) -> Result<(), String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
-    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
+    crate::rollback::try_capture_clash_rules_baseline_if_needed(&dir)?;
     let _ = sync_verge_yaml_tun_in_dir(&dir, enabled)?; // swallow-ok: 返回 bool 表示 verge.yaml 是否存在并已写入
     if enabled {
         disable_windows_system_proxy_registry();
@@ -357,11 +342,7 @@ pub(super) async fn wait_clash_online_brief(max_wait_ms: u64) -> bool {
                 .log_ok("wait_online_fetch_configs_failed")
                 .unwrap_or(7890);
             let open = tokio::task::spawn_blocking(move || {
-                TcpStream::connect_timeout(
-                    &SocketAddr::from(([127, 0, 0, 1], port)),
-                    Duration::from_millis(250),
-                )
-                .is_ok() // 端口未开属轮询常态，超时后统一记录最后状态
+                is_local_port_listening(port, Duration::from_millis(250))
             })
             .await
             .log_default("wait_online_join_failed");
@@ -378,16 +359,49 @@ pub(super) async fn wait_clash_online_brief(max_wait_ms: u64) -> bool {
     }
 }
 
+/// A9：纯函数/可测试原语：复测本地回环代理端口是否真实处于 TCP 监听态
+pub(super) fn is_local_port_listening(port: u16, timeout: Duration) -> bool {
+    port > 0
+        && TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), timeout).is_ok()
+}
+
+/// A9：可注入端口检查的返回前复测门禁（管道在线不等于端口就绪；端口未监听时必须返回 `false`）
+pub(super) async fn verify_clash_ready_after_enable_with<F, Fut>(
+    endpoint_online: bool,
+    check_port: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if !endpoint_online {
+        return false;
+    }
+    let port_ready = check_port().await;
+    if !port_ready {
+        obs::fail(
+            "clash_port_not_ready",
+            "not_ready",
+            None,
+            "Mihomo 管道在线但本地代理端口未监听，拒绝报端口已就绪",
+            None,
+        );
+    }
+    port_ready
+}
+
 /// 安全开启 Clash TUN（严禁使用 taskkill /F 强杀 Clash 进程导致物理网卡残留 127.0.0.1 DNS）：
 /// 1) 若 Clash 在线，优先通过 Mihomo API `PATCH /configs {"tun":{"enable":true}}` 热开启 TUN；
 /// 2) 若 Clash 未运行，则安全拉起 Clash Verge 进程加载已写入的 `verge.yaml`；
-/// 3) 等待 Wintun 虚拟网卡与内核状态就绪。
+/// 3) 等待 Wintun 虚拟网卡与内核状态就绪；
+/// 4) A9：返回成功前必须复测本地代理端口确实处于监听状态，绝不仅因管道在线就报“端口已就绪”。
 pub(super) async fn enable_clash_tun_safely_without_kill(wait_tun: bool) -> bool {
     let t0 = std::time::Instant::now();
-    if let Some(ep) = discover_endpoint().await {
+    let endpoint_online = if let Some(ep) = discover_endpoint().await {
         if wait_tun {
             obs::swallow("tun_patch_enable_failed", patch_tun_enabled(&ep, true).await);
         }
+        true
     } else {
         if !bring_clash_verge_to_front() {
             obs::fail("tun_enable_launch_failed", "not_ready", None, "Clash 未在线且无法唤起 Clash Verge", None);
@@ -403,7 +417,8 @@ pub(super) async fn enable_clash_tun_safely_without_kill(wait_tun: bool) -> bool
                 obs::swallow("tun_patch_enable_failed", patch_tun_enabled(&ep, true).await);
             }
         }
-    }
+        true
+    };
 
     if wait_tun {
         let w0 = std::time::Instant::now();
@@ -422,14 +437,14 @@ pub(super) async fn enable_clash_tun_safely_without_kill(wait_tun: bool) -> bool
                 break;
             }
             if std::time::Instant::now() >= deadline {
-                // 原行为：超时仍返回 true，由上层二次复测判定；此处仅补等待时长与最后一次状态
                 obs::wait_timeout("tun_ready_wait_timeout", w0.elapsed().as_millis() as u64, &format!("tun_enable={tun_ok} adapter_up={adapter_ok}"));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(350)).await;
         }
     }
-    true
+
+    verify_clash_ready_after_enable_with(endpoint_online, || wait_clash_online_brief(2000)).await
 }
 
 /// 严禁再对第三方代理客户端执行 `taskkill /F` 强制硬杀，避免跳过退出钩子残留物理网卡 127.0.0.1 DNS。

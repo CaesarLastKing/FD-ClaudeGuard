@@ -26,6 +26,8 @@ fn lock_skip(scope: &str, message: &str) {
 
 /// 本工具内显式主动切换的目标节点与时间戳（15 秒内视为合法切换，豁免 ND-02 偷换告警并允许锁定值跟随）
 static LAST_INTENTIONAL_NODE_SWITCH: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+/// B2：深测/DNS 重载失败后临时回退原节点的独立豁免槽（只豁免 ND-02/漂移告警，绝不参与改锁或写入 `FIX_TX_NODE_SWITCH`）
+static LAST_TEMPORARY_FALLBACK_RESTORE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
 /// 修复事务内（`fix_preflight_item` / `one_click_fix_all` 持 `preflight_gate` 期间）主动切换记录（不依赖 15s 短 TTL）：
 /// `(in_fix_tx, switched_node)`，确保弱网/多项修复+复测超 15 秒时仍确定性落盘且串行步骤间不会反切回旧磁盘锁
 static FIX_TX_NODE_SWITCH: OnceLock<Mutex<(bool, Option<String>)>> = OnceLock::new();
@@ -37,6 +39,7 @@ static FIX_SWITCH_TX_LAST_END: OnceLock<Mutex<Option<Instant>>> = OnceLock::new(
 
 fn fix_switch_tx_end_slot() -> &'static Mutex<Option<Instant>> { FIX_SWITCH_TX_LAST_END.get_or_init(|| Mutex::new(None)) }
 fn intentional_slot() -> &'static Mutex<Option<(String, Instant)>> { LAST_INTENTIONAL_NODE_SWITCH.get_or_init(|| Mutex::new(None)) }
+fn temporary_fallback_slot() -> &'static Mutex<Option<(String, Instant)>> { LAST_TEMPORARY_FALLBACK_RESTORE.get_or_init(|| Mutex::new(None)) }
 fn fix_tx_slot() -> &'static Mutex<(bool, Option<String>)> { FIX_TX_NODE_SWITCH.get_or_init(|| Mutex::new((false, None))) }
 
 /// 修复事务作用域守卫（Drop 自动复位，防异常/提前返回残留状态）
@@ -213,7 +216,9 @@ pub fn internal_reload_window_open(tx_active: bool, since_tx_end: Option<Duratio
 pub fn is_internal_reload_exempt() -> bool {
     let tx_active = FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst);
     let since_end = fix_tx_end_slot().lock().ok().and_then(|g| g.map(|t| t.elapsed()));
-    internal_reload_window_open(tx_active, since_end, Duration::from_secs(INTERNAL_RELOAD_GRACE_SECS))
+    let since_fallback = temporary_fallback_slot().lock().ok().and_then(|g| g.as_ref().map(|(_, t)| t.elapsed()));
+    let effective_since = match (since_end, since_fallback) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+    internal_reload_window_open(tx_active, effective_since, Duration::from_secs(INTERNAL_RELOAD_GRACE_SECS))
 }
 
 /// 开启修复事务内的节点切换追踪，并按需决定是否同时授予 ND-02 Clash 热重载 10s 宽限（须在持有 `preflight_gate` 时调用）
@@ -272,13 +277,43 @@ pub fn is_recent_intentional_node_switch(node_name: &str) -> bool {
     is_intentional_switch_within_window(elapsed, tx_active, since_end)
 }
 
-pub fn is_any_recent_intentional_node_switch() -> bool {
-    if let Ok(guard) = intentional_slot().lock() {
-        if let Some((_, ts)) = *guard {
-            return ts.elapsed() <= Duration::from_secs(18);
-        }
+/// B2：登记临时恢复/回退节点（仅用于豁免 ND-02 / 漂移短时告警，绝不改写主动切换槽与修复事务槽，禁止改锁）
+pub fn record_temporary_fallback_restore(node_name: &str) {
+    if let Ok(mut guard) = temporary_fallback_slot().lock() { *guard = Some((node_name.to_string(), Instant::now())); }
+}
+
+/// 临时恢复切换失败时清理豁免槽
+pub fn clear_temporary_fallback_restore_if(node_name: &str) {
+    if let Ok(mut guard) = temporary_fallback_slot().lock() {
+        if guard.as_ref().map(|(n, _)| n.as_str()) == Some(node_name) { *guard = None; }
     }
-    false
+}
+
+/// 判断目标节点是否处于 15s 临时恢复回退告警豁免窗口（绝不用于改锁）
+pub fn is_recent_temporary_fallback_restore(node_name: &str) -> bool {
+    match temporary_fallback_slot().lock() {
+        Ok(g) => matches!(*g, Some((ref t, ts)) if t == node_name && ts.elapsed() <= Duration::from_secs(15)),
+        Err(_) => false,
+    }
+}
+
+/// 判断目标节点是否处于告警豁免窗口（包含主动切换与临时回退，严禁用于改锁决策）
+pub fn is_recent_alert_exempt_node_switch(node_name: &str) -> bool {
+    is_recent_intentional_node_switch(node_name) || is_recent_temporary_fallback_restore(node_name)
+}
+
+pub fn is_any_recent_intentional_node_switch() -> bool {
+    let intentional = intentional_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(_, ts)| ts.elapsed() <= Duration::from_secs(18)))
+        .unwrap_or(false);
+    let fallback = temporary_fallback_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(_, ts)| ts.elapsed() <= Duration::from_secs(18)))
+        .unwrap_or(false);
+    intentional || fallback
 }
 
 /// 锁定节点对账决策
@@ -469,7 +504,7 @@ pub fn pick_locked_or_fallback_node(
     select_locked_or_fallback(saved_lock.as_deref(), fallback, allowed)
 }
 
-/// DNS 热重载后恢复合规节点：拉取当前 `Claude-Fixed.all` 作为白名单，优先保留修复事务内新节点或持久化锁定值，失败自动清豁免槽并回退 `prev_selected`
+/// DNS 热重载后恢复合规节点：拉取当前 `Claude-Fixed.all` 作为白名单，优先保留修复事务内新节点或持久化锁定值，失败自动清豁免槽并临时回退 `prev_selected`（B2：临时回退只豁免告警、绝不改锁或覆写 profiles.yaml）
 pub async fn restore_node_after_dns_reload(
     ep: &crate::mihomo::MihomoEndpoint,
     prev_selected: Option<&str>,
@@ -484,16 +519,18 @@ pub async fn restore_node_after_dns_reload(
         if let Err(e) = crate::preflight::sync_clash_selection_everywhere(ep, &target).await {
             lock_fail("restore_after_dns_reload_failed", "switch_target", &e);
             if let Some(prev) = prev_selected.filter(|p| *p != target) {
-                // 回退 prev 失败只能留痕：此时 Claude-Fixed 保持 Clash 当前选择，由后台对账继续兜底
-                if let Err(e2) = crate::preflight::sync_clash_selection_everywhere(ep, prev).await {
+                // B2：回退到 prev 仅作临时恢复（只豁免告警，绝不写主动切换槽或覆写 profiles.yaml 改锁）
+                record_temporary_fallback_restore(prev);
+                if let Err(e2) = crate::mihomo::select_proxy_in_group(ep, "Claude-Fixed", prev).await {
                     lock_fail("restore_after_dns_reload_failed", "switch_prev", &e2);
+                    clear_temporary_fallback_restore_if(prev);
                 }
             }
         }
     }
 }
 
-/// 深度核验结束/中止后恢复节点：拉取 `Claude-Fixed.all` 校验有效锁定值（防止把启动前外部漂移节点覆写成锁定值），失败自动清豁免槽并回退 `original_node`
+/// 深度核验结束/中止后恢复节点：拉取 `Claude-Fixed.all` 校验有效锁定值（防止把启动前外部漂移节点覆写成锁定值），失败自动清豁免槽并临时回退 `original_node`（B2：临时回退只豁免告警、绝不改锁）
 pub async fn restore_node_after_deep_audit(
     ep: &crate::mihomo::MihomoEndpoint,
     original_node: &str,
@@ -511,10 +548,10 @@ pub async fn restore_node_after_deep_audit(
         lock_fail("restore_after_deep_audit_failed", "select_target", &e);
         clear_intentional_node_switch_if(&target);
         if target != original_node {
-            record_intentional_node_switch(original_node);
+            record_temporary_fallback_restore(original_node);
             if let Err(e) = crate::mihomo::select_proxy_in_group(ep, "Claude-Fixed", original_node).await {
                 lock_fail("restore_after_deep_audit_failed", "select_original", &e);
-                clear_intentional_node_switch_if(original_node);
+                clear_temporary_fallback_restore_if(original_node);
             }
         }
     }
@@ -952,34 +989,3 @@ fn notify_locked_unavailable(
 #[cfg(test)]
 #[path = "node_lock_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod nd02_window_tests {
-    use super::*;
-    #[test]
-    fn intentional_switch_covers_fix_tx_and_grace_recheck() {
-        let s = Duration::from_secs;
-        assert!(is_intentional_switch_within_window(s(14), false, None) && !is_intentional_switch_within_window(s(16), false, None));
-        assert!(is_intentional_switch_within_window(s(35), true, None) && is_intentional_switch_within_window(s(35), false, Some(s(11))));
-        assert!(!is_intentional_switch_within_window(s(90), false, Some(s(5))) && !is_intentional_switch_within_window(s(35), false, Some(s(30))));
-    }
-
-    #[test]
-    fn node_geo_switch_tx_tracks_active_without_widening_reload_grace() {
-        let prev_rl = FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst);
-        let guard = begin_fix_node_switch_tx_with_reload_grace(false);
-        assert!(FIX_SWITCH_TX_ACTIVE.load(Ordering::SeqCst) >= 1);
-        assert_eq!(FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst), prev_rl);
-        drop(guard);
-        assert_eq!(FIX_SWITCH_TX_ACTIVE.load(Ordering::SeqCst), 0);
-        assert!(fix_switch_tx_end_slot().lock().unwrap().is_some());
-    }
-
-    #[test]
-    fn unsafe_terminal_nodes_including_pass_are_not_adoptable() {
-        for bad in ["", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "香港 01"] {
-            assert!(!is_adoptable_node(bad), "不应采纳不安全终端节点: {bad}");
-        }
-        assert!(is_adoptable_node("US-Native-01"));
-    }
-}

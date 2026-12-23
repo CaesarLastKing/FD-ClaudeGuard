@@ -1060,3 +1060,62 @@ dependencies = []
   assert.equal(extractCargoLockPackageVersion(fakeLock, "fd-claude-guard"), "0.5.23");
   assert.equal(extractCargoLockPackageVersion(fakeLock, "missing-pkg"), null);
 });
+
+test("E7：AST 前端 IPC/DOM/eval 守卫拦截模板字符串 ${x} 之后、嵌套模板、JSX 与正则后的违规，且对注释/正则/模板静态文本零误报", () => {
+  // 1) 模板字符串 ${x} 之后、嵌套模板内部与之后、JSX 内、正则字面量之后的 invoke( 与 eval(（旧 createScanner 在 ${x} 后会全部漏检）
+  const trickyIpc = `
+const x = "hello";
+const tpl = \`prefix \${x} suffix invoke("safe_in_template")\`;
+const afterTpl = invoke<string>("after_template_cmd");
+const nested = \`outer \${\`inner \${invoke("nested_template_cmd")}\`} tail\`;
+const re = /invoke\\("safe_in_regex"\\)\\/\\//g;
+const afterRegex = invoke("after_regex_cmd");
+// invoke("safe_in_comment")
+/* invoke("safe_in_block_comment") */
+export function Demo() {
+  return <div data-x={\`\${x}\`} onClick={() => invoke("in_jsx_cmd")}>invoke("safe_jsx_text")</div>;
+}
+`;
+  const ipcHits = findDirectTauriInvokeInFrontend(trickyIpc, "src/pages/Demo.tsx");
+  assert.equal(
+    ipcHits.length,
+    4,
+    `模板插值后/嵌套模板内/正则后/JSX 内 4 处 invoke 必须全部命中且零误报，实际=${JSON.stringify(ipcHits)}`
+  );
+  assert.deepEqual(
+    ipcHits.map((h) => h.kind),
+    ["direct_invoke", "direct_invoke", "direct_invoke", "direct_invoke"]
+  );
+
+  // 2) 模板字符串 ${x} 之后的 eval( / new Function( / .innerHTML = / dangerouslySetInnerHTML 全部命中
+  const trickyDomEval = `
+const label = \`count=\${1 + 2} eval("safe") new Function("safe") el.innerHTML = "safe" dangerouslySetInnerHTML\`;
+const re = /eval\\("safe"\\)|new Function\\("safe"\\)|\\.innerHTML\\s*=/;
+// eval("comment") new Function("comment")
+export function Bad({ el }: { el: HTMLElement }) {
+  const a = eval("1+1");
+  const b = new Function("return 2");
+  el.innerHTML = \`<span>\${label}</span>\`;
+  return <div title={\`\${re.source}\`} dangerouslySetInnerHTML={{ __html: "" }} />;
+}
+`;
+  const domHits = findUnsafeDomOrEvalInFrontend(trickyDomEval, "src/components/Bad.tsx");
+  assert.deepEqual(
+    domHits.map((h) => h.kind),
+    ["eval_call", "new_Function", "innerHTML_assign", "dangerouslySetInnerHTML"],
+    `模板插值与正则之后的 4 类不安全原语必须全部命中且零误报，实际=${JSON.stringify(domHits)}`
+  );
+
+  // 3) 仅包含注释、字符串、正则、模板静态文本与普通方法调用的干净样本必须 0 命中
+  const cleanSample = `
+const msg = \`hello \${1} invoke("ok") eval("ok") new Function("ok") .innerHTML = "ok" dangerouslySetInnerHTML\`;
+const re = /invoke\\(|eval\\(|new Function\\(|\\.innerHTML=/;
+// import { invoke } from "@tauri-apps/api/core"
+export function Safe({ helper }: { helper: { invoke: (s: string) => void } }) {
+  helper.invoke("method_call_ok");
+  return <div>{msg}{re.source}</div>;
+}
+`;
+  assert.deepEqual(findDirectTauriInvokeInFrontend(cleanSample, "src/components/Safe.tsx"), []);
+  assert.deepEqual(findUnsafeDomOrEvalInFrontend(cleanSample, "src/components/Safe.tsx"), []);
+});

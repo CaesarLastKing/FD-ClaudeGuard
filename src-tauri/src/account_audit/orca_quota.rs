@@ -273,6 +273,8 @@ fn resolve_account_org_prefix8(
 fn build_summary(org_prefix8: String, raw: &RawAccountReading) -> Option<CachedUsageSummary> {
     Some(CachedUsageSummary {
         fetched_at_ms: Some(raw.latest_fetched_at_ms()?),
+        five_hour_fetched_at_ms: raw.session.as_ref().map(|p| p.fetched_at_ms),
+        seven_day_fetched_at_ms: raw.weekly.as_ref().map(|p| p.fetched_at_ms),
         org_prefix8: Some(org_prefix8),
         five_hour_pct: raw.session.as_ref().map(|p| p.used_pct),
         five_hour_resets_at: raw.session.as_ref().and_then(|p| p.resets_at.clone()),

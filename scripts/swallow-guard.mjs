@@ -12,7 +12,7 @@
  *      Option 链上的 unwrap_or_default 不计。
  *   同一语句只计 1 次（`let _ = x.ok();` 计 1）。
  *
- * 生产代码范围：src-tauri/src 下 .rs，排除 #[cfg(test)] mod 段、tests/ 目录、tests.rs / *_tests.rs，
+ * 生产代码范围：src-tauri/src 与 src-tauri/quota-bridge/src 下 .rs，排除 #[cfg(test)] mod 段、tests/ 目录、tests.rs / *_tests.rs，
  * 并剥离注释与字符串字面量内容后再匹配（复用 contract-lexer 与 file-size-guard 的判定逻辑）。
  *
  * 豁免（不计入）：
@@ -30,7 +30,10 @@ import { fileURLToPath } from "node:url";
 import { stripRustTestsAndComments, maskRustStrings } from "./contract-lexer.mjs";
 import { collectProdSourceFiles } from "./file-size-guard.mjs";
 
-export const SWALLOW_SCAN_ROOTS = Object.freeze(["src-tauri/src"]);
+export const SWALLOW_SCAN_ROOTS = Object.freeze([
+  "src-tauri/src",
+  "src-tauri/quota-bridge/src",
+]);
 export const SWALLOW_BASELINE_REL = "scripts/swallow-baseline.json";
 
 const RESULT_FNS = new Set([

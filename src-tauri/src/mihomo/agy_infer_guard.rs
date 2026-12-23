@@ -39,12 +39,14 @@ const MAX_TRACKED_CURSORS: usize = 128;
 /// 仅归因距离当前时间 ≤ 5 分钟的新鲜 400 报错（防止冷启动或历史旧日志错嫁给当前节点）
 pub const INFER_400_FRESH_WINDOW_SECS: i64 = 300;
 
-/// 单条 AGY 推理 400 限区持久化记录（按节点名与脱敏出口 IP 双索引）
+/// 单条 AGY 推理 400 限区持久化记录（按节点名与完整出口 IP 哈希双索引；`exit_ip` 仅存脱敏展示值，零明文落盘）
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgyInferRestrictionRecord {
     pub node_name: String,
     pub exit_ip: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exit_ip_hash: String,
     pub reason: String,
     pub last_seen_unix: i64,
     pub hit_count: u32,
@@ -568,65 +570,23 @@ pub fn scan_agy_logs_in_roots(roots: &[PathBuf], state: &mut LogScanCursorState,
     staged.into_iter().map(|(h, _)| h).collect()
 }
 
-const UNKNOWN_IP_HINT: &str = "（出口 IP 未知，换 IP 后需手动清除）";
+pub use super::agy_infer_hash::{
+    clear_infer_restriction_with_hash_in_store, lookup_active_restriction_with_hash_in_store,
+    record_infer_restriction_with_hash_in_store,
+};
 
-fn append_unknown_ip_hint_if_needed(reason: &str, exit_ip: &str) -> String {
-    if exit_ip.trim().is_empty() && !reason.contains("出口 IP 未知") {
-        format!("{reason}{UNKNOWN_IP_HINT}")
-    } else {
-        reason.to_string()
-    }
-}
-
-/// 纯函数：在内存中记录一条推理 400 限区命中（同时按 `node_name` 与 `exit_ip` 索引）
+/// 纯函数：兼容签名入口（传入完整 IP 自动哈希并脱敏；仅传脱敏 IP 时只记 `by_node`，拒绝写入 `by_ip` 连坐 /16）
 pub fn record_infer_restriction_in_store(
     store: &mut AgyInferRestrictionStore, node_name: &str, exit_ip: &str, reason: &str, seen_unix: i64,
 ) -> AgyInferRestrictionRecord {
-    let (node, ip) = (node_name.trim().to_string(), exit_ip.trim().to_string());
-    let annotated_reason = append_unknown_ip_hint_if_needed(reason, &ip);
-    let prev = if !ip.is_empty() {
-        store.by_ip.get(&ip).or_else(|| store.by_node.get(&node).filter(|r| r.exit_ip == ip))
-    } else {
-        store.by_node.get(&node)
-    };
-    let (last_seen_unix, merged_reason, hit_count) = match prev {
-        Some(prev) => {
-            // 仅当新事件时间戳不早于已有记录时才覆写 last_seen_unix 与 reason，防同轮多文件倒序覆盖更新记录
-            let (ts, rsn) = if seen_unix >= prev.last_seen_unix {
-                (seen_unix, annotated_reason)
-            } else {
-                (prev.last_seen_unix, append_unknown_ip_hint_if_needed(&prev.reason, &ip))
-            };
-            (ts, rsn, prev.hit_count.saturating_add(1))
-        }
-        None => (seen_unix, annotated_reason, 1),
-    };
-    let rec = AgyInferRestrictionRecord { node_name: node.clone(), exit_ip: ip.clone(), reason: merged_reason, last_seen_unix, hit_count };
-    if !node.is_empty() { store.by_node.insert(node, rec.clone()); }
-    if !ip.is_empty() { store.by_ip.insert(ip, rec.clone()); }
-    rec
+    record_infer_restriction_with_hash_in_store(store, node_name, exit_ip, None, reason, seen_unix)
 }
 
-/// 纯函数：按节点名与当前出口 IP 查询未过期（≤ 72h）的推理 400 限区记录（同 IP 关联、72h 过期、换 IP 自动失效）
+/// 纯函数：兼容签名查询入口（自动识别完整 IP / 哈希键与旧存储脱敏键）
 pub fn lookup_active_restriction_in_store(
     store: &AgyInferRestrictionStore, node_name: &str, current_exit_ip: &str, now_unix: i64,
 ) -> Option<AgyInferRestrictionRecord> {
-    let ip = current_exit_ip.trim();
-    if !ip.is_empty() {
-        if let Some(rec) = store.by_ip.get(ip).filter(|r| now_unix.saturating_sub(r.last_seen_unix) <= AGY_INFER_RESTRICT_TTL_SECS) {
-            return Some(rec.clone());
-        }
-    }
-    let node = node_name.trim();
-    if let Some(rec) = (!node.is_empty()).then(|| store.by_node.get(node)).flatten() {
-        if now_unix.saturating_sub(rec.last_seen_unix) <= AGY_INFER_RESTRICT_TTL_SECS {
-            if !ip.is_empty() && !rec.exit_ip.is_empty() && ip != rec.exit_ip { return None; }
-            let mut out = rec.clone();
-            out.reason = append_unknown_ip_hint_if_needed(&out.reason, &out.exit_ip);
-            return Some(out);
-        }
-    }
-    None
+    lookup_active_restriction_with_hash_in_store(store, node_name, current_exit_ip, None, now_unix)
 }
 
 /// 纯函数：仅清除目标节点自身的 `by_node` 推理受限记录（绝不反查 `old.exit_ip` 清除 `by_ip` 或同 IP 兄弟节点）
@@ -635,30 +595,17 @@ pub fn clear_node_only_infer_restriction_in_store(store: &mut AgyInferRestrictio
     !node.is_empty() && store.by_node.remove(node).is_some()
 }
 
-/// 纯函数：清除指定节点/出口 IP 的推理受限标记（用于用户手动重置重测），同步清理同 IP 兄弟节点残留
+/// 纯函数：兼容签名清理入口
 pub fn clear_infer_restriction_in_store(store: &mut AgyInferRestrictionStore, node_name: &str, exit_ip: &str) -> bool {
-    let (mut removed, node, ip) = (false, node_name.trim(), exit_ip.trim());
-    let mut target_ip = (!ip.is_empty()).then(|| ip.to_string());
-    if !node.is_empty() {
-        if let Some(old) = store.by_node.remove(node) {
-            removed = true;
-            if target_ip.is_none() && !old.exit_ip.is_empty() { target_ip = Some(old.exit_ip); }
-        }
-    }
-    if let Some(target_ip) = target_ip {
-        if store.by_ip.remove(&target_ip).is_some() { removed = true; }
-        let before_nodes = store.by_node.len();
-        store.by_node.retain(|_, r| r.exit_ip != target_ip);
-        if store.by_node.len() != before_nodes { removed = true; }
-    }
-    removed
+    clear_infer_restriction_with_hash_in_store(store, node_name, exit_ip, None)
 }
 
-/// 查询全局持久化缓存中某节点/出口 IP 是否命中未过期的 AGY 推理 400 限区
+/// 查询全局持久化缓存中某节点/出口 IP 是否命中未过期的 AGY 推理 400 限区（优先按完整 IP 哈希精准匹配）
 pub fn get_active_infer_restriction(node_name: &str, current_exit_ip: &str) -> Option<AgyInferRestrictionRecord> {
     let now_unix = Utc::now().timestamp();
+    let node_hash = super::get_verified_exit_ip_hash_for_node(node_name);
     match restriction_store_lock().read() {
-        Ok(guard) => lookup_active_restriction_in_store(&guard, node_name, current_exit_ip, now_unix),
+        Ok(guard) => lookup_active_restriction_with_hash_in_store(&guard, node_name, current_exit_ip, node_hash.as_deref(), now_unix),
         Err(e) => { crate::logger::log_swallow("agy_infer_guard", "restriction_store_read_lock_poisoned", &e); None }
     }
 }
@@ -666,9 +613,10 @@ pub fn get_active_infer_restriction(node_name: &str, current_exit_ip: &str) -> O
 /// 显式记录指定节点或出口 IP 的 AGY 推理限区 400 实锤并原子落盘（供事前最小推理验真直连写入）
 pub fn record_active_infer_restriction(node_name: &str, exit_ip: &str, reason: &str) -> Option<AgyInferRestrictionRecord> {
     let now_unix = Utc::now().timestamp();
+    let node_hash = super::get_verified_exit_ip_hash_for_node(node_name);
     let rec = match restriction_store_lock().write() {
         Ok(mut guard) => {
-            let rec = record_infer_restriction_in_store(&mut guard, node_name, exit_ip, reason, now_unix);
+            let rec = record_infer_restriction_with_hash_in_store(&mut guard, node_name, exit_ip, node_hash.as_deref(), reason, now_unix);
             persist_restriction_store(&mut guard);
             Some(rec)
         }
@@ -682,13 +630,14 @@ pub fn record_active_infer_restriction(node_name: &str, exit_ip: &str, reason: &
 
 /// 显式清除指定节点或出口 IP 的 AGY 推理限区标记并落盘，同时失效对应缓存的 `infer_verified`
 pub fn clear_active_infer_restriction(node_name: &str, exit_ip: &str) -> bool {
+    let node_hash = super::get_verified_exit_ip_hash_for_node(node_name);
     let (changed, resolved_ip) = match restriction_store_lock().write() {
         Ok(mut guard) => {
             let mut ip = exit_ip.trim().to_string();
             if ip.is_empty() {
                 if let Some(old) = guard.by_node.get(node_name.trim()) { ip = old.exit_ip.clone(); }
             }
-            let changed = clear_infer_restriction_in_store(&mut guard, node_name, exit_ip);
+            let changed = clear_infer_restriction_with_hash_in_store(&mut guard, node_name, exit_ip, node_hash.as_deref());
             if changed { persist_restriction_store(&mut guard); }
             (changed, ip)
         }
@@ -775,22 +724,19 @@ fn persist_verified_infer_hits(current_node: &str, staged_hits: Vec<(AgyInfer400
     if staged_hits.is_empty() { return None; }
     let (hits, buckets): (Vec<AgyInfer400Hit>, Vec<(PathBuf, i64)>) = staged_hits.into_iter().unzip();
     let exit_ip = resolve_exit_ip_for_infer_hit(current_node);
+    let exit_ip_hash = super::get_verified_exit_ip_hash_for_node(current_node);
     let latest_hit = &hits[hits.len() - 1];
     let saved_rec = match restriction_store_lock().write() {
         Ok(mut guard) => {
             let mut last = AgyInferRestrictionRecord::default();
             for h in &hits {
-                last = record_infer_restriction_in_store(&mut guard, current_node, &exit_ip, &h.reason, h.seen_unix);
+                last = record_infer_restriction_with_hash_in_store(&mut guard, current_node, &exit_ip, exit_ip_hash.as_deref(), &h.reason, h.seen_unix);
             }
             persist_restriction_store(&mut guard);
             Some(last)
         }
-        Err(e) => {
-            crate::logger::log_swallow("agy_infer_guard", "restriction_store_write_lock_poisoned", &e);
-            None
-        }
+        Err(e) => { crate::logger::log_swallow("agy_infer_guard", "restriction_store_write_lock_poisoned", &e); None }
     };
-
     if saved_rec.is_some() {
         match cursor_state_lock().lock() {
             Ok(mut cursor) => commit_seen_minute_buckets(&mut cursor, &buckets, Utc::now().timestamp()),
@@ -799,19 +745,11 @@ fn persist_verified_infer_hits(current_node: &str, staged_hits: Vec<(AgyInfer400
         let ip_opt = (!exit_ip.is_empty()).then_some(exit_ip.as_str());
         super::agy_auth_verify::invalidate_agy_auth_infer_verified_for_node_or_ip(current_node, ip_opt);
     }
-
     let ip_disp = if exit_ip.is_empty() { "未知出口 IP" } else { exit_ip.as_str() };
-    let scope_key = if exit_ip.is_empty() { current_node.to_string() } else { exit_ip.clone() };
+    let scope_key = exit_ip_hash.unwrap_or_else(|| if exit_ip.is_empty() { current_node.to_string() } else { exit_ip.clone() });
     let msg = format!("当前出口 IP（{ip_disp} / 节点 {current_node}）触发 Google 推理限区 400，非本地分流泄漏，建议切换其他 IP 段节点");
-    crate::logger::log_event(
-        "WARN", "agy_infer_guard", "infer_400_detected", None, &msg,
-        Some(json!({
-            "node": current_node,
-            "exitIp": exit_ip,
-            "hitCount": saved_rec.as_ref().map(|r| r.hit_count).unwrap_or(hits.len() as u32),
-            "sourceFile": latest_hit.source_file,
-        })),
-    );
+    crate::logger::log_event("WARN", "agy_infer_guard", "infer_400_detected", None, &msg,
+        Some(json!({ "node": current_node, "exitIp": exit_ip, "hitCount": saved_rec.as_ref().map(|r| r.hit_count).unwrap_or(hits.len() as u32), "sourceFile": latest_hit.source_file })));
     Some((scope_key, msg))
 }
 
@@ -881,6 +819,9 @@ pub fn spawn_agy_infer_guard_task(app: tauri::AppHandle) {
         let mut last_unattr_node: Option<String> = None;
         let mut last_deferred_warn_at: Option<Instant> = None;
         let mut last_confirmed_live_node: Option<String> = None;
+        let mut last_confirmed_at_unix: Option<i64> = None;
+        let mut prev_switched_from: Option<(String, i64)> = None;
+        let mut switched_observed_at_unix: Option<i64> = None;
         let mut had_live_unavailable = false;
         loop {
             ticker.tick().await;
@@ -893,14 +834,14 @@ pub fn spawn_agy_infer_guard_task(app: tauri::AppHandle) {
             if !can_attribute_infer_400(&current_node, recent_switch, busy_probe) {
                 let reason = if recent_switch { "switch_grace" } else if busy_probe { "probe_busy" } else { "node_not_attributable" };
                 if reason != "node_not_attributable" || last_unattr_node.as_deref() != Some(current_node.as_str()) {
-                    crate::logger::log_event(
-                        "INFO", "agy_infer_guard", "infer_400_scan_skipped", None,
+                    crate::logger::log_event("INFO", "agy_infer_guard", "infer_400_scan_skipped", None,
                         format!("跳过本轮 AGY 推理 400 归因并快进游标：reason={reason} node={current_node}"),
-                        Some(json!({ "reason": reason, "node": current_node, "recentSwitch": recent_switch, "busyProbe": busy_probe })),
-                    );
+                        Some(json!({ "reason": reason, "node": current_node, "recentSwitch": recent_switch, "busyProbe": busy_probe })));
                 }
                 last_unattr_node = (reason == "node_not_attributable").then(|| current_node.clone());
                 had_live_unavailable = false;
+                prev_switched_from = None;
+                switched_observed_at_unix = None;
                 fast_forward_cursors_blocking().await;
                 continue;
             }
@@ -908,72 +849,91 @@ pub fn spawn_agy_infer_guard_task(app: tauri::AppHandle) {
             let live_before = super::fetch_current_claude_fixed_selected_node().await;
             if live_before.is_none() {
                 had_live_unavailable = true;
-                // Mihomo 管道临时超时且非宽限/探测忙态：保留游标待下一轮重扫（仍受 5 分钟新鲜度兜底），WARN 按 300s 节流防刷屏
-                let should_warn = last_deferred_warn_at
-                    .map(|t| t.elapsed() >= Duration::from_secs(DEFERRED_WARN_THROTTLE_SECS))
-                    .unwrap_or(true);
-                if should_warn {
+                if last_deferred_warn_at.map(|t| t.elapsed() >= Duration::from_secs(DEFERRED_WARN_THROTTLE_SECS)).unwrap_or(true) {
                     last_deferred_warn_at = Some(Instant::now());
-                    crate::logger::log_event(
-                        "WARN", "agy_infer_guard", "infer_400_scan_deferred", None,
+                    crate::logger::log_event("WARN", "agy_infer_guard", "infer_400_scan_deferred", None,
                         format!("暂缓本轮 AGY 推理 400 归因（保留游标待重试）：reason=live_node_unavailable node={current_node}"),
-                        Some(json!({ "reason": "live_node_unavailable", "node": current_node })),
-                    );
+                        Some(json!({ "reason": "live_node_unavailable", "node": current_node })));
                 }
                 continue;
             }
             last_deferred_warn_at = None;
             let live_node_str = live_before.as_deref().unwrap_or("");
             if !is_live_node_consistent_for_infer_attribution(&current_node, live_before.as_deref()) {
-                crate::logger::log_event(
-                    "WARN", "agy_infer_guard", "infer_400_scan_skipped", None,
+                crate::logger::log_event("WARN", "agy_infer_guard", "infer_400_scan_skipped", None,
                     format!("跳过本轮 AGY 推理 400 归因并快进游标：reason=live_node_mismatch snapshot={current_node} live={live_node_str}"),
-                    Some(json!({ "reason": "live_node_mismatch", "snapshotNode": current_node, "liveNode": live_before })),
-                );
+                    Some(json!({ "reason": "live_node_mismatch", "snapshotNode": current_node, "liveNode": live_before })));
                 had_live_unavailable = false;
                 last_confirmed_live_node = live_before.clone();
+                last_confirmed_at_unix = Some(Utc::now().timestamp());
+                prev_switched_from = None;
+                switched_observed_at_unix = None;
                 fast_forward_cursors_blocking().await;
                 continue;
             }
             if should_fast_forward_on_live_recovery(had_live_unavailable, last_confirmed_live_node.as_deref(), live_node_str) {
-                crate::logger::log_event(
-                    "WARN", "agy_infer_guard", "infer_400_scan_skipped", None,
+                crate::logger::log_event("WARN", "agy_infer_guard", "infer_400_scan_skipped", None,
                     format!("Mihomo 断联恢复，无条件快进游标跳过断联期未知日志：prev={} live={live_node_str}", last_confirmed_live_node.as_deref().unwrap_or("")),
-                    Some(json!({ "reason": "live_recovered_after_unavailable", "prevLiveNode": last_confirmed_live_node, "liveNode": live_before })),
-                );
+                    Some(json!({ "reason": "live_recovered_after_unavailable", "prevLiveNode": last_confirmed_live_node, "liveNode": live_before })));
                 had_live_unavailable = false;
                 last_confirmed_live_node = live_before.clone();
+                last_confirmed_at_unix = Some(Utc::now().timestamp());
+                prev_switched_from = None;
+                switched_observed_at_unix = None;
                 fast_forward_cursors_blocking().await;
                 continue;
             }
+            let tick_now = Utc::now().timestamp();
+            if let Some(ref prev_node) = last_confirmed_live_node {
+                if prev_node != live_node_str {
+                    // B7：未断联但外部手动换节点，记录切换观测时刻与上一轮确认旧节点时间，按时间窗拆归因绝不错嫁新节点
+                    prev_switched_from = last_confirmed_at_unix.map(|ts| (prev_node.clone(), ts));
+                    switched_observed_at_unix = Some(tick_now);
+                }
+            }
             had_live_unavailable = false;
             last_confirmed_live_node = live_before.clone();
+            last_confirmed_at_unix = Some(tick_now);
             let hits = match tokio::task::spawn_blocking(run_blocking_infer_scan_only).await {
                 Ok(h) if !h.is_empty() => h,
                 Ok(_) => continue,
                 Err(e) => { crate::logger::log_swallow("agy_infer_guard", "scan_blocking_join_failed", &e); continue; }
             };
-            // 扫描完成后二次复核：防止扫描窗口内发生切节点或预检/外切导致错嫁给旧节点
             let (recent_after, busy_after) = is_guard_busy_or_switching(&st);
             let live_after = super::fetch_current_claude_fixed_selected_node().await;
             if !can_attribute_infer_400(&current_node, recent_after, busy_after)
                 || !is_live_node_consistent_for_infer_attribution(&current_node, live_after.as_deref())
             {
                 let reason = if recent_after { "switch_grace" } else if busy_after { "probe_busy" } else if live_after.is_none() { "live_node_unavailable" } else { "live_node_mismatch" };
-                crate::logger::log_event(
-                    "WARN", "agy_infer_guard", "infer_400_hits_discarded", None,
+                crate::logger::log_event("WARN", "agy_infer_guard", "infer_400_hits_discarded", None,
                     format!("二次复核未通过，已丢弃 {} 条 AGY 推理 400 命中：reason={reason} snapshot={current_node} live={}", hits.len(), live_after.as_deref().unwrap_or("")),
-                    Some(json!({ "reason": reason, "snapshotNode": current_node, "liveNode": live_after, "discardedCount": hits.len() })),
-                );
+                    Some(json!({ "reason": reason, "snapshotNode": current_node, "liveNode": live_after, "discardedCount": hits.len() })));
                 continue;
             }
-            let persist_res = tokio::task::spawn_blocking(move || {
-                persist_verified_infer_hits(&current_node, hits)
-            }).await;
-            match persist_res {
+            let partitioned = super::agy_infer_hash::partition_infer_hits_by_switch_window(
+                hits,
+                prev_switched_from.as_ref().map(|(n, _)| n.as_str()),
+                prev_switched_from.as_ref().map(|(_, ts)| *ts),
+                switched_observed_at_unix,
+            );
+            if partitioned.ambiguous_discarded > 0 {
+                crate::logger::log_event("WARN", "agy_infer_guard", "infer_400_hits_discarded_switch_window", None,
+                    format!("手动换节点模糊切换窗内丢弃 {} 条 AGY 推理 400 命中防错嫁：new={current_node}", partitioned.ambiguous_discarded),
+                    Some(json!({ "discarded": partitioned.ambiguous_discarded, "newNode": current_node, "switchedAt": switched_observed_at_unix })));
+            }
+            if !partitioned.for_prev_node.is_empty() {
+                if let Some((prev_name, _)) = prev_switched_from.clone() {
+                    let prev_hits = partitioned.for_prev_node;
+                    if let Err(e) = tokio::task::spawn_blocking(move || { let _ = persist_verified_infer_hits(&prev_name, prev_hits); }).await {
+                        crate::logger::log_swallow("agy_infer_guard", "persist_prev_blocking_join_failed", &e);
+                    }
+                }
+            }
+            if partitioned.for_current_node.is_empty() { continue; }
+            let cur_hits = partitioned.for_current_node;
+            match tokio::task::spawn_blocking(move || persist_verified_infer_hits(&current_node, cur_hits)).await {
                 Ok(Some((scope_key, msg))) => {
-                    let alert_key = format!("agy_infer:400:{scope_key}");
-                    crate::dispatch_native_alert(&app, &st, &alert_key, false, "AGY 推理限区告警", &msg);
+                    crate::dispatch_native_alert(&app, &st, &format!("agy_infer:400:{scope_key}"), false, "AGY 推理限区告警", &msg);
                 }
                 Ok(None) => {}
                 Err(e) => crate::logger::log_swallow("agy_infer_guard", "persist_blocking_join_failed", &e),

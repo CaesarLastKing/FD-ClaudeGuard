@@ -23,6 +23,7 @@ import {
 } from "@/components/ClaudeProcHostChips";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
 import { ipc } from "@/lib/ipc";
+import { buildKillClaudeToast } from "@/stores/guardHelpers";
 import {
   FIVE_HOUR_RESET_MAX_MS,
   SEVEN_DAY_RESET_MAX_MS,
@@ -476,13 +477,11 @@ export function AccountAuditPage() {
         killHoldActive: rep.killHoldActive ?? true,
         killHoldRemainingSecs: rep.killHoldRemainingSecs ?? defaultSecs,
       });
-      pushToast(`已开启 ${defaultSecs}s 防复活盯防`, rep.message, "ok");
+      const toast = buildKillClaudeToast(rep, `已开启 ${defaultSecs}s 防复活盯防`);
+      pushToast(toast.title, toast.body, toast.type);
       void refreshAccountAudit(true);
-    } catch (err) {
-      pushToast("开启防复活盯防失败", String(err), "danger");
-    } finally {
-      setBusyKey(null);
-    }
+    } catch (err) { pushToast("开启防复活盯防失败", String(err), "danger"); }
+    finally { setBusyKey(null); }
   };
 
   const handleEnableHold = () => {

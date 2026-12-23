@@ -15,6 +15,7 @@ fn ok_json(val: Value) -> RawHttpResponse {
         cf_blocked: false,
         network_error: false,
         cf_ray: Some("8a1234567890-SJC".into()),
+        retry_after_secs: None,
         data: Some(val),
         error_message: None,
     }

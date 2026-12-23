@@ -412,6 +412,7 @@ fn pick_best_verified_node_skips_severe_isolate_and_demotes_flaky_warn() {
         ipv6_leak_risk: false,
         ipv6_leak_detail: String::new(),
         verified_at_unix: now,
+        ai_probed_at_unix: now,
         probe_schema_version: 3,
         consecutive_offline_rounds: 0,
     };
@@ -675,6 +676,7 @@ fn monotonic_dual_ai_merge_guard_and_offline_rounds_do_not_revive() {
         ipv6_leak_risk: false,
         ipv6_leak_detail: String::new(),
         verified_at_unix: now,
+        ai_probed_at_unix: now,
         probe_schema_version: 3,
         consecutive_offline_rounds: 2,
     };

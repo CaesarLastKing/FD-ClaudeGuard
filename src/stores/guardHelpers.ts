@@ -2,8 +2,12 @@ import type {
   AppConfig,
   AppConfigPatch,
   AppUpdateInfo,
+  BackupInfo,
   DeepAuditProgress,
   GuardSnapshot,
+  KillHoldSnapshot,
+  KillReport,
+  KillSwitchState,
   NodeItem,
   NodeReport,
   ToastMessage,
@@ -306,5 +310,144 @@ export function evaluateCurrentNodeRetestOutcome(
       body: `${nodeName} 原地复测未通过（${reason}），建议切换同区热备节点。`,
       type: "danger",
     },
+  };
+}
+
+/**
+ * E2：按后端返回的 KillHoldSnapshot 真实状态生成解除盯防锁提示，
+ * 避免事务锁或熔断联动期间后端原样返回激活态时误报“已解除”。
+ */
+export function buildReleaseKillHoldToast(hs: KillHoldSnapshot): GuardToastPayload {
+  if (hs.txLocked) {
+    return {
+      title: "事务保护中，暂不可解除盯防锁",
+      body: "备份、还原或熔断事务正在执行，防复活盯防锁仍保持生效，请待操作完成后自动释放。",
+      type: "info",
+    };
+  }
+  if (hs.active) {
+    const detail = hs.reason
+      ? `当前盯防锁未能解除（${hs.reason}），仍保持 250ms 强杀盯防。`
+      : `当前防复活盯防锁仍在生效${hs.remainingSecs > 0 ? `（剩余 ${hs.remainingSecs}s）` : ""}，请稍后重试。`;
+    return {
+      title: "防复活盯防锁仍在生效",
+      body: detail,
+      type: "info",
+    };
+  }
+  return {
+    title: "已解除防复活盯防锁",
+    body: "已停止 250ms 强杀盯防，现在可按需安全启动 Claude。",
+    type: "info",
+  };
+}
+
+/**
+ * E3：统一按强杀后残留进程数 `afterCount` 生成提示，严禁仍有残留时误报绿色成功。
+ */
+export function buildKillClaudeToast(
+  rep: Pick<KillReport, "afterCount" | "message">,
+  okTitle: string
+): GuardToastPayload {
+  const afterCount = rep.afterCount;
+  if (typeof afterCount === "number" && Number.isFinite(afterCount) && afterCount === 0) {
+    return {
+      title: okTitle,
+      body: rep.message,
+      type: "ok",
+    };
+  }
+  if (typeof afterCount === "number" && Number.isFinite(afterCount) && afterCount > 0) {
+    return {
+      title: `仍有 ${afterCount} 个 Claude 进程残留`,
+      body:
+        rep.message ||
+        `强杀后仍检测到 ${afterCount} 个 Claude 进程运行中，请检查权限或手动关闭后重试。`,
+      type: "danger",
+    };
+  }
+  return {
+    title: "强杀结果未能确认清零",
+    body: rep.message || "未能确认后台 Claude 进程是否已全部退出，请刷新复核。",
+    type: "danger",
+  };
+}
+
+/**
+ * E4：统一根据解除熔断返回的 KillSwitchState 构造提示（防 active 仍为 true 时假绿误报）。
+ */
+export function buildReleaseKillswitchToast(ks: KillSwitchState): GuardToastPayload {
+  if (ks.active) {
+    return {
+      title: "防火墙熔断未能完全解除",
+      body: ks.reason || "熔断保护仍处于激活状态，请检查管理员权限或防火墙规则后重试。",
+      type: "danger",
+    };
+  }
+  return {
+    title: "已解除熔断与盯防锁",
+    body: "防火墙阻断规则与事务盯防锁已同步释放，正在重跑真实探针复核。",
+    type: "ok",
+  };
+}
+
+/**
+ * 域F跨域请求：构造清理成功提示正文，存在 `info.notice` 时将其附在原提示之后。
+ */
+export function buildCleanSuccessToastBody(
+  info: Pick<BackupInfo, "fileName" | "sizeLabel" | "notice">,
+  skipBackup: boolean
+): string {
+  const base = skipBackup
+    ? "已按勾选项彻底洗净旧号登录态与设备指纹，未在磁盘保留凭据明文 ZIP 备份。"
+    : `已归档至 ${info.fileName}（${info.sizeLabel}），未勾选项与受保护项（程序本体 / VM 镜像）保持 100% 完好。`;
+  const notice = typeof info.notice === "string" ? info.notice.trim() : "";
+  return notice ? `${base} ${notice}` : base;
+}
+
+/**
+ * 构造切换锁定节点的结果提示（抽离纯逻辑保持 guardStore 精简）。
+ */
+export function buildSwitchNodeToast(params: {
+  name: string;
+  switched?: boolean;
+  message: string;
+  snapNode: string;
+  reportVal: NodeReport | null;
+  nodesFailed: boolean;
+  configPersisted?: boolean;
+  cleanupFailed?: boolean;
+  warnings?: string[];
+}): GuardToastPayload {
+  const { name, switched, message, snapNode, reportVal, nodesFailed } = params;
+  const reportNode = (reportVal?.currentNode ?? "").trim();
+  const reportMatches =
+    reportVal !== null &&
+    (reportNode === name ||
+      (Array.isArray(reportVal.nodes) && reportVal.nodes.some((n) => n.name === name && n.isCurrent)));
+  const warnings = Array.isArray(params.warnings) ? params.warnings.filter(Boolean) : [];
+  const hasWarn = params.configPersisted === false || params.cleanupFailed === true || warnings.length > 0;
+  if (switched === false || (snapNode !== "" && snapNode !== name) || (reportVal !== null && !reportMatches)) {
+    const detail = `期望锁定 ${name}，快照读回 ${snapNode || "空"}，节点列表读回 ${reportVal ? reportNode || "空" : "刷新失败"}${message ? `（${message}）` : ""}`;
+    return { title: "切换未生效或读回不一致", body: detail, type: "danger" };
+  }
+  if (!snapNode && nodesFailed) {
+    return {
+      title: "切换结果待确认",
+      body: message || `尚未读回 ${name} 的最新状态，请刷新确认。`,
+      type: "info",
+    };
+  }
+  if (hasWarn) {
+    return {
+      title: "节点已切换（存在部分告警）",
+      body: appendSideRefreshNote(warnings.join("；") || message, { nodesFailed }),
+      type: "info",
+    };
+  }
+  return {
+    title: "已切换锁定节点",
+    body: appendSideRefreshNote(message, { nodesFailed }),
+    type: "ok",
   };
 }

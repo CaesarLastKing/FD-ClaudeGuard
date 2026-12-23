@@ -67,12 +67,15 @@ pub struct StatusLineQuotaFile {
     pub model_display_name: Option<String>,
 }
 
-/// 链式透传配置：保存用户原本的 `statusLine` 以便桥接执行后透明转发
+/// 链式透传配置：保存用户原本的 `statusLine` 以便桥接执行后透明转发及关闭时优先还原
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusLineChainConfig {
     pub captured_at_ms: i64,
     pub original_command: Option<String>,
+    /// 完整保留被接管前的第三方 `statusLine` JSON 值（如含 padding 等字段）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_statusline: Option<Value>,
 }
 
 /// 默认桥接额度快照路径：`%LOCALAPPDATA%\FDClaudeGuard\statusline-quota.json`
@@ -465,7 +468,7 @@ pub fn build_bridge_command_string(exe_path: &Path) -> String {
 }
 
 /// 从 `statusLine` JSON 值中提取命令行字符串（兼容 `{ type: "command", command: "..." }` 与字符串写法）
-fn extract_statusline_command(val: &Value) -> Option<String> {
+pub(crate) fn extract_statusline_command(val: &Value) -> Option<String> {
     if let Some(s) = val.as_str() {
         return Some(s.trim().to_string()).filter(|x| !x.is_empty());
     }
@@ -642,91 +645,31 @@ pub fn set_claude_statusline_quota_bridge(
 
     if enabled {
         fs::create_dir_all(cli_dir).map_err(|e| format!("创建 ~/.claude 目录失败: {e}"))?;
-        // ANTI-IOC-01：开启桥接前强制联动启用 4/4 官方隐私降噪变量并锁定首次 env 基线（100% 可逆撤回）
+        // ANTI-IOC-01：开启桥接前强制联动启用 4/4 官方隐私降噪变量并严格锁定首次 env 基线（100% 可逆撤回）
         let _ = crate::account_audit::apply_claude_privacy_env_fix(cli_dir)?;
         let main_exe =
             std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
         let bridge_exe = resolve_bridge_executable_path(&main_exe);
-        let existed_before = settings_path.exists();
-        let existing = if existed_before {
-            Some(
-                crate::account_audit::read_text_shared_strict(&settings_path).map_err(|e| {
-                    format!("读取现有 ~/.claude/settings.json 失败，已中止写入以保护原配置: {e}")
-                })?,
-            )
-        } else {
-            None
-        };
-        let (patched, orig_opt) =
-            patch_settings_json_statusline_bridge(existing.as_deref(), &bridge_exe)?;
-
-        // 记录 First-Write-Wins 基线（含原 statusLine 值，供「清理恢复」一键还原）
-        crate::rollback::capture_claude_statusline_baseline_if_needed(
+        super::audit_guards::enable_statusline_bridge_with_capture(
             &settings_path,
-            existed_before,
-            orig_opt.as_ref(),
-        );
-
-        // 若用户原本配置了非本工具的 statusLine，则落盘链式透传配置，绝不破坏用户原有状态栏
-        if let Some(ref orig_val) = orig_opt {
-            if let Some(orig_cmd) = extract_statusline_command(orig_val) {
-                if !orig_cmd.contains(STATUSLINE_BRIDGE_ARG)
-                    && !orig_cmd.to_ascii_lowercase().contains("fd-quota-bridge")
-                {
-                    let chain = StatusLineChainConfig {
-                        captured_at_ms: now_epoch_ms_i64(),
-                        original_command: Some(orig_cmd),
-                    };
-                    if let Ok(chain_text) = serde_json::to_string_pretty(&chain) {
-                        super::obs::swallow("statusline_chain_write_failed", atomic_write_text(
-                            &chain_path,
-                            &chain_text,
-                            "写入 statusline-chain.json 失败",
-                        ));
-                    }
-                }
-            }
-        }
-
-        atomic_write_text(&settings_path, &patched, "写入 settings.json 失败")?;
-        let has_chained_orig = orig_opt
-            .as_ref()
-            .and_then(extract_statusline_command)
-            .map(|c| {
-                !c.contains(STATUSLINE_BRIDGE_ARG)
-                    && !c.to_ascii_lowercase().contains("fd-quota-bridge")
-            })
-            .unwrap_or(false);
-        if has_chained_orig {
-            Ok(
-                "已开启 Claude Code 实时额度桥接（零额外网络请求，会话安静 20 秒后自动低频同步，原有 statusLine 已链式无损透传，可随时一键关闭还原）。"
-                    .into(),
-            )
-        } else {
-            Ok(
-                "已开启 Claude Code 实时额度桥接（零额外网络请求，会话安静 20 秒后自动低频同步，可随时一键关闭还原）。"
-                    .into(),
-            )
-        }
+            &chain_path,
+            &bridge_exe,
+            crate::rollback::try_capture_claude_statusline_baseline_if_needed,
+        )
     } else {
         let bl = crate::rollback::load_baseline();
         let orig_val = bl
             .original_claude_statusline
             .as_ref()
             .and_then(|s| s.original_statusline.as_ref());
-
-        if settings_path.exists() {
-            let raw = crate::account_audit::read_text_shared_strict(&settings_path)
-                .map_err(|e| format!("读取 settings.json 失败: {e}"))?;
-            let restored = unpatch_settings_json_statusline_bridge(&raw, orig_val)?;
-            atomic_write_text(&settings_path, &restored, "写回 settings.json 失败")?;
-        }
-
         let quota_path = default_statusline_quota_path();
-        let _ = super::obs::tap_io("statusline_cleanup_failed", &chain_path, crate::config::remove_file_safe(&chain_path));
-        let _ = super::obs::tap_io("statusline_cleanup_failed", &quota_path, crate::config::remove_file_safe(&quota_path));
-        crate::rollback::clear_claude_statusline_baseline();
-        Ok("已关闭 Claude Code 实时额度桥接，并精准还原 ~/.claude/settings.json 原配置。".into())
+        // D7：关闭时优先恢复当前透传命令；恢复值与首次基线一致时视为已完全还原并清除基线，不同时才保留供整体撤回
+        let (msg, should_clear_baseline) =
+            super::audit_guards::disable_statusline_bridge_with_paths(&settings_path, &chain_path, &quota_path, orig_val)?;
+        if should_clear_baseline {
+            crate::rollback::clear_claude_statusline_baseline();
+        }
+        Ok(msg)
     }
 }
 

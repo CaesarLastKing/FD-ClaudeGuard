@@ -184,3 +184,72 @@ test("checkFileAndFunctionSizes：拦截新增超标文件、基线膨胀、新�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("E7：scanTsJsFunctions 基于 AST 剥离注释，免疫模板字符串插值/嵌套模板/JSX/正则字面量干扰", () => {
+  const src = `
+export function complexSyntax(a: string, b: string) {
+  const tpl = \`hello \${a} // 模板静态文本内斜杠不应被当注释\`;
+  const nested = \`outer \${\`inner \${b} /* 非注释 */\`} // 仍为模板文本\`;
+  const re = /https:\\/\\/example\\.com\\/\\/foo/; // 行尾真实注释
+  // 纯注释行不计入
+  /* 多行
+     注释不计入 */
+  const el = <div title={\`\${tpl}\`}>{/* JSX 注释不计入 */}<span>{nested}{re.source}</span></div>;
+  return el;
+}
+`;
+  const fns = scanTsJsFunctions(src, "src/components/Complex.tsx");
+  assert.equal(fns.length, 1);
+  // 有效代码行：tpl, nested, re, el, return el 共 5 行（注释行与 JSX 注释均被精准剥离，且模板/正则内容未被破坏）
+  assert.equal(fns[0].name, "complexSyntax");
+  assert.equal(fns[0].lines, 5, `期望精确 5 非空代码行，实际=${fns[0].lines}`);
+});
+
+test("E8：file-size-guard 对 too_many_lines 豁免实施只降不升基线约束，拦截新增 #[allow] 与 @allow-too-many-lines", () => {
+  const bigRustBody = Array.from({ length: 155 }, (_, i) => `    let v_${i} = ${i};`).join("\n");
+  const bigTsBody = Array.from({ length: 155 }, (_, i) => `  const v${i} = ${i};`).join("\n");
+
+  const { dir, baselinePath } = makeTempWorkspace(
+    {
+      "src-tauri/src/new_ex.rs": `#[allow(clippy::too_many_lines)]\npub fn f1() {\n${bigRustBody}\n}\n`,
+      "src-tauri/src/legacy_ex.rs": `#[allow(clippy::too_many_lines)]\npub fn f2() {\n${bigRustBody}\n}\n`,
+      "src/new_ex.ts": `// @allow-too-many-lines\nexport function g1() {\n${bigTsBody}\n}\n`,
+    },
+    {
+      limits: { rs: 1000, tsJs: 600, fnLines: 150 },
+      files: {},
+      functions: {},
+      exemptions: {
+        "src-tauri/src/legacy_ex.rs": 1,
+      },
+    }
+  );
+
+  try {
+    const res = checkFileAndFunctionSizes({ rootDir: dir, baselinePath });
+    assert.ok(
+      res.errors.some((e) => e.includes("[FileSizeExemption]") && e.includes("src-tauri/src/new_ex.rs")),
+      `必须拦截未登记基线的新增 Rust too_many_lines 豁免，实际=${JSON.stringify(res.errors)}`
+    );
+    assert.ok(
+      res.errors.some((e) => e.includes("[FileSizeExemption]") && e.includes("src/new_ex.ts")),
+      `必须拦截未登记基线的新增 TS @allow-too-many-lines 豁免，实际=${JSON.stringify(res.errors)}`
+    );
+    assert.ok(
+      !res.errors.some((e) => e.includes("legacy_ex.rs")),
+      "已登记基线且未超出豁免数量的存量文件应放行"
+    );
+    assert.equal(res.stats.exemptedFnCount, 3);
+
+    // 负例：篡改 exemptions 为非法值必须拦截
+    fs.writeFileSync(
+      baselinePath,
+      JSON.stringify({ limits: { rs: 1000, tsJs: 600, fnLines: 150 }, files: {}, functions: {}, exemptions: { "a.rs": -1 } }),
+      "utf8"
+    );
+    const badEx = checkFileAndFunctionSizes({ rootDir: dir, baselinePath });
+    assert.ok(badEx.errors.some((e) => e.includes("[FileSizeExemption]") && e.includes("合法非负整数映射")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -8,6 +8,7 @@ import {
   resolveSidebarProcCopy,
 } from "@/components/ClaudeProcHostChips";
 import { ipc, isTauriRuntime } from "@/lib/ipc";
+import { buildKillClaudeToast, buildReleaseKillHoldToast } from "@/stores/guardHelpers";
 import { useGuardStore } from "@/stores/guardStore";
 import type { NavTab } from "@/types/guard";
 
@@ -76,7 +77,8 @@ export function Sidebar() {
   const config = useGuardStore((s) => s.config);
   const setSnapshot = useGuardStore((s) => s.setSnapshot);
   const openRiskModal = useGuardStore((s) => s.openRiskModal);
-  const refreshPreflight = useGuardStore((s) => s.refreshPreflight);
+  const releasingKillswitch = useGuardStore((s) => s.releasingKillswitch);
+  const releaseKillswitch = useGuardStore((s) => s.releaseKillswitch);
   const pushToast = useGuardStore((s) => s.pushToast);
   const [busyKill, setBusyKill] = useState(false);
 
@@ -202,7 +204,7 @@ export function Sidebar() {
   }, []);
 
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.5.27";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.5.28";
 
   return (
     <aside
@@ -412,7 +414,7 @@ export function Sidebar() {
               <button
                 type="button"
                 data-testid="btn-release-kill-hold"
-                disabled={busyKill}
+                disabled={busyKill || releasingKillswitch}
                 className={ksLinkedHold ? "guard-btn guard-btn-danger-soft guard-btn-xs" : "guard-btn guard-btn-flat guard-btn-xs"}
                 style={{ width: "100%", justifyContent: "center" }}
                 title={ksLinkedHold ? "解除防火墙熔断并释放防复活盯防锁" : "解除当前防复活盯防锁"}
@@ -441,20 +443,7 @@ export function Sidebar() {
                       ],
                       primaryLabel: "确认解除熔断并解锁",
                       onPrimary: async () => {
-                        setBusyKill(true);
-                        try {
-                          await ipc.forceReleaseKillswitch(true);
-                          pushToast(
-                            "已解除熔断与盯防锁",
-                            "防火墙阻断规则与防复活锁已同步释放，正在重跑真实探针复核。",
-                            "ok"
-                          );
-                          await refreshPreflight(true);
-                        } catch (err) {
-                          pushToast("解除熔断失败", String(err), "danger");
-                        } finally {
-                          setBusyKill(false);
-                        }
+                        await releaseKillswitch();
                       },
                     });
                     return;
@@ -469,12 +458,10 @@ export function Sidebar() {
                       killHoldRemainingSecs: hs.remainingSecs,
                       killHoldBlockedCount: hs.blockedCount,
                       killHoldTxLocked: hs.txLocked,
+                      killHoldReason: hs.reason,
                     });
-                    pushToast(
-                      "已解除防复活盯防锁",
-                      "已停止 250ms 强杀盯防，现在可按需安全启动 Claude。",
-                      "info"
-                    );
+                    const toast = buildReleaseKillHoldToast(hs);
+                    pushToast(toast.title, toast.body, toast.type);
                   } catch (err) {
                     pushToast("解除盯防锁失败", String(err), "danger");
                   } finally {
@@ -482,7 +469,7 @@ export function Sidebar() {
                   }
                 }}
               >
-                {busyKill && <Loader2 size={11.5} strokeWidth={1.9} className="guard-spin" />}
+                {(busyKill || releasingKillswitch) && <Loader2 size={11.5} strokeWidth={1.9} className="guard-spin" />}
                 <span>{ksLinkedHold ? "解除熔断与盯防锁" : "解除防复活盯防锁"}</span>
               </button>
             ) : snapshot.bgClaudeProcs > 0 ? (
@@ -505,7 +492,8 @@ export function Sidebar() {
                         killHoldActive: rep.killHoldActive ?? true,
                         killHoldRemainingSecs: rep.killHoldRemainingSecs ?? defaultHoldSecs,
                       });
-                      pushToast("已强杀 Claude 并启动防复活盯防", rep.message, "ok");
+                      const toast = buildKillClaudeToast(rep, "已强杀 Claude 并启动防复活盯防");
+                      pushToast(toast.title, toast.body, toast.type);
                     } catch (err) {
                       pushToast("强杀 Claude 进程失败", String(err), "danger");
                     } finally {

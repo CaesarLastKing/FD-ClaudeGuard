@@ -480,44 +480,24 @@ fn cooldown_map() -> &'static Mutex<HashMap<String, Instant>> {
     COOLDOWN_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 内存 60s 防刷冷却锁（键为 SHA-256 指纹，不存任何明文）
+/// 内存防刷冷却锁（键为 SHA-256 指纹，值为截止时刻，不存任何明文）
 fn check_and_record_cooldown(fingerprint: &str) -> Result<(), CloudProbeError> {
     let mut guard = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    // 清理过期条目
-    guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(COOLDOWN_SECONDS * 2));
-    if let Some(prev) = guard.get(fingerprint) {
-        let elapsed = now.duration_since(*prev);
-        if elapsed < Duration::from_secs(COOLDOWN_SECONDS) {
-            let remain = COOLDOWN_SECONDS - elapsed.as_secs();
-            return Err(CloudProbeError {
-                code: CloudProbeErrorCode::RateLimited,
-                http_status: 429,
-                message: format!(
-                    "同一 sessionKey 需冷却 60 秒以防高频触发风控，请 {remain} 秒后重试"
-                ),
-                retry_after_secs: Some(remain),
-            });
-        }
-    }
-    guard.insert(fingerprint.to_string(), now);
-    Ok(())
+    super::probe_policy::check_and_record_deadline(&mut guard, fingerprint, Instant::now(), COOLDOWN_SECONDS)
 }
 
-/// 纯本地代理网络不通时撤销冷却，允许用户开启/切好代理后立即重试
-fn release_cooldown(fingerprint: &str) {
+/// 根据错误类型与网络标志统一更新冷却：仅真正本地 `network_error` 释放冷却；429 延长；5xx 不清零
+fn update_cooldown_on_probe_error(fingerprint: &str, err: &CloudProbeError, is_network_error: bool) {
     let mut guard = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
-    guard.remove(fingerprint);
-}
-
-/// PROBE-01：命中 Cloudflare 403 挑战或鉴权拒绝时缩减至 25s 退避冷却（严禁 0s 释放导致无限高频撞盾加重账号风控权重）
-fn shorten_cooldown_to_backoff(fingerprint: &str, backoff_secs: u64) {
-    let mut guard = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    let shift = COOLDOWN_SECONDS.saturating_sub(backoff_secs);
-    if let Some(adjusted) = now.checked_sub(Duration::from_secs(shift)) {
-        guard.insert(fingerprint.to_string(), adjusted);
-    }
+    super::probe_policy::apply_cooldown_after_error(
+        &mut guard,
+        fingerprint,
+        err,
+        is_network_error,
+        Instant::now(),
+        COOLDOWN_SECONDS,
+        CF_CHALLENGE_BACKOFF_SECONDS,
+    );
 }
 
 /// 从 `cf-ray` 响应头推导边缘机场码与国家码（AUDIT-01 扩充覆盖全球 200+ Cloudflare 官方 IATA 边缘节点）
@@ -663,6 +643,7 @@ pub struct RawHttpResponse {
     pub cf_blocked: bool,
     pub network_error: bool,
     pub cf_ray: Option<String>,
+    pub retry_after_secs: Option<u64>,
     pub data: Option<Value>,
     pub error_message: Option<String>,
 }
@@ -1000,22 +981,12 @@ pub(super) fn curl_readonly_get(
         None
     };
 
+    let retry_after_secs = super::probe_policy::parse_retry_after_header(headers.get("retry-after").map(String::as_str), chrono::Utc::now());
+    let error_message = if cf_blocked { Some("Cloudflare 人机拦截挑战".into()) } else if redirect_msg.is_some() { redirect_msg } else if is_html { Some("上游返回 HTML 而非 JSON".into()) } else { None };
     RawHttpResponse {
         ok: (200..300).contains(&status_code) && !cf_blocked && !is_html,
-        status_code,
-        cf_blocked,
-        network_error: status_code == 0,
-        cf_ray: headers.get("cf-ray").cloned(),
-        data,
-        error_message: if cf_blocked {
-            Some("Cloudflare 人机拦截挑战".into())
-        } else if redirect_msg.is_some() {
-            redirect_msg
-        } else if is_html {
-            Some("上游返回 HTML 而非 JSON".into())
-        } else {
-            None
-        },
+        status_code, cf_blocked, network_error: status_code == 0,
+        cf_ray: headers.get("cf-ray").cloned(), retry_after_secs, data, error_message,
     }
 }
 
@@ -1128,15 +1099,14 @@ pub fn assemble_cloud_snapshot(
     }
 
     if !orgs_resp.ok {
-        return Err(CloudProbeError {
-            code: CloudProbeErrorCode::ProxyOrUpstreamFailed,
-            http_status: 502,
-            message: orgs_resp
-                .error_message
-                .clone()
-                .unwrap_or_else(|| format!("上游返回异常状态码 HTTP {}", orgs_resp.status_code)),
-            retry_after_secs: None,
-        });
+        if orgs_resp.status_code == 429 {
+            return Err(super::probe_policy::build_rate_limited_error(
+                orgs_resp,
+                COOLDOWN_SECONDS,
+                false,
+            ));
+        }
+        return Err(super::probe_policy::build_upstream_non_ok_error(orgs_resp));
     }
 
     let orgs_arr = orgs_resp
@@ -1770,18 +1740,9 @@ pub async fn probe_session_key_readonly(
 
         // 若组织接口未 200，立即中止（绝不继续发多余请求），并立即焚毁 sk
         if !orgs_resp.ok {
-            return assemble_cloud_snapshot(
-                &orgs_resp,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                expected_org.as_deref(),
-                proxy_ref.is_some(),
-                now_ms,
-            );
+            let is_net_err = orgs_resp.network_error;
+            let res = assemble_cloud_snapshot(&orgs_resp, None, None, None, None, None, None, expected_org.as_deref(), proxy_ref.is_some(), now_ms);
+            return (res, is_net_err);
         }
 
         // 先做一次防串号早停校验：如不一致绝不继续查后续子接口
@@ -1804,14 +1765,17 @@ pub async fn probe_session_key_readonly(
             actual_prefix.as_deref(),
         ) {
             if !exp.eq_ignore_ascii_case(act) {
-                return Err(CloudProbeError {
-                    code: CloudProbeErrorCode::OrgMismatch,
-                    http_status: 409,
-                    message: format!(
-                        "检测到浏览器登录账号（组织 {act}）与本机 CLI 主号（组织 {exp}）不一致，已阻止覆写以防串号"
-                    ),
-                    retry_after_secs: None,
-                });
+                return (
+                    Err(CloudProbeError {
+                        code: CloudProbeErrorCode::OrgMismatch,
+                        http_status: 409,
+                        message: format!(
+                            "检测到浏览器登录账号（组织 {act}）与本机 CLI 主号（组织 {exp}）不一致，已阻止覆写以防串号"
+                        ),
+                        retry_after_secs: None,
+                    }),
+                    false,
+                );
             }
         }
 
@@ -1835,24 +1799,20 @@ pub async fn probe_session_key_readonly(
             timeout_secs,
         );
         let is_sub_auth_or_cf_abort = |r: &RawHttpResponse| -> bool {
-            r.cf_blocked
-                || r.status_code == 401
-                || ((300..400).contains(&r.status_code)
-                    && r.error_message
-                        .as_deref()
-                        .is_some_and(|m| m.contains("登录页")))
+            r.cf_blocked || r.status_code == 401
+                || ((300..400).contains(&r.status_code) && r.error_message.as_deref().is_some_and(|m| m.contains("登录页")))
         };
         let mut cf_short_circuit = is_sub_auth_or_cf_abort(&account_resp);
-
+        let mut rate_limited_sub: Option<RawHttpResponse> =
+            super::probe_policy::is_sub_rate_limited(&account_resp).then(|| account_resp.clone());
         let mut next_scoped_get = |url: String| -> Option<RawHttpResponse> {
-            if cf_short_circuit {
+            if cf_short_circuit || rate_limited_sub.is_some() {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(pacing_ms));
             let resp = super::obs::get_logged(&url, sk, ctx_ref, proxy_ref, timeout_secs);
-            if is_sub_auth_or_cf_abort(&resp) {
-                cf_short_circuit = true;
-            }
+            if is_sub_auth_or_cf_abort(&resp) { cf_short_circuit = true; }
+            else if super::probe_policy::is_sub_rate_limited(&resp) { rate_limited_sub = Some(resp.clone()); }
             Some(resp)
         };
 
@@ -1885,52 +1845,39 @@ pub async fn probe_session_key_readonly(
         // 用完即焚：退出闭包时 SecretDropGuard::drop 自动覆写清零 sk、伴生 Cookie 与代理账密堆内存
         drop(guard);
 
+        if let Some(ref rl_resp) = rate_limited_sub {
+            return (Err(super::probe_policy::build_rate_limited_error(rl_resp, COOLDOWN_SECONDS, true)), false);
+        }
         // Zone-B P2-3：若后续子接口中途撞上 Cloudflare 403 盾短路，返回 CfChallengeOrAuthExpired 进 25s 退避并保护本地已有完整快照不被残缺结果覆写
         if cf_short_circuit {
-            return Err(CloudProbeError {
-                code: CloudProbeErrorCode::CfChallengeOrAuthExpired,
-                http_status: 403,
-                message: "子接口触发 Cloudflare 安全验证挑战，已停止后续请求并保留原完整快照；建议在浏览器 Network 右键请求选择 Copy as cURL 携带 cf_clearance 后重试。".into(),
-                retry_after_secs: Some(CF_CHALLENGE_BACKOFF_SECONDS),
-            });
+            return (
+                Err(CloudProbeError {
+                    code: CloudProbeErrorCode::CfChallengeOrAuthExpired,
+                    http_status: 403,
+                    message: "子接口触发 Cloudflare 安全验证挑战，已停止后续请求并保留原完整快照；建议在浏览器 Network 右键请求选择 Copy as cURL 携带 cf_clearance 后重试。".into(),
+                    retry_after_secs: Some(CF_CHALLENGE_BACKOFF_SECONDS),
+                }),
+                false,
+            );
         }
-
-        assemble_cloud_snapshot(
-            &orgs_resp,
-            Some(&account_resp),
-            kyc_resp.as_ref(),
-            usage_resp.as_ref(),
-            chat_resp.as_ref(),
-            sub_resp.as_ref(),
-            portal_resp.as_ref(),
-            expected_org.as_deref(),
-            validated_proxy_present,
-            now_ms,
-        )
+        let assembled = assemble_cloud_snapshot(&orgs_resp, Some(&account_resp), kyc_resp.as_ref(), usage_resp.as_ref(), chat_resp.as_ref(), sub_resp.as_ref(), portal_resp.as_ref(), expected_org.as_deref(), validated_proxy_present, now_ms);
+        (assembled, false)
     })
     .await.inspect_err(|e| super::obs::swallow("cloud_probe_task_join_failed", Err::<(), _>(e)))
     .map_err(|_| CloudProbeError {
         code: CloudProbeErrorCode::ProxyOrUpstreamFailed,
         http_status: 502,
-        message: "云端核验异步任务中断".into(),
+        message: "云端核验异步任务中断（冷却锁已保留，请稍后重试）".into(),
         retry_after_secs: None,
     })?;
 
+    let (result, is_network_error) = result;
     match result {
-        Ok(ref snap) => {
-            store_recent_snapshot(&cache_key, snap);
+        Ok(ref snap) => { store_recent_snapshot(&cache_key, snap); }
+        Err(ref e) => {
+            super::obs::note_probe_err(e);
+            update_cooldown_on_probe_error(&fingerprint, e, is_network_error);
         }
-        Err(ref e) => match super::obs::note_probe_err(e) {
-            // 纯本地代理断流/超时：释放冷却以便用户开启或切节点后立即重试
-            CloudProbeErrorCode::ProxyOrUpstreamFailed => {
-                release_cooldown(&fingerprint);
-            }
-            // PROBE-01：命中 Cloudflare 403 挑战或会话失效时保留 25s 退避锁（禁止 0s 释放引发连点刷盾）
-            CloudProbeErrorCode::CfChallengeOrAuthExpired => {
-                shorten_cooldown_to_backoff(&fingerprint, CF_CHALLENGE_BACKOFF_SECONDS);
-            }
-            _ => {}
-        },
     }
 
     result

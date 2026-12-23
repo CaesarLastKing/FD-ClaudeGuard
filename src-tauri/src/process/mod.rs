@@ -1,3 +1,5 @@
+pub mod tree_guard;
+
 use crate::logger;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -106,12 +108,13 @@ impl KillHoldController {
         self.blocked_count = self.blocked_count.saturating_add(delta);
     }
 
-    /// 优雅释放锁（手动解除或点击「安全启动 Claude」前调用）
+    /// 优雅释放倒计时盯防锁（仅清除倒计时，绝不清除备份/还原/熔断持有的事务锁 `tx_lock_count`）
     pub fn release(&mut self) {
         self.deadline = None;
-        self.tx_lock_count = 0;
-        self.blocked_count = 0;
-        self.reason.clear();
+        if self.tx_lock_count == 0 {
+            self.blocked_count = 0;
+            self.reason.clear();
+        }
     }
 
     /// 判定在给定时刻锁是否处于激活态（若仅倒计时且已过期则自动清理）
@@ -857,47 +860,12 @@ pub fn filter_claude_process_tree(entries: &[(u32, u32, String)]) -> Vec<ClaudeP
         .collect()
 }
 
-/// 强杀专用纯函数：基于种子 PID 展开完整后代进程树（含穿透 `cmd.exe /c npx` 捕获的 MCP `node`/`python`/`uvx`/`bun` 后代，但绝不误杀系统壳、浏览器与 IDE）
+/// 强杀专用纯函数：基于种子 PID 展开完整后代进程树（兼容无创建时间单测入口）
 pub fn filter_claude_process_tree_for_kill(
     entries: &[(u32, u32, String)],
     extra_seed_pids: &HashSet<u32>,
 ) -> Vec<ClaudeProcessInfo> {
-    let mut visited_pids: HashSet<u32> = extra_seed_pids.clone();
-    let mut kill_pids: HashSet<u32> = extra_seed_pids.clone();
-    for (pid, _ppid, name) in entries {
-        if is_primary_claude_exe(name) {
-            visited_pids.insert(*pid);
-            kill_pids.insert(*pid);
-        }
-    }
-    loop {
-        let mut added = false;
-        for (pid, ppid, name) in entries {
-            if !visited_pids.contains(pid) && visited_pids.contains(ppid) {
-                if !is_protected_shell_or_ide_exe(name) {
-                    visited_pids.insert(*pid);
-                    kill_pids.insert(*pid);
-                    added = true;
-                } else if is_passthrough_wrapper_shell(name) {
-                    // 穿透 cmd.exe/powershell.exe 包装层追踪其派生的 MCP 子进程，但壳本身不加入强杀集
-                    visited_pids.insert(*pid);
-                    added = true;
-                }
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-    entries
-        .iter()
-        .filter(|(pid, _, _)| kill_pids.contains(pid))
-        .map(|(pid, _, name)| ClaudeProcessInfo {
-            pid: *pid,
-            name: name.clone(),
-            mem_kb: 0,
-        })
-        .collect()
+    tree_guard::filter_claude_process_tree_for_kill_unchecked(entries, extra_seed_pids)
 }
 
 #[cfg(windows)]
@@ -917,7 +885,12 @@ fn list_claude_kill_targets_win32() -> Vec<ClaudeProcessInfo> {
             extra_seeds.insert(*pid);
         }
     }
-    filter_claude_process_tree_for_kill(&raw_entries, &extra_seeds)
+    tree_guard::filter_claude_process_tree_for_kill_with_time_fn(
+        &raw_entries,
+        &extra_seeds,
+        tree_guard::query_process_create_time_win32,
+    )
+    .targets
 }
 
 /// 解析 Windows `tasklist /FO CSV /NH` 输出（保留用于兼容与单测验证）
@@ -2876,3 +2849,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "kill_hold_tests.rs"]
+mod kill_hold_tests;

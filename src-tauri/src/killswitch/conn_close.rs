@@ -350,13 +350,13 @@ fn merge_claude_and_google_agy_ids_from_value(
     ids
 }
 
-async fn close_conn_ids_concurrently_report(
+async fn close_conn_ids_concurrently_detailed(
     ep: &MihomoEndpoint,
     ids: Vec<String>,
     event_name: &'static str,
-) -> (usize, Option<String>) {
+) -> (HashSet<String>, Option<String>) {
     if ids.is_empty() {
-        return (0, None);
+        return (HashSet::new(), None);
     }
     let total = ids.len();
     let batch_timeout_secs = BATCH_CONN_CLOSE_TIMEOUT.as_secs();
@@ -368,7 +368,7 @@ async fn close_conn_ids_concurrently_report(
         let sem_c = Arc::clone(&sem);
         set.spawn(async move {
             let Ok(_permit) = sem_c.acquire_owned().await else {
-                return false;
+                return None;
             };
             let path = format!("/connections/{}", urlencoding::encode(&id_c));
             match tokio::time::timeout(
@@ -377,30 +377,23 @@ async fn close_conn_ids_concurrently_report(
             )
             .await
             {
-                Ok(Ok((status, _))) if (200..300).contains(&status) => true,
+                Ok(Ok((status, _))) if (200..300).contains(&status) => Some(id_c),
                 Ok(Ok((status, _))) => {
                     obs::failure("killswitch", event_name, "http_status", "", None, format!("HTTP {status}"));
-                    false
+                    None
                 }
                 Ok(Err(e)) => {
                     obs::swallow("killswitch", event_name, obs::classify(&e.to_string()), &e);
-                    false
+                    None
                 }
                 Err(_) => {
-                    obs::failure(
-                        "killswitch",
-                        event_name,
-                        "timeout",
-                        "",
-                        Some(SINGLE_CONN_CLOSE_TIMEOUT.as_millis() as u64),
-                        "关闭单条连接超时",
-                    );
-                    false
+                    obs::failure("killswitch", event_name, "timeout", "", Some(SINGLE_CONN_CLOSE_TIMEOUT.as_millis() as u64), "关闭单条连接超时");
+                    None
                 }
             }
         });
     }
-    let mut closed = 0usize;
+    let mut closed_ids = HashSet::new();
     let mut failed = 0usize;
     let mut timed_out = false;
     let deadline = tokio::time::Instant::now() + BATCH_CONN_CLOSE_TIMEOUT;
@@ -412,8 +405,8 @@ async fn close_conn_ids_concurrently_report(
             break;
         }
         match tokio::time::timeout(remaining, set.join_next()).await {
-            Ok(Some(Ok(true))) => closed += 1,
-            Ok(Some(Ok(false))) => failed += 1,
+            Ok(Some(Ok(Some(id)))) => { closed_ids.insert(id); }
+            Ok(Some(Ok(None))) => failed += 1,
             Ok(Some(Err(e))) => {
                 failed += 1;
                 obs::join_failed("killswitch", "conn_close_join", &e);
@@ -429,8 +422,8 @@ async fn close_conn_ids_concurrently_report(
     if timed_out {
         while let Some(res) = set.try_join_next() {
             match res {
-                Ok(true) => closed += 1,
-                Ok(false) => failed += 1,
+                Ok(Some(id)) => { closed_ids.insert(id); }
+                Ok(None) => failed += 1,
                 Err(e) if e.is_cancelled() => {}
                 Err(e) => {
                     failed += 1;
@@ -444,9 +437,10 @@ async fn close_conn_ids_concurrently_report(
             "timeout",
             "",
             Some(started.elapsed().as_millis() as u64),
-            format!("批量关闭连接超 {batch_timeout_secs}s 硬上限，已关 {closed}/{total}，中止剩余任务"),
+            format!("批量关闭连接超 {batch_timeout_secs}s 硬上限，已关 {}/{total}，中止剩余任务", closed_ids.len()),
         );
     }
+    let closed = closed_ids.len();
     let skipped = total.saturating_sub(closed + failed);
     if failed > 0 || skipped > 0 {
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -486,21 +480,21 @@ async fn close_conn_ids_concurrently_report(
             })),
         );
     }
-    let err_msg = if failed > 0 || skipped > 0 {
-        Some(format!(
-            "清理残留连接不完整：成功 {closed}/{total}，失败 {failed}，超时跳过 {skipped}"
-        ))
-    } else {
-        None
-    };
-    (closed, err_msg)
+    let err_msg = (failed > 0 || skipped > 0)
+        .then(|| format!("清理残留连接不完整：成功 {closed}/{total}，失败 {failed}，超时跳过 {skipped}"));
+    (closed_ids, err_msg)
 }
 
-pub(super) async fn close_conn_ids_concurrently(
-    ep: &MihomoEndpoint,
-    ids: Vec<String>,
-    event_name: &'static str,
-) -> usize {
+async fn close_conn_ids_concurrently_report(ep: &MihomoEndpoint, ids: Vec<String>, event_name: &'static str) -> (usize, Option<String>) {
+    let (closed_ids, err_msg) = close_conn_ids_concurrently_detailed(ep, ids, event_name).await;
+    (closed_ids.len(), err_msg)
+}
+
+pub(super) async fn close_conn_ids_concurrently_with_ids(ep: &MihomoEndpoint, ids: Vec<String>, event_name: &'static str) -> HashSet<String> {
+    close_conn_ids_concurrently_detailed(ep, ids, event_name).await.0
+}
+
+pub(super) async fn close_conn_ids_concurrently(ep: &MihomoEndpoint, ids: Vec<String>, event_name: &'static str) -> usize {
     close_conn_ids_concurrently_report(ep, ids, event_name).await.0
 }
 

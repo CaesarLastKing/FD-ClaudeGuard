@@ -1,6 +1,8 @@
 {
   "description": "AGENTS.md 第5节 吞错留痕基线（只降不升）；刷新：node scripts/check-contracts.mjs --update-swallow-baseline",
   "files": {
+    "src-tauri/quota-bridge/src/bin/fd-launcher.rs": 4,
+    "src-tauri/quota-bridge/src/main.rs": 7,
     "src-tauri/src/account_audit/cloud_probe.rs": 2,
     "src-tauri/src/account_audit/mod.rs": 1,
     "src-tauri/src/account_audit/statusline_bridge.rs": 3,

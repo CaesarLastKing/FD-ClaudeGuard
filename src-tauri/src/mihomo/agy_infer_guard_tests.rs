@@ -113,41 +113,50 @@ fn attribution_guard_blocks_during_15s_switch_grace_or_direct_or_probe() {
 fn same_exit_ip_associates_expires_after_72h_and_invalidates_on_ip_change() {
     let mut store = AgyInferRestrictionStore::default();
     let t0 = 1_800_000_000i64;
-    record_infer_restriction_in_store(
+    // B8：传入完整 IP 时按 SHA-256 哈希索引，落盘字段自动脱敏不落明文
+    let rec = record_infer_restriction_in_store(
         &mut store,
         "US-ISP-01",
-        "38.190.xx.xx",
+        "38.190.12.34",
         "FAILED_PRECONDITION (400)",
         t0,
     );
+    assert_eq!(rec.exit_ip, "38.190.xx.xx");
+    assert!(rec.exit_ip_hash.starts_with("sha256:"));
+    assert!(!store.by_ip.contains_key("38.190.12.34"), "绝不得落明文 IP 作为索引键");
 
-    // 同出口 IP 的另一节点自动关联命中
+    // 同一完整 IP 的另一节点精准关联命中
     let hit_peer =
-        lookup_active_restriction_in_store(&store, "US-ISP-02", "38.190.xx.xx", t0 + 3600);
+        lookup_active_restriction_in_store(&store, "US-ISP-02", "38.190.12.34", t0 + 3600);
     assert!(hit_peer.is_some());
     assert_eq!(hit_peer.unwrap().exit_ip, "38.190.xx.xx");
+
+    // 同 /16 不同完整 IP 绝不得被连坐命中
+    let same_slash16_other =
+        lookup_active_restriction_in_store(&store, "US-ISP-03", "38.190.99.88", t0 + 3600);
+    assert!(same_slash16_other.is_none(), "同 /16 不同完整 IP 不得连坐命中");
 
     // 超过 72h 自动过期
     let expired = lookup_active_restriction_in_store(
         &store,
         "US-ISP-01",
-        "38.190.xx.xx",
+        "38.190.12.34",
         t0 + AGY_INFER_RESTRICT_TTL_SECS + 1,
     );
     assert!(expired.is_none());
 
-    // 节点实测出口 IP 变更到新 IP 后自动失效
+    // 节点实测出口 IP 变更到新 IP 后自动失效（哪怕仍在同 /16）
     let ip_changed =
-        lookup_active_restriction_in_store(&store, "US-ISP-01", "104.28.xx.xx", t0 + 120);
+        lookup_active_restriction_in_store(&store, "US-ISP-01", "38.190.99.88", t0 + 120);
     assert!(ip_changed.is_none());
 
     // 显式清除
     assert!(clear_infer_restriction_in_store(
         &mut store,
         "US-ISP-01",
-        "38.190.xx.xx"
+        "38.190.12.34"
     ));
-    assert!(lookup_active_restriction_in_store(&store, "US-ISP-01", "38.190.xx.xx", t0 + 10).is_none());
+    assert!(lookup_active_restriction_in_store(&store, "US-ISP-01", "38.190.12.34", t0 + 10).is_none());
 }
 
 #[test]
@@ -539,25 +548,25 @@ fn parse_glog_timestamp_blocks_same_year_stale_rollover_handles_iso_frac_and_rej
 fn clear_infer_restriction_removes_sibling_nodes_sharing_same_exit_ip() {
     let mut store = AgyInferRestrictionStore::default();
     let t0 = 1_800_000_000i64;
-    record_infer_restriction_in_store(&mut store, "US-ISP-01", "38.190.xx.xx", "400", t0);
-    record_infer_restriction_in_store(&mut store, "US-ISP-02", "38.190.xx.xx", "400", t0 + 10);
-    record_infer_restriction_in_store(&mut store, "JP-ISP-01", "45.10.xx.xx", "400", t0 + 20);
+    let r1 = record_infer_restriction_in_store(&mut store, "US-ISP-01", "38.190.1.10", "400", t0);
+    record_infer_restriction_in_store(&mut store, "US-ISP-02", "38.190.1.10", "400", t0 + 10);
+    record_infer_restriction_in_store(&mut store, "JP-ISP-01", "45.10.2.20", "400", t0 + 20);
     record_infer_restriction_in_store(&mut store, "SG-NoIp-01", "", "400", t0 + 30);
 
-    // 显式传 IP 清除时，同 IP 兄弟节点 US-ISP-02 在 by_node 中也必须同步清除，不影响其他 IP 或空 IP 节点
-    assert!(clear_infer_restriction_in_store(&mut store, "US-ISP-01", "38.190.xx.xx"));
-    assert!(!store.by_ip.contains_key("38.190.xx.xx"));
+    // 显式传 IP 清除时，同完整 IP 哈希兄弟节点 US-ISP-02 在 by_node 中也必须同步清除，不影响其他 IP 或空 IP 节点
+    assert!(clear_infer_restriction_in_store(&mut store, "US-ISP-01", "38.190.1.10"));
+    assert!(!store.by_ip.contains_key(&r1.exit_ip_hash));
     assert!(!store.by_node.contains_key("US-ISP-01"));
     assert!(!store.by_node.contains_key("US-ISP-02"), "同 IP 兄弟节点不得残留在 by_node");
     assert!(store.by_node.contains_key("JP-ISP-01"));
     assert!(store.by_node.contains_key("SG-NoIp-01"));
 
-    // 仅传 node_name（空 exit_ip）时，通过旧记录反查 exit_ip 并同步清除同 IP 兄弟节点
-    record_infer_restriction_in_store(&mut store, "US-ISP-03", "38.191.xx.xx", "400", t0 + 40);
-    record_infer_restriction_in_store(&mut store, "US-ISP-04", "38.191.xx.xx", "400", t0 + 50);
+    // 仅传 node_name（空 exit_ip）时，通过旧记录反查 exit_ip_hash 并同步清除同 IP 兄弟节点
+    let r3 = record_infer_restriction_in_store(&mut store, "US-ISP-03", "38.191.5.6", "400", t0 + 40);
+    record_infer_restriction_in_store(&mut store, "US-ISP-04", "38.191.5.6", "400", t0 + 50);
     assert!(clear_infer_restriction_in_store(&mut store, "US-ISP-03", ""));
-    assert!(!store.by_ip.contains_key("38.191.xx.xx"));
-    assert!(!store.by_node.contains_key("US-ISP-04"), "通过 node 反查 IP 清除时也必须清理同 IP 兄弟节点");
+    assert!(!store.by_ip.contains_key(&r3.exit_ip_hash));
+    assert!(!store.by_node.contains_key("US-ISP-04"), "通过 node 反查 IP 哈希清除时也必须清理同 IP 兄弟节点");
 }
 
 #[test]
@@ -566,15 +575,15 @@ fn prune_expired_restrictions_removes_entries_older_than_ttl_and_keeps_active() 
     let now = 1_800_500_000i64;
     let expired_ts = now - AGY_INFER_RESTRICT_TTL_SECS - 1;
     let active_ts = now - AGY_INFER_RESTRICT_TTL_SECS + 60;
-    record_infer_restriction_in_store(&mut store, "Old-Node", "1.1.xx.xx", "400", expired_ts);
-    record_infer_restriction_in_store(&mut store, "Fresh-Node", "2.2.xx.xx", "400", active_ts);
+    let old_rec = record_infer_restriction_in_store(&mut store, "Old-Node", "1.1.1.1", "400", expired_ts);
+    let fresh_rec = record_infer_restriction_in_store(&mut store, "Fresh-Node", "2.2.2.2", "400", active_ts);
 
     let pruned = prune_expired_restrictions_in_store(&mut store, now);
     assert_eq!(pruned, 2, "过期节点的 by_node 与 by_ip 两条记录均应被裁剪");
     assert!(!store.by_node.contains_key("Old-Node"));
-    assert!(!store.by_ip.contains_key("1.1.xx.xx"));
+    assert!(!store.by_ip.contains_key(&old_rec.exit_ip_hash));
     assert!(store.by_node.contains_key("Fresh-Node"));
-    assert!(store.by_ip.contains_key("2.2.xx.xx"));
+    assert!(store.by_ip.contains_key(&fresh_rec.exit_ip_hash));
 }
 
 #[test]
@@ -600,25 +609,25 @@ fn record_infer_restriction_keeps_latest_timestamp_and_freshness_uses_saturating
     let mut store = AgyInferRestrictionStore::default();
     let t_new = 1_800_000_200i64;
     let t_old = 1_800_000_120i64;
-    record_infer_restriction_in_store(&mut store, "US-ISP-01", "38.190.xx.xx", "newer-reason", t_new);
+    let first = record_infer_restriction_in_store(&mut store, "US-ISP-01", "38.190.1.10", "newer-reason", t_new);
     let merged = record_infer_restriction_in_store(
         &mut store,
         "US-ISP-01",
-        "38.190.xx.xx",
+        "38.190.1.10",
         "older-reason",
         t_old,
     );
     assert_eq!(merged.last_seen_unix, t_new, "同轮旧文件不得倒序覆盖更新时间戳");
     assert_eq!(merged.reason, "newer-reason", "同轮旧文件不得倒序覆盖更新原因");
     assert_eq!(merged.hit_count, 2);
-    assert_eq!(store.by_ip["38.190.xx.xx"].last_seen_unix, t_new);
+    assert_eq!(store.by_ip[&first.exit_ip_hash].last_seen_unix, t_new);
     assert_eq!(store.by_node["US-ISP-01"].reason, "newer-reason");
 
     // 更新时间戳不早于旧记录时正常覆写
     let updated = record_infer_restriction_in_store(
         &mut store,
         "US-ISP-01",
-        "38.190.xx.xx",
+        "38.190.1.10",
         "latest-reason",
         t_new + 30,
     );
@@ -635,13 +644,13 @@ fn record_infer_restriction_keeps_latest_timestamp_and_freshness_uses_saturating
 fn clear_node_only_preserves_same_ip_siblings_and_unknown_ip_appends_hint() {
     let mut store = AgyInferRestrictionStore::default();
     let t0 = 1_800_000_000i64;
-    record_infer_restriction_in_store(&mut store, "US-ISP-01", "38.190.xx.xx", "400 限区", t0);
-    record_infer_restriction_in_store(&mut store, "US-ISP-02", "38.190.xx.xx", "400 限区", t0 + 10);
+    let r1 = record_infer_restriction_in_store(&mut store, "US-ISP-01", "38.190.1.10", "400 限区", t0);
+    record_infer_restriction_in_store(&mut store, "US-ISP-02", "38.190.1.10", "400 限区", t0 + 10);
 
-    // 仅清目标节点 by_node 时，绝不反查 old.exit_ip 删除 by_ip 或同 IP 兄弟节点 US-ISP-02
+    // 仅清目标节点 by_node 时，绝不反查 old.exit_ip_hash 删除 by_ip 或同 IP 兄弟节点 US-ISP-02
     assert!(clear_node_only_infer_restriction_in_store(&mut store, "US-ISP-01"));
     assert!(!store.by_node.contains_key("US-ISP-01"));
-    assert!(store.by_ip.contains_key("38.190.xx.xx"), "by_ip 索引必须保留");
+    assert!(store.by_ip.contains_key(&r1.exit_ip_hash), "by_ip 索引必须保留");
     assert!(store.by_node.contains_key("US-ISP-02"), "同 IP 兄弟节点不得被误清");
     assert!(!clear_node_only_infer_restriction_in_store(&mut store, "US-ISP-01"));
     assert!(!clear_node_only_infer_restriction_in_store(&mut store, "  "));

@@ -20,7 +20,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod clash_restore;
+use clash_restore::sync_mode_to_disk_or_note;
+mod io_strict;
 mod obs;
+mod restore_verify;
+pub use restore_verify::{
+    finalize_ipv6_baseline_on_fix_failure, finalize_location_baseline_on_fix_failure,
+    finalize_webrtc_baseline_on_fix_failure,
+};
+#[cfg(test)]
+mod v0528_tests;
 
 const BASELINE_VERSION: u32 = 1;
 const ROLLBACK_INSPECT_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -53,6 +63,8 @@ pub struct AdapterIpv6State {
     pub interface_index: u32,
     pub name: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub adapter_guid: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,32 +318,17 @@ fn read_text_bounded_io(path: &Path, max_bytes: u64) -> std::io::Result<String> 
     crate::config::read_text_bounded_safe(path, max_bytes).map_err(std::io::Error::other)
 }
 
-/// 从指定路径加载基线快照（文件不存在返回默认基线；若存在但 JSON 损坏则自动备份为 `.corrupt-{ts}` 保留取证）
+/// 从指定路径严格加载基线快照（A3：非 `NotFound` 读取失败或损坏备份失败返回 `Err`，禁止回落空默认值覆写旧基线）
+pub fn load_baseline_from_strict(path: &Path) -> Result<SystemBaseline, String> {
+    io_strict::load_baseline_from_strict(path)
+}
+
+/// 从指定路径加载基线快照（兼容只读展示场景；写路径请一律使用 `try_update_baseline` / `load_baseline_from_strict`）
 pub fn load_baseline_from(path: &Path) -> SystemBaseline {
-    match obs::tap_io("baseline_read_failed", &obs::file_label(path), read_text_bounded_io(path, 8 * 1024 * 1024)) {
-        Ok(raw) => match serde_json::from_str::<SystemBaseline>(raw.trim_start_matches('\u{feff}')) {
-            Ok(bl) => bl,
-            Err(err) => {
-                let backup = path.with_extension(format!("json.corrupt-{}", now_ms()));
-                obs::swallow("baseline_corrupt_backup_failed", &obs::file_label(path), crate::config::backup_file_safe(path, &backup, 16 * 1024 * 1024));
-                crate::logger::log_warn(
-                    "rollback",
-                    format!(
-                        "系统基线 JSON 损坏，已保留损坏副本至 {} ({err})",
-                        backup.display()
-                    ),
-                );
-                SystemBaseline {
-                    version: BASELINE_VERSION,
-                    ..Default::default()
-                }
-            }
-        },
-        Err(_) => SystemBaseline {
-            version: BASELINE_VERSION,
-            ..Default::default()
-        },
-    }
+    load_baseline_from_strict(path).unwrap_or_else(|_| SystemBaseline {
+        version: BASELINE_VERSION,
+        ..Default::default()
+    })
 }
 
 /// 原子写入基线快照（进程内串行 + 唯一临时文件名 + 覆盖重命名，彻底消除并发写盘 `.tmp` 竞态）
@@ -344,22 +341,35 @@ pub fn save_baseline_to(path: &Path, baseline: &SystemBaseline) -> Result<(), St
     crate::config::atomic_write_text_safe(path, &body, "原子落盘系统基线失败")
 }
 
+pub fn load_baseline_strict() -> Result<SystemBaseline, String> {
+    let _guard = baseline_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    load_baseline_from_strict(&baseline_file_path())
+}
+
 pub fn load_baseline() -> SystemBaseline {
     let _guard = baseline_io_lock().lock().unwrap_or_else(|e| e.into_inner());
     load_baseline_from(&baseline_file_path())
+}
+
+pub fn try_update_baseline_at<F>(path: &Path, updater: F) -> Result<bool, String>
+where
+    F: FnOnce(&mut SystemBaseline) -> Result<bool, String>,
+{
+    io_strict::try_update_baseline_at(path, updater)
+}
+
+pub(crate) fn try_update_baseline<F>(updater: F) -> Result<bool, String>
+where
+    F: FnOnce(&mut SystemBaseline) -> Result<bool, String>,
+{
+    try_update_baseline_at(&baseline_file_path(), updater)
 }
 
 fn update_baseline<F>(updater: F)
 where
     F: FnOnce(&mut SystemBaseline) -> bool,
 {
-    let _guard = baseline_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = baseline_file_path();
-    let mut bl = load_baseline_from(&path);
-    if updater(&mut bl) {
-        obs::swallow("baseline_save_failed", &obs::file_label(&path), save_baseline_to(&path, &bl));
-        invalidate_rollback_overview_cache();
-    }
+    let _ = try_update_baseline(|bl| Ok(updater(bl))); // swallow-ok: 兼容旧无返回值调用方，底层已由 io_strict 记录失败日志且绝不覆写旧基线
 }
 
 /// 从 Windows `ProxyServer` 字符串中解析全部指向本机回环地址的端口号。
@@ -752,70 +762,40 @@ pub fn detect_loopback_dns_physical_adapters() -> Vec<(u32, String)> {
 
 // ==================== First-Write-Wins 基线捕获钩子 ====================
 
-/// 首次修改物理网卡 IPv6 前捕获原始状态（含每张物理网卡 `ms_tcpip6` 开关 + `DisabledComponents` 原值）
-pub fn capture_ipv6_baseline_if_needed() {
+/// A4/A5：首次修改物理网卡 IPv6 前严格捕获并落盘原始状态（校验退出码、采集稳定 GUID；失败返回 `Err` 中止系统修改）
+pub fn try_capture_ipv6_baseline_if_needed() -> Result<(), String> {
     #[cfg(windows)]
     {
-        update_baseline(|bl| {
+        try_update_baseline(|bl| {
             if bl.sys_ipv6.is_some() {
-                return false;
+                return Ok(false);
             }
-            use std::os::windows::process::CommandExt;
-            use winreg::enums::HKEY_LOCAL_MACHINE;
-            use winreg::RegKey;
-
-            let out = crate::config::system_command("powershell")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { $a = $_; $b = ($a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Select-Object -First 1); if ($b) { \"$($a.ifIndex)|$($a.Name)|$($b.Enabled)\" } }",
-                ])
-                .output();
-            let out = obs::tap("baseline_capture_failed", "sys_ipv6_adapters", out);
-            let mut adapters = Vec::new();
-            if let Ok(o) = out {
-                let stdout = crate::startup_audit::decode_windows_cmd_output(&o.stdout);
-                for line in stdout.lines() {
-                    let parts: Vec<&str> = line.trim().split('|').collect();
-                    if parts.len() == 3 {
-                        if let Ok(idx) = parts[0].trim().parse::<u32>() {
-                            let name = parts[1].trim().to_string();
-                            let enabled = parts[2].trim().eq_ignore_ascii_case("true");
-                            if !crate::preflight::is_clash_tun_virtual_adapter(&name, "") {
-                                adapters.push(AdapterIpv6State {
-                                    interface_index: idx,
-                                    name,
-                                    enabled,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            let disabled_components: Option<u32> = RegKey::predef(HKEY_LOCAL_MACHINE)
-                .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters")
-                .ok() // 键不存在即原本无此配置，按 None 记入基线（并非失败）
-                .and_then(|k| k.get_value::<u32, _>("DisabledComponents").ok()); // 值不存在同理
-
+            let (adapters, disabled_components) = restore_verify::probe_live_ipv6_state()?;
             bl.sys_ipv6 = Some(Ipv6Baseline {
                 captured_at_ms: now_ms(),
                 adapters,
                 disabled_components,
             });
-            true
-        });
+            Ok(true)
+        })?;
     }
+    Ok(())
 }
 
-/// 首次关闭 Windows 系统定位前捕获 3 处注册表原值与 `lfsvc` 原始启动类型
-pub fn capture_location_baseline_if_needed() {
+/// 兼容旧签名：首次修改物理网卡 IPv6 前捕获原始状态（保留 UTF-8 PowerShell 输出编码头契约，内部复用严格采集）
+pub fn capture_ipv6_baseline_if_needed() {
+    #[cfg(windows)]
+    let _utf8_header = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;";
+    obs::swallow("baseline_capture_failed", "sys_ipv6", try_capture_ipv6_baseline_if_needed());
+}
+
+/// A4：首次关闭 Windows 系统定位前严格捕获并落盘基线（失败返回 `Err` 中止系统修改）
+pub fn try_capture_location_baseline_if_needed() -> Result<(), String> {
     #[cfg(windows)]
     {
-        update_baseline(|bl| {
+        try_update_baseline(|bl| {
             if bl.sys_location.is_some() {
-                return false;
+                return Ok(false);
             }
             use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
             use winreg::RegKey;
@@ -849,18 +829,24 @@ pub fn capture_location_baseline_if_needed() {
                 non_packaged_value,
                 lfsvc_start,
             });
-            true
-        });
+            Ok(true)
+        })?;
     }
+    Ok(())
 }
 
-/// 首次写入浏览器 WebRTC 组策略前捕获各浏览器原值
-pub fn capture_webrtc_baseline_if_needed(browsers: &[(&str, &str)]) {
+/// 兼容旧签名：首次关闭 Windows 系统定位前捕获原值
+pub fn capture_location_baseline_if_needed() {
+    obs::swallow("baseline_capture_failed", "sys_location", try_capture_location_baseline_if_needed());
+}
+
+/// A4：首次写入浏览器 WebRTC 组策略前严格捕获并落盘基线（失败返回 `Err` 中止系统修改）
+pub fn try_capture_webrtc_baseline_if_needed(browsers: &[(&str, &str)]) -> Result<(), String> {
     #[cfg(windows)]
     {
-        update_baseline(|bl| {
+        try_update_baseline(|bl| {
             if bl.sys_webrtc.is_some() {
-                return false;
+                return Ok(false);
             }
             use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
             use winreg::RegKey;
@@ -892,9 +878,17 @@ pub fn capture_webrtc_baseline_if_needed(browsers: &[(&str, &str)]) {
                 captured_at_ms: now_ms(),
                 entries,
             });
-            true
-        });
+            Ok(true)
+        })?;
     }
+    #[cfg(not(windows))]
+    let _ = browsers;
+    Ok(())
+}
+
+/// 兼容旧签名：首次写入浏览器 WebRTC 组策略前捕获各浏览器原值
+pub fn capture_webrtc_baseline_if_needed(browsers: &[(&str, &str)]) {
+    obs::swallow("baseline_capture_failed", "sys_webrtc", try_capture_webrtc_baseline_if_needed(browsers));
 }
 
 /// 首次修改系统代理与环境变量前捕获原始值（First-Write-Wins，合并记录被触碰的键）
@@ -916,8 +910,8 @@ pub fn capture_sys_env_baseline_if_needed(
     );
 }
 
-/// 首次修改系统代理与环境变量前捕获完整原始值（含 WinINET `AutoConfigURL` PAC 与 `ProxyOverride` 绕过列表）
-pub fn capture_sys_env_baseline_with_wininet_extras(
+/// A4：首次修改系统代理与环境变量前严格落盘完整原始值（失败返回 `Err`）
+pub fn try_capture_sys_env_baseline_with_wininet_extras(
     hkcu_pairs: &[(String, String)],
     hklm_pairs: &[(String, String)],
     wininet_enable: Option<u32>,
@@ -925,7 +919,7 @@ pub fn capture_sys_env_baseline_with_wininet_extras(
     wininet_auto_config_url: Option<String>,
     wininet_proxy_override: Option<String>,
     settings_base_url: Option<String>,
-) {
+) -> Result<(), String> {
     if hkcu_pairs.is_empty()
         && hklm_pairs.is_empty()
         && wininet_enable.is_none()
@@ -934,9 +928,9 @@ pub fn capture_sys_env_baseline_with_wininet_extras(
         && wininet_proxy_override.is_none()
         && settings_base_url.is_none()
     {
-        return;
+        return Ok(());
     }
-    update_baseline(|bl| {
+    try_update_baseline(|bl| {
         let entry = bl.sys_env.get_or_insert_with(|| SysEnvBaseline {
             captured_at_ms: now_ms(),
             hkcu_env: BTreeMap::new(),
@@ -980,8 +974,34 @@ pub fn capture_sys_env_baseline_with_wininet_extras(
             entry.claude_settings_base_url = settings_base_url;
             changed = true;
         }
-        changed
-    });
+        Ok(changed)
+    })?;
+    Ok(())
+}
+
+/// 兼容旧签名：首次修改系统代理与环境变量前捕获完整原始值
+pub fn capture_sys_env_baseline_with_wininet_extras(
+    hkcu_pairs: &[(String, String)],
+    hklm_pairs: &[(String, String)],
+    wininet_enable: Option<u32>,
+    wininet_server: Option<String>,
+    wininet_auto_config_url: Option<String>,
+    wininet_proxy_override: Option<String>,
+    settings_base_url: Option<String>,
+) {
+    obs::swallow(
+        "baseline_capture_failed",
+        "sys_env",
+        try_capture_sys_env_baseline_with_wininet_extras(
+            hkcu_pairs,
+            hklm_pairs,
+            wininet_enable,
+            wininet_server,
+            wininet_auto_config_url,
+            wininet_proxy_override,
+            settings_base_url,
+        ),
+    );
 }
 
 /// 读取顶层 YAML 布尔字段（严格仅匹配无前导空格的顶层键，自动剥离 UTF-8 BOM，绝不误读缩进的 `dns.ipv6` 等子键）
@@ -1002,26 +1022,9 @@ pub fn read_top_level_yaml_bool(raw: &str, key: &str) -> Option<bool> {
     None
 }
 
-/// 纯函数：精准更新 YAML 顶层布尔字段（如 `ipv6: false`），自动剥离 UTF-8 BOM 且严格不触碰缩进子键（如 `dns:\n  ipv6: true`）
+/// A12：纯函数：精准更新 YAML 顶层布尔字段（统一委托 `patch_top_level_yaml_scalar`，保留原 CRLF/LF 与行尾 `#` 注释）
 pub fn patch_top_level_yaml_bool(raw: &str, key: &str, value: bool) -> String {
-    let clean = raw.trim_start_matches('\u{feff}');
-    let prefix = format!("{key}:");
-    let mut replaced = false;
-    let mut out: Vec<String> = clean
-        .lines()
-        .map(|line| {
-            if !replaced && line.starts_with(&prefix) {
-                replaced = true;
-                format!("{key}: {value}")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
-    if !replaced {
-        out.push(format!("{key}: {value}"));
-    }
-    out.join("\n") + "\n"
+    crate::preflight::patch_top_level_yaml_scalar(raw, key, if value { "true" } else { "false" })
 }
 
 /// 幽灵基线防护：查询与清理尚未真正写入系统而因取消 UAC 产生的空基线
@@ -1108,111 +1111,105 @@ fn try_backfill_agy_quic_rules_baseline(
     true
 }
 
-/// 首次写入 Clash Verge 策略组/覆写脚本/`verge.yaml`/`config.yaml` 前捕获原始状态
-pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
-    update_baseline(|bl| {
-        let current_config_ipv6 = obs::read_opt("baseline_capture_failed", "config.yaml", read_text_bounded_io(&dir.join("config.yaml"), 16 * 1024 * 1024))
-            .and_then(|raw| read_top_level_yaml_bool(&raw, "ipv6"));
-        let runtime_doc = obs::read_opt("baseline_capture_failed", "clash-verge.yaml", read_text_bounded_io(&dir.join("clash-verge.yaml"), 16 * 1024 * 1024))
-            .and_then(|raw| {
-                obs::tap("baseline_capture_failed", "clash-verge.yaml(parse)", serde_yaml::from_str::<serde_yaml::Value>(raw.trim_start_matches('\u{feff}'))).ok()
-            });
-        let dns_val = |k: &str| runtime_doc.as_ref().and_then(|d| d.get("dns")).and_then(|dns| dns.get(k));
-        let str_seq = |v: &serde_yaml::Value| v.as_sequence().map(|seq| seq.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>());
-        let current_dns_fallback = dns_val("fallback").and_then(str_seq).filter(|v| !v.is_empty());
-        let current_dns_ipv6 = dns_val("ipv6").and_then(|v| v.as_bool());
-        let current_dns_enhanced_mode = dns_val("enhanced-mode").and_then(|v| v.as_str()).map(String::from);
-        let current_find_process_mode = runtime_doc.as_ref().and_then(|d| d.get("find-process-mode")).and_then(|v| v.as_str()).map(String::from);
-        let current_google_fixed_group_yaml = runtime_doc.as_ref()
-            .and_then(|doc| doc.get("proxy-groups")).and_then(|v| v.as_sequence())
-            .and_then(|seq| seq.iter().find(|g| g.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.eq_ignore_ascii_case("google-fixed"))))
-            .and_then(|g| obs::tap("baseline_capture_failed", "google-fixed-group(serialize)", serde_yaml::to_string(g)).ok());
-        let rules_seq = runtime_doc.as_ref().and_then(|d| d.get("rules")).and_then(|v| v.as_sequence());
-        let current_google_fixed_rules: Vec<String> = rules_seq
-            .map(|seq| seq.iter().filter_map(|r| r.as_str()).filter(|s| crate::mihomo::rule_references_group(s, "Google-Fixed")).map(String::from).collect())
-            .unwrap_or_default();
-        let current_has_loopback_direct = rules_seq.is_some_and(|seq| seq.iter().any(|r| r.as_str().is_some_and(|s| {
-            let t = s.trim();
-            t.eq_ignore_ascii_case("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve") || t.eq_ignore_ascii_case("IP-CIDR6,::1/128,DIRECT,no-resolve")
-        })));
-        let current_dns_fake_ip_filter_mode = dns_val("fake-ip-filter-mode").and_then(|v| v.as_str()).map(String::from);
-        let current_dns_fallback_filter_domain = dns_val("fallback-filter").and_then(|ff| ff.get("domain")).and_then(str_seq);
-        let current_sniffer_enable = runtime_doc.as_ref().and_then(|d| d.get("sniffer")).and_then(|s| s.get("enable")).and_then(|v| v.as_bool());
+struct ClashYamlSnapshot {
+    config_ipv6: Option<bool>,
+    runtime_doc: Option<serde_yaml::Value>,
+    dns_fallback: Option<Vec<String>>,
+    dns_ipv6: Option<bool>,
+    dns_enhanced_mode: Option<String>,
+    find_process_mode: Option<String>,
+    google_fixed_group_yaml: Option<String>,
+    google_fixed_rules: Vec<String>,
+    has_loopback_direct: bool,
+    dns_fake_ip_filter_mode: Option<String>,
+    dns_fallback_filter_domain: Option<Vec<String>>,
+    sniffer_enable: Option<bool>,
+}
 
+fn read_clash_yaml_snapshot(dir: &Path) -> ClashYamlSnapshot {
+    let config_ipv6 = obs::read_opt("baseline_capture_failed", "config.yaml", read_text_bounded_io(&dir.join("config.yaml"), 16 * 1024 * 1024))
+        .and_then(|raw| read_top_level_yaml_bool(&raw, "ipv6"));
+    let runtime_doc = obs::read_opt("baseline_capture_failed", "clash-verge.yaml", read_text_bounded_io(&dir.join("clash-verge.yaml"), 16 * 1024 * 1024))
+        .and_then(|raw| {
+            obs::tap("baseline_capture_failed", "clash-verge.yaml(parse)", serde_yaml::from_str::<serde_yaml::Value>(raw.trim_start_matches('\u{feff}'))).ok()
+        });
+    let dns_val = |k: &str| runtime_doc.as_ref().and_then(|d| d.get("dns")).and_then(|dns| dns.get(k));
+    let str_seq = |v: &serde_yaml::Value| v.as_sequence().map(|seq| seq.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>());
+    let dns_fallback = dns_val("fallback").and_then(str_seq).filter(|v| !v.is_empty());
+    let dns_ipv6 = dns_val("ipv6").and_then(|v| v.as_bool());
+    let dns_enhanced_mode = dns_val("enhanced-mode").and_then(|v| v.as_str()).map(String::from);
+    let find_process_mode = runtime_doc.as_ref().and_then(|d| d.get("find-process-mode")).and_then(|v| v.as_str()).map(String::from);
+    let google_fixed_group_yaml = runtime_doc.as_ref()
+        .and_then(|doc| doc.get("proxy-groups")).and_then(|v| v.as_sequence())
+        .and_then(|seq| seq.iter().find(|g| g.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.eq_ignore_ascii_case("google-fixed"))))
+        .and_then(|g| obs::tap("baseline_capture_failed", "google-fixed-group(serialize)", serde_yaml::to_string(g)).ok());
+    let rules_seq = runtime_doc.as_ref().and_then(|d| d.get("rules")).and_then(|v| v.as_sequence());
+    let google_fixed_rules = rules_seq
+        .map(|seq| seq.iter().filter_map(|r| r.as_str()).filter(|s| crate::mihomo::rule_references_group(s, "Google-Fixed")).map(String::from).collect())
+        .unwrap_or_default();
+    let has_loopback_direct = rules_seq.is_some_and(|seq| seq.iter().any(|r| r.as_str().is_some_and(|s| {
+        let t = s.trim();
+        t.eq_ignore_ascii_case("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve") || t.eq_ignore_ascii_case("IP-CIDR6,::1/128,DIRECT,no-resolve")
+    })));
+    let dns_fake_ip_filter_mode = dns_val("fake-ip-filter-mode").and_then(|v| v.as_str()).map(String::from);
+    let dns_fallback_filter_domain = dns_val("fallback-filter").and_then(|ff| ff.get("domain")).and_then(str_seq);
+    let sniffer_enable = runtime_doc.as_ref().and_then(|d| d.get("sniffer")).and_then(|s| s.get("enable")).and_then(|v| v.as_bool());
+    ClashYamlSnapshot {
+        config_ipv6, runtime_doc, dns_fallback, dns_ipv6, dns_enhanced_mode, find_process_mode,
+        google_fixed_group_yaml, google_fixed_rules, has_loopback_direct,
+        dns_fake_ip_filter_mode, dns_fallback_filter_domain, sniffer_enable,
+    }
+}
+
+fn backfill_existing_clash_baseline(existing: &mut ClashRulesBaseline, dir: &Path, snap: ClashYamlSnapshot) -> bool {
+    let mut changed = false;
+    if existing.original_config_ipv6.is_none() && snap.config_ipv6.is_some() {
+        existing.original_config_ipv6 = snap.config_ipv6;
+        changed = true;
+    }
+    let has_rt = snap.runtime_doc.is_some();
+    if !existing.original_dns_fallback_captured && has_rt {
+        let is_legacy = snap.dns_fallback.as_ref().is_some_and(|v| {
+            v.len() == 2 && v.iter().any(|s| s == "https://1.1.1.1/dns-query") && v.iter().any(|s| s == "https://8.8.8.8/dns-query")
+        });
+        existing.original_dns_fallback = if is_legacy { None } else { snap.dns_fallback };
+        existing.original_dns_fallback_captured = true;
+        changed = true;
+    }
+    if !existing.original_dns_ipv6_captured && has_rt { existing.original_dns_ipv6 = snap.dns_ipv6; existing.original_dns_ipv6_captured = true; changed = true; }
+    if !existing.original_dns_enhanced_mode_captured && has_rt { existing.original_dns_enhanced_mode = snap.dns_enhanced_mode; existing.original_dns_enhanced_mode_captured = true; changed = true; }
+    if !existing.original_find_process_mode_captured && has_rt { existing.original_find_process_mode = snap.find_process_mode; existing.original_find_process_mode_captured = true; changed = true; }
+    if !existing.original_had_google_fixed_group && snap.google_fixed_group_yaml.is_some() {
+        existing.original_had_google_fixed_group = true;
+        existing.original_google_fixed_group_yaml = snap.google_fixed_group_yaml;
+        existing.original_google_fixed_rules = snap.google_fixed_rules;
+        changed = true;
+    }
+    if !existing.original_dns_fake_ip_filter_mode_captured && has_rt { existing.original_dns_fake_ip_filter_mode = snap.dns_fake_ip_filter_mode; existing.original_dns_fake_ip_filter_mode_captured = true; changed = true; }
+    if !existing.original_dns_fallback_filter_domain_captured && has_rt { existing.original_dns_fallback_filter_domain = snap.dns_fallback_filter_domain; existing.original_dns_fallback_filter_domain_captured = true; changed = true; }
+    if !existing.original_sniffer_enable_captured && has_rt { existing.original_sniffer_enable = snap.sniffer_enable; existing.original_sniffer_enable_captured = true; changed = true; }
+    if try_backfill_agy_quic_rules_baseline(existing, dir, snap.runtime_doc.as_ref()) {
+        changed = true;
+    }
+    changed
+}
+
+/// A1/A4：首次写入 Clash Verge 配置前严格捕获并落盘原始状态至指定基线路径（非 UTF-8 `Script.js` 或写盘失败返回 `Err`）
+pub(crate) fn try_capture_clash_rules_baseline_to(dir: &Path, baseline_path: &Path) -> Result<(), String> {
+    try_update_baseline_at(baseline_path, |bl| {
+        let snap = read_clash_yaml_snapshot(dir);
         if let Some(ref mut existing) = bl.clash_rules {
-            let mut changed = false;
-            // 向下兼容旧版基线：若此前未记录过 config.yaml 顶层 ipv6 / dns 原值，仅在首次补采一次（First-Write-Wins）
-            if existing.original_config_ipv6.is_none() && current_config_ipv6.is_some() {
-                existing.original_config_ipv6 = current_config_ipv6;
-                changed = true;
-            }
-            if !existing.original_dns_fallback_captured && runtime_doc.is_some() {
-                // 若当前 fallback 已命中旧版工具硬塞指纹，不能将其误当成用户原值
-                let is_legacy_injected = current_dns_fallback
-                    .as_ref()
-                    .map(|v| {
-                        v.len() == 2
-                            && v.iter().any(|s| s == "https://1.1.1.1/dns-query")
-                            && v.iter().any(|s| s == "https://8.8.8.8/dns-query")
-                    })
-                    .unwrap_or(false);
-                existing.original_dns_fallback = if is_legacy_injected {
-                    None
-                } else {
-                    current_dns_fallback
-                };
-                existing.original_dns_fallback_captured = true;
-                changed = true;
-            }
-            if !existing.original_dns_ipv6_captured && runtime_doc.is_some() {
-                existing.original_dns_ipv6 = current_dns_ipv6;
-                existing.original_dns_ipv6_captured = true;
-                changed = true;
-            }
-            if !existing.original_dns_enhanced_mode_captured && runtime_doc.is_some() {
-                existing.original_dns_enhanced_mode = current_dns_enhanced_mode;
-                existing.original_dns_enhanced_mode_captured = true;
-                changed = true;
-            }
-            if !existing.original_find_process_mode_captured && runtime_doc.is_some() {
-                existing.original_find_process_mode = current_find_process_mode;
-                existing.original_find_process_mode_captured = true;
-                changed = true;
-            }
-            if !existing.original_had_google_fixed_group && current_google_fixed_group_yaml.is_some()
-            {
-                existing.original_had_google_fixed_group = true;
-                existing.original_google_fixed_group_yaml = current_google_fixed_group_yaml;
-                existing.original_google_fixed_rules = current_google_fixed_rules;
-                changed = true;
-            }
-            if !existing.original_dns_fake_ip_filter_mode_captured && runtime_doc.is_some() {
-                existing.original_dns_fake_ip_filter_mode = current_dns_fake_ip_filter_mode;
-                existing.original_dns_fake_ip_filter_mode_captured = true;
-                changed = true;
-            }
-            if !existing.original_dns_fallback_filter_domain_captured && runtime_doc.is_some() {
-                existing.original_dns_fallback_filter_domain = current_dns_fallback_filter_domain;
-                existing.original_dns_fallback_filter_domain_captured = true;
-                changed = true;
-            }
-            if !existing.original_sniffer_enable_captured && runtime_doc.is_some() {
-                existing.original_sniffer_enable = current_sniffer_enable;
-                existing.original_sniffer_enable_captured = true;
-                changed = true;
-            }
-            if try_backfill_agy_quic_rules_baseline(existing, dir, runtime_doc.as_ref()) {
-                changed = true;
-            }
-            return changed;
+            return Ok(backfill_existing_clash_baseline(existing, dir, snap));
         }
+        // A1：仅 NotFound 视为不存在；GBK/非 UTF-8/占用读取失败必须中止，严禁记录 script_existed=true 且 original_script=None
         let script_path = dir.join("profiles").join("Script.js");
-        let script_existed = script_path.exists();
-        let original_script = if script_existed {
-            obs::read_opt("baseline_capture_failed", "Script.js", read_text_bounded_io(&script_path, 16 * 1024 * 1024))
-        } else {
-            None
-        };
+        let original_script = io_strict::read_optional_utf8_strict(
+            &script_path,
+            16 * 1024 * 1024,
+            "baseline_capture_failed",
+            "Script.js",
+        )?;
+        let script_existed = original_script.is_some();
         let profiles_had_script_uid = obs::read_opt("baseline_capture_failed", "profiles.yaml", read_text_bounded_io(&dir.join("profiles.yaml"), 16 * 1024 * 1024))
             .and_then(|raw| obs::tap("baseline_capture_failed", "profiles.yaml(parse)", serde_yaml::from_str::<serde_yaml::Value>(&raw)).ok())
             .and_then(|doc| {
@@ -1224,76 +1221,65 @@ pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
                 })
             })
             .unwrap_or(false);
-
-        // 严格从已解析顶层 YAML 读取 mode，杜绝缩进子键（如节点 mode: gun）或行尾 # 注释污染基线
-        let original_mode = runtime_doc
-            .as_ref()
-            .and_then(|d| d.get("mode"))
-            .and_then(|v| v.as_str())
+        let original_mode = snap.runtime_doc.as_ref().and_then(|d| d.get("mode")).and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| matches!(s.to_ascii_lowercase().as_str(), "rule" | "global" | "direct" | "script"));
-
         let (original_verge_tun, original_verge_sysproxy) = obs::read_opt("baseline_capture_failed", "verge.yaml", read_text_bounded_io(&dir.join("verge.yaml"), 16 * 1024 * 1024))
             .map(|raw| {
-                let mut tun = None;
-                let mut sysp = None;
+                let (mut tun, mut sysp) = (None, None);
                 for line in raw.lines() {
                     let t = line.trim();
-                    if let Some(rest) = t.strip_prefix("enable_tun_mode:") {
-                        tun = rest.trim().parse::<bool>().ok();
-                    } else if let Some(rest) = t.strip_prefix("enable_system_proxy:") {
-                        sysp = rest.trim().parse::<bool>().ok();
-                    }
+                    if let Some(rest) = t.strip_prefix("enable_tun_mode:") { tun = rest.trim().parse::<bool>().ok(); }
+                    else if let Some(rest) = t.strip_prefix("enable_system_proxy:") { sysp = rest.trim().parse::<bool>().ok(); }
                 }
                 (tun, sysp)
             })
             .unwrap_or((None, None));
-
+        let has_rt = snap.runtime_doc.is_some();
         bl.clash_rules = Some(ClashRulesBaseline {
-            captured_at_ms: now_ms(),
-            script_existed,
-            original_script,
-            profiles_had_script_uid,
-            original_mode,
-            original_verge_tun,
-            original_verge_sysproxy,
-            original_config_ipv6: current_config_ipv6,
-            original_dns_fallback_captured: runtime_doc.is_some(),
-            original_dns_fallback: current_dns_fallback,
-            original_dns_ipv6_captured: runtime_doc.is_some(),
-            original_dns_ipv6: current_dns_ipv6,
-            original_dns_enhanced_mode_captured: runtime_doc.is_some(),
-            original_dns_enhanced_mode: current_dns_enhanced_mode,
-            original_find_process_mode_captured: runtime_doc.is_some(),
-            original_find_process_mode: current_find_process_mode,
+            captured_at_ms: now_ms(), script_existed, original_script, profiles_had_script_uid,
+            original_mode, original_verge_tun, original_verge_sysproxy,
+            original_config_ipv6: snap.config_ipv6,
+            original_dns_fallback_captured: has_rt, original_dns_fallback: snap.dns_fallback,
+            original_dns_ipv6_captured: has_rt, original_dns_ipv6: snap.dns_ipv6,
+            original_dns_enhanced_mode_captured: has_rt, original_dns_enhanced_mode: snap.dns_enhanced_mode,
+            original_find_process_mode_captured: has_rt, original_find_process_mode: snap.find_process_mode,
             original_wininet_proxy_enable: None,
-            original_had_google_fixed_group: current_google_fixed_group_yaml.is_some(),
-            original_google_fixed_group_yaml: current_google_fixed_group_yaml,
-            original_google_fixed_rules: current_google_fixed_rules,
-            original_had_loopback_direct_rules: current_has_loopback_direct,
-            original_dns_fake_ip_filter_mode_captured: runtime_doc.is_some(),
-            original_dns_fake_ip_filter_mode: current_dns_fake_ip_filter_mode,
-            original_dns_fallback_filter_domain_captured: runtime_doc.is_some(),
-            original_dns_fallback_filter_domain: current_dns_fallback_filter_domain,
-            original_sniffer_enable_captured: runtime_doc.is_some(),
-            original_sniffer_enable: current_sniffer_enable,
-            original_agy_quic_rules_captured: runtime_doc.is_some(),
-            original_agy_quic_rules: crate::preflight::agy_quic_rules::extract_agy_quic_rules_from_yaml(runtime_doc.as_ref()),
+            original_had_google_fixed_group: snap.google_fixed_group_yaml.is_some(),
+            original_google_fixed_group_yaml: snap.google_fixed_group_yaml,
+            original_google_fixed_rules: snap.google_fixed_rules,
+            original_had_loopback_direct_rules: snap.has_loopback_direct,
+            original_dns_fake_ip_filter_mode_captured: has_rt, original_dns_fake_ip_filter_mode: snap.dns_fake_ip_filter_mode,
+            original_dns_fallback_filter_domain_captured: has_rt, original_dns_fallback_filter_domain: snap.dns_fallback_filter_domain,
+            original_sniffer_enable_captured: has_rt, original_sniffer_enable: snap.sniffer_enable,
+            original_agy_quic_rules_captured: has_rt,
+            original_agy_quic_rules: crate::preflight::agy_quic_rules::extract_agy_quic_rules_from_yaml(snap.runtime_doc.as_ref()),
         });
-        true
-    });
+        Ok(true)
+    })?;
+    Ok(())
 }
 
-/// 首次修改 `~/.claude/settings.json` 中的 `env` 键（4 项降噪 / 非官方端点）前捕获 First-Write-Wins 基线
-pub fn capture_claude_settings_env_baseline_if_needed(
+/// A1/A4：首次写入 Clash Verge 配置前严格捕获并落盘原始状态（失败返回 `Err` 中止修改）
+pub fn try_capture_clash_rules_baseline_if_needed(dir: &Path) -> Result<(), String> {
+    try_capture_clash_rules_baseline_to(dir, &baseline_file_path())
+}
+
+/// 兼容旧签名：首次写入 Clash Verge 配置前捕获原始状态
+pub fn capture_clash_rules_baseline_if_needed(dir: &Path) {
+    obs::swallow("baseline_capture_failed", "clash_rules", try_capture_clash_rules_baseline_if_needed(dir));
+}
+
+/// A4/返修5：首次修改 `~/.claude/settings.json` 中的 `env` 键前严格落盘 First-Write-Wins 基线（失败返回 `Err`）
+pub fn try_capture_claude_settings_env_baseline_if_needed(
     settings_path: &Path,
     existed_before: bool,
     original_env_keys: &std::collections::HashMap<String, Option<String>>,
-) {
+) -> Result<(), String> {
     if original_env_keys.is_empty() {
-        return;
+        return Ok(());
     }
-    update_baseline(|bl| {
+    try_update_baseline(|bl| {
         let entry = bl
             .original_claude_settings_env
             .get_or_insert_with(|| ClaudeSettingsEnvBaseline {
@@ -1309,8 +1295,47 @@ pub fn capture_claude_settings_env_baseline_if_needed(
                 changed = true;
             }
         }
-        changed
-    });
+        Ok(changed)
+    })?;
+    Ok(())
+}
+
+/// 首次修改 `~/.claude/settings.json` 中的 `env` 键（4 项降噪 / 非官方端点）前捕获 First-Write-Wins 基线
+pub fn capture_claude_settings_env_baseline_if_needed(
+    settings_path: &Path,
+    existed_before: bool,
+    original_env_keys: &std::collections::HashMap<String, Option<String>>,
+) {
+    obs::swallow(
+        "baseline_capture_failed",
+        "claude_settings_env",
+        try_capture_claude_settings_env_baseline_if_needed(
+            settings_path,
+            existed_before,
+            original_env_keys,
+        ),
+    );
+}
+
+/// A4/返修5：首次修改 `~/.claude/settings.json` 中的 `statusLine` 桥接前严格落盘 First-Write-Wins 基线（失败返回 `Err`）
+pub fn try_capture_claude_statusline_baseline_if_needed(
+    settings_path: &Path,
+    existed_before: bool,
+    original_statusline: Option<&Value>,
+) -> Result<(), String> {
+    try_update_baseline(|bl| {
+        if bl.original_claude_statusline.is_some() {
+            return Ok(false);
+        }
+        bl.original_claude_statusline = Some(ClaudeStatusLineBaseline {
+            captured_at_ms: now_ms(),
+            settings_path: settings_path.to_string_lossy().to_string(),
+            existed_before,
+            original_statusline: original_statusline.cloned(),
+        });
+        Ok(true)
+    })?;
+    Ok(())
 }
 
 /// 首次修改 `~/.claude/settings.json` 中的 `statusLine` 桥接前捕获 First-Write-Wins 基线
@@ -1319,18 +1344,15 @@ pub fn capture_claude_statusline_baseline_if_needed(
     existed_before: bool,
     original_statusline: Option<&Value>,
 ) {
-    update_baseline(|bl| {
-        if bl.original_claude_statusline.is_some() {
-            return false;
-        }
-        bl.original_claude_statusline = Some(ClaudeStatusLineBaseline {
-            captured_at_ms: now_ms(),
-            settings_path: settings_path.to_string_lossy().to_string(),
+    obs::swallow(
+        "baseline_capture_failed",
+        "claude_statusline",
+        try_capture_claude_statusline_baseline_if_needed(
+            settings_path,
             existed_before,
-            original_statusline: original_statusline.cloned(),
-        });
-        true
-    });
+            original_statusline,
+        ),
+    );
 }
 
 /// 关闭 `statusLine` 实时额度桥接后清理基线标记
@@ -2078,412 +2100,24 @@ fn neutralize_fd_guard_markers_in_custom_script(raw: &str) -> Option<String> {
     Some(out)
 }
 
-/// RB-01：安全撤回或剥离 `profiles/Script.js`（修改/删除前强制落盘 `.pre-rollback-{ts}.bak` 快照，备份失败立即报错中止，绝不盲覆或硬删用户后增的自定义扩展代码）
+/// RB-01 / A1：安全撤回或剥离 `profiles/Script.js`（委托 `io_strict` 支持非 UTF-8 原始字节备份与防误覆盖）
 pub(crate) fn safe_rollback_script_js_file(
     script_path: &Path,
     cfg: Option<&ClashRulesBaseline>,
 ) -> Result<Option<String>, String> {
-    let current_raw_opt = obs::read_opt("script_js_read_failed", "Script.js", read_text_bounded_io(script_path, 16 * 1024 * 1024));
-    let save_pre_rollback_bak = |raw_content: &str| -> Result<(), String> {
-        let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-        let bak_path = script_path.with_file_name(format!("Script.js.pre-rollback-{ts}.bak"));
-        crate::config::atomic_write_text_safe(
-            &bak_path,
-            raw_content,
-            "创建 Script.js 撤回前安全备份失败，已中止删改以保护用户脚本",
-        )
-    };
-
-    if let Some(c) = cfg {
-        if c.script_existed {
-            if let Some(ref orig) = c.original_script {
-                if let Some(ref cur) = current_raw_opt {
-                    if cur != orig {
-                        save_pre_rollback_bak(cur)?;
-                        let user_added_custom_later =
-                            crate::preflight::is_custom_user_override_script(cur)
-                                && !crate::preflight::is_custom_user_override_script(orig);
-                        if user_added_custom_later {
-                            if let Some(neutralized) =
-                                neutralize_fd_guard_markers_in_custom_script(cur)
-                            {
-                                crate::config::atomic_write_text_safe(
-                                    script_path,
-                                    &neutralized,
-                                    "无损剥离自定义 Script.js 中的规则块失败",
-                                )?;
-                                return Ok(Some(
-                                    "已无损清空 Script.js 中的本工具规则块并完整保留你新增的自定义代码（已备份 .pre-rollback.bak）".into(),
-                                ));
-                            }
-                        }
-                    }
-                }
-                crate::config::atomic_write_text_safe(script_path, orig, "还原原 Script.js 失败")?;
-                return Ok(Some("已恢复用户原有 Script.js（原运行态已留存 .pre-rollback.bak）".into()));
-            }
-        } else if let Some(ref cur) = current_raw_opt {
-            save_pre_rollback_bak(cur)?;
-            if crate::preflight::is_custom_user_override_script(cur) {
-                if let Some(neutralized) = neutralize_fd_guard_markers_in_custom_script(cur) {
-                    crate::config::atomic_write_text_safe(
-                        script_path,
-                        &neutralized,
-                        "无损剥离自定义 Script.js 中的规则块失败",
-                    )?;
-                    return Ok(Some(
-                        "检测到你在 Script.js 中新增了自定义代码，已仅剥离本工具规则块并完整保留自定义脚本（已备份 .pre-rollback.bak）".into(),
-                    ));
-                }
-            }
-            crate::config::remove_file_safe(script_path).map_err(|e| {
-                format!("移除本工具写入的 Script.js 失败（请确认未被占用后重试）: {e}")
-            })?;
-            return Ok(Some("已移除本工具写入的 Script.js（已备份 .pre-rollback.bak）".into()));
-        }
-    } else if let Some(ref cur) = current_raw_opt {
-        if cur.contains("Claude-Fixed") && !cur.contains(NEUTRALIZED_SCRIPT_TAG) {
-            save_pre_rollback_bak(cur)?;
-            if crate::preflight::is_custom_user_override_script(cur) {
-                if let Some(neutralized) = neutralize_fd_guard_markers_in_custom_script(cur) {
-                    crate::config::atomic_write_text_safe(
-                        script_path,
-                        &neutralized,
-                        "无损剥离自定义 Script.js 中的规则块失败",
-                    )?;
-                    return Ok(Some(
-                        "已无损剥离全局 Script.js 中的 Claude-Fixed 规则块并保留用户自定义代码".into(),
-                    ));
-                }
-            }
-            crate::config::remove_file_safe(script_path)
-                .map_err(|e| format!("移除含 Claude-Fixed 的全局 Script.js 失败: {e}"))?;
-            return Ok(Some("已移除含 Claude-Fixed 的全局 Script.js（已备份 .pre-rollback.bak）".into()));
-        }
-    }
-    Ok(None)
+    io_strict::safe_rollback_script_js_file_impl(script_path, cfg)
 }
 
 async fn rollback_clash_rules_inner(bl: &SystemBaseline) -> Result<String, String> {
-    let dir = clash_verge_config_dir()
-        .ok_or_else(|| "未检测到 Clash Verge Rev 配置目录，无法撤回 Clash 规则。".to_string())?;
-
-    let mut actions: Vec<String> = Vec::new();
-    let cfg = bl.clash_rules.as_ref();
-
-    // 1. RB-01：安全恢复、标记块无损剥离或删除 profiles/Script.js（带 .pre-rollback.bak 安全快照）
-    let script_path = dir.join("profiles").join("Script.js");
-    if let Some(msg) = safe_rollback_script_js_file(&script_path, cfg)? {
-        actions.push(msg);
-    }
-
-    // 2. 精准清理 profiles.yaml（绝不整文件覆盖，100% 保留用户后续新增订阅）
-    let profiles_path = dir.join("profiles.yaml");
-    if let Ok(raw) = crate::config::read_text_bounded_safe(&profiles_path, 16 * 1024 * 1024) {
-        let remove_uid = cfg.map(|c| !c.profiles_had_script_uid).unwrap_or(true);
-        let (updated, changed) = strip_claude_from_profiles_yaml(&raw, remove_uid)?;
-        if changed {
-            crate::config::atomic_write_text_safe(
-                &profiles_path,
-                &updated,
-                "回写 profiles.yaml 失败",
-            )?;
-            actions.push("已清理 profiles.yaml 中的 Claude-Fixed 绑定（完整保留现有订阅）".into());
-        }
-    }
-
-    // 3. 精准剥离 clash-verge.yaml 中的 Claude-Fixed 策略组与规则、排雷 DNS 死锁并还原被改动字段，热重载 Mihomo
-    let runtime_yaml = dir.join("clash-verge.yaml");
-    let mut reloaded = false;
-    if let Ok(raw) = crate::config::read_text_bounded_safe(&runtime_yaml, 16 * 1024 * 1024) {
-        let (mut updated, mut changed) = strip_claude_from_clash_yaml_with_baseline(&raw, cfg)?;
-        if let Some(orig_v6) = cfg.and_then(|c| c.original_config_ipv6) {
-            if read_top_level_yaml_bool(&updated, "ipv6") != Some(orig_v6) {
-                updated = patch_top_level_yaml_bool(&updated, "ipv6", orig_v6);
-                changed = true;
-            }
-        }
-        if changed {
-            crate::config::atomic_write_text_safe(
-                &runtime_yaml,
-                &updated,
-                "回写 clash-verge.yaml 失败",
-            )?;
-            if let Some(ep) = discover_endpoint().await {
-                match reload_config_via_payload(&ep, &updated).await {
-                    Ok(_) => {
-                        reloaded = true;
-                        actions.push("已热重载 Mihomo，Claude-Fixed 策略组与残留 DNS 注入已即时移除".into());
-                    }
-                    Err(reload_err) => {
-                        // P0-2：热重载被 Mihomo 拒绝时立即回滚原磁盘文件并显式报错，绝不静默吞错清空基线！
-                        obs::swallow("clash_rollback_restore_failed", "clash-verge.yaml", crate::config::atomic_write_text_safe(&runtime_yaml, &raw, "回滚 clash-verge.yaml 原文件失败"));
-                        obs::fail("clash_reload_rejected", "clash-verge.yaml", &reload_err.to_string());
-                        return Err(format!(
-                            "撤回后 Mihomo 热重载拒绝了配置文件（已自动还原磁盘原配置并保留基线）：{reload_err}"
-                        ));
-                    }
-                }
-            }
-            if !reloaded {
-                actions.push("已清理 clash-verge.yaml 中的 Claude-Fixed 与残留 DNS 注入（Clash 重载订阅后生效）".into());
-            }
-        }
-    }
-
-    // 4. 若基线记录了 config.yaml 原始顶层 ipv6 值，精准还原并确保内核一致
-    if let Some(orig_v6) = cfg.and_then(|c| c.original_config_ipv6) {
-        let cfg_yaml = dir.join("config.yaml");
-        if let Ok(raw) = crate::config::read_text_bounded_safe(&cfg_yaml, 16 * 1024 * 1024) {
-            if read_top_level_yaml_bool(&raw, "ipv6") != Some(orig_v6) {
-                let restored = patch_top_level_yaml_bool(&raw, "ipv6", orig_v6);
-                crate::config::atomic_write_text_safe(
-                    &cfg_yaml,
-                    &restored,
-                    "还原 config.yaml ipv6 失败",
-                )?;
-                actions.push(format!("已还原 Clash config.yaml 原始 ipv6: {orig_v6}"));
-            }
-        }
-        if !reloaded {
-            if let Some(ep) = discover_endpoint().await {
-                obs::swallow("clash_ipv6_patch_failed", "mihomo_ipv6", crate::mihomo::patch_ipv6_enabled(&ep, orig_v6).await);
-            }
-        }
-    }
-
-    // 5. 若基线记录了 verge.yaml 的原始 TUN / 系统代理开关或 WinINET ProxyEnable，精准还原并同步内核
-    let orig_tun_opt = cfg.and_then(|c| c.original_verge_tun);
-    let orig_sp_opt = cfg.and_then(|c| c.original_verge_sysproxy);
-    if orig_tun_opt.is_some() || orig_sp_opt.is_some() {
-        let verge_yaml = dir.join("verge.yaml");
-        if let Ok(raw) = crate::config::read_text_bounded_safe(&verge_yaml, 16 * 1024 * 1024) {
-            let mut next = raw.clone();
-            if let Some(orig_tun) = orig_tun_opt {
-                if read_top_level_yaml_bool(&next, "enable_tun_mode") != Some(orig_tun) {
-                    next = patch_top_level_yaml_bool(&next, "enable_tun_mode", orig_tun);
-                }
-            }
-            if let Some(orig_sp) = orig_sp_opt {
-                if read_top_level_yaml_bool(&next, "enable_system_proxy") != Some(orig_sp) {
-                    next = patch_top_level_yaml_bool(&next, "enable_system_proxy", orig_sp);
-                }
-            }
-            if next != raw {
-                crate::config::atomic_write_text_safe(
-                    &verge_yaml,
-                    &next,
-                    "还原 verge.yaml 原始 TUN/系统代理开关失败",
-                )?;
-                actions.push("已还原 verge.yaml 原始 TUN/系统代理开关".into());
-            }
-        }
-        if let Some(orig_tun) = orig_tun_opt {
-            if let Some(ep) = discover_endpoint().await {
-                if let Ok(m_cfg) = fetch_configs(&ep).await {
-                    if m_cfg.tun_enable != orig_tun {
-                        obs::swallow("clash_tun_patch_failed", "mihomo_tun", patch_tun_enabled(&ep, orig_tun).await);
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(windows)]
-    if orig_sp_opt == Some(true)
-        && cfg.and_then(|c| c.original_wininet_proxy_enable) == Some(1)
-    {
-        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
-        use winreg::RegKey;
-        if let Ok(inet) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            KEY_SET_VALUE,
-        ) {
-            if obs::tap("registry_write_failed", "ProxyEnable", inet.set_value("ProxyEnable", &1u32)).is_ok() {
-                notify_windows_env_and_inet_refresh();
-                actions.push("已还原 Windows 系统代理开关 (ProxyEnable=1)".into());
-            }
-        }
-    }
-
-    // 6. 还原模式并防止撤回移除 Claude-Fixed 后 GLOBAL 策略组跌落为 DIRECT（导致看似开代理实则全直连）
-    let mut mode_disk_sync_ok = true;
-    if let Some(ep) = discover_endpoint().await {
-        if let Some(orig_mode) = cfg.and_then(|c| c.original_mode.as_deref()) {
-            let body = serde_json::json!({ "mode": orig_mode });
-            obs::swallow("clash_mode_patch_failed", "mihomo_mode", crate::mihomo::patch_configs_json(&ep, &body).await);
-            mode_disk_sync_ok &= sync_mode_to_disk_or_note(orig_mode, format!("已还原 Clash 代理模式为 {orig_mode}"), &format!("已热还原 Clash 代理模式为 {orig_mode}"), &mut actions);
-        }
-        // 复核当前运行态：若处于 global 模式且 GLOBAL 跌落到 DIRECT，自动切回用户原主 Selector 组或安全切到 rule
-        if let Ok(m_cfg) = fetch_configs(&ep).await {
-            if m_cfg.mode.eq_ignore_ascii_case("global") {
-                if let Ok(proxies) = fetch_proxies_raw(&ep).await {
-                    let global_is_direct = extract_proxy_group(&proxies, "GLOBAL")
-                        .map(|g| g.now.eq_ignore_ascii_case("DIRECT") || g.now.is_empty())
-                        .unwrap_or(false);
-                    if global_is_direct {
-                        let fallback_group = crate::mihomo::pick_primary_user_selector_group(&proxies);
-                        if let Some(grp) = fallback_group {
-                            if select_proxy_in_group(&ep, "GLOBAL", &grp).await.is_ok() {
-                                actions.push(format!(
-                                    "检测到移除 Claude-Fixed 后 GLOBAL 跌落为 DIRECT，已自动恢复指向主策略组「{grp}」"
-                                ));
-                            }
-                        } else if patch_clash_mode_rule(&ep).await.is_ok() {
-                            mode_disk_sync_ok &= sync_mode_to_disk_or_note("rule", "检测到 GLOBAL 跌落为 DIRECT 且无主策略组，已安全切回 rule 模式防全直连".into(), "检测到 GLOBAL 跌落为 DIRECT，已热切回 rule 模式", &mut actions);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 仅在磁盘模式同步全部成功时清理基线；同步失败则保留 clash_rules 基线以防失步且丢基线
-    if mode_disk_sync_ok {
-        update_baseline(|b| if b.clash_rules.is_some() { b.clash_rules = None; true } else { false });
-    } else {
-        actions.push("因磁盘 mode 同步失败，已保留 clash_rules 撤回基线以便重试".into());
-    }
-
-    if actions.is_empty() {
-        Ok("Clash 配置中未发现需要撤回的本工具痕迹。".into())
-    } else {
-        Ok(actions.join("；") + "。")
-    }
-}
-
-/// 同步磁盘 Clash `mode:` 并向动作列表追加成功或明确失败提示（不再静默吞错）
-fn sync_mode_to_disk_or_note(mode: &str, ok_note: String, fail_prefix: &str, notes: &mut Vec<String>) -> bool {
-    match crate::preflight::sync_clash_mode_to_disk_without_baseline(mode) {
-        Ok(()) => { notes.push(ok_note); true }
-        Err(e) => {
-            obs::fail("clash_mode_disk_sync_failed", "config.yaml(mode)", &e);
-            notes.push(format!("{fail_prefix}（磁盘同步失败：{e}）"));
-            false
-        }
-    }
+    clash_restore::rollback_clash_rules_inner_impl(bl).await
 }
 
 fn rollback_ipv6_inner(bl: &SystemBaseline) -> Result<String, String> {
-    let Some(ref v6) = bl.sys_ipv6 else {
-        return Ok("本工具未修改过 IPv6，无需撤回。".into());
-    };
-
-    #[cfg(windows)]
-    {
-        let mut cmds: Vec<String> = Vec::new();
-        for a in &v6.adapters {
-            if a.enabled {
-                cmds.push(format!(
-                    "Get-NetAdapter -InterfaceIndex {} -ErrorAction SilentlyContinue | Enable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:$false -ErrorAction SilentlyContinue",
-                    a.interface_index
-                ));
-            }
-        }
-        match v6.disabled_components {
-            Some(orig) => {
-                cmds.push(format!(
-                    "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -Value {orig} -Type DWord -Force"
-                ));
-            }
-            None => {
-                cmds.push(
-                    "Remove-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -ErrorAction SilentlyContinue".into()
-                );
-            }
-        }
-        cmds.push("& { $ErrorActionPreference = 'Continue'; netsh interface teredo set state default 2>&1 | Out-Null; netsh interface 6to4 set state default 2>&1 | Out-Null; netsh interface isatap set state default 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }".into());
-        if !cmds.is_empty() {
-            run_ps_elevated_checked(&cmds.join("; "), "恢复物理网卡 IPv6 与 Teredo/6to4/ISATAP 原状")?;
-        }
-    }
-
-    update_baseline(|b| {
-        if b.sys_ipv6.is_some() {
-            b.sys_ipv6 = None;
-            true
-        } else {
-            false
-        }
-    });
-
-    Ok(format!(
-        "已按基线恢复 {} 张物理网卡的 IPv6 绑定，并将 DisabledComponents 精确还原为 {}。",
-        v6.adapters.len(),
-        v6.disabled_components
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "未设置(已清除)".into())
-    ))
+    restore_verify::rollback_ipv6_inner_impl(bl)
 }
 
 fn rollback_location_inner(bl: &SystemBaseline) -> Result<String, String> {
-    let Some(ref loc) = bl.sys_location else {
-        return Ok("本工具未修改过系统定位，无需撤回。".into());
-    };
-
-    #[cfg(windows)]
-    {
-        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
-        use winreg::RegKey;
-
-        const CONSENT: &str =
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location";
-        const NON_PACKAGED: &str =
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location\NonPackaged";
-
-        // 1. 恢复 HKCU 两处
-        for (subkey, orig) in [(CONSENT, &loc.hkcu_value), (NON_PACKAGED, &loc.non_packaged_value)] {
-            if let Ok(key) = obs::tap_io("registry_open_failed", "location_consent", RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(subkey, KEY_SET_VALUE)) {
-                match orig {
-                    Some(v) => {
-                        obs::swallow("registry_write_failed", "location_consent.Value", key.set_value("Value", v));
-                    }
-                    None => {
-                        obs::swallow("registry_write_failed", "location_consent.Value(delete)", key.delete_value("Value"));
-                    }
-                }
-            }
-        }
-
-        // 2. 恢复 HKLM 定位与 lfsvc 启动类型（默认 3=Manual；严格白名单校验 Allow/Deny 彻底阻断 PS 5.1 弯引号注入）
-        let startup_str = match loc.lfsvc_start.unwrap_or(3) {
-            2 => "Automatic",
-            4 => "Disabled",
-            _ => "Manual",
-        };
-        let validated_hklm_val: Option<&'static str> = match loc.hklm_value.as_deref() {
-            Some(v) if v.trim().eq_ignore_ascii_case("Allow") => Some("Allow"),
-            Some(v) if v.trim().eq_ignore_ascii_case("Deny") => Some("Deny"),
-            Some(other) => {
-                return Err(format!(
-                    "安全拦截：system-baseline.json 包含非法的系统定位策略值 ({other})，仅允许 Allow / Deny"
-                ));
-            }
-            None => None,
-        };
-        let hklm_cmd = match validated_hklm_val {
-            Some(v) => format!(
-                "$p='HKLM:\\{CONSENT}'; if (!(Test-Path $p)) {{ New-Item -Path $p -Force | Out-Null }}; Set-ItemProperty -Path $p -Name Value -Value '{v}' -Force"
-            ),
-            None => format!(
-                "Remove-ItemProperty -Path 'HKLM:\\{CONSENT}' -Name Value -ErrorAction SilentlyContinue"
-            ),
-        };
-        let script = format!(
-            "{hklm_cmd}; Set-Service -Name lfsvc -StartupType {startup_str} -ErrorAction SilentlyContinue"
-        );
-        run_ps_elevated_checked(&script, "恢复 Windows 系统定位与 lfsvc 服务")?;
-    }
-
-    update_baseline(|b| {
-        if b.sys_location.is_some() {
-            b.sys_location = None;
-            true
-        } else {
-            false
-        }
-    });
-
-    Ok("已按基线还原 Windows 设备/用户/桌面定位权限与 lfsvc 服务原启动类型。".into())
+    restore_verify::rollback_location_inner_impl(bl)
 }
 
 /// R2-P0-5：严格白名单校验浏览器 WebRTC 回滚项，彻底阻断恶意篡改 system-baseline.json 注入提权 PowerShell
@@ -2575,60 +2209,7 @@ fn base64_encode_std(bytes: &[u8]) -> String {
 }
 
 fn rollback_webrtc_inner(bl: &SystemBaseline) -> Result<String, String> {
-    let Some(ref w) = bl.sys_webrtc else {
-        return Ok("本工具未写入过浏览器 WebRTC 策略，无需撤回。".into());
-    };
-
-    #[cfg(windows)]
-    {
-        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
-        use winreg::RegKey;
-
-        let mut hklm_cmds = Vec::new();
-        for e in &w.entries {
-            let canonical_subkey =
-                validate_webrtc_rollback_entry(&e.subkey, e.original_value.as_deref())?;
-            if e.hive == "HKCU" {
-                if let Ok(key) = obs::tap_io("registry_open_failed", "WebRtcIPHandling", RegKey::predef(HKEY_CURRENT_USER)
-                    .open_subkey_with_flags(canonical_subkey, KEY_SET_VALUE))
-                {
-                    match &e.original_value {
-                        Some(v) => {
-                            obs::swallow("registry_write_failed", "WebRtcIPHandling", key.set_value("WebRtcIPHandling", &v.trim()));
-                        }
-                        None => {
-                            obs::swallow("registry_write_failed", "WebRtcIPHandling(delete)", key.delete_value("WebRtcIPHandling"));
-                        }
-                    }
-                }
-            } else if e.hive == "HKLM" {
-                let reg_path = format!(r"HKLM:\{canonical_subkey}");
-                match &e.original_value {
-                    Some(v) => hklm_cmds.push(format!(
-                        "if (Test-Path '{reg_path}') {{ Set-ItemProperty -Path '{reg_path}' -Name 'WebRtcIPHandling' -Value '{}' -Type String }}",
-                        v.trim()
-                    )),
-                    None => hklm_cmds.push(format!(
-                        "Remove-ItemProperty -Path '{reg_path}' -Name 'WebRtcIPHandling' -ErrorAction SilentlyContinue"
-                    )),
-                }
-            }
-        }
-        if !hklm_cmds.is_empty() {
-            run_ps_elevated_checked(&hklm_cmds.join("; "), "清理浏览器 WebRTC 组策略")?;
-        }
-    }
-
-    update_baseline(|b| {
-        if b.sys_webrtc.is_some() {
-            b.sys_webrtc = None;
-            true
-        } else {
-            false
-        }
-    });
-
-    Ok("已清理/还原浏览器 WebRtcIPHandling 策略（重启浏览器后“由你的组织管理”提示将消失）。".into())
+    restore_verify::rollback_webrtc_inner_impl(bl)
 }
 
 /// RB-03：纯函数判定某个环境变量基线值是否允许在撤回时写回注册表：
@@ -2656,153 +2237,7 @@ pub(crate) fn should_restore_env_var_value(
 }
 
 fn rollback_sys_env_inner(bl: &SystemBaseline) -> Result<String, String> {
-    let Some(ref env_bl) = bl.sys_env else {
-        return Ok("本工具未修改过系统代理或环境变量，无需撤回。".into());
-    };
-
-    #[cfg(windows)]
-    {
-        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
-        use winreg::RegKey;
-
-        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
-        {
-            for (k, v) in &env_bl.hkcu_env {
-                if !is_allowed_rollback_env_var_name(k) {
-                    continue;
-                }
-                if let Some(val) = v {
-                    let cur_live: Option<String> = key.get_value(k).ok(); // 变量当前不存在即无「用户新配置」，按 None 参与判定
-                    if is_safe_env_var_value(val)
-                        && should_restore_env_var_value(k, val, cur_live.as_deref())
-                    {
-                        obs::swallow("registry_write_failed", k, key.set_value(k, val));
-                    }
-                }
-            }
-        }
-        if !env_bl.hklm_env.is_empty() {
-            use winreg::enums::HKEY_LOCAL_MACHINE;
-            let hklm_ro = RegKey::predef(HKEY_LOCAL_MACHINE)
-                .open_subkey_with_flags(
-                    r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-                    KEY_READ,
-                )
-                .map_err(|e| obs::fail("registry_open_failed", "HKLM_Environment(read)", &e.to_string()))
-                .ok();
-            let mut hklm_pairs: Vec<(String, String)> = Vec::new();
-            for (k, v) in &env_bl.hklm_env {
-                if !is_allowed_rollback_env_var_name(k) {
-                    return Err(format!(
-                        "安全拦截：system-baseline.json 包含非代理环境变量键名 ({k})，已拒绝提权写入 HKLM"
-                    ));
-                }
-                if let Some(val) = v {
-                    if !is_safe_env_var_value(val) {
-                        return Err(format!(
-                            "安全拦截：环境变量 {k} 原值包含非法控制字符或危险引号，已拒绝提权写入 HKLM"
-                        ));
-                    }
-                    let cur_live: Option<String> =
-                        hklm_ro.as_ref().and_then(|ro| ro.get_value(k).ok());
-                    if should_restore_env_var_value(k, val, cur_live.as_deref()) {
-                        hklm_pairs.push((k.trim().to_string(), val.clone()));
-                    }
-                }
-            }
-            if !hklm_pairs.is_empty() {
-                // 管理员态优先用原生 winreg 直接写入 HKLM（零脚本解析面）；非管理员态提权 PS 用 Base64 解码表达式彻底杜绝引号注入
-                let wrote_directly = is_current_process_elevated()
-                    && RegKey::predef(HKEY_LOCAL_MACHINE)
-                        .open_subkey_with_flags(
-                            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-                            KEY_WRITE,
-                        )
-                        .map(|hklm_key| {
-                            hklm_pairs
-                                .iter()
-                                .all(|(k, v)| hklm_key.set_value(k, v).is_ok())
-                        })
-                        .unwrap_or(false);
-                if !wrote_directly {
-                    let hklm_cmds: Vec<String> = hklm_pairs
-                        .iter()
-                        .map(|(k, v)| {
-                            let val_expr = encode_ps_utf8_base64_expr(v);
-                            format!(
-                                "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment' -Name '{k}' -Value ({val_expr})"
-                            )
-                        })
-                        .collect();
-                    run_ps_elevated_checked(&hklm_cmds.join("; "), "恢复系统级环境变量")?;
-                }
-            }
-        }
-        if let Ok(inet) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            KEY_READ | KEY_WRITE,
-        ) {
-            if let Some(en) = env_bl.wininet_proxy_enable {
-                obs::swallow("registry_write_failed", "ProxyEnable", inet.set_value("ProxyEnable", &en));
-            }
-            if let Some(ref srv) = env_bl.wininet_proxy_server {
-                obs::swallow("registry_write_failed", "ProxyServer", inet.set_value("ProxyServer", srv));
-            }
-            if let Some(ref auto_cfg) = env_bl.wininet_auto_config_url {
-                obs::swallow("registry_write_failed", "AutoConfigURL", inet.set_value("AutoConfigURL", auto_cfg));
-            }
-            if let Some(ref proxy_ovr) = env_bl.wininet_proxy_override {
-                obs::swallow("registry_write_failed", "ProxyOverride", inet.set_value("ProxyOverride", proxy_ovr));
-            }
-        }
-        notify_windows_env_and_inet_refresh();
-    }
-
-    if let Some(ref base_url) = env_bl.claude_settings_base_url {
-        let settings_path_opt = crate::config::resolve_claude_cli_dir().map(|d| d.join("settings.json"));
-        if let Some(settings_path) = settings_path_opt {
-            if settings_path.exists() {
-                crate::config::ensure_no_reparse_point_in_path(
-                    &settings_path,
-                    "还原 settings.json 失败",
-                )?;
-                let raw = crate::account_audit::read_text_shared_strict(&settings_path)
-                    .map_err(|e| format!("读取 ~/.claude/settings.json 失败，已保留基线未清空: {e}"))?;
-                let mut val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-                    .map_err(|e| format!("解析 ~/.claude/settings.json 失败，已保留基线未清空: {e}"))?;
-                if let Some(obj) = val.as_object_mut() {
-                    let env_map = obj
-                        .entry("env")
-                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-                    if let Some(m) = env_map.as_object_mut() {
-                        let cur_val = m.get("ANTHROPIC_BASE_URL").and_then(Value::as_str);
-                        if should_restore_env_var_value("ANTHROPIC_BASE_URL", base_url, cur_val) {
-                            m.insert("ANTHROPIC_BASE_URL".into(), Value::String(base_url.clone()));
-                        }
-                    }
-                }
-                let pretty = serde_json::to_string_pretty(&val)
-                    .map_err(|e| format!("序列化 ~/.claude/settings.json 失败: {e}"))?;
-                crate::config::atomic_write_text_safe(
-                    &settings_path,
-                    &pretty,
-                    "写回 ~/.claude/settings.json 失败，已保留基线未清空",
-                )?;
-            }
-        }
-    }
-
-    update_baseline(|b| {
-        if b.sys_env.is_some() {
-            b.sys_env = None;
-            true
-        } else {
-            false
-        }
-    });
-
-    Ok("已按基线还原修改前的系统代理、环境变量与 Claude settings.json 原值。".into())
+    restore_verify::rollback_sys_env_inner_impl(bl)
 }
 
 fn rollback_claude_settings_inner(bl: &SystemBaseline) -> Result<String, String> {
@@ -2958,30 +2393,32 @@ fn rollback_firewall_inner() -> Result<String, String> {
 /// 单项精准撤回入口
 pub async fn rollback_single_item(item_id: &str) -> RollbackActionReport {
     let t0 = obs::begin("rollback_item", item_id);
-    let bl = load_baseline();
-    let res = match item_id {
-        "clash_rules" => rollback_clash_rules_inner(&bl).await,
-        "sys_ipv6" => tokio::task::spawn_blocking(move || rollback_ipv6_inner(&bl))
-            .await
-            .unwrap_or_else(|e| Err(format!("IPv6 撤回任务异常: {e}"))),
-        "sys_location" => tokio::task::spawn_blocking(move || rollback_location_inner(&bl))
-            .await
-            .unwrap_or_else(|e| Err(format!("系统定位撤回任务异常: {e}"))),
-        "sys_webrtc" => tokio::task::spawn_blocking(move || rollback_webrtc_inner(&bl))
-            .await
-            .unwrap_or_else(|e| Err(format!("WebRTC 策略撤回任务异常: {e}"))),
-        "sys_env" => tokio::task::spawn_blocking(move || rollback_sys_env_inner(&bl))
-            .await
-            .unwrap_or_else(|e| Err(format!("代理与环境变量撤回任务异常: {e}"))),
-        "claude_settings" => {
-            tokio::task::spawn_blocking(move || rollback_claude_settings_inner(&bl))
+    let res = match load_baseline_strict() {
+        Err(e) => Err(e),
+        Ok(bl) => match item_id {
+            "clash_rules" => rollback_clash_rules_inner(&bl).await,
+            "sys_ipv6" => tokio::task::spawn_blocking(move || rollback_ipv6_inner(&bl))
                 .await
-                .unwrap_or_else(|e| Err(format!("Claude settings.json 撤回任务异常: {e}")))
-        }
-        "firewall" => tokio::task::spawn_blocking(rollback_firewall_inner)
-            .await
-            .unwrap_or_else(|e| Err(format!("防火墙撤回任务异常: {e}"))),
-        other => Err(format!("不支持的撤回项: {other}")),
+                .unwrap_or_else(|e| Err(format!("IPv6 撤回任务异常: {e}"))),
+            "sys_location" => tokio::task::spawn_blocking(move || rollback_location_inner(&bl))
+                .await
+                .unwrap_or_else(|e| Err(format!("系统定位撤回任务异常: {e}"))),
+            "sys_webrtc" => tokio::task::spawn_blocking(move || rollback_webrtc_inner(&bl))
+                .await
+                .unwrap_or_else(|e| Err(format!("WebRTC 策略撤回任务异常: {e}"))),
+            "sys_env" => tokio::task::spawn_blocking(move || rollback_sys_env_inner(&bl))
+                .await
+                .unwrap_or_else(|e| Err(format!("代理与环境变量撤回任务异常: {e}"))),
+            "claude_settings" => {
+                tokio::task::spawn_blocking(move || rollback_claude_settings_inner(&bl))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Claude settings.json 撤回任务异常: {e}")))
+            }
+            "firewall" => tokio::task::spawn_blocking(rollback_firewall_inner)
+                .await
+                .unwrap_or_else(|e| Err(format!("防火墙撤回任务异常: {e}"))),
+            other => Err(format!("不支持的撤回项: {other}")),
+        },
     };
 
     let (ok, message) = match res {
@@ -3456,6 +2893,7 @@ mod tests {
                 interface_index: 6,
                 name: "以太网".into(),
                 enabled: true,
+                adapter_guid: None,
             }],
             disabled_components: Some(8),
         });

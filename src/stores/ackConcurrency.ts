@@ -153,3 +153,31 @@ export class UpdateCheckCoordinator<T> {
     return promise;
   }
 }
+
+/**
+ * Toast 自动关闭定时器注册表：支持手动关闭或挤压淘汰时及时 clearTimeout，彻底避免定时器泄漏。
+ */
+export class ToastTimerRegistry {
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  clear(id: string): void {
+    const tm = this.timers.get(id);
+    if (tm) {
+      clearTimeout(tm);
+      this.timers.delete(id);
+    }
+  }
+
+  clearMany(ids: readonly string[]): void {
+    for (const id of ids) this.clear(id);
+  }
+
+  schedule(id: string, durationMs: number, onExpire: () => void): void {
+    this.clear(id);
+    const timer = setTimeout(() => {
+      this.timers.delete(id);
+      onExpire();
+    }, durationMs);
+    this.timers.set(id, timer);
+  }
+}

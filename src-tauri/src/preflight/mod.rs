@@ -16,7 +16,6 @@ use crate::mihomo::{
 use crate::protocol::{
     FD_ERR_IPV6_LEAK, FD_ERR_LOG_POLLUTE, FD_ERR_PROXY_OFFLINE, FD_ERR_RULE_DRIFT,
 };
-use crate::startup_audit::audit_windows_startup_items;
 use crate::state::{
     now_epoch_ms, CheckPart, CheckStatus, GuardSnapshot, HudEventLine, PreflightItem,
     PreflightReport,
@@ -40,7 +39,13 @@ mod fix_flows;
 mod obs;
 mod api_probe;
 mod status_and_summary;
-pub use clash_ctl::{patch_verge_yaml_tun_and_sysproxy, sync_clash_mode_to_disk_without_baseline};
+mod v0528_helpers;
+#[cfg(test)]
+mod v0528_tests;
+pub use clash_ctl::{
+    patch_top_level_yaml_scalar, patch_verge_yaml_tun_and_sysproxy,
+    sync_clash_mode_to_disk_without_baseline,
+};
 pub(crate) use clash_ctl::is_clash_verge_installed;
 use clash_ctl::{
     bring_clash_verge_to_front, ensure_claude_group_locked_after_restart, restart_clash_and_wait_online,
@@ -510,20 +515,8 @@ pub async fn run_all_preflight_checks(cfg: &AppConfig, _bg_claude_procs: u32) ->
         },
         async {
             let t = std::time::Instant::now();
-            let boot_start = cfg.boot_start;
-            let audit = tokio::time::timeout(
-                Duration::from_secs(6),
-                tokio::task::spawn_blocking(move || audit_windows_startup_items(boot_start)),
-            )
-            .await
-            .log_ok("probe_startup_audit_timeout")
-            .and_then(|r| r.log_ok("probe_startup_audit_join_failed"))
-            .unwrap_or_else(|| crate::state::StartupAuditReport {
-                entries: Vec::new(),
-                claude_autostart_risk: false,
-            });
-            let item = build_startup_item(&audit);
-            ((item, audit.claude_autostart_risk), t.elapsed().as_millis() as u64)
+            let r = v0528_helpers::probe_startup_audit_two_phase(cfg.boot_start).await;
+            (r, t.elapsed().as_millis() as u64)
         },
         async {
             let t = std::time::Instant::now();
@@ -1645,15 +1638,19 @@ async fn probe_exit_geo(
                 geo.is_proxy,
                 geo.is_abuser,
             );
-            let drift_24h = crate::mihomo::record_verified_node_geo_guarded(
-                current_node,
-                &country,
-                &masked,
-                asn_purity,
-                risk_level,
-                risk_detail,
-                blocked,
-                group_ok,
+            let ip_hash = crate::mihomo::compute_exit_ip_hash(&ip);
+            let drift_24h = crate::mihomo::record_verified_node_geo_guarded_with_ip_hash(
+                &crate::mihomo::GeoProbeObservation {
+                    node_name: current_node,
+                    country_code: &country,
+                    masked_ip: &masked,
+                    full_ip_hash: ip_hash.as_deref(),
+                    asn_purity,
+                    risk_level,
+                    risk_detail,
+                    blocked_country: blocked,
+                    group_locked: group_ok,
+                },
             );
             // 必须在 record_verified_node_geo_guarded 之后写入本轮动态池/双栈分裂观测，防止 IPv4 变更触发的 invalidate 抹除刚写入的风险观测
             if group_ok && (multi_ip_pool || dual_stack_split || trace_blocked) {
@@ -1702,12 +1699,13 @@ async fn probe_exit_geo(
             let passed = !blocked && !cf_blocked && anthropic_ok && !high_risk_ip;
 
             if group_ok {
-                crate::mihomo::record_verified_node_claude_probe(
+                crate::mihomo::record_verified_node_claude_probe_with_label(
                     current_node,
                     anthropic_ok,
                     cf_blocked,
                     web_cf_challenge,
                     blocked,
+                    &anthropic_label,
                     Some(elapsed_ms),
                 );
             }
@@ -1728,6 +1726,8 @@ async fn probe_exit_geo(
                 format!("[{FD_ERR_RULE_DRIFT}] 真实探测出口落入禁区 {country}（{masked}）！禁止启动 Claude")
             } else if high_risk_ip {
                 format!("当前出口命中高危 IP 风险：{asn_purity}（{risk_detail} · {country} · {masked}），禁止启动")
+            } else if !anthropic_ok && anthropic_label.contains("请求被拒") {
+                format!("Anthropic API 请求被拒：{anthropic_label}（{country} · {masked}），请切换可用节点")
             } else if !anthropic_ok {
                 format!("当前节点无法连通 Anthropic API（{country} · {masked}），请切换可用节点")
             } else {
@@ -2520,118 +2520,60 @@ async fn probe_ipv6_windows_only() -> PreflightItem {
     let (adapters_res, teredo_res, ipv6_reachable) =
         tokio::join!(adapters_fut, teredo_fut, tcp_probe_fut);
 
-    let (
-        enabled_adapters,
-        ignored_tun_adapters,
-        non_clash_global_v6_adapters,
-        fallback_teredo,
-        reg_disabled_components,
-    ) = adapters_res
-        .log_ok("probe_ipv6_adapters_timeout")
-        .and_then(|r| r.log_ok("probe_ipv6_adapters_join_failed"))
-        .unwrap_or_else(|| (Vec::new(), Vec::new(), Vec::new(), None, None));
-    let teredo_enabled = teredo_res
-        .log_ok("probe_ipv6_teredo_timeout")
-        .and_then(|r| r.log_ok("probe_ipv6_teredo_join_failed"))
-        .flatten()
-        .or(fallback_teredo)
-        .unwrap_or(false);
-
-    let layer_adapter_ok = enabled_adapters.is_empty();
-    let layer_probe_ok = !ipv6_reachable;
-    // 物理网卡已禁 + 外网 IPv6 探针不可达 + Teredo 隧道未活跃，三者同时满足方判定通过
-    let passed = layer_adapter_ok && layer_probe_ok && !teredo_enabled;
-
-    let adapter_str = if enabled_adapters.is_empty() {
-        "All Physical Adapters Disabled (OK)".into()
-    } else {
-        format!("Enabled on: {}", enabled_adapters.join(", "))
-    };
-    let tun_note = if ignored_tun_adapters.is_empty() {
-        "无".into()
-    } else {
-        format!(
-            "{}（Clash TUN 虚拟网卡受 ipv6:false 管控，已自动豁免）",
-            ignored_tun_adapters.join(", ")
-        )
-    };
-    let virtual_v6_note = if non_clash_global_v6_adapters.is_empty() {
-        "未检出非 Clash 虚拟网卡全球单播 IPv6 (OK)".into()
-    } else {
-        format!(
-            "警告：检测到非 Clash 虚拟网卡存在全球单播 IPv6 ({})，请确认其未旁路直连",
-            non_clash_global_v6_adapters.join(", ")
-        )
-    };
-    let teredo_note: &str = if teredo_enabled {
-        "Enabled（建议点击一键修复将 DisabledComponents 升级为 0x21 并禁用 Teredo）"
-    } else {
-        "Disabled / Inactive (OK)"
-    };
-    let reg_str = match reg_disabled_components {
-        Some(v) if (v & 0x21) == 0x21 || v == 0xff => format!("0x{v:02x} ({v}) (OK)"),
-        Some(v) => format!("0x{v:02x} ({v})（未置 0x21 IPv4 优先+禁隧道掩码，实测无泄漏仅作记录）"),
-        None => "Not Set".into(),
-    };
-
-    let summary = if passed {
-        if !non_clash_global_v6_adapters.is_empty() {
-            format!(
-                "物理网卡 IPv6 已禁用且外网不可达（提醒：虚拟网卡 {} 含全球单播 IPv6）",
-                non_clash_global_v6_adapters[0]
-            )
-        } else {
-            "物理网卡 IPv6 已禁用且真实外网 IPv6 探测不可达".into()
+    let (adapters_outcome, fallback_teredo) = match adapters_res {
+        Ok(Ok(Ok((enabled_adapters, ignored_tun_adapters, non_clash_global_v6_adapters, fb_teredo, reg_disabled_components)))) => (
+            v0528_helpers::Ipv6AdapterOutcome::Measured {
+                enabled_adapters,
+                ignored_tun_adapters,
+                non_clash_global_v6_adapters,
+                reg_disabled_components,
+            },
+            fb_teredo,
+        ),
+        Ok(Ok(Err(reason))) => {
+            obs::fail("probe_ipv6_adapters_failed", obs::classify_reason(&reason), None, &reason, None);
+            (v0528_helpers::Ipv6AdapterOutcome::Unknown(reason), None)
         }
-    } else if ipv6_reachable {
-        format!("[{FD_ERR_IPV6_LEAK}] 严重：真实外网 IPv6 探针可直连出网，存在真实本地 IP 泄漏风险！")
-    } else if teredo_enabled {
-        format!("[{FD_ERR_IPV6_LEAK}] 检测到 Windows Teredo IPv6 隧道仍处于活跃状态，可能绕过物理网卡禁用发生 IPv6 旁路泄漏")
-    } else {
-        format!(
-            "[{FD_ERR_IPV6_LEAK}] 检测到 {} 个物理网卡仍启用 ms_tcpip6（{}），存在 IPv6 直连风险",
-            enabled_adapters.len(),
-            enabled_adapters.first().cloned().unwrap_or_default()
-        )
+        Ok(Err(e)) => {
+            obs::swallow_err("probe_ipv6_adapters_join_failed", &e);
+            (v0528_helpers::Ipv6AdapterOutcome::Unknown("网卡探测线程异常".into()), None)
+        }
+        Err(_) => {
+            obs::wait_timeout("probe_ipv6_adapters_timeout", 4000, "ipv6_adapters_timeout");
+            (v0528_helpers::Ipv6AdapterOutcome::Unknown("物理网卡 IPv6 探测超时(>4s)".into()), None)
+        }
     };
 
-    let evidence = format!(
-        "1. 物理网卡 ms_tcpip6: {}\n2. 虚拟网卡豁免: {}\n3. 非 Clash 虚拟网卡全球单播 IPv6: {}\n4. Teredo 隧道状态: {}\n5. 注册表 Tcpip6 DisabledComponents: {}\n6. 外网 IPv6 连通探针 (2606:4700::1111): {}",
-        adapter_str,
-        tun_note,
-        virtual_v6_note,
-        teredo_note,
-        reg_str,
-        if layer_probe_ok { "Blocked / Unreachable (OK)" } else { "REACHABLE (LEAK!)" }
-    );
+    let teredo_state = match teredo_res {
+        Ok(Ok(Some(true))) => v0528_helpers::TeredoProbeState::Active,
+        Ok(Ok(Some(false))) => v0528_helpers::TeredoProbeState::Inactive,
+        Ok(Ok(None)) => match fallback_teredo {
+            Some(true) => v0528_helpers::TeredoProbeState::Active,
+            Some(false) => v0528_helpers::TeredoProbeState::Inactive,
+            None => {
+                obs::fail("probe_ipv6_teredo_failed", "io_error", None, "netsh Teredo 查询失败", None);
+                v0528_helpers::TeredoProbeState::Unknown("netsh Teredo 查询失败".into())
+            }
+        },
+        Ok(Err(e)) => {
+            obs::swallow_err("probe_ipv6_teredo_join_failed", &e);
+            match fallback_teredo {
+                Some(true) => v0528_helpers::TeredoProbeState::Active,
+                Some(false) => v0528_helpers::TeredoProbeState::Inactive,
+                None => v0528_helpers::TeredoProbeState::Unknown("Teredo 探测线程异常".into()),
+            }
+        }
+        Err(_) => {
+            obs::wait_timeout("probe_ipv6_teredo_timeout", 4000, "teredo_timeout");
+            match fallback_teredo {
+                Some(true) => v0528_helpers::TeredoProbeState::Active,
+                Some(false) => v0528_helpers::TeredoProbeState::Inactive,
+                None => v0528_helpers::TeredoProbeState::Unknown("Teredo 检测超时(>4s)".into()),
+            }
+        }
+    };
 
-    PreflightItem {
-        id: "sys_ipv6".into(),
-        part: CheckPart::Must,
-        cat: "2. Windows 系统环境（改系统）".into(),
-        icon: "ipv6".into(),
-        mode: "管理员一键 + 实测".into(),
-        title: "Windows 网卡 IPv6 禁用".into(),
-        status: if passed {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Fail
-        },
-        summary,
-        evidence,
-        guide: if passed {
-            "Windows 物理网卡 ms_tcpip6 绑定与外网 IPv6 探针均已验证 0 泄漏（Mihomo 虚拟网卡由 Clash ipv6:false 独立管控，重载不会误报）。".into()
-        } else {
-            "仅对 Windows 物理网卡禁用 ms_tcpip6 绑定、禁用 Teredo/6to4/ISATAP 隧道并写入 DisabledComponents=0x21（IPv4 优先，不改 Clash 规则、不碰 Claude 目录），随后真实发起外网 IPv6 探测确认无法出网才变绿。".into()
-        },
-        fix_label: if passed {
-            None
-        } else {
-            Some("管理员一键禁用网卡 IPv6 并实测验收".into())
-        },
-        is_kill_item: !passed && ipv6_reachable,
-        is_failover: false,
-    }
+    v0528_helpers::evaluate_ipv6_preflight_item(adapters_outcome, teredo_state, ipv6_reachable)
 }
 
 /// T-101 唯一端口真源：优先从在线 Mihomo GET /configs 读取真实 mixed-port（如 7897 / 7890），
@@ -3130,20 +3072,17 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
         }
     }
 
-    // 检查 settings.json 中全部官方端点覆盖键（统一复用 ALL_ANTHROPIC_ENDPOINT_ENV_KEYS）
+    // A10：检查 settings.json 中全部官方端点覆盖键（统一剥离 UTF-8 BOM；读取或 JSON 解析失败绝不静默判通过）
     if let Some(settings_path) = claude_settings_path() {
-        if let Ok(raw) = fs::read_to_string(settings_path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(env_obj) = val.get("env").and_then(|e| e.as_object()) {
-                    for ep_key in crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS {
-                        if let Some(base_url) = env_obj.get(ep_key).and_then(|v| v.as_str()) {
-                            if is_third_party_base_url(base_url) {
-                                oauth_relay = true;
-                                conflicts.push(format!("settings.json {ep_key}={base_url}"));
-                            }
-                        }
-                    }
+        match v0528_helpers::inspect_claude_settings_endpoints(&settings_path) {
+            Ok(hits) => {
+                for (ep_key, base_url) in hits {
+                    oauth_relay = true;
+                    conflicts.push(format!("settings.json {ep_key}={base_url}"));
                 }
+            }
+            Err(err) => {
+                conflicts.push(err);
             }
         }
     }
@@ -3154,6 +3093,8 @@ fn inspect_system_proxy_and_env_sync(expected_port: u16) -> (Vec<String>, bool, 
 }
 
 fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
+    // A4：修改注册表/WinINET 前先核验现有系统基线可读，避免基线文件锁定/不可读时继续写系统
+    let _ = crate::rollback::load_baseline_strict()?; // swallow-ok: 仅前置核验现有基线可读，失败已随 ? 中止
     let mut backed_up = serde_json::Map::new();
     let keys = [
         "ANTHROPIC_BASE_URL",
@@ -3176,17 +3117,25 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
         }
     }
 
-    let mut hkcu_orig_pairs: Vec<(String, String)> = Vec::new();
-    let mut hklm_orig_pairs: Vec<(String, String)> = Vec::new();
-    let mut wininet_orig_enable: Option<u32> = None;
-    let mut wininet_orig_server: Option<String> = None;
-    let mut wininet_orig_auto_config: Option<String> = None;
-    let mut wininet_orig_proxy_override: Option<String> = None;
+    // A4 返修4：严格「先只读采集全部拟改原值并落盘基线，落盘成功后再修改注册表/WinINET/settings.json」，绝不出现系统已改而基线未存住
     let mut dns_fix_err: Option<String> = None;
     let mut hklm_perm_err: Option<String> = None;
 
     #[cfg(windows)]
-    {
+    v0528_helpers::guard_sys_env_baseline_before_mutate(
+        || {
+            let planned = v0528_helpers::snapshot_planned_sys_env_baseline(&keys, expected_port);
+            crate::rollback::try_capture_sys_env_baseline_with_wininet_extras(
+                &planned.hkcu_pairs,
+                &planned.hklm_pairs,
+                planned.wininet_enable,
+                planned.wininet_server,
+                planned.wininet_auto_config,
+                planned.wininet_proxy_override,
+                None,
+            )
+        },
+        || -> Result<(), String> {
         use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
         use winreg::RegKey;
         let mut reg_changed = false;
@@ -3196,7 +3145,6 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
             for k in keys {
                 if let Ok(v) = env_key.get_value::<String, _>(k) {
                     if should_clear_proxy_env_var(k, &v, expected_port) {
-                        hkcu_orig_pairs.push((k.to_string(), v.clone()));
                         backed_up.insert(format!("hkcu:{k}"), Value::String(v));
                         if env_key.delete_value(k).log_ok("fix_sys_env_hkcu_delete_failed").is_some() {
                             reg_changed = true;
@@ -3248,7 +3196,6 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                 for k in keys {
                     if let Ok(v) = sys_env_key.get_value::<String, _>(k) {
                         if should_clear_proxy_env_var(k, &v, expected_port) {
-                            hklm_orig_pairs.push((k.to_string(), v.clone()));
                             backed_up.insert(format!("hklm:{k}"), Value::String(v));
                             if sys_env_key.delete_value(k).log_ok("fix_sys_env_hklm_delete_failed").is_some() {
                                 reg_changed = true;
@@ -3258,7 +3205,6 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                 }
             }
             Err(_) => {
-                // 只读探测 HKLM 是否真有冲突，有冲突则提权删除，失败明确回传错误
                 if let Ok(ro) = RegKey::predef(HKEY_LOCAL_MACHINE)
                     .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
                 {
@@ -3283,8 +3229,7 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                             Ok(_) => {
                                 reg_changed = true;
                                 for (k, v) in hklm_pending_pairs {
-                                    backed_up.insert(format!("hklm:{k}"), Value::String(v.clone()));
-                                    hklm_orig_pairs.push((k, v));
+                                    backed_up.insert(format!("hklm:{k}"), Value::String(v));
                                 }
                             }
                             Err(err) => { obs::swallow_err("fix_sys_env_hklm_elevated_failed", &err); hklm_perm_err = Some(err); }
@@ -3299,15 +3244,12 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
         ) {
             let enabled: u32 = inet.get_value("ProxyEnable").unwrap_or(0);
             let server: String = inet.get_value("ProxyServer").unwrap_or_default();
-            // 同步更新启用的冲突代理或残留的旧本地代理端口
             let stale_local = !crate::rollback::extract_local_proxy_ports(&server).is_empty()
                 && !is_local_proxy_matching_port(&server, expected_port);
             if (enabled == 1 || stale_local)
                 && !server.trim().is_empty()
                 && !is_local_proxy_matching_port(&server, expected_port)
             {
-                wininet_orig_enable = Some(enabled);
-                wininet_orig_server = Some(server.clone());
                 backed_up.insert("wininet:ProxyServer".into(), Value::String(server));
                 if inet.set_value("ProxyServer", &format!("127.0.0.1:{expected_port}")).log_ok("fix_sys_env_set_proxy_server_failed").is_some() {
                     reg_changed = true;
@@ -3315,7 +3257,6 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
             }
             let auto_cfg: String = inet.get_value("AutoConfigURL").unwrap_or_default();
             if !auto_cfg.trim().is_empty() {
-                wininet_orig_auto_config = Some(auto_cfg.clone());
                 backed_up.insert("wininet:AutoConfigURL".into(), Value::String(auto_cfg));
                 if inet.delete_value("AutoConfigURL").log_ok("fix_sys_env_delete_pac_failed").is_some() {
                     reg_changed = true;
@@ -3323,7 +3264,6 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
             }
             let proxy_override: String = inet.get_value("ProxyOverride").unwrap_or_default();
             if enabled == 1 && has_dangerous_no_proxy_bypass(&proxy_override) {
-                wininet_orig_proxy_override = Some(proxy_override.clone());
                 backed_up.insert("wininet:ProxyOverride".into(), Value::String(proxy_override.clone()));
                 let cleaned: Vec<&str> = proxy_override
                     .split(';')
@@ -3340,7 +3280,6 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
                 }
             }
         }
-        // 自动恢复物理网卡被 Clash 卸载残留写死的 127.0.0.1 DNS 为 DHCP 自动获取，按纯数字 InterfaceIndex 执行 100% 免疫中文乱码
         let broken_dns_adapters = detect_physical_adapters_with_loopback_dns();
         if !broken_dns_adapters.is_empty() {
             let mut cmds = Vec::new();
@@ -3361,77 +3300,31 @@ fn fix_system_proxy_and_env(expected_port: u16) -> Result<String, String> {
         if reg_changed {
             crate::rollback::notify_windows_env_and_inet_refresh();
         }
-    }
+        Ok(())
+    })?;
 
-    // 同步移除 settings.json 中全部第三方端点覆盖键（统一复用 ALL_ANTHROPIC_ENDPOINT_ENV_KEYS，全 5 键均纳入 First-Write-Wins 基线且写盘失败绝不静默吞错）
+    // A10 + A4 返修4/5：先严格落盘 claude_settings_env 基线，成功后再原子写回 settings.json
     let mut settings_write_err: Option<String> = None;
     if let Some(settings_path) = claude_settings_path() {
-        if let Some(raw) = obs::read_opt("fix_sys_env_read_settings_failed", fs::read_to_string(&settings_path)) {
-            if let Some(mut val) = serde_json::from_str::<Value>(&raw).log_ok("fix_sys_env_parse_settings_failed") {
-                let mut modified = false;
-                let mut removed_settings_env: std::collections::HashMap<String, Option<String>> =
-                    std::collections::HashMap::new();
-                if let Some(env_map) = val.get_mut("env").and_then(|e| e.as_object_mut()) {
-                    for ep_key in crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS {
-                        if let Some(base_url) = env_map
-                            .get(ep_key)
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                        {
-                            if is_third_party_base_url(&base_url) {
-                                removed_settings_env
-                                    .insert(ep_key.to_string(), Some(base_url.clone()));
-                                env_map.remove(ep_key);
-                                modified = true;
-                            }
-                        }
-                    }
-                }
-                if modified {
-                    match serde_json::to_string_pretty(&val) {
-                        Ok(serialized) => {
-                            if let Err(e) = atomic_write_text(&settings_path, &serialized) {
-                                obs::swallow_err("fix_sys_env_write_settings_failed", &e); settings_write_err = Some(format!(
-                                    "清理 ~/.claude/settings.json 第三方端点失败（未写基线）: {e}"
-                                ));
-                            } else {
-                                // 仅当写盘真正成功后，才记录全部被移除的 5 个端点键到 First-Write-Wins 基线（与 rollback_claude_settings_inner 100% 对称）
-                                crate::rollback::capture_claude_settings_env_baseline_if_needed(
-                                    &settings_path,
-                                    true,
-                                    &removed_settings_env,
-                                );
-                                for (k, v) in &removed_settings_env {
-                                    if let Some(orig) = v {
-                                        backed_up.insert(
-                                            format!("settings:{k}"),
-                                            Value::String(orig.clone()),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            settings_write_err =
-                                Some(format!("序列化 ~/.claude/settings.json 失败: {e}"));
-                        }
+        match v0528_helpers::clean_claude_settings_endpoints_with_baseline(&settings_path, |removed| {
+            crate::rollback::try_capture_claude_settings_env_baseline_if_needed(
+                &settings_path,
+                true,
+                removed,
+            )
+        }) {
+            Ok(removed_settings_env) => {
+                for (k, v) in &removed_settings_env {
+                    if let Some(orig) = v {
+                        backed_up.insert(format!("settings:{k}"), Value::String(orig.clone()));
                     }
                 }
             }
+            Err(err) => {
+                settings_write_err = Some(err);
+            }
         }
     }
-
-    // 写入 First-Write-Wins 系统基线快照（含 WinINET AutoConfigURL / ProxyOverride），供「撤回中心」100% 对称还原
-    // 注意：settings.json 全部 5 个端点键已唯一收口至 `claude_settings` 基线，不再重复写入 `sys_env.claude_settings_base_url` 避免双基线冲突
-    crate::rollback::capture_sys_env_baseline_with_wininet_extras(
-        &hkcu_orig_pairs,
-        &hklm_orig_pairs,
-        wininet_orig_enable,
-        wininet_orig_server,
-        wininet_orig_auto_config,
-        wininet_orig_proxy_override,
-        None,
-    );
 
     if !backed_up.is_empty() {
         if let Some(home) = dirs::home_dir() {
@@ -3645,9 +3538,9 @@ fn fix_windows_location_privacy() -> Result<String, String> {
         use winreg::enums::HKEY_CURRENT_USER;
         use winreg::RegKey;
 
-        // 先锁定 First-Write-Wins 基线快照，供用户随时一键撤回（记录调用前状态，防取消 UAC 产生幽灵基线）
+        // A4：先严格锁定 First-Write-Wins 基线快照，落盘失败立即中止系统定位修改
         let had_loc_baseline = crate::rollback::has_location_baseline();
-        crate::rollback::capture_location_baseline_if_needed();
+        crate::rollback::try_capture_location_baseline_if_needed()?;
 
         const CONSENT_SUBKEY: &str =
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location";
@@ -3657,15 +3550,13 @@ fn fix_windows_location_privacy() -> Result<String, String> {
         // 1. 先执行需管理员提权的 HKLM 设备定位与 lfsvc 停用；若用户取消 UAC，绝不留下脏 HKCU 修改与幽灵基线
         let ps_inner = concat!(
             "$p = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location'; ",
-            "if (!(Test-Path $p)) { New-Item -Path $p -Force | Out-Null }; ",
-            "Set-ItemProperty -Path $p -Name Value -Value 'Deny' -Force; ",
+            "if (!(Test-Path $p)) { New-Item -Path $p -Force -ErrorAction Stop | Out-Null }; ",
+            "Set-ItemProperty -Path $p -Name Value -Value 'Deny' -Force -ErrorAction Stop; ",
             "Stop-Service -Name lfsvc -Force -ErrorAction SilentlyContinue; ",
             "Set-Service -Name lfsvc -StartupType Disabled -ErrorAction SilentlyContinue"
         );
         if let Err(err) = crate::rollback::run_ps_elevated_checked(ps_inner, "关闭 Windows 设备定位权限与禁用 lfsvc") {
-            if !had_loc_baseline {
-                crate::rollback::clear_location_baseline();
-            }
+            let err = crate::rollback::finalize_location_baseline_on_fix_failure(had_loc_baseline, err);
             obs::swallow_err("fix_location_hklm_elevated_failed", &err);
             return Err(err);
         }
@@ -3817,9 +3708,9 @@ fn format_post_fix_recheck_failure_message(
 type Ipv6FastInspection = (Vec<String>, Vec<String>, Vec<String>, Option<bool>, Option<u32>);
 
 /// 快速原生检测 Windows 物理网卡 `ms_tcpip6` 绑定、非 Clash 虚拟网卡全球单播 IPv6 与 `DisabledComponents`（<5ms，零 PowerShell）；
-/// 仅在原生 Win32/注册表读取失败时自动回退至完整 PowerShell 路径 `inspect_windows_ipv6`，确保零降级。
+/// 仅在原生 Win32/注册表读取失败时自动回退至完整 PowerShell 路径 `inspect_windows_ipv6`；两者均失败返回 `Err` 禁 Fail-Open。
 #[cfg(windows)]
-fn inspect_windows_ipv6_adapters_fast() -> Ipv6FastInspection {
+fn inspect_windows_ipv6_adapters_fast() -> Result<Ipv6FastInspection, String> {
     use std::collections::HashSet;
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
@@ -3887,17 +3778,17 @@ fn inspect_windows_ipv6_adapters_fast() -> Ipv6FastInspection {
     })();
 
     if let Some((phys, tun, virt)) = native_res {
-        return (phys, tun, virt, None, reg_val);
+        return Ok((phys, tun, virt, None, reg_val));
     }
 
-    // 兜底回退完整 PowerShell 路径
-    let (phys, tun, virt, teredo, reg) = inspect_windows_ipv6();
-    (phys, tun, virt, Some(teredo), reg)
+    // 兜底回退完整 PowerShell 路径（仍失败则返回 Err 绝不假报 0 启用）
+    let (phys, tun, virt, teredo, reg) = inspect_windows_ipv6()?;
+    Ok((phys, tun, virt, teredo, reg))
 }
 
 #[cfg(not(windows))]
-fn inspect_windows_ipv6_adapters_fast() -> Ipv6FastInspection {
-    (Vec::new(), Vec::new(), Vec::new(), Some(false), None)
+fn inspect_windows_ipv6_adapters_fast() -> Result<Ipv6FastInspection, String> {
+    Ok((Vec::new(), Vec::new(), Vec::new(), Some(false), None))
 }
 
 /// 经 OEM 代码页安全解码的独立 `netsh interface teredo show state` 检测（零 PowerShell，与网卡/TCP 探针并发）
@@ -3919,7 +3810,7 @@ fn inspect_windows_teredo_oem_safe() -> Option<bool> {
 }
 
 #[cfg(windows)]
-fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Option<u32>) {
+fn inspect_windows_ipv6() -> Result<Ipv6FastInspection, String> {
     use std::os::windows::process::CommandExt;
     use winreg::enums::HKEY_LOCAL_MACHINE;
     use winreg::RegKey;
@@ -3931,82 +3822,77 @@ fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Optio
         .ok()
         .and_then(|k| k.get_value::<u32, _>("DisabledComponents").ok());
 
-    let output = crate::config::system_command("powershell")
+    let out = crate::config::system_command("powershell")
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-NoProfile",
             "-Command",
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Disabled' } | ForEach-Object { $a = $_; $b = ($a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true } | Select-Object -First 1); if ($b) { \"PHYS|$($a.Name)|$($a.InterfaceDescription)\" } }; Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -match '^[23][0-9a-fA-F]{3}:' } | ForEach-Object { $ad = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; if ($ad -and (-not $ad.HardwareInterface)) { \"VIRT|$($ad.Name)|$($ad.InterfaceDescription)\" } }; $tc = Get-NetTeredoConfiguration -ErrorAction SilentlyContinue; $ts = Get-NetTeredoState -ErrorAction SilentlyContinue; if ($tc -or $ts) { \"TEREDO|$($tc.Type)|$($ts.State)\" }",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-NetAdapter -Physical -ErrorAction Stop | Where-Object { $_.Status -ne 'Disabled' } | ForEach-Object { $a = $_; $b = ($a | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $true } | Select-Object -First 1); if ($b) { \"PHYS|$($a.Name)|$($a.InterfaceDescription)\" } }; Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -match '^[23][0-9a-fA-F]{3}:' } | ForEach-Object { $ad = Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue; if ($ad -and (-not $ad.HardwareInterface)) { \"VIRT|$($ad.Name)|$($ad.InterfaceDescription)\" } }; $tc = Get-NetTeredoConfiguration -ErrorAction SilentlyContinue; $ts = Get-NetTeredoState -ErrorAction SilentlyContinue; if ($tc -or $ts) { \"TEREDO|$($tc.Type)|$($ts.State)\" }",
         ])
-        .output();
+        .output()
+        .map_err(|e| format!("启动 PowerShell 探测 IPv6 失败: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = crate::startup_audit::decode_windows_cmd_output(&out.stderr);
+        return Err(format!(
+            "PowerShell 探测物理网卡 IPv6 失败 (exit={}): {}",
+            out.status,
+            stderr.trim()
+        ));
+    }
 
     let mut physical_enabled = Vec::new();
     let mut tun_ignored = Vec::new();
     let mut non_clash_global_v6 = Vec::new();
     let mut ps_teredo_decision: Option<bool> = None;
-    if let Ok(out) = output {
-        if out.status.success() {
-            let stdout = crate::startup_audit::decode_windows_cmd_output(&out.stdout);
-            for line in stdout.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let mut parts = trimmed.splitn(3, '|');
-                let kind = parts.next().unwrap_or("");
-                let field1 = parts.next().unwrap_or("").trim();
-                let field2 = parts.next().unwrap_or("").trim();
-                if kind == "TEREDO" {
-                    ps_teredo_decision = parse_ps_teredo_active(field1, field2);
-                    continue;
-                }
-                if field1.is_empty() {
-                    continue;
-                }
-                match kind {
-                    "PHYS" => {
-                        if is_clash_tun_virtual_adapter(field1, field2) {
-                            tun_ignored.push(field1.to_string());
-                        } else {
-                            physical_enabled.push(field1.to_string());
-                        }
-                    }
-                    "VIRT"
-                        if !is_clash_tun_virtual_adapter(field1, field2)
-                            && !non_clash_global_v6.iter().any(|x| x == field1) =>
-                    {
-                        non_clash_global_v6.push(field1.to_string());
-                    }
-                    _ => {}
+    let stdout = crate::startup_audit::decode_windows_cmd_output(&out.stdout);
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, '|');
+        let kind = parts.next().unwrap_or("");
+        let field1 = parts.next().unwrap_or("").trim();
+        let field2 = parts.next().unwrap_or("").trim();
+        if kind == "TEREDO" {
+            ps_teredo_decision = parse_ps_teredo_active(field1, field2);
+            continue;
+        }
+        if field1.is_empty() {
+            continue;
+        }
+        match kind {
+            "PHYS" => {
+                if is_clash_tun_virtual_adapter(field1, field2) {
+                    tun_ignored.push(field1.to_string());
+                } else {
+                    physical_enabled.push(field1.to_string());
                 }
             }
+            "VIRT"
+                if !is_clash_tun_virtual_adapter(field1, field2)
+                    && !non_clash_global_v6.iter().any(|x| x == field1) =>
+            {
+                non_clash_global_v6.push(field1.to_string());
+            }
+            _ => {}
         }
     }
 
-    // 主路径已通过 PowerShell Get-NetTeredoConfiguration / Get-NetTeredoState 英文属性判定；
-    // 若精简系统缺 NetTransition 模块或 Get-NetTeredoState 未返回状态对象，再回退到经 OEM 代码页解码的 netsh 复核
-    let teredo_enabled = ps_teredo_decision.unwrap_or_else(|| {
-        crate::config::system_command("netsh")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["interface", "teredo", "show", "state"])
-            .output()
-            .ok()
-            .map(|o| parse_netsh_teredo_active_bytes(&o.stdout))
-            .unwrap_or(false)
-    });
-
-    (
+    let teredo_opt = ps_teredo_decision.or_else(inspect_windows_teredo_oem_safe);
+    Ok((
         physical_enabled,
         tun_ignored,
         non_clash_global_v6,
-        teredo_enabled,
+        teredo_opt,
         reg_val,
-    )
+    ))
 }
 
 #[cfg(not(windows))]
-fn inspect_windows_ipv6() -> (Vec<String>, Vec<String>, Vec<String>, bool, Option<u32>) {
-    (Vec::new(), Vec::new(), Vec::new(), false, None)
+fn inspect_windows_ipv6() -> Result<Ipv6FastInspection, String> {
+    Ok((Vec::new(), Vec::new(), Vec::new(), Some(false), None))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4040,40 +3926,6 @@ fn inspect_clash_verge_service_state() -> ClashServiceState {
 #[cfg(not(windows))]
 fn inspect_clash_verge_service_state() -> ClashServiceState {
     ClashServiceState::Running
-}
-
-/// 查找 Clash Verge Rev 自带的官方系统服务安装程序（clash-verge-service-install.exe）
-fn find_clash_verge_service_installer() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let mut bases: Vec<PathBuf> = Vec::new();
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            bases.push(PathBuf::from(pf).join("Clash Verge"));
-        }
-        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
-            bases.push(PathBuf::from(pf86).join("Clash Verge"));
-        }
-        if let Some(local_app) = dirs::data_local_dir() {
-            bases.push(local_app.join(r"Programs\Clash Verge"));
-            bases.push(local_app.join("Clash Verge"));
-        }
-        for base in bases {
-            for rel in [
-                r"resources\clash-verge-service-install.exe",
-                "clash-verge-service-install.exe",
-            ] {
-                let p = base.join(rel);
-                if p.exists() {
-                    return Some(p);
-                }
-            }
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
 }
 
 /// 检测 Clash Verge 系统服务状态并仅在「已安装但停止」时尝试拉起；
@@ -4130,7 +3982,7 @@ fn ensure_clash_verge_service_ready() -> Result<bool, String> {
     Ok(false)
 }
 
-/// 增量 1：独立实测虚拟网卡接管（TUN 模式：Mihomo tun.enable + Wintun/Mihomo 网卡在线 + Clash 服务模式状态）
+/// 增量 1 + A7：独立实测虚拟网卡接管（TUN 模式：Mihomo tun.enable + Wintun/Mihomo 网卡在线 + 严格路由旁路审计）
 async fn probe_tun_adapter(
     mihomo_ep: Option<&crate::mihomo::MihomoEndpoint>,
     mihomo_cfg: Option<&MihomoConfigs>,
@@ -4138,17 +3990,30 @@ async fn probe_tun_adapter(
 ) -> PreflightItem {
     let tun_enable = mihomo_cfg.map(|c| c.tun_enable).unwrap_or(false);
     let bypass_fut = async {
-        if tun_enable {
-            if let Some(ep) = mihomo_ep {
-                return tokio::time::timeout(
-                    Duration::from_secs(2),
-                    crate::mihomo::fetch_tun_bypass_risks(ep, allow_tun_route_exclude),
-                )
-                .await
-                .log_default("probe_tun_bypass_risks_timeout");
+        if !tun_enable {
+            return v0528_helpers::TunBypassAuditState::NotApplicable;
+        }
+        let Some(ep) = mihomo_ep else {
+            obs::fail("probe_tun_bypass_no_endpoint", "not_ready", None, "Mihomo 端点未就绪", None);
+            return v0528_helpers::TunBypassAuditState::AuditFailed("Mihomo 端点未就绪".into());
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::mihomo::fetch_tun_bypass_risks(ep, allow_tun_route_exclude),
+        )
+        .await
+        {
+            Ok(Ok(risks)) if risks.is_empty() => v0528_helpers::TunBypassAuditState::VerifiedClean,
+            Ok(Ok(risks)) => v0528_helpers::TunBypassAuditState::Risks(risks),
+            Ok(Err(e)) => {
+                obs::fail("probe_tun_bypass_risks_failed", obs::classify_reason(&e), None, &e, None);
+                v0528_helpers::TunBypassAuditState::AuditFailed(e)
+            }
+            Err(_) => {
+                obs::wait_timeout("probe_tun_bypass_risks_timeout", 2000, "mihomo_configs_timeout");
+                v0528_helpers::TunBypassAuditState::AuditFailed("查询 Mihomo /configs 超时(>2s)".into())
             }
         }
-        Vec::new()
     };
     let wintun_fut = tokio::time::timeout(
         Duration::from_secs(3),
@@ -4158,98 +4023,22 @@ async fn probe_tun_adapter(
         Duration::from_secs(3),
         tokio::task::spawn_blocking(inspect_clash_verge_service_state),
     );
-    let installer_fut = tokio::task::spawn_blocking(|| find_clash_verge_service_installer().is_some());
-    let (tun_bypass_risks, wintun_res, svc_res, installer_res) =
-        tokio::join!(bypass_fut, wintun_fut, svc_fut, installer_fut);
-    let wintun_adapter = wintun_res.log_ok("probe_wintun_timeout").and_then(|r| r.log_ok("probe_wintun_join_failed")).flatten();
+    let (bypass_state, wintun_res, svc_res) = tokio::join!(bypass_fut, wintun_fut, svc_fut);
+    let wintun_adapter = wintun_res
+        .log_ok("probe_wintun_timeout")
+        .and_then(|r| r.log_ok("probe_wintun_join_failed"))
+        .flatten();
     let svc_state = svc_res
         .log_ok("probe_clash_service_timeout")
         .and_then(|r| r.log_ok("probe_clash_service_join_failed"))
         .unwrap_or(ClashServiceState::NotInstalled);
-    let has_svc_installer = installer_res.log_default("probe_svc_installer_join_failed");
 
-    let base_online = tun_enable && wintun_adapter.is_some();
-    let passed = base_online && tun_bypass_risks.is_empty();
-    let adapter_txt = wintun_adapter
-        .as_deref()
-        .unwrap_or("Inactive / Not Found");
-    let svc_txt = match svc_state {
-        ClashServiceState::Running => "Running (clash_verge_service)",
-        ClashServiceState::Stopped => "Installed but Stopped (clash_verge_service)",
-        ClashServiceState::NotInstalled => "Not Installed (请先安装 Clash Verge 服务模式)",
-    };
-
-    let summary = if passed {
-        format!("TUN 已激活 · 虚拟网卡 {adapter_txt} 在线且 strict-route 无公网旁路")
-    } else if base_online && !tun_bypass_risks.is_empty() {
-        format!(
-            "TUN 网卡在线，但检出路由旁路隐患：{}",
-            tun_bypass_risks[0]
-        )
-    } else if svc_state == ClashServiceState::NotInstalled {
-        "未安装 Clash Verge TUN 系统服务，无法接管虚拟网卡流量".into()
-    } else if !tun_enable {
-        "Mihomo TUN 虚拟网卡未开启，Electron 子进程与退出清理线程可能绕过代理".into()
-    } else {
-        "Mihomo 已设 tun.enable=true，但未检测到在线的 Wintun/Mihomo 虚拟网卡".into()
-    };
-
-    let bypass_line = if tun_bypass_risks.is_empty() {
-        "TUN Route Hardening: OK (strict-route 激活 · 无公网 route-exclude-address)".to_string()
-    } else {
-        format!("TUN Route Bypass Risks: {}", tun_bypass_risks.join("；"))
-    };
-    let evidence = format!(
-        "Clash Verge Service: {svc_txt}\nMihomo tun.enable: {tun_enable}\nWintun / Mihomo Adapter: {}\n{bypass_line}",
-        if wintun_adapter.is_some() {
-            format!("Online ({adapter_txt})")
-        } else {
-            "Inactive".into()
-        }
-    );
-
-    let (guide, fix_label) = if passed {
-        (
-            "虚拟网卡已全面接管 Claude 子进程与退出清理线程流量，且无 route-exclude-address / strict-route:false 旁路风险。".into(),
-            None,
-        )
-    } else if base_online && !tun_bypass_risks.is_empty() {
-        (
-            "原机场订阅在 tun 配置中携带了公网 route-exclude-address 或关闭了 strict-route，可能导致 WebRTC/DoH 流量直接从物理网卡旁路泄漏！请点击「策略组与全家桶规则锁死」或下方按钮写入覆写硬化规则并热重载（若你正在使用企业双 VPN 需排除公网内网段，可在「系统设置」开启兼容豁免）。".into(),
-            Some("一键硬化 Clash TUN 路由并锁回策略组".into()),
-        )
-    } else if svc_state == ClashServiceState::NotInstalled {
-        let _ = has_svc_installer;
-        (
-            "检测到尚未安装 Clash Verge TUN 系统服务（clash_verge_service）。为避免版本差异导致反复报错，本工具不会越权盲装；请先打开 Clash Verge → 左侧「设置 → 服务模式」完成官方服务安装，装完后返回点击即可一键开启虚拟网卡。".into(),
-            Some("请先在 Clash Verge 安装 TUN 服务（点此唤起 Clash Verge）".into()),
-        )
-    } else {
-        (
-            "检测到 Clash Verge 系统服务已就绪。点击下方按钮将自动关闭系统代理（防双开）、写入 verge.yaml 开启虚拟网卡并平滑重启 Clash Verge 一次，重启上线后自动将 GLOBAL 与节点锁回 Claude-Fixed。".into(),
-            Some("关闭系统代理并一键开启 Clash TUN（同步锁回策略组）".into()),
-        )
-    };
-
-    PreflightItem {
-        id: "node_tun".into(),
-        part: CheckPart::Must,
-        cat: "1. 代理与节点（改 Clash 配置）".into(),
-        icon: "fw".into(),
-        mode: "自动一键".into(),
-        title: "虚拟网卡接管（Clash TUN）".into(),
-        status: if passed {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Fail
-        },
-        summary,
-        evidence,
-        guide,
-        fix_label,
-        is_kill_item: false,
-        is_failover: false,
-    }
+    v0528_helpers::evaluate_tun_adapter_item(
+        tun_enable,
+        wintun_adapter.as_deref(),
+        svc_state,
+        bypass_state,
+    )
 }
 
 #[cfg(windows)]
@@ -5295,43 +5084,6 @@ async fn probe_claude_privacy_settings() -> PreflightItem {
     }
 }
 
-fn build_startup_item(audit: &crate::state::StartupAuditReport) -> PreflightItem {
-    let lines: Vec<String> = audit
-        .entries
-        .iter()
-        .map(|e| format!("{}: {}", e.app, if e.enabled { "已开启自启" } else { "未开启" }))
-        .collect();
-
-    let risk = audit.claude_autostart_risk;
-    PreflightItem {
-        id: "opt_boot".into(),
-        part: CheckPart::Opt,
-        cat: "系统辅助优化".into(),
-        icon: "startup".into(),
-        mode: "只读风险监测".into(),
-        title: "开机启动项顺序风险检查（Clash / Claude）".into(),
-        status: if risk {
-            CheckStatus::Warn
-        } else {
-            CheckStatus::Ok
-        },
-        summary: if risk {
-            "检测到 Claude 已设开机自启（我们不删除启动项，仅提示早于代理启动的裸奔风险）".into()
-        } else {
-            "已只读审计 Windows 启动项，未发现 Claude 抢跑开机自启风险".into()
-        },
-        evidence: lines.join("\n"),
-        guide: "我们绝不擅自修改或删除你的开机启动项；若需调整，可点击下方打开 Windows「启动应用」管理页手动关闭 Claude 自启。".into(),
-        fix_label: if risk {
-            Some("打开 Windows 启动应用管理页".into())
-        } else {
-            None
-        },
-        is_kill_item: false,
-        is_failover: false,
-    }
-}
-
 async fn probe_ntp_drift() -> PreflightItem {
     let res = query_sntp_drift_async().await;
 
@@ -5735,9 +5487,9 @@ fn fix_browser_webrtc_policy() -> Result<String, String> {
             return Ok("未检测到需要配置的 Chromium 浏览器。".into());
         }
 
-        // 先锁定 First-Write-Wins 基线快照，供用户随时一键清除组策略恢复浏览器原貌
+        // A4：先严格锁定 First-Write-Wins 基线快照，落盘失败立即中止修改
         let had_webrtc_baseline = crate::rollback::has_webrtc_baseline();
-        crate::rollback::capture_webrtc_baseline_if_needed(&browsers);
+        crate::rollback::try_capture_webrtc_baseline_if_needed(&browsers)?;
 
         // 1. 若 HKLM 已有不合规策略（HKLM 优先于 HKCU），必须写 HKLM 覆盖；否则先尝试写 HKCU，受 ACL 拒绝再提权写 HKLM
         let mut hkcu_ok = Vec::new();
@@ -5770,21 +5522,14 @@ fn fix_browser_webrtc_policy() -> Result<String, String> {
             ));
         }
 
-        // 2. 通过编码安全提权写入 HKLM\Software\Policies（兼容 HKLM 策略覆盖与 Windows 10/11 ACL 锁定场景）
-        let mut ps_cmds = Vec::new();
-        for (_, subkey) in &need_elevated {
-            let reg_path = format!(r"HKLM:\{subkey}");
-            ps_cmds.push(format!(
-                "New-Item -Path '{reg_path}' -Force | Out-Null; Set-ItemProperty -Path '{reg_path}' -Name 'WebRtcIPHandling' -Value 'disable_non_proxied_udp' -Type String"
-            ));
-        }
+        // 2. 通过编码安全提权写入 HKLM\Software\Policies（仅在键不存在时才 New-Item，绝不清空企业/用户其他策略）
+        let subkeys: Vec<&str> = need_elevated.iter().map(|(_, s)| *s).collect();
+        let ps_script = v0528_helpers::build_webrtc_hklm_apply_ps_script(&subkeys);
         if let Err(err) = crate::rollback::run_ps_elevated_checked(
-            &ps_cmds.join("; "),
+            &ps_script,
             "写入浏览器 WebRTC 防泄露组策略 (HKLM)",
         ) {
-            if !had_webrtc_baseline && hkcu_ok.is_empty() {
-                crate::rollback::clear_webrtc_baseline();
-            }
+            let err = crate::rollback::finalize_webrtc_baseline_on_fix_failure(had_webrtc_baseline, err);
             obs::swallow_err("fix_webrtc_hklm_elevated_failed", &err);
             return Err(err);
         }
@@ -6373,6 +6118,10 @@ async fn run_clash_and_node_fix_branch(
                     online = restart_clash_and_wait_online(false).await;
                 }
             }
+            if online {
+                // A9：返回“端口已就绪”前最后一次实测端口监听态，杜绝管道在线但端口关闭时假报成功
+                online = wait_clash_online_brief(500).await;
+            }
             obs::fix_step(item_id, "clash_online_final", online, None, "node_proxy 启动/重启流程结束");
             if online {
                 let relock_note = ensure_claude_group_locked_after_restart(None).await;
@@ -6436,19 +6185,18 @@ async fn run_claude_and_system_fix_branch(
             Ok(("请在控制台确认继续使用当前号，或点击清理全部登录状态。".into(), true, None))
         }
         "sys_ipv6" => {
-            // P1-10：UAC 提权与 PowerShell 脚本移入 spawn_blocking，不阻塞 Tokio 异步调度线程
+            // A4：基线采集（含退出码校验）或落盘失败直接中止禁用 IPv6
             let ipv6_res = tokio::task::spawn_blocking(|| {
                 let had_ipv6_baseline = crate::rollback::has_ipv6_baseline();
-                crate::rollback::capture_ipv6_baseline_if_needed();
+                crate::rollback::try_capture_ipv6_baseline_if_needed()?;
                 // 仅操作未停用的 Windows 物理网卡 IPv6 绑定（按 InterfaceIndex 逐卡容错，免疫中文名/特殊字符与单卡中断）+ DisabledComponents=0x21 + 禁 Teredo/6to4/ISATAP 隧道，不误伤虚拟网卡
                 let res = crate::rollback::run_ps_elevated_checked(
-                    "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Disabled' } | ForEach-Object { $idx = $_.InterfaceIndex; $b = (Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue | Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue | Select-Object -First 1); if ($b -and $b.Enabled) { Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue | Disable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:$false -ErrorAction SilentlyContinue } }; New-Item -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Force -ErrorAction SilentlyContinue | Out-Null; Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters' -Name 'DisabledComponents' -Value 33 -Type DWord -Force -ErrorAction SilentlyContinue; & { $ErrorActionPreference = 'Continue'; netsh interface teredo set state disabled 2>&1 | Out-Null; netsh interface 6to4 set state disabled 2>&1 | Out-Null; netsh interface isatap set state disabled 2>&1 | Out-Null; $global:LASTEXITCODE = 0 }; Start-Sleep -Milliseconds 300",
+                    &v0528_helpers::build_ipv6_disable_ps_script(),
                     "禁用物理网卡 IPv6 绑定与 Teredo/6to4/ISATAP 隧道",
                 );
-                if res.is_err() && !had_ipv6_baseline {
-                    crate::rollback::clear_ipv6_baseline();
-                }
-                res
+                res.map_err(|err| {
+                    crate::rollback::finalize_ipv6_baseline_on_fix_failure(had_ipv6_baseline, err)
+                })
             })
             .await
             .map_err(|e| format!("IPv6 禁用调度异常: {e}")).log_fix_err(item_id, started)?;
@@ -6597,7 +6345,8 @@ pub async fn execute_one_click_fix_all(
         ledger.record("node_group", group_action_ok);
         if let Ok((res, _)) = group_res {
             if res.success {
-                current_bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
+                // A11：复用单项修复已返回的最新完整预检报告，保留末尾总复测
+                v0528_helpers::apply_fix_result_to_bundle(&mut current_bundle, res);
             }
         }
     }
@@ -7865,70 +7614,14 @@ fn write_clash_override_script_with_custom_and_geosite(
 ) -> Result<String, String> {
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
-    // First-Write-Wins：首次改动 Clash 配置前锁定原始状态，供用户随时精准撤回
-    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
-    let profiles_dir = dir.join("profiles");
-    fs::create_dir_all(&profiles_dir).map_err(|e| format!("创建 profiles 目录失败: {e}"))?;
-
-    let target = profiles_dir.join("Script.js");
-    let registered_script = ensure_global_script_registered_in_profiles_yaml(&dir).log_default("script_register_profiles_yaml_failed");
-    let reg_note = if registered_script {
-        "，并已自动在 profiles.yaml 中注册激活全局 Script.js"
-    } else {
-        ""
-    };
-
-    let existing = if target.exists() {
-        obs::read_opt("script_read_existing_failed", fs::read_to_string(&target))
-    } else {
-        None
-    };
-    let has_geosite_dat = geosite_override.unwrap_or_else(|| has_valid_geosite_dat(&dir, None));
-    let (script_content, mode) = merge_clash_override_script_full(
-        existing.as_deref(),
+    v0528_helpers::write_clash_override_script_in_dir(
+        &dir,
         lock_cf_and_stripe,
         custom_claude_domains,
         custom_reject_domains,
-        has_geosite_dat,
-    );
-
-    match mode {
-        ScriptMergeMode::Unchanged => {
-            Ok(format!("全局覆写脚本 Script.js 已是最新{reg_note}"))
-        }
-        ScriptMergeMode::FreshWrite => {
-            atomic_write_text(&target, &script_content)
-                .map_err(|e| format!("写入 Script.js 失败: {e}"))?;
-            Ok(format!(
-                "已写入 Clash Verge 全局覆写脚本 profiles\\Script.js{reg_note}"
-            ))
-        }
-        ScriptMergeMode::MarkerUpdated | ScriptMergeMode::CustomPreservedInPlace => {
-            let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let backup_path = profiles_dir.join(format!("Script.js.bak-{ts}"));
-            obs::swallow("script_backup_copy_failed", crate::config::backup_file_safe(&target, &backup_path, 16 * 1024 * 1024));
-            atomic_write_text(&target, &script_content)
-                .map_err(|e| format!("更新 Script.js 失败: {e}"))?;
-            let mode_desc = if mode == ScriptMergeMode::CustomPreservedInPlace {
-                "已无损原地升级 FD 规则块并完整保留你的自定义扩展段"
-            } else {
-                "已按标记块无损更新 Script.js 中的 FD 规则段"
-            };
-            Ok(format!(
-                "{mode_desc}（原文件已备份至 Script.js.bak-{ts}）{reg_note}"
-            ))
-        }
-        ScriptMergeMode::FallbackReplaced => {
-            let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let backup_path = profiles_dir.join(format!("Script.js.bak-{ts}"));
-            crate::config::backup_file_safe(&target, &backup_path, 16 * 1024 * 1024).map_err(|e| format!("备份原 Script.js 失败: {e}"))?;
-            atomic_write_text(&target, &script_content)
-                .map_err(|e| format!("写入 Script.js 失败: {e}"))?;
-            Ok(format!(
-                "已备份原脚本至 Script.js.bak-{ts} 并更新全局覆写脚本 Script.js{reg_note}"
-            ))
-        }
-    }
+        geosite_override,
+        true,
+    )
 }
 
 /// 词法安全地剥离 JS 单行/块级注释（委托单真源 `agy_quic_rules::strip_js_comments_safe`）
@@ -11469,7 +11162,7 @@ const checks = {
   ipv6False: finalCfg.ipv6 === false && finalCfg.dns?.ipv6 === false,
   enhancedFakeIp: finalCfg.dns?.["enhanced-mode"] === "fake-ip",
   noStunInFakeIpFilter: !fip.some((x) => typeof x === "string" && x.toLowerCase().includes("stun.")),
-  noInjectedFallback: !finalCfg.dns?.fallback,
+  noInjectedFallback: Array.isArray(subConfig.dns?.fallback) ? (Array.isArray(finalCfg.dns?.["proxy-server-nameserver"]) && finalCfg.dns["proxy-server-nameserver"].length > 0) : !finalCfg.dns?.fallback,
   fallbackFilterHasGoogle: ["+.goog", "+.googleapis.com", "+.gstatic.com", "+.gstatic.cn"].every((d) => ffDomain.includes(d)),
   hasGeositeGoogle: rules.includes("GEOSITE,google,Claude-Fixed"),
   hasGeositeYoutube: rules.includes("GEOSITE,youtube,Claude-Fixed"),
@@ -11530,7 +11223,7 @@ if (
             claude_label: String::new(), claude_probe_detail: String::new(), gemini_status: String::new(), gemini_label: String::new(),
             agy_country_code: String::new(), gpt_status: String::new(), gpt_label: String::new(), gpt_probe_detail: String::new(),
             cf_blocked: cf, web_cf_challenge: false, claude_delay_ms: Some(80), multi_ip_pool: false, multi_ip_sample_count: 0, exit_trace_success_count: 0,
-            ipv6_leak_risk: false, ipv6_leak_detail: String::new(), verified_at_unix: now, probe_schema_version: 3, consecutive_offline_rounds: 0,
+            ipv6_leak_risk: false, ipv6_leak_detail: String::new(), verified_at_unix: now, ai_probed_at_unix: now, probe_schema_version: 3, consecutive_offline_rounds: 0,
         };
         let severe_stab = crate::mihomo::NodeStabilityRecord {
             probe_total: 6, probe_failures: 3, recent_outcomes: vec![true, true, true, false, false, false],

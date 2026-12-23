@@ -1,6 +1,11 @@
 pub mod ai_platform;
 mod conn_parse;
 mod conn_close;
+mod fw_summary;
+pub mod startup_wake_cleanup;
+#[cfg(test)]
+#[path = "auto_cut_tests.rs"]
+mod auto_cut_tests;
 pub use conn_close::{close_stale_google_agy_connections_except_node_on, try_close_all_live_claude_connections_except_node_on, try_close_all_live_claude_connections_on};
 mod live_conns;
 pub mod recent_history;
@@ -16,7 +21,7 @@ pub use conn_parse::{
     parse_claude_connections_value_with_options, parse_claude_connections_with_options,
 };
 
-use crate::mihomo::{mihomo_request, MihomoEndpoint};
+use crate::mihomo::MihomoEndpoint;
 use crate::process::{
     kill_claude_process_tree, resolve_all_claude_firewall_targets, resolve_claude_exe_path,
 };
@@ -795,36 +800,26 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 /// 毫秒级自动掐断明确直连（DIRECT）或命中禁区节点（HK/MO/CN/RU 等）的高危泄漏连接，先止血再预警。
-/// 安全防误伤原则：Claude 进程自身及 Claude 核心/KYC 专属域始终自动掐断；
-/// 浏览器访问的共享基础设施域（Apple ID / Google / CF / Stripe）仅在检测到存在活跃 Claude 会话或进程时才自动掐断，
-/// 杜绝 Claude 空闲态误掐用户正常第三方网站连接。
+/// 复用 `close_conn_ids_concurrently_with_ids` 以统一并发限流、单请求/整批硬超时与失败原因码留痕。
 pub async fn auto_cut_severe_leaks_on(
     ep: &MihomoEndpoint,
     conns: &[ClaudeConn],
 ) -> (Vec<String>, std::collections::HashSet<String>) {
     let targets = ai_platform::select_auto_cut_severe_leak_targets(conns);
-    let mut cut_summaries = Vec::new();
-    let mut cut_ids = std::collections::HashSet::new();
-    let mut join_set = tokio::task::JoinSet::new();
+    let mut id_summary_pairs = Vec::with_capacity(targets.len());
+    let mut seen_ids = std::collections::HashSet::with_capacity(targets.len());
+    let mut ids = Vec::with_capacity(targets.len());
     for c in targets {
-        let ep_c = ep.clone();
-        let id_c = c.id.clone();
-        let summary_c = format!("{} ({} -> {})", c.host, c.process, c.chain);
-        join_set.spawn(async move {
-            let path = format!("/connections/{}", urlencoding::encode(&id_c));
-            let ok = mihomo_request(&ep_c, "DELETE", &path, None)
-                .await
-                .map(|(status, _)| (200..300).contains(&status))
-                .unwrap_or(false);
-            (ok, id_c, summary_c)
-        });
-    }
-    while let Some(res) = join_set.join_next().await {
-        if let Ok((true, id_c, summary_c)) = res {
-            cut_ids.insert(id_c);
-            cut_summaries.push(summary_c);
+        if !c.id.is_empty() && seen_ids.insert(c.id.clone()) {
+            ids.push(c.id.clone());
+            id_summary_pairs.push((c.id.clone(), format!("{} ({} -> {})", c.host, c.process, c.chain)));
         }
     }
+    let cut_ids = conn_close::close_conn_ids_concurrently_with_ids(ep, ids, "auto_cut_severe_leak_failed").await;
+    let cut_summaries = id_summary_pairs
+        .into_iter()
+        .filter_map(|(id, summary)| cut_ids.contains(&id).then_some(summary))
+        .collect();
     (cut_summaries, cut_ids)
 }
 
@@ -979,29 +974,16 @@ pub async fn trigger_four_layer_killswitch(
     let close_conns_fut = conn_close::close_all_claude_conns();
 
     let apply_fw_fut = tokio::task::spawn_blocking(|| {
-        // FW-01 第一顺位：先立 Anthropic 官方直属 IP CIDR 出站兜底阻断（覆盖 node.exe CLI / 浏览器 / Cowork Hyper-V NAT 直连逃逸）
-        let mut firewall_applied = false;
-        let mut applied_rule_count = 0usize;
-        if apply_defender_remote_ip_block_rule(
+        let mut fw_summary = fw_summary::FirewallApplySummary::default();
+        fw_summary.record_cidr(apply_defender_remote_ip_block_rule(
             FIREWALL_RULE_ANTHROPIC_CIDR_NAME,
             ANTHROPIC_DIRECT_BLOCK_CIDRS,
-        ) {
-            firewall_applied = true;
-            applied_rule_count += 1;
-        }
-
-        // 安全红队 P0-3 + R4-P0-2 修复：再用零 PowerShell 的内存预热缓存+实时运行路径毫秒级立墙，
-        // 随后复用同一份 used_base / seen_paths 增量补齐新路径，彻底杜绝两轮独立命名冲突覆写已立规则
+        ));
         let fast_targets = crate::process::resolve_claude_firewall_targets_fast_no_ps();
-        let (phase1_rules, _) =
-            allocate_incremental_block_rule_names(&fast_targets, &[], false);
+        let (phase1_rules, _) = allocate_incremental_block_rule_names(&fast_targets, &[], false);
         for (rule_name, p_str) in &phase1_rules {
-            if apply_defender_block_rule(rule_name, Some(p_str.as_str())) {
-                firewall_applied = true;
-                applied_rule_count += 1;
-            }
+            fw_summary.record_program(apply_defender_block_rule(rule_name, Some(p_str.as_str())));
         }
-
         let all_targets = resolve_all_claude_firewall_targets();
         let target_exe = all_targets
             .iter()
@@ -1009,32 +991,30 @@ pub async fn trigger_four_layer_killswitch(
             .or_else(|| all_targets.first())
             .map(|(_, p)| p.to_string_lossy().to_string())
             .or_else(|| resolve_claude_exe_path().map(|p| p.to_string_lossy().to_string()));
-        if all_targets.is_empty() && !firewall_applied {
-            firewall_applied = apply_defender_block_rule(FIREWALL_RULE_NAME, target_exe.as_deref());
-            if firewall_applied {
-                applied_rule_count = 1;
+        if all_targets.is_empty() && fw_summary.program_applied == 0 {
+            // 未找到 Claude 程序时没有可写的程序规则，不计为写入失败，避免误导用户以管理员身份重试
+            if let Some(exe) = target_exe.as_deref() {
+                fw_summary.record_program(apply_defender_block_rule(FIREWALL_RULE_NAME, Some(exe)));
             }
         } else {
-            let (_, phase2_rules) =
-                allocate_incremental_block_rule_names(&fast_targets, &all_targets, false);
+            let (_, phase2_rules) = allocate_incremental_block_rule_names(&fast_targets, &all_targets, false);
             for (rule_name, p_str) in phase2_rules {
-                if apply_defender_block_rule(&rule_name, Some(p_str.as_str())) {
-                    firewall_applied = true;
-                    applied_rule_count += 1;
-                }
+                fw_summary.record_program(apply_defender_block_rule(&rule_name, Some(p_str.as_str())));
             }
         }
-        (target_exe, firewall_applied, applied_rule_count)
+        (target_exe, fw_summary)
     });
 
     let (closed, fw_res) = tokio::join!(close_conns_fut, apply_fw_fut);
-    let (target_exe, firewall_applied, applied_rule_count) = fw_res.unwrap_or_else(|e| {
+    let (target_exe, fw_summary) = fw_res.unwrap_or_else(|e| {
         obs::join_failed("killswitch", "layer2_fw_join", &e);
-        (None, false, 0)
+        (None, fw_summary::FirewallApplySummary::default())
     });
+    let firewall_applied = fw_summary.is_fully_locked();
+    let applied_rule_count = fw_summary.total_applied_count();
     obs::layer2_done(closed, firewall_applied, applied_rule_count, started.elapsed().as_millis() as u64);
 
-    if firewall_applied {
+    if fw_summary.any_rule_applied() {
         crate::rollback::mark_firewall_touched(false, true);
     }
 
@@ -1071,12 +1051,10 @@ pub async fn trigger_four_layer_killswitch(
         (0, 0)
     };
 
-    let final_reason = if firewall_applied {
-        reason.to_string()
-    } else {
+    let final_reason = fw_summary.format_final_reason(reason);
+    if !firewall_applied {
         obs::fw_not_applied(crate::rollback::is_current_process_elevated());
-        format!("{reason}（提示：当前未获取到防火墙写入权限 fw=false，请以管理员身份运行；已先执行毫秒级强杀与掐流）")
-    };
+    }
 
     crate::rollback::invalidate_rollback_overview_cache();
     crate::logger::log_event(
@@ -1085,11 +1063,17 @@ pub async fn trigger_four_layer_killswitch(
         "killswitch_triggered",
         Some(started.elapsed().as_millis() as u64),
         format!(
-            "[{FD_ERR_KILL_SWITCH}] 触发 4 层熔断: {final_reason} | closed={closed} killed={killed_processes} fw={firewall_applied} (rules={applied_rule_count})"
+            "[{FD_ERR_KILL_SWITCH}] 触发 4 层熔断: {final_reason} | closed={closed} killed={killed_processes} fw={firewall_applied} (cidr={} prog={}/{}, rules={applied_rule_count})",
+            fw_summary.cidr_applied, fw_summary.program_applied, fw_summary.program_attempted
         ),
         Some(serde_json::json!({
             "rule": FIREWALL_RULE_NAME,
             "firewallApplied": firewall_applied,
+            "partialFirewallApplied": fw_summary.any_rule_applied() && !firewall_applied,
+            "cidrApplied": fw_summary.cidr_applied,
+            "programAttempted": fw_summary.program_attempted,
+            "programApplied": fw_summary.program_applied,
+            "programFailed": fw_summary.program_failed,
             "closedConnections": closed,
             "killedProcesses": killed_processes,
             "telemetryClearedBytes": telemetry_cleared_bytes
@@ -2151,7 +2135,7 @@ fn remove_defender_rule_by_name(_rule_name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*; use crate::mihomo::discover_endpoint; use serde_json::Value;
+    use super::*; use crate::mihomo::{discover_endpoint, mihomo_request}; use serde_json::Value;
     #[test]
     fn firewall_rule_names_use_unified_prefix() {
         assert!(FIREWALL_RULE_NAME.starts_with(FIREWALL_RULE_PREFIX));

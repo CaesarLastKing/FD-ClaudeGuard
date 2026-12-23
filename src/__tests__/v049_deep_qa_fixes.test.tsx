@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HudCard } from "@/components/HudCard";
@@ -146,40 +147,163 @@ describe("v0.4.9 深度实体验收待修复清单（QA-01 ~ QA-09 + ENG-03）�
     expect(stackedRows[0].textContent).toContain("通信管道");
   });
 
-  it("QA-03 / QA-04 / QA-06 / ENG-03：AI 工具箱生产产物含额度耗尽禁输、阵亡结算并发拦截、单行副标题与无障碍语义修复", () => {
+  it("QA-03 / QA-04 / QA-06 / ENG-03：AI 工具箱 DOM 语义、CSS 层叠计算与 game.js 真实运行行为（额度耗尽禁输 / 结算态锁顶栏）", () => {
     const root = process.cwd();
     const html = fs.readFileSync(path.join(root, "public/aitools-game/index.html"), "utf8");
     const gameJs = fs.readFileSync(path.join(root, "public/aitools-game/game.js"), "utf8");
     const themeCss = fs.readFileSync(path.join(root, "src/styles/theme.css"), "utf8");
     const auditCss = fs.readFileSync(path.join(root, "src/styles/account-audit.css"), "utf8");
 
-    // QA-06: 祈愿池弹窗副标题单行精简
-    expect(html).toContain("单选一项 AI 生态服务或在下方输入新心愿，点「提交祈愿」生效");
+    // 1) 通过 DOMParser 解析真实 HTML 文档并验证 DOM 语义与无障碍属性（QA-06 / ENG-03）
+    const parsedDoc = new DOMParser().parseFromString(html, "text/html");
+    expect(parsedDoc.querySelector(".hub-wish-modal")?.textContent).toContain(
+      "单选一项 AI 生态服务或在下方输入新心愿，点「提交祈愿」生效"
+    );
+    expect(parsedDoc.querySelector("#btn-sound")?.getAttribute("aria-pressed")).toBe("true");
+    expect(parsedDoc.querySelector("#spotlight-tour")?.getAttribute("aria-hidden")).toBe("true");
+    expect(parsedDoc.querySelector(".codex-modal")?.getAttribute("aria-hidden")).toBe("true");
+    expect(parsedDoc.querySelector(".hub-wish-modal")?.getAttribute("aria-hidden")).toBe("true");
+    const cardArticles = Array.from(parsedDoc.querySelectorAll("article.card-a"));
+    expect(cardArticles.length).toBeGreaterThan(0);
+    expect(cardArticles.every((el) => el.getAttribute("role") !== "button")).toBe(true);
 
-    // QA-03: 今日自定义名额 0/3 耗尽后禁用输入框并切换占位提示
-    expect(gameJs).toContain("今日自定义名额已满（3/3），可直接选择上方预设项");
-    expect(gameJs).toContain("inputEl.disabled = isFull;");
+    // 2) 通过真实 <style> + getComputedStyle / CSSOM 分别验证主应用样式与独立游戏页样式生效（QA-02 / QA-09 / v0.4.10）
+    const styleTheme = document.createElement("style");
+    styleTheme.textContent = themeCss.replace(/^\s*@import\s+[^;]+;\s*$/gm, "");
+    const styleAudit = document.createElement("style");
+    styleAudit.textContent = auditCss.replace(/^\s*@import\s+[^;]+;\s*$/gm, "");
+    document.head.append(styleTheme, styleAudit);
 
-    // QA-04: 结算态禁用顶栏暂停与聚光灯导览并在入口早退拦截
-    expect(gameJs).toContain("function isArenaControlsLocked()");
-    expect(gameJs).toContain("function syncTopBarArenaControls()");
-    expect(gameJs).toContain("if (isArenaControlsLocked()) return;");
+    const bakRow = document.createElement("div");
+    bakRow.className = "s-bak-row";
+    const flatBtn = document.createElement("button");
+    flatBtn.className = "guard-btn-flat";
+    flatBtn.disabled = true;
+    document.body.append(bakRow, flatBtn);
 
-    // ENG-03: 音效按钮 aria-pressed、关闭态弹窗 aria-hidden="true"、卡片外层不再用 role="button" 嵌套按钮
-    expect(html).toMatch(/id="btn-sound"[^>]*aria-pressed="true"/);
-    expect(html).toMatch(/id="spotlight-tour"[^>]*aria-hidden="true"/);
-    expect(html).toMatch(/class="codex-modal"[^>]*aria-hidden="true"/);
-    expect(html).toMatch(/class="hub-wish-modal"[^>]*aria-hidden="true"/);
-    expect(html).not.toMatch(/<article[^>]*class="card-a[^"]*"[^>]*role="button"/);
+    try {
+      document.documentElement.setAttribute("data-theme", "dark");
+      expect(window.getComputedStyle(bakRow).gridTemplateColumns).toContain("minmax(280px, 1.8fr)");
+      expect(window.getComputedStyle(flatBtn).borderColor).toBe("rgba(255, 255, 255, 0.09)");
 
-    // QA-02 / QA-09 CSS 契约
-    expect(themeCss).toContain("minmax(280px, 1.8fr)");
-    expect(themeCss).toContain('[data-theme="dark"] .guard-btn-flat:disabled');
-    expect(auditCss).not.toContain("margin: 5px 6px;");
+      // 通过 CSSOM 遍历确认 account-audit.css 无残留 `margin: 5px 6px` 规则
+      const auditRules = Array.from(styleAudit.sheet?.cssRules ?? []);
+      const hasLegacyMargin = auditRules.some(
+        (r) => "style" in r && (r as CSSStyleRule).style?.margin === "5px 6px"
+      );
+      expect(hasLegacyMargin).toBe(false);
+    } finally {
+      bakRow.remove();
+      flatBtn.remove();
+      styleTheme.remove();
+      styleAudit.remove();
+    }
 
-    // v0.4.10 AI 工具箱入口卡片精致横向比例契约（避免卡片过大失调）
-    expect(html).toContain("grid-template-columns: repeat(2, minmax(268px, 312px));");
-    expect(html).toContain("min-height: 196px;");
+    const styleGame = document.createElement("style");
+    styleGame.textContent = Array.from(parsedDoc.querySelectorAll("style"))
+      .map((s) => s.textContent || "")
+      .join("\n");
+    document.head.append(styleGame);
+    const hubGridA = document.createElement("div");
+    hubGridA.className = "hub-grid-a";
+    const cardA = document.createElement("article");
+    cardA.className = "card-a";
+    document.body.append(hubGridA, cardA);
+    try {
+      expect(window.getComputedStyle(hubGridA).gridTemplateColumns).toBe(
+        "repeat(2, minmax(268px, 312px))"
+      );
+      expect(window.getComputedStyle(cardA).minHeight).toBe("196px");
+    } finally {
+      hubGridA.remove();
+      cardA.remove();
+      styleGame.remove();
+    }
+
+    // 3) 在隔离 vm 中结合真实解析出的 index.html DOM 运行 game.js 验证 QA-03 / QA-04 真实行为
+    const noop = () => {};
+    const noopCtx = new Proxy(
+      {
+        canvas: { width: 960, height: 540 },
+        measureText: (t: string) => ({ width: String(t || "").length * 8 }),
+        createLinearGradient: () => ({ addColorStop: noop }),
+        createRadialGradient: () => ({ addColorStop: noop }),
+        getImageData: () => ({ data: new Uint8ClampedArray(16) }),
+      },
+      { get: (t, p) => (p in t ? (t as Record<PropertyKey, unknown>)[p] : noop) }
+    );
+    const canvas = parsedDoc.querySelector("canvas") as HTMLCanvasElement | null;
+    if (canvas) {
+      Object.defineProperty(canvas, "getContext", { value: () => noopCtx, configurable: true });
+    }
+    const memStore = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => (memStore.has(k) ? memStore.get(k)! : null),
+      setItem: (k: string, v: string) => { memStore.set(k, String(v)); },
+      removeItem: (k: string) => { memStore.delete(k); },
+      clear: () => { memStore.clear(); },
+    };
+    const fakeWin: Record<string, unknown> = {
+      document: parsedDoc,
+      localStorage: fakeStorage,
+      location: { origin: "http://localhost", hash: "#wish", search: "" },
+      devicePixelRatio: 1,
+      innerWidth: 1280,
+      innerHeight: 800,
+      __FD_INITIAL_THEME: "dark",
+      addEventListener: noop,
+      removeEventListener: noop,
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: noop,
+      setTimeout: () => 1,
+      clearTimeout: noop,
+      setInterval: () => 1,
+      clearInterval: noop,
+      postMessage: noop,
+    };
+    fakeWin.window = fakeWin;
+    fakeWin.self = fakeWin;
+    fakeWin.parent = fakeWin;
+
+    const sandbox = {
+      ...fakeWin,
+      Element: window.Element,
+      HTMLElement: window.HTMLElement,
+      Image: class { complete = false; naturalWidth = 0; naturalHeight = 0; src = ""; },
+      AudioContext: undefined,
+      webkitAudioContext: undefined,
+      performance: { now: () => 0 },
+      navigator: { userAgent: "vitest-jsdom" },
+      console,
+      Math, Date, Set, Map, Array, Object, String, Number, Boolean, JSON, RegExp, Error, Promise,
+      parseInt, parseFloat, isNaN, isFinite, URLSearchParams,
+      crypto: globalThis.crypto,
+    };
+    vm.runInContext(gameJs, vm.createContext(sandbox), { filename: "public/aitools-game/game.js" });
+
+    // QA-04 行为：hub / 锁定态下顶栏暂停与聚光灯导览按钮禁用且点击被拦截
+    const pauseBtn = parsedDoc.getElementById("btn-pause") as HTMLButtonElement | null;
+    const guideBtn = parsedDoc.getElementById("btn-help-guide") as HTMLButtonElement | null;
+    const spotlight = parsedDoc.getElementById("spotlight-tour");
+    expect(pauseBtn?.disabled).toBe(true);
+    expect(pauseBtn?.getAttribute("aria-disabled")).toBe("true");
+    expect(guideBtn?.disabled).toBe(true);
+    expect(guideBtn?.getAttribute("aria-disabled")).toBe("true");
+    guideBtn?.click();
+    expect(spotlight?.classList.contains("show")).toBe(false);
+
+    // QA-03 行为：连续提交 3 次自定义心愿耗尽今日名额后，输入框真实置为 disabled 并切换满额占位提示
+    const inputEl = parsedDoc.getElementById("hub-custom-wish-input") as HTMLInputElement;
+    const submitBtn = parsedDoc.getElementById("btn-hub-wish-submit") as HTMLButtonElement;
+    expect(inputEl.disabled).toBe(false);
+    for (const wish of ["测试心愿一", "测试心愿二", "测试心愿三"]) {
+      inputEl.value = wish;
+      inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+      expect(submitBtn.disabled).toBe(false);
+      submitBtn.click();
+    }
+    expect(inputEl.disabled).toBe(true);
+    expect(inputEl.placeholder).toBe("今日自定义名额已满（3/3），可直接选择上方预设项");
   });
 
   it("v0.4.10 侧边栏「节点流量」Tab 在全绿正常态显示 OK，存在离线/断流/熔断/预检异常/异常流时切为红或橙计数", () => {

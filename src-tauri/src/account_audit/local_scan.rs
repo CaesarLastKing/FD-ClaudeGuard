@@ -31,7 +31,7 @@ pub const PRIVACY_ENV_KEYS: [&str; 4] = [
 pub const API_ENDPOINT_ENV_KEYS: [&str; 5] = crate::config::ALL_ANTHROPIC_ENDPOINT_ENV_KEYS;
 
 /// 单日志最大尾读上限（2 MiB）
-const MAX_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 /// MCP 报错风暴静默兜底阈值（短时间 >= 50 条循环错误才吐 1 条提示，平时 0 噪音）
 pub const MCP_STORM_THRESHOLD: usize = 50;
 /// 定时任务脚本活跃窗口（72 小时内修改视为近期活跃，超过 72h 归类为历史留存不计风险）
@@ -265,11 +265,15 @@ pub struct BackupAccountRecord {
     pub backup_count: usize,
 }
 
-/// 本地缓存用量快照（源自 `~/.claude.json`、Desktop `plan-usage-history.json` 或 `statusline-quota.json`）
+/// 本地缓存用量快照（源自 `~/.claude.json`、Desktop `plan-usage-history.json`、Orca 或 `statusline-quota.json`）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CachedUsageSummary {
     pub fetched_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour_fetched_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seven_day_fetched_at_ms: Option<i64>,
     #[serde(default)]
     pub org_prefix8: Option<String>,
     pub five_hour_pct: Option<f64>,
@@ -505,21 +509,9 @@ pub fn is_non_official_anthropic_url(raw: &str) -> bool {
     crate::config::is_non_official_anthropic_url(raw)
 }
 
-/// 提取 URL 脱敏 host（绝不泄露路径 Token 或代理账密）
+/// 提取 URL 脱敏 host（通过标准 URL 解析仅取主机与端口，绝不泄露 query/路径/代理账密）
 pub fn extract_safe_host(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let without_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let authority = without_scheme.split('/').next().unwrap_or("custom");
-    // 若包含 user:pass@host，仅保留 @ 后半段
-    let host_part = authority.rsplit('@').next().unwrap_or("custom");
-    if host_part.is_empty() {
-        "custom".to_string()
-    } else {
-        host_part.to_string()
-    }
+    super::scan_helpers::extract_safe_host_strict(raw)
 }
 
 /// 标准化套餐名称
@@ -721,38 +713,19 @@ pub fn scan_claude_json(path: Option<&Path>, now_ms: i64) -> ClaudeJsonSummary {
 
     let cached_usage = val.get("cachedUsageUtilization").map(|cu| {
         let u = cu.get("utilization");
+        let get_str = |k1: &str, k2: &str| u.and_then(|x| x.get(k1)).and_then(|x| x.get(k2)).and_then(|v| v.as_str()).map(ToString::to_string);
+        let get_f64 = |k1: &str| u.and_then(|x| x.get(k1)).and_then(|x| x.get("utilization")).and_then(|v| v.as_f64());
         CachedUsageSummary {
             fetched_at_ms: cu.get("fetchedAtMs").and_then(|v| v.as_i64()),
             org_prefix8: org_uuid_prefix8.clone(),
-            five_hour_pct: u
-                .and_then(|x| x.get("five_hour"))
-                .and_then(|x| x.get("utilization"))
-                .and_then(|v| v.as_f64()),
-            five_hour_resets_at: u
-                .and_then(|x| x.get("five_hour"))
-                .and_then(|x| x.get("resets_at"))
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string),
-            five_hour_locked_reason: u
-                .and_then(|x| x.get("five_hour"))
-                .and_then(|x| x.get("locked_reason"))
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string),
-            seven_day_pct: u
-                .and_then(|x| x.get("seven_day"))
-                .and_then(|x| x.get("utilization"))
-                .and_then(|v| v.as_f64()),
-            seven_day_resets_at: u
-                .and_then(|x| x.get("seven_day"))
-                .and_then(|x| x.get("resets_at"))
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string),
-            seven_day_locked_reason: u
-                .and_then(|x| x.get("seven_day"))
-                .and_then(|x| x.get("locked_reason"))
-                .and_then(|v| v.as_str())
-                .map(ToString::to_string),
+            five_hour_pct: get_f64("five_hour"),
+            five_hour_resets_at: get_str("five_hour", "resets_at"),
+            five_hour_locked_reason: get_str("five_hour", "locked_reason"),
+            seven_day_pct: get_f64("seven_day"),
+            seven_day_resets_at: get_str("seven_day", "resets_at"),
+            seven_day_locked_reason: get_str("seven_day", "locked_reason"),
             cached_extra_usage_disabled_reason: cached_extra_reason.clone(),
+            ..Default::default()
         }
     });
 
@@ -922,7 +895,7 @@ pub fn scan_system_env_api_endpoints() -> Vec<String> {
 }
 
 /// 只读扫描一个 Claude `settings.json` / `settings.local.json` / `managed-settings.json` JSON 对象中的非官方端点与 `apiKeyHelper` 劫持
-fn inspect_claude_settings_json_relay_risks(label: &str, val: &Value, out: &mut Vec<String>) {
+pub(crate) fn inspect_claude_settings_json_relay_risks(label: &str, val: &Value, out: &mut Vec<String>) {
     if let Some(env_map) = val.get("env").and_then(|e| e.as_object()) {
         for k in API_ENDPOINT_ENV_KEYS {
             if let Some(url) = env_map.get(k).and_then(|v| v.as_str()) {
@@ -1474,12 +1447,12 @@ pub fn scan_settings_and_hygiene_at(
 // ==================== `.jsonl` (path, mtime, size) 增量缓存与离线节律扫描 ====================
 
 #[derive(Debug, Clone)]
-struct JsonlTurnRecord {
-    ts_ms: i64,
-    is_sidechain: bool,
-    in_tok: u64,
-    out_tok: u64,
-    cache_read: u64,
+pub(crate) struct JsonlTurnRecord {
+    pub(crate) ts_ms: i64,
+    pub(crate) is_sidechain: bool,
+    pub(crate) in_tok: u64,
+    pub(crate) out_tok: u64,
+    pub(crate) cache_read: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1489,9 +1462,10 @@ struct JsonlFileCache {
     turns: Vec<JsonlTurnRecord>,
 }
 
-fn jsonl_cache() -> &'static Mutex<HashMap<PathBuf, JsonlFileCache>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, JsonlFileCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn jsonl_cache() -> &'static Mutex<super::scan_helpers::BoundedLruCache<JsonlFileCache>> {
+    static CACHE: OnceLock<Mutex<super::scan_helpers::BoundedLruCache<JsonlFileCache>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(super::scan_helpers::BoundedLruCache::new()))
 }
 
 /// 单份 `.jsonl` 行为日志流式扫描窗口上限（64 MiB；超限时自动尾扫最新 64 MiB，避免长会话触发 16 MiB `invalid_data` 误报与整份丢弃）
@@ -1522,6 +1496,7 @@ fn read_jsonl_turns_with_limit(
         buf.clear();
     }
     let mut turns = Vec::new();
+    let mut seen_turns: HashMap<String, usize> = HashMap::new();
     while reader.read_until(b'\n', &mut buf)? > 0 {
         let line = String::from_utf8_lossy(&buf);
         if line.contains("\"usage\"") {
@@ -1547,13 +1522,13 @@ fn read_jsonl_turns_with_limit(
                         .get("cache_read_input_tokens")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    turns.push(JsonlTurnRecord {
-                        ts_ms,
-                        is_sidechain,
-                        in_tok,
-                        out_tok,
-                        cache_read,
-                    });
+                    let dedup_key = super::scan_helpers::extract_jsonl_dedup_key(&obj);
+                    super::scan_helpers::record_jsonl_turn_dedup(
+                        &mut turns,
+                        &mut seen_turns,
+                        dedup_key,
+                        JsonlTurnRecord { ts_ms, is_sidechain, in_tok, out_tok, cache_read },
+                    );
                 }
             }
         }
@@ -1563,8 +1538,9 @@ fn read_jsonl_turns_with_limit(
 }
 
 fn parse_jsonl_turns_cached(path: &Path, mtime_ms: i64, size: u64) -> Vec<JsonlTurnRecord> {
-    if let Ok(guard) = jsonl_cache().lock() {
-        if let Some(hit) = guard.get(path) {
+    let key = path.to_path_buf();
+    if let Ok(mut guard) = jsonl_cache().lock() {
+        if let Some(hit) = guard.get_touch(&key) {
             if hit.mtime_ms == mtime_ms && hit.size == size {
                 return hit.turns.clone();
             }
@@ -1579,17 +1555,10 @@ fn parse_jsonl_turns_cached(path: &Path, mtime_ms: i64, size: u64) -> Vec<JsonlT
     .unwrap_or_default(); // swallow-ok: 失败已由 obs::tap_io 记录 local_read_failed 并按空轮次降级
 
     if let Ok(mut guard) = jsonl_cache().lock() {
-        // 防止缓存无限增长
-        if guard.len() > 512 {
-            guard.clear();
-        }
-        guard.insert(
-            path.to_path_buf(),
-            JsonlFileCache {
-                mtime_ms,
-                size,
-                turns: turns.clone(),
-            },
+        guard.insert_bounded(
+            key,
+            JsonlFileCache { mtime_ms, size, turns: turns.clone() },
+            super::scan_helpers::JSONL_CACHE_CAPACITY,
         );
     }
     turns
@@ -1830,11 +1799,9 @@ pub fn scan_desktop_plan_usage_detail_for_org(
                 org_prefix8: sample_org.clone(),
                 five_hour_pct: five_pct,
                 five_hour_resets_at: five_resets,
-                five_hour_locked_reason: None,
                 seven_day_pct: seven_pct,
                 seven_day_resets_at: seven_resets,
-                seven_day_locked_reason: None,
-                cached_extra_usage_disabled_reason: None,
+                ..Default::default()
             };
             if let Some(ref want) = pref_low {
                 if sample_org.as_deref() == Some(want.as_str())
@@ -1955,6 +1922,8 @@ pub fn scan_statusline_quota_from(path: &Path) -> Option<CachedUsageSummary> {
         } else {
             None
         },
+        five_hour_fetched_at_ms: None,
+        seven_day_fetched_at_ms: None,
         org_prefix8: parsed.org_prefix8,
         five_hour_pct: parsed.five_hour_pct,
         five_hour_resets_at: parsed.five_hour_resets_at,
@@ -2134,7 +2103,7 @@ fn collect_root_session_dirs_and_config_orgs(
     }
 }
 
-fn collect_non_mcp_log_orgs_and_accounts(
+pub(crate) fn collect_non_mcp_log_orgs_and_accounts(
     text: &str,
     re_org: &Regex,
     org_set: &mut BTreeSet<String>,
@@ -2165,44 +2134,25 @@ fn collect_non_mcp_log_orgs_and_accounts(
 
 /// 扫描桌面端日志（单文件尾读 <= 2MB，共享只读）
 pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
-    static RE_ORG: OnceLock<Regex> = OnceLock::new();
-    static RE_429: OnceLock<Regex> = OnceLock::new();
-    static RE_SIDE: OnceLock<Regex> = OnceLock::new();
-    static RE_SIGNED_PLAN: OnceLock<Regex> = OnceLock::new();
+    scan_desktop_logs_at(roots, now_epoch_ms_i64())
+}
 
-    let re_org = RE_ORG.get_or_init(|| {
-        Regex::new(
-            r#"(?i)(?:(?:orgId|organization_uuid|organizationId|[?&]org)["'=:\s]+|/organizations/)([a-f0-9-]{8,36})"#,
-        )
-        .unwrap()
-    });
-    let re_429 = RE_429
-        .get_or_init(|| Regex::new(r#"(?i)(?:http[/\s]+|status[_\s:=]+["']?)429\b"#).unwrap());
-    let re_side = RE_SIDE.get_or_init(|| Regex::new(r"(?i)sidesessions?\s*[:=]\s*(\d+)").unwrap());
-    let re_signed_plan = RE_SIGNED_PLAN.get_or_init(|| {
-        Regex::new(r"(?i)the signed-in plan\s*\(\s*([a-z0-9_ -]{2,32}?)\s*\)").unwrap()
-    });
-
-    let mut summary = DesktopLogsSummary::default();
-    let mut org_set: BTreeSet<String> = BTreeSet::new();
-    let mut account_set: BTreeSet<String> = BTreeSet::new();
+/// 可指定基准时间的桌面端日志扫描（D5：高敏 24h、429/403/断连 7d，无时间戳保守计入；封号闩锁不受窗口限制）
+pub fn scan_desktop_logs_at(roots: &[DesktopDataRoot], now_ms: i64) -> DesktopLogsSummary {
+    let mut state = super::scan_helpers::DesktopLogScanState::new();
     let mut config_active_org: Option<String> = None;
-    // P1-C1：严格使用 epoch_ms (i64) 比较时序，彻底禁止截断去时区的字符串比较导致 UTC+8 倒退 8 小时
-    let mut latest_log_org: Option<(i64, String)> = None; // (epoch_ms, org_prefix8)
-    let mut latest_signed_plan: Option<(i64, String)> = None; // (epoch_ms, plan_label)
     let mut session_dir_set: BTreeSet<String> = BTreeSet::new();
-    let mut sample_map: BTreeMap<String, LocalLogSample> = BTreeMap::new();
 
     for root in roots {
         if !root.dir.exists() {
             continue;
         }
-        summary.discovered_dirs.push(root.kind.clone());
+        state.summary.discovered_dirs.push(root.kind.clone());
         collect_root_session_dirs_and_config_orgs(
             &root.dir,
             &mut session_dir_set,
-            &mut org_set,
-            &mut account_set,
+            &mut state.org_set,
+            &mut state.account_set,
             &mut config_active_org,
         );
 
@@ -2217,7 +2167,6 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
             }
             let fname = ent.file_name().to_string_lossy().to_string();
             let fname_low = fname.to_ascii_lowercase();
-            // 记录 Desktop 主会话日志最近修改时间（供跨端防误归零校正）
             if fname_low == "main.log"
                 || fname_low.contains("claude.ai-web")
                 || fname_low.contains("cowork")
@@ -2226,305 +2175,21 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
                     if let Ok(mod_time) = meta.modified() {
                         if let Ok(dur) = mod_time.duration_since(UNIX_EPOCH) {
                             let m_ms = dur.as_millis() as i64;
-                            if summary.last_active_ms.map(|prev| m_ms > prev).unwrap_or(true) {
-                                summary.last_active_ms = Some(m_ms);
+                            if state.summary.last_active_ms.map(|prev| m_ms > prev).unwrap_or(true) {
+                                state.summary.last_active_ms = Some(m_ms);
                             }
                         }
                     }
                 }
             }
-            let is_mcp_log = super::log_line_classifier::is_mcp_log_filename(&fname);
-            let Ok(text) = obs::read_tail(&p, MAX_LOG_TAIL_BYTES) else {
-                continue;
-            };
-            summary.scanned_log_files += 1;
-
-            // FIX-03 + P1-1：必须在 !is_mcp_log 守卫下才提取 orgId 与 accountId，防止 mcp-server.log 中的第三方标识污染本机账号集合
-            if !is_mcp_log {
-                collect_non_mcp_log_orgs_and_accounts(&text, re_org, &mut org_set, &mut account_set);
-            }
-            let mut last_ts = String::new();
-            let mut last_ts_ms: Option<i64> = None;
-            let mut lines_since_ts: usize = 0;
-            let mut preview_tracker = crate::watchdog::LocalPreviewBlockTracker::default();
-            // 暂存 `[remote-tools-device] socket closed: 1006`，若 30s 内出现 authenticated 且期间无 403 则自动降级不计入 disconnect_hits
-            let mut pending_ws_1006: Vec<(Option<i64>, String, usize, String, bool)> = Vec::new();
-            for (idx, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let lower = trimmed.to_ascii_lowercase();
-                let extracted_ts = extract_log_line_timestamp(trimmed);
-                let has_line_ts = extracted_ts.is_some();
-                if let Some((disp, ms)) = extracted_ts {
-                    last_ts = disp;
-                    last_ts_ms = ms;
-                    lines_since_ts = 0;
-                } else {
-                    lines_since_ts = lines_since_ts.saturating_add(1);
-                    // 仅允许紧邻的最多 8 行堆栈/续行沿用上一行时间戳，避免无时间戳大段日志污染精准时序
-                    if lines_since_ts > 8 {
-                        last_ts_ms = None;
-                    }
-                }
-                let in_local_preview_ctx =
-                    preview_tracker.observe_line(trimmed, &lower, has_line_ts);
-                let line_no = idx + 1;
-
-                // P1-C4：第三方 MCP 插件日志严格隔离，只统计 mcp_error_hits，绝不污染主账号封禁/Portal/403/429 判定
-                if is_mcp_log {
-                    if lower.contains("[error]") || lower.contains("error:") {
-                        summary.mcp_error_hits += 1;
-                    }
-                    continue;
-                }
-
-                // 跟踪日志中最晚出现且非 Portal 历史跳转的活跃 orgId（按 epoch_ms 精确比对）
-                if !lower.contains("portal.anthropic.com/verify") {
-                    for caps in re_org.captures_iter(trimmed) {
-                        if let Some(m) = caps.get(1) {
-                            let p8: String = m.as_str().chars().take(8).collect();
-                            let p8_low = p8.to_ascii_lowercase();
-                            if p8_low.len() == 8 {
-                                let ts_val = last_ts_ms.unwrap_or(0);
-                                let should_update = latest_log_org
-                                    .as_ref()
-                                    .map(|(prev_ms, _)| ts_val >= *prev_ms)
-                                    .unwrap_or(true);
-                                if should_update {
-                                    latest_log_org = Some((ts_val, p8_low));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let mut push_sample = |cat: &str, sample_line: &str| {
-                    let key = format!("{cat}:{fname}");
-                    let sanitized = crate::maintenance::sanitize_sensitive_text(sample_line);
-                    let entry = sample_map.entry(key.clone()).or_insert(LocalLogSample {
-                        id: format!("audit-sample-{cat}-{fname}"),
-                        category: cat.to_string(),
-                        time: if last_ts.is_empty() {
-                            "近期".into()
-                        } else {
-                            last_ts.clone()
-                        },
-                        file_ref: format!("{fname}:{line_no}"),
-                        raw_sanitized: sanitized.clone(),
-                        count: 0,
-                    });
-                    entry.count += 1;
-                    // P2-4：同文件同类事件保留最新命中的日志正文与行号，避免旧行盖住最新实锤
-                    entry.raw_sanitized = sanitized;
-                    if !last_ts.is_empty() {
-                        entry.time = last_ts.clone();
-                    }
-                    entry.file_ref = format!("{fname}:{line_no}");
-                };
-
-                // ACC-P1-1 + FIX-03：统一调用单行词法分类器（排除布尔 false、成功续期、len=1300 与单独 400 invalid_grant），并精确按行内 orgId 归属封号主体
-                let line_cls = super::log_line_classifier::classify_claude_log_line(trimmed);
-                if line_cls.is_confirmed_account_ban {
-                    summary.account_banned_hits += 1;
-                    if line_cls.is_organization_disabled {
-                        summary.organization_disabled_hits += 1;
-                    }
-                    let line_orgs = super::log_line_classifier::extract_line_org_prefixes8(trimmed);
-                    if line_orgs.is_empty() {
-                        summary.unattributed_ban_hits += 1;
-                    } else {
-                        let hit_ts = last_ts_ms.unwrap_or(0);
-                        for org_p8 in line_orgs {
-                            summary
-                                .banned_org_hits
-                                .entry(org_p8)
-                                .and_modify(|prev| {
-                                    if (*prev <= 0 && hit_ts > 0)
-                                        || (hit_ts > 0 && hit_ts < *prev)
-                                    {
-                                        *prev = hit_ts;
-                                    }
-                                })
-                                .or_insert(hit_ts);
-                        }
-                    }
-                    push_sample("account_banned", trimmed);
-                }
-                if !line_cls.verify_confirmed_tags.is_empty() {
-                    summary.portal_verify_hits += 1;
-                    let hit_ts_ms = last_ts_ms;
-                    if let Some(ts_ms) = hit_ts_ms {
-                        if summary
-                            .portal_latest_at_ms
-                            .map(|prev| ts_ms > prev)
-                            .unwrap_or(true)
-                        {
-                            summary.portal_latest_at_ms = Some(ts_ms);
-                        }
-                    } else {
-                        summary.portal_has_unparsed_ts = true;
-                    }
-                    for caps in re_org.captures_iter(trimmed) {
-                        if let Some(m) = caps.get(1) {
-                            let p8: String = m.as_str().chars().take(8).collect();
-                            let p8_low = p8.to_ascii_lowercase();
-                            if p8_low.len() == 8 {
-                                if !summary.portal_org_prefixes.contains(&p8_low) {
-                                    summary.portal_org_prefixes.push(p8_low.clone());
-                                }
-                                if let Some(ts_ms) = hit_ts_ms {
-                                    let prev = summary
-                                        .portal_org_latest_at_ms
-                                        .get(&p8_low)
-                                        .copied()
-                                        .unwrap_or(0);
-                                    if ts_ms > prev {
-                                        summary.portal_org_latest_at_ms.insert(p8_low, ts_ms);
-                                    }
-                                } else if !summary.portal_org_unparsed_ts.contains(&p8_low) {
-                                    summary.portal_org_unparsed_ts.push(p8_low);
-                                }
-                            }
-                        }
-                    }
-                    push_sample("portal_verify", trimmed);
-                }
-                if (lower.contains("orgid") && lower.contains("404"))
-                    || lower.contains("sessionkey names a different account")
-                {
-                    summary.cross_org_404_hits += 1;
-                    push_sample("cross_org_404", trimmed);
-                }
-                if ((lower.contains("authorize returned 403") || lower.contains("oauth failed"))
-                    && super::log_line_classifier::has_affirmative_keyword(&lower, "permission_error"))
-                    || (super::log_line_classifier::has_affirmative_keyword(&lower, "permission_error")
-                        && (super::log_line_classifier::has_exact_len_token(&lower, 164)
-                            || super::log_line_classifier::has_exact_len_token(&lower, 156)))
-                {
-                    summary.oauth_403_hits += 1;
-                    push_sample("oauth_403", trimmed);
-                }
-                if crate::account_audit::disambiguate::is_credentialed_403_log_line(&lower)
-                    && !lower.contains("credential: none")
-                {
-                    for item in &mut pending_ws_1006 {
-                        item.4 = true;
-                    }
-                    summary.cookie_403_hits += 1;
-                    push_sample("cookie_403", trimmed);
-                }
-                if lower.contains("navigation to https://claude.ai/ failed with status code 403") {
-                    for item in &mut pending_ws_1006 {
-                        item.4 = true;
-                    }
-                    summary.cf_shield_403_hits += 1;
-                    push_sample("cf_403", trimmed);
-                }
-                if re_429.is_match(&lower) || lower.contains("rate_limit_error") {
-                    summary.rate_limit_429_hits += 1;
-                    push_sample("rate_429", trimmed);
-                }
-                if lower.contains("plan_changed") {
-                    summary.plan_changed_hits += 1;
-                }
-                if let Some(caps) = re_signed_plan.captures(trimmed) {
-                    if let Some(raw_plan) = caps.get(1).map(|m| m.as_str()) {
-                        if let Some(norm_plan) = normalize_plan_label(Some(raw_plan), None, None) {
-                            let ts_val = last_ts_ms.unwrap_or(0);
-                            let should_update = latest_signed_plan
-                                .as_ref()
-                                .map(|(prev_ms, _)| ts_val >= *prev_ms)
-                                .unwrap_or(true);
-                            if should_update {
-                                latest_signed_plan = Some((ts_val, norm_plan));
-                            }
-                        }
-                    }
-                }
-                if lower.contains("5-hour limit") || lower.contains("hit your 5-hour") {
-                    summary.five_hour_soft_lock_hits += 1;
-                }
-                if crate::watchdog::is_remote_tools_ws_authenticated_line(&lower) {
-                    if let Some(rec_ms) = last_ts_ms {
-                        pending_ws_1006.retain(|(prev_ms, _, _, _, had_403)| {
-                            if *had_403 {
-                                return true;
-                            }
-                            match prev_ms {
-                                Some(p_ms) => {
-                                    let delta = rec_ms - *p_ms;
-                                    !(0..=30_000).contains(&delta)
-                                }
-                                None => true,
-                            }
-                        });
-                    }
-                }
-                if (lower.contains("err_connection_closed")
-                    || lower.contains("err_connection_reset")
-                    || lower.contains("socket closed: 1006"))
-                    && !crate::watchdog::is_local_preview_disconnect_line(
-                        &lower,
-                        in_local_preview_ctx,
-                    )
-                {
-                    if crate::watchdog::is_remote_tools_ws_1006_line(&lower) {
-                        pending_ws_1006.push((
-                            last_ts_ms,
-                            if last_ts.is_empty() {
-                                "近期".into()
-                            } else {
-                                last_ts.clone()
-                            },
-                            line_no,
-                            trimmed.to_string(),
-                            false,
-                        ));
-                    } else {
-                        summary.disconnect_hits += 1;
-                        push_sample("disconnect", trimmed);
-                    }
-                }
-                if let Some(caps) = re_side.captures(&lower) {
-                    if let Some(n) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                        if n > summary.max_side_sessions_seen {
-                            summary.max_side_sessions_seen = n;
-                        }
-                        if n >= 3 {
-                            summary.high_side_session_hits += 1;
-                        }
-                    }
-                }
-                if is_mcp_log && (lower.contains("[error]") || lower.contains("error:")) {
-                    summary.mcp_error_hits += 1;
-                }
-            }
-            // 将本文件中未在 30s 内自愈（或伴随 403）的 1006 断连回写进 disconnect_hits 与样本，绝不漏报真实未恢复断连
-            for (_, disp_ts, ln, raw_line, _) in pending_ws_1006 {
-                summary.disconnect_hits += 1;
-                let key = format!("disconnect:{fname}");
-                let sanitized = crate::maintenance::sanitize_sensitive_text(&raw_line);
-                let entry = sample_map.entry(key).or_insert(LocalLogSample {
-                    id: format!("audit-sample-disconnect-{fname}"),
-                    category: "disconnect".into(),
-                    time: disp_ts.clone(),
-                    file_ref: format!("{fname}:{ln}"),
-                    raw_sanitized: sanitized.clone(),
-                    count: 0,
-                });
-                entry.count += 1;
-                entry.raw_sanitized = sanitized;
-                entry.time = disp_ts;
-                entry.file_ref = format!("{fname}:{ln}");
-            }
+            super::scan_helpers::scan_single_desktop_log_file(&p, &fname, now_ms, &mut state);
         }
     }
 
+    let mut summary = state.summary;
     summary.mcp_error_storm = summary.mcp_error_hits >= MCP_STORM_THRESHOLD;
     if summary.mcp_error_storm {
-        sample_map.insert(
+        state.sample_map.insert(
             "mcp_storm".into(),
             LocalLogSample {
                 id: "audit-sample-mcp-storm".into(),
@@ -2540,14 +2205,15 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
         );
     }
 
-    summary.org_id_prefixes = org_set.into_iter().collect();
-    summary.account_id_prefixes = account_set.into_iter().collect();
-    summary.latest_active_org_prefix = latest_log_org
+    summary.org_id_prefixes = state.org_set.into_iter().collect();
+    summary.account_id_prefixes = state.account_set.into_iter().collect();
+    summary.latest_active_org_prefix = state
+        .latest_log_org
         .map(|(_, o)| o)
         .or(config_active_org)
         .or_else(|| summary.org_id_prefixes.first().cloned());
     summary.session_dir_org_prefixes = session_dir_set.into_iter().collect();
-    if let Some((plan_ts_ms, plan_label)) = latest_signed_plan {
+    if let Some((plan_ts_ms, plan_label)) = state.latest_signed_plan {
         summary.detected_plan = Some(plan_label);
         summary.detected_plan_at_ms = (plan_ts_ms > 0).then_some(plan_ts_ms);
     }
@@ -2556,7 +2222,7 @@ pub fn scan_desktop_logs(roots: &[DesktopDataRoot]) -> DesktopLogsSummary {
     summary.cached_usage = usage_detail.latest_usage;
     summary.inferred_paid_upgrade_at_ms = usage_detail.inferred_paid_upgrade_at_ms;
     summary.inferred_upgrade_org_prefix8 = usage_detail.inferred_upgrade_org_prefix8;
-    summary.recent_samples = sample_map.into_values().collect();
+    summary.recent_samples = state.sample_map.into_values().collect();
     summary
 }
 
@@ -2588,7 +2254,7 @@ pub fn scan_local_profile_at(ctx: &ProfileContext, now_ms: i64) -> LocalAccountA
         &ctx.desktop_data_dirs,
         now_ms,
     );
-    let desktop = scan_desktop_logs(&ctx.desktop_data_dirs);
+    let desktop = scan_desktop_logs_at(&ctx.desktop_data_dirs, now_ms);
     let statusline_usage = if ctx.scan_system_env {
         scan_statusline_quota_from(&super::statusline_bridge::default_statusline_quota_path())
     } else {

@@ -1,9 +1,11 @@
 pub mod agy_auth_verify;
 pub mod agy_infer_guard;
+pub(crate) mod agy_infer_hash;
 #[cfg(test)]
 mod agy_infer_guard_tests;
 pub mod agy_infer_probe;
 mod agy_probe;
+pub(crate) mod clash_dir;
 pub(crate) mod endpoint_probe;
 mod gpt_probe;
 mod log_throttle;
@@ -12,7 +14,14 @@ pub mod node_health_policy;
 mod node_health_policy_tests;
 pub(crate) mod pipe_client;
 pub(crate) mod quic_audit;
+#[cfg(test)]
+mod v0528_fix_tests;
 pub use agy_auth_verify::{get_agy_auth_record, verify_current_node_agy_auth, AgyAuthRecord};
+pub use agy_infer_hash::{compute_exit_ip_hash, GeoProbeObservation};
+pub(crate) use agy_infer_hash::{classify_preflight_claude_probe_status, ClaudeProbeMergeInput};
+pub use clash_dir::{
+    clash_verge_config_dir, clash_verge_config_dir_async, is_valid_clash_verge_config_dir,
+};
 pub use node_health_policy::{
     classify_drop_health, classify_drop_health_with_healing, compute_recent_drop_stats,
     compute_recent_drop_stats_timed, count_24h_landing_drifts, evaluate_strict_node_grade,
@@ -118,12 +127,26 @@ pub struct VerifiedNodeRecord {
     #[serde(default)]
     pub ipv6_leak_detail: String,
     pub verified_at_unix: i64,
+    /// B4：最近一次 AI（Claude / AGY / GPT）复测时间戳（与深测 `verified_at_unix` 分离，AI 复测不得续期 72h 深测记录；旧缓存缺失时默认 0 回退 `verified_at_unix`）
+    #[serde(default)]
+    pub ai_probed_at_unix: i64,
     /// 缓存探针算法版本（v3 强制全量深度核验执行 3 次独立连接单 IP 稳定性 + 双栈 IPv6/分流一致性检测，淘汰旧版未跑轻验伤的假阴性缓存）
     #[serde(default)]
     pub probe_schema_version: u8,
     /// 连续深度探测 `offline` 轮次（向下兼容旧 JSON，默认 0）
     #[serde(default)]
     pub consecutive_offline_rounds: u8,
+}
+
+impl VerifiedNodeRecord {
+    /// 获取有效 AI 探测时间戳（优先独立 `ai_probed_at_unix`，兼容旧缓存缺失时回退深测 `verified_at_unix`）
+    pub fn effective_ai_probed_at_unix(&self) -> i64 {
+        if self.ai_probed_at_unix > 0 {
+            self.ai_probed_at_unix
+        } else {
+            self.verified_at_unix
+        }
+    }
 }
 
 const CURRENT_PROBE_SCHEMA_VERSION: u8 = 3;
@@ -212,6 +235,15 @@ pub(crate) struct NodeStabilityRecord {
     /// (unix_secs, "CC:masked_ip")
     #[serde(default)]
     pub(crate) landing_history: Vec<(i64, String)>,
+    /// B4：最近一次独立 Claude 探针时间戳（与深测 `verified_at_unix` 分离，防只测 Claude 续期整条 72h 缓存）
+    #[serde(default)]
+    pub(crate) claude_verified_at_unix: i64,
+    /// B6：是否已完成旧版跨国毛刺一次性清洗（true 后重启绝不误删已确认的真实跨国漂移）
+    #[serde(default)]
+    pub(crate) legacy_glitch_sanitized: bool,
+    /// B8：最近实测完整出口 IP 的 SHA-256 哈希键（`sha256:<32hex>`；不落明文，但可被穷举，不作为匿名化手段）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) last_exit_ip_hash: String,
 }
 
 /// 连续离线轮次计数过期窗口（30 分钟），防止跨天偶发超时误累加
@@ -414,25 +446,17 @@ pub fn is_deep_audit_cancelled() -> bool {
     deep_audit_cancel_flag().load(Ordering::SeqCst)
 }
 
-/// 读取节点在有效期内且符合最新探针版本的持久化深度核验记录（瞬时超时 offline 或 GeoIP 探测失败仅缓存 5 分钟，其余 24 小时）
+/// 读取节点在有效期内且符合最新探针版本的持久化深度核验记录（严格锁序：`verified_disk_cache` → `stability_cache`）
 pub fn get_fresh_verified_record(node_name: &str) -> Option<VerifiedNodeRecord> {
     let now = chrono::Utc::now().timestamp();
-    verified_disk_cache()
-        .read()
-        .ok()
-        .and_then(|m| m.get(node_name).cloned())
-        .filter(|rec| {
-            let short_ttl = rec.claude_status == "offline"
-                || rec.masked_ip.is_empty()
-                || rec.risk_level == "unknown";
-            let ttl = if short_ttl {
-                OFFLINE_DISK_TTL_SECS
-            } else {
-                VERIFIED_DISK_TTL_SECS
-            };
-            rec.probe_schema_version >= CURRENT_PROBE_SCHEMA_VERSION
-                && now - rec.verified_at_unix <= ttl
-        })
+    let disk_map = verified_disk_cache().read().ok()?; // swallow-ok: 锁中毒时按缓存未命中回退实时探测
+    let rec = disk_map.get(node_name)?.clone();
+    let latest_claude_ts = if rec.claude_status == "offline" {
+        stability_cache().read().ok() // swallow-ok: 锁中毒时回退使用 rec.effective_ai_probed_at_unix()
+            .and_then(|s| s.get(node_name).map(|e| e.claude_verified_at_unix))
+            .filter(|&ts| ts > 0)
+    } else { None };
+    agy_infer_hash::is_verified_record_fresh(&rec, now, latest_claude_ts).then_some(rec)
 }
 
 fn is_dual_ai_definite(r: &DualAiProbeResult) -> bool {
@@ -639,33 +663,126 @@ pub fn invalidate_verified_node_record(node_name: &str) {
     }
 }
 
-/// 由控制台实时探针同步更新当前锁定节点的 Claude API + claude.ai CF 盾实测结果
-pub fn record_verified_node_claude_probe(
+/// 读取某节点最近实测完整出口 IP 的哈希键（B8：不落明文，但可被穷举，不作为匿名化手段）
+pub(crate) fn get_verified_exit_ip_hash_for_node(node_name: &str) -> Option<String> {
+    let key = node_name.trim();
+    if key.is_empty() {
+        return None;
+    }
+    match stability_cache().read() {
+        Ok(map) => map
+            .get(key)
+            .map(|r| r.last_exit_ip_hash.trim().to_string())
+            .filter(|h| agy_infer_hash::is_exit_ip_hash_key(h)),
+        Err(e) => {
+            crate::logger::log_swallow("mihomo", "stability_cache_read_poisoned", &e);
+            None
+        }
+    }
+}
+
+/// 纯函数核心（B4 & B9）：向磁盘与稳定性映射合并独立 Claude 探针结果——仅更新独立 `ai_probed_at_unix`，绝不篡改深测 `verified_at_unix`；`unknown` 不推离线轮次且不洗白 `blocked`/`cf_403`
+pub(crate) fn merge_claude_probe_into_maps(
+    disk_map: &mut HashMap<String, VerifiedNodeRecord>,
+    stab_map: Option<&mut HashMap<String, NodeStabilityRecord>>,
+    inp: &ClaudeProbeMergeInput<'_>,
+) -> (bool, bool, Option<VerifiedNodeRecord>) {
+    let latest_offline_rounds = stab_map
+        .as_deref()
+        .and_then(|m| m.get(inp.node_name))
+        .map(|r| effective_offline_rounds(r, inp.now_secs));
+    let latest_claude_ts = stab_map
+        .as_deref()
+        .and_then(|m| m.get(inp.node_name))
+        .map(|r| r.claude_verified_at_unix)
+        .filter(|&ts| ts > 0);
+    if !node_health_policy::should_accept_dual_ai_disk_merge_with_claude_ts(
+        disk_map.get(inp.node_name),
+        inp.probe_ts,
+        inp.claude_status,
+        latest_offline_rounds,
+        latest_claude_ts,
+    ) {
+        return (false, false, None);
+    }
+    if inp.claude_status == "unknown" {
+        if let Some(existing) = disk_map.get(inp.node_name) {
+            if existing.blocked_country || matches!(existing.claude_status.as_str(), "blocked" | "cf_403") {
+                return (false, false, Some(existing.clone()));
+            }
+        }
+    }
+    let mut stab_dirty = false;
+    let mut final_offline_rounds = latest_offline_rounds;
+    if let Some(smap) = stab_map {
+        let entry = smap.entry(inp.node_name.to_string()).or_default();
+        if inp.probe_ts > entry.claude_verified_at_unix {
+            entry.claude_verified_at_unix = inp.probe_ts;
+            stab_dirty = true;
+        }
+        if matches!(inp.claude_status, "ok" | "cf_challenge" | "offline")
+            && !(entry.last_offline_round_unix > inp.probe_ts
+                && entry.last_offline_round_unix <= inp.now_secs.max(inp.probe_ts))
+        {
+            final_offline_rounds = Some(apply_offline_round_to_record(
+                entry,
+                inp.claude_status == "offline",
+                inp.probe_ts,
+            ));
+            stab_dirty = true;
+        }
+    }
+    let snap = if let Some(rec) = disk_map.get_mut(inp.node_name) {
+        rec.claude_status = inp.claude_status.to_string();
+        rec.claude_label = inp.claude_label.to_string();
+        rec.cf_blocked = inp.cf_blocked || inp.blocked_country;
+        rec.web_cf_challenge = inp.web_cf_challenge;
+        rec.claude_delay_ms = inp.delay_ms.or(rec.claude_delay_ms);
+        rec.ai_probed_at_unix = inp.probe_ts;
+        if let Some(rounds) = final_offline_rounds {
+            rec.consecutive_offline_rounds = rounds;
+        }
+        Some(rec.clone())
+    } else {
+        None
+    };
+    (true, stab_dirty, snap)
+}
+
+/// 由控制台实时探针同步更新当前锁定节点的 Claude API + claude.ai CF 盾实测结果（携带 `anthropic_label` 精准区分 451 与未归类 403）
+pub fn record_verified_node_claude_probe_with_label(
     node_name: &str,
     anthropic_ok: bool,
     cf_blocked: bool,
     web_cf_challenge: bool,
     blocked_country: bool,
+    anthropic_label: &str,
     delay_ms: Option<u32>,
 ) {
     if node_name.trim().is_empty() {
         return;
     }
     let probe_ts = chrono::Utc::now().timestamp();
-    let (claude_status, claude_label) = if blocked_country {
-        ("blocked", "落地禁区")
-    } else if cf_blocked {
-        ("cf_403", "Claude 拉黑")
-    } else if !anthropic_ok {
-        ("offline", "Claude 超时")
-    } else if web_cf_challenge {
-        ("cf_challenge", "Claude 弹盾")
-    } else {
-        ("ok", "Claude ✓")
-    };
-
-    // RT-P1-2：按严格锁序 `verified_disk_cache` → `stability_cache` 合并单调护栏与离线轮次推进，持锁快照最终记录杜绝释锁后旧结果倒灌
+    let (claude_status, claude_label, effective_cf_or_blocked) =
+        classify_preflight_claude_probe_status(
+            anthropic_ok,
+            cf_blocked,
+            web_cf_challenge,
+            blocked_country,
+            anthropic_label,
+        );
     let now_secs = chrono::Utc::now().timestamp();
+    let merge_inp = ClaudeProbeMergeInput {
+        node_name,
+        probe_ts,
+        now_secs,
+        claude_status,
+        claude_label,
+        cf_blocked: effective_cf_or_blocked,
+        web_cf_challenge,
+        blocked_country,
+        delay_ms,
+    };
     let (accepted, snapshotted_rec) = match verified_disk_cache().write() {
         Ok(mut disk_map) => {
             let mut stab_guard = match stability_cache().write() {
@@ -675,47 +792,17 @@ pub fn record_verified_node_claude_probe(
                     None
                 }
             };
-            let latest_offline_rounds = stab_guard
-                .as_deref()
-                .and_then(|m| m.get(node_name))
-                .map(|r| effective_offline_rounds(r, now_secs));
-            if !node_health_policy::should_accept_dual_ai_disk_merge(
-                disk_map.get(node_name),
-                probe_ts,
-                claude_status,
-                latest_offline_rounds,
-            ) {
-                (false, None)
-            } else {
-                let mut final_offline_rounds = latest_offline_rounds;
-                if let Some(smap) = stab_guard.as_deref_mut() {
-                    if matches!(claude_status, "ok" | "cf_challenge" | "offline") {
-                        let entry = smap.entry(node_name.to_string()).or_default();
-                        if !(entry.last_offline_round_unix > probe_ts && entry.last_offline_round_unix <= now_secs.max(probe_ts)) {
-                            final_offline_rounds = Some(apply_offline_round_to_record(entry, claude_status == "offline", probe_ts));
-                            persist_stability_map(smap);
-                        }
-                    }
+            let (accepted, stab_dirty, snap) =
+                merge_claude_probe_into_maps(&mut disk_map, stab_guard.as_deref_mut(), &merge_inp);
+            if stab_dirty {
+                if let Some(smap) = stab_guard.as_deref() {
+                    persist_stability_map(smap);
                 }
-                let snap = if let Some(rec) = disk_map.get_mut(node_name) {
-                    rec.claude_status = claude_status.to_string();
-                    rec.claude_label = claude_label.to_string();
-                    rec.cf_blocked = cf_blocked || blocked_country;
-                    rec.web_cf_challenge = web_cf_challenge;
-                    rec.claude_delay_ms = delay_ms.or(rec.claude_delay_ms);
-                    // 保留真实探测完成时间戳，不以落盘延迟时刻覆写 probe_ts
-                    rec.verified_at_unix = probe_ts;
-                    if let Some(rounds) = final_offline_rounds {
-                        rec.consecutive_offline_rounds = rounds;
-                    }
-                    let cloned = rec.clone();
-                    persist_verified_disk_map(&disk_map);
-                    Some(cloned)
-                } else {
-                    None
-                };
-                (true, snap)
             }
+            if accepted && snap.is_some() {
+                persist_verified_disk_map(&disk_map);
+            }
+            (accepted, snap)
         }
         Err(e) => {
             crate::logger::log_swallow("mihomo", "verified_disk_cache_write_poisoned", &e);
@@ -727,7 +814,10 @@ pub fn record_verified_node_claude_probe(
     }
 
     let incoming = if let Some(ref rec) = snapshotted_rec {
-        gpt_probe::dual_ai_from_verified_record(rec)
+        let mut d = gpt_probe::dual_ai_from_verified_record(rec);
+        d.verified_at_unix = probe_ts;
+        d.probed_at_ms = chrono::Utc::now().timestamp_millis();
+        d
     } else {
         let mem = match dual_ai_cache().read() {
             Ok(m) => m.get(node_name).cloned(),
@@ -744,7 +834,7 @@ pub fn record_verified_node_claude_probe(
             gpt_status: other.2,
             gpt_label: other.3,
             gpt_probe_detail: other.4,
-            cf_blocked,
+            cf_blocked: effective_cf_or_blocked,
             web_cf_challenge,
             claude_delay_ms: delay_ms,
             verified_at_unix: probe_ts,
@@ -753,6 +843,26 @@ pub fn record_verified_node_claude_probe(
         }
     };
     upsert_dual_ai_cache_monotonic(node_name, incoming);
+}
+
+/// 兼容 6 参数旧签名
+pub fn record_verified_node_claude_probe(
+    node_name: &str,
+    anthropic_ok: bool,
+    cf_blocked: bool,
+    web_cf_challenge: bool,
+    blocked_country: bool,
+    delay_ms: Option<u32>,
+) {
+    record_verified_node_claude_probe_with_label(
+        node_name,
+        anthropic_ok,
+        cf_blocked,
+        web_cf_challenge,
+        blocked_country,
+        "",
+        delay_ms,
+    );
 }
 
 fn stability_store_path() -> Option<PathBuf> {
@@ -798,23 +908,53 @@ pub fn is_cross_country_glitch(
     history.iter().any(|(_, sig)| sig.starts_with(&prefix))
 }
 
-/// 清洗历史记录中因旧版脱组/切节点串线混入的错国毛刺条目
+/// 一次性迁移清洗历史记录中因旧版脱组/切节点串线混入的孤立错国毛刺条目（B6）：
+/// - 已完成迁移（`legacy_glitch_sanitized == true`）的记录重启后跳过，完整保留运行期已确认的真实跨国漂移；
+/// - 首次迁移时仅剔除孤立单次交替的非禁区异国毛刺，保留禁区国条目与连续 ≥ 2 次同异国的真实跨国漂移。
 fn sanitize_stability_map(map: &mut HashMap<String, NodeStabilityRecord>) -> bool {
     let mut cleaned_any = false;
     for (node_name, rec) in map.iter_mut() {
+        if rec.legacy_glitch_sanitized {
+            continue;
+        }
         let expected = extract_region_code(node_name);
         if expected == "GL" || rec.landing_history.len() <= 1 {
+            rec.legacy_glitch_sanitized = true;
             continue;
         }
         let prefix = format!("{expected}:");
         let has_expected = rec.landing_history.iter().any(|(_, s)| s.starts_with(&prefix));
         if has_expected {
+            let len = rec.landing_history.len();
+            let ccs: Vec<String> = rec
+                .landing_history
+                .iter()
+                .map(|(_, s)| s.split(':').next().unwrap_or("").to_ascii_uppercase())
+                .collect();
+            let mut keep = vec![true; len];
+            for i in 0..len {
+                let cc = &ccs[i];
+                if cc == &expected || cc.is_empty() || is_blocked_country(cc) {
+                    continue;
+                }
+                let prev_same = i > 0 && ccs[i - 1] == *cc;
+                let next_same = i + 1 < len && ccs[i + 1] == *cc;
+                if !prev_same && !next_same {
+                    keep[i] = false;
+                }
+            }
             let before = rec.landing_history.len();
-            rec.landing_history.retain(|(_, s)| s.starts_with(&prefix));
+            let mut idx = 0usize;
+            rec.landing_history.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
             if rec.landing_history.len() != before {
                 cleaned_any = true;
             }
         }
+        rec.legacy_glitch_sanitized = true;
     }
     cleaned_any
 }
@@ -844,7 +984,7 @@ where
     FAgyAuth: Fn(&str) -> String,
     FInfer: Fn(&str, &str) -> bool,
 {
-    let mut best: Option<(node_health_policy::BestNodeRankKey, String)> = None;
+    let mut best: Option<((u8, node_health_policy::BestNodeRankKey), String)> = None;
     for name in candidates {
         if is_unsafe_mihomo_terminal_node(name) {
             continue;
@@ -868,20 +1008,24 @@ where
         let jitter_ms = stab_rec.and_then(|r| compute_real_jitter_ms(&r.rtt_samples)).unwrap_or(0);
         let drift_cnt = stab_rec.map(|r| count_24h_landing_drifts(&r.landing_history, now_secs)).unwrap_or(0);
         let agy_auth_st = get_agy_auth(name);
-        let rank_key = node_health_policy::build_best_node_rank_key(&node_health_policy::BestNodeRankInput {
-            drift_count_24h: drift_cnt,
-            web_cf_challenge: rec.web_cf_challenge,
-            drop_flaky_warn: drop_tier == DropHealthTier::FlakyWarn,
-            drop_rate_pct: drop_stats.drop_rate_pct,
-            jitter_ms,
-            risk_level: &rec.risk_level,
-            gemini_status: &rec.gemini_status,
-            agy_auth_status: &agy_auth_st,
-            agy_infer_restricted: is_infer_restricted(name, &rec.masked_ip),
-            agy_split_cross_region: node_health_policy::is_agy_split_cross_region(&rec.country_code, &rec.agy_country_code),
-            node_name: name,
-            claude_delay_ms: rec.claude_delay_ms,
-        });
+        let integrity_tier: u8 = if rec.exit_trace_success_count >= 3 { 0 } else { 1 };
+        let rank_key = (
+            integrity_tier,
+            node_health_policy::build_best_node_rank_key(&node_health_policy::BestNodeRankInput {
+                drift_count_24h: drift_cnt,
+                web_cf_challenge: rec.web_cf_challenge,
+                drop_flaky_warn: drop_tier == DropHealthTier::FlakyWarn,
+                drop_rate_pct: drop_stats.drop_rate_pct,
+                jitter_ms,
+                risk_level: &rec.risk_level,
+                gemini_status: &rec.gemini_status,
+                agy_auth_status: &agy_auth_st,
+                agy_infer_restricted: is_infer_restricted(name, &rec.masked_ip),
+                agy_split_cross_region: node_health_policy::is_agy_split_cross_region(&rec.country_code, &rec.agy_country_code),
+                node_name: name,
+                claude_delay_ms: rec.claude_delay_ms,
+            }),
+        );
         if best.as_ref().map(|b| rank_key < b.0).unwrap_or(true) {
             best = Some((rank_key, name.clone()));
         }
@@ -1113,18 +1257,19 @@ fn record_node_offline_round(node_name: &str, is_offline: bool) -> u8 {
     if is_offline { 1 } else { 0 }
 }
 
-/// 记录由 preflight 经真实出口 IP 探测得到的权威国家码、IP 纯净度/脏度与 24h 落地漂移历史（带策略组锁死门禁，防脱组/切节点串线污染）
-#[allow(clippy::too_many_arguments)]
-pub fn record_verified_node_geo_guarded(
-    node_name: &str,
-    country_code: &str,
-    masked_ip: &str,
-    asn_purity: &str,
-    risk_level: &str,
-    risk_detail: &str,
-    blocked_country: bool,
-    group_locked: bool,
-) -> u32 {
+/// 记录由 preflight / 深测经真实出口 IP 探测得到的权威国家码、脱敏 IP、同次观测的完整 IP 哈希与 24h 落地漂移历史
+pub fn record_verified_node_geo_guarded_with_ip_hash(obs: &GeoProbeObservation<'_>) -> u32 {
+    let GeoProbeObservation {
+        node_name,
+        country_code,
+        masked_ip,
+        full_ip_hash,
+        asn_purity,
+        risk_level,
+        risk_detail,
+        blocked_country,
+        group_locked,
+    } = *obs;
     if node_name.trim().is_empty() {
         return 0;
     }
@@ -1244,22 +1389,7 @@ pub fn record_verified_node_geo_guarded(
     if let Ok(mut map) = stability_cache().write() {
         let (drifts, changed) = {
             let entry = map.entry(node_name.to_string()).or_default();
-            entry.landing_history.retain(|(ts, _)| now_secs - *ts <= DRIFT_WINDOW_SECS);
-            let should_push = entry
-                .landing_history
-                .last()
-                .map(|(ts, last_sig)| last_sig != &sig || now_secs - *ts > 900)
-                .unwrap_or(true);
-            let mut changed = false;
-            if should_push && !masked_ip.is_empty() {
-                entry.landing_history.push((now_secs, sig));
-                if entry.landing_history.len() > 64 {
-                    let excess = entry.landing_history.len() - 64;
-                    entry.landing_history.drain(0..excess);
-                }
-                changed = true;
-            }
-            (count_24h_landing_drifts(&entry.landing_history, now_secs), changed)
+            agy_infer_hash::apply_geo_observation_to_stability_entry(entry, sig, masked_ip, full_ip_hash, now_secs)
         };
         if changed {
             persist_stability_map(&map);
@@ -1267,6 +1397,16 @@ pub fn record_verified_node_geo_guarded(
         return drifts;
     }
     0
+}
+
+/// 兼容旧签名（无完整 IP 哈希时若脱敏 IP 变化自动清空旧哈希，绝不沿用过时哈希）
+#[allow(clippy::too_many_arguments)]
+pub fn record_verified_node_geo_guarded(
+    node_name: &str, country_code: &str, masked_ip: &str, asn_purity: &str, risk_level: &str, risk_detail: &str, blocked_country: bool, group_locked: bool,
+) -> u32 {
+    record_verified_node_geo_guarded_with_ip_hash(&GeoProbeObservation {
+        node_name, country_code, masked_ip, full_ip_hash: None, asn_purity, risk_level, risk_detail, blocked_country, group_locked,
+    })
 }
 
 /// 记录由 preflight 经真实出口 IP 探测得到的权威国家码、IP 纯净度/脏度与 24h 落地漂移历史
@@ -1289,33 +1429,6 @@ pub fn record_verified_node_geo_full(
         blocked_country,
         true,
     )
-}
-
-/// 兼容旧签名的回填辅助
-pub fn record_verified_node_geo(
-    node_name: &str,
-    country_code: &str,
-    asn_purity: &str,
-    blocked_country: bool,
-) {
-    let (risk_level, risk_detail) = if asn_purity.contains("高危") {
-        ("abuser", "命中滥用黑名单")
-    } else if asn_purity.contains("共享") {
-        ("proxy", "公共 VPN / 代理段")
-    } else if asn_purity.contains("ISP") {
-        ("isp", "无代理标记")
-    } else {
-        ("hosting", "0 滥用记录")
-    };
-    let _ = record_verified_node_geo_full(
-        node_name,
-        country_code,
-        "",
-        asn_purity,
-        risk_level,
-        risk_detail,
-        blocked_country,
-    );
 }
 
 pub fn clear_dual_ai_cache() {
@@ -1382,7 +1495,7 @@ pub fn classify_gemini_probe_response(
     ("unknown", "AGY 待测")
 }
 
-/// 根据无状态响应分类 Claude / Anthropic API 出口可用性（统一大白话）
+/// 根据无状态响应分类 Claude / Anthropic API 出口可用性（B9：非 CF 403 严禁误判 ok）
 pub fn classify_claude_probe_response(status: u16, body_snippet: &str) -> (&'static str, &'static str, bool) {
     let lower = body_snippet.to_ascii_lowercase();
     if status == 403
@@ -1393,13 +1506,35 @@ pub fn classify_claude_probe_response(status: u16, body_snippet: &str) -> (&'sta
     {
         return ("cf_403", "Claude 拉黑", true);
     }
-    if lower.contains("region_unavailable") || status == 451 {
+    let explicit_region_or_denied = lower.contains("region_unavailable")
+        || status == 451
+        || (status == 403
+            && (lower.contains("request_not_allowed")
+                || lower.contains("request not allowed")
+                || lower.contains("not available in your")
+                || lower.contains("unsupported country")
+                || lower.contains("unsupported region")
+                || lower.contains("territory not supported")
+                || (lower.contains("geographic") && lower.contains("restrict"))));
+    if explicit_region_or_denied {
         return ("blocked", "落地禁区", true);
+    }
+    if status == 403 {
+        return ("unknown", "Claude 待测", false);
     }
     if status > 0 && status < 500 {
         return ("ok", "Claude ✓", false);
     }
     ("unknown", "Claude 待测", false)
+}
+
+fn sanitize_claude_403_log_snippet(snippet: &str) -> String {
+    let compact: String = snippet
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(160)
+        .collect();
+    crate::maintenance::sanitize_sensitive_text(compact.trim())
 }
 
 /// 检测 claude.ai 网页登录页是否触发 Cloudflare 人机盾拦截
@@ -1444,10 +1579,22 @@ async fn probe_claude_api_via_proxy(
                     .unwrap_or_else(|e| log_throttle::body_read_failed("claude_api_probe_body", &e));
                 let snippet: String = body.chars().take(600).collect();
                 let (st, lbl, blocked) = classify_claude_probe_response(status, &snippet);
+                if status == 403 && st == "unknown" {
+                    let safe_snip = sanitize_claude_403_log_snippet(&snippet);
+                    crate::logger::log_event(
+                        "WARN",
+                        "node_probe",
+                        "claude_probe_unknown_403",
+                        Some(rtt as u64),
+                        format!("节点「{node_name_for_log}」探测 api.anthropic.com 返回未归类 HTTP 403: {safe_snip}"),
+                        Some(serde_json::json!({ "node": node_name_for_log, "status": status, "snippet": safe_snip })),
+                    );
+                }
                 let detail = match st {
                     "ok" => format!("api.anthropic.com 畅通 (HTTP {status}, {rtt}ms)"),
                     "cf_403" => "Cloudflare 403 拉黑 (HTTP 403)".to_string(),
-                    "blocked" => format!("Anthropic 返回地区不支持 (HTTP {status})"),
+                    "blocked" => format!("Anthropic 返回地区或请求被拒 (HTTP {status})"),
+                    _ if status == 403 => format!("Anthropic 返回未归类 HTTP 403 ({rtt}ms)"),
                     _ => format!("Anthropic 服务端返回异常 HTTP {status}"),
                 };
                 last_res = (st, lbl, blocked, Some(rtt), detail);
@@ -1838,37 +1985,76 @@ pub async fn probe_single_node_deep_via_proxy(
     probe_single_node_deep_via_proxy_with_integrity(node_name, mixed_port, true).await
 }
 
-/// ND-06 扩展版单节点深度核验：`run_integrity=true` 时（单节点锁定/单行重测）额外执行 2~3 秒多 IP 轮询池与远程 IPv6 逃逸轻验伤
-pub async fn probe_single_node_deep_via_proxy_with_integrity(
+/// B5：单节点无副作用深度探测的地理提交载荷（具名结构体替代 7 元组消除 type_complexity）
+#[derive(Debug, Clone)]
+pub struct StagedGeoCommit {
+    pub country_code: String,
+    pub masked_ip: String,
+    pub asn_purity: String,
+    pub risk_level: String,
+    pub risk_detail: String,
+    pub blocked_country: bool,
+    pub ip_hash: Option<String>,
+}
+
+/// B5：单节点无副作用深度探测暂存结果，复核 `Claude-Fixed` 节点未切换后再调用 `commit_staged_deep_node_probe` 落盘提交
+#[derive(Debug, Clone)]
+pub struct StagedDeepNodeProbe {
+    pub node_name: String,
+    pub sample_rtt: Option<u32>,
+    pub geo_commit: Option<StagedGeoCommit>,
+    pub record: VerifiedNodeRecord,
+}
+
+/// 纯函数：将暂存探测记录转换为完整提交结构（保留向后兼容与 B3：schema 版本恒为 `CURRENT_PROBE_SCHEMA_VERSION`，不完整记录以 `exit_trace_success_count` 标记）
+pub fn commit_staged_deep_node_probe(mut staged: StagedDeepNodeProbe) -> VerifiedNodeRecord {
+    record_node_probe_sample(&staged.node_name, staged.sample_rtt);
+    if let Some(gc) = staged.geo_commit {
+        let _ = record_verified_node_geo_guarded_with_ip_hash(&GeoProbeObservation {
+            node_name: &staged.node_name,
+            country_code: &gc.country_code,
+            masked_ip: &gc.masked_ip,
+            full_ip_hash: gc.ip_hash.as_deref(),
+            asn_purity: &gc.asn_purity,
+            risk_level: &gc.risk_level,
+            risk_detail: &gc.risk_detail,
+            blocked_country: gc.blocked_country,
+            group_locked: true,
+        });
+    }
+    let is_offline = staged.record.claude_status == "offline";
+    staged.record.consecutive_offline_rounds = record_node_offline_round(&staged.node_name, is_offline);
+    save_verified_node_record(&staged.node_name, staged.record.clone());
+    staged.record
+}
+
+/// B5 无副作用单节点深度探测：仅执行代理外网探测与结果汇总，不修改 `stability_cache` / `verified_geo_cache` / `verified_disk_cache`
+pub async fn probe_single_node_deep_staged(
     node_name: &str,
     mixed_port: u16,
     run_integrity: bool,
-) -> VerifiedNodeRecord {
+) -> StagedDeepNodeProbe {
     let proxy_url = format!("http://127.0.0.1:{mixed_port}");
-    // 先清该节点的内存 AI 缓存，确保本次走 100% 真实代理请求
-    if let Ok(mut cache) = dual_ai_cache().write() {
-        cache.remove(node_name);
-    }
-
-    // 并发获取：真实出口 GeoIP、双 AI 风控（含 google.com hkredirect 送中探针）、以及 Mihomo 原生纯净单次 RTT（消除冷启动 TLS 虚高 4~8 倍）
     let pure_rtt_fut = async {
         let ep = discover_endpoint().await?;
         probe_node_delay_via_mihomo(&ep, node_name, "http://cp.cloudflare.com/generate_204", 3500, "204").await
     };
-
     let (geo_res, ai_res, pure_rtt) = tokio::join!(
         crate::preflight::probe_geo_via_proxy(&proxy_url),
-        probe_dual_ai_via_proxy(node_name, mixed_port),
+        probe_dual_ai_via_proxy_uncached(node_name, mixed_port),
         pure_rtt_fut,
     );
-
     let effective_rtt = pure_rtt.or(ai_res.claude_delay_ms);
-    record_node_probe_sample(node_name, node_health_policy::resolve_anthropic_probe_sample_rtt(&ai_res.claude_status, ai_res.claude_delay_ms, effective_rtt));
-
-    let (country_code, masked_ip, asn_org, asn_purity, risk_level, risk_detail, blocked_country) =
+    let sample_rtt = node_health_policy::resolve_anthropic_probe_sample_rtt(
+        &ai_res.claude_status,
+        ai_res.claude_delay_ms,
+        effective_rtt,
+    );
+    let (country_code, masked_ip, asn_org, asn_purity, risk_level, risk_detail, blocked_country, geo_commit) =
         match geo_res.inspect_err(|e| log_throttle::swallow_classified("exit_geo_probe_failed", e)) {
             Ok(geo) => {
                 let masked = crate::preflight::mask_ip_address(&geo.ip);
+                let ip_hash = agy_infer_hash::compute_exit_ip_hash(&geo.ip);
                 let blocked = is_blocked_country(&geo.country);
                 let (purity, r_lvl, r_det) = crate::preflight::classify_ip_purity_and_risk(
                     &geo.asn_org,
@@ -1877,24 +2063,16 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
                     geo.is_proxy,
                     geo.is_abuser,
                 );
-                let _ = record_verified_node_geo_full(
-                    node_name,
-                    &geo.country,
-                    &masked,
-                    purity,
-                    r_lvl,
-                    r_det,
-                    blocked,
-                );
-                (
-                    geo.country,
-                    masked,
-                    geo.asn_org,
-                    purity.to_string(),
-                    r_lvl.to_string(),
-                    r_det.to_string(),
-                    blocked,
-                )
+                let gc = StagedGeoCommit {
+                    country_code: geo.country.clone(),
+                    masked_ip: masked.clone(),
+                    asn_purity: purity.to_string(),
+                    risk_level: r_lvl.to_string(),
+                    risk_detail: r_det.to_string(),
+                    blocked_country: blocked,
+                    ip_hash,
+                };
+                (geo.country, masked, geo.asn_org, purity.to_string(), r_lvl.to_string(), r_det.to_string(), blocked, Some(gc))
             }
             Err(_) => (
                 extract_region_code(node_name),
@@ -1904,16 +2082,11 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
                 "unknown".to_string(),
                 "出口 IP 超时".to_string(),
                 false,
+                None,
             ),
         };
-
     let (claude_status, claude_label, cf_blocked, claude_probe_detail) = if blocked_country {
-        (
-            "blocked".to_string(),
-            "落地禁区".to_string(),
-            true,
-            format!("实测真实出口 IP ({masked_ip}) 归属禁区 {country_code}"),
-        )
+        ("blocked".to_string(), "落地禁区".to_string(), true, format!("实测真实出口 IP ({masked_ip}) 归属禁区 {country_code}"))
     } else if ai_res.claude_delay_ms.is_none() && ai_res.claude_status == "unknown" {
         (
             "offline".to_string(),
@@ -1926,23 +2099,13 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
             },
         )
     } else {
-        (
-            ai_res.claude_status.clone(),
-            ai_res.claude_label.clone(),
-            ai_res.cf_blocked,
-            ai_res.claude_probe_detail.clone(),
-        )
+        (ai_res.claude_status.clone(), ai_res.claude_label.clone(), ai_res.cf_blocked, ai_res.claude_probe_detail.clone())
     };
-
-    let mut integrity_verified = blocked_country || claude_status == "offline";
     let (multi_ip_pool, multi_ip_sample_count, exit_trace_success_count, ipv6_leak_risk, ipv6_leak_detail) =
         if run_integrity && !blocked_country && claude_status != "offline" {
-            let (mp, sc, ok_rounds, v6, v6_det) = probe_node_light_integrity(&proxy_url, &country_code).await;
-            integrity_verified = ok_rounds >= 3 || mp || v6;
-            (mp, sc, ok_rounds, v6, v6_det)
+            probe_node_light_integrity(&proxy_url, &country_code).await
         } else if let Some(prev) = get_fresh_verified_record(node_name) {
             if !masked_ip.is_empty() && prev.masked_ip == masked_ip {
-                integrity_verified = prev.exit_trace_success_count >= 3 || prev.multi_ip_pool || prev.ipv6_leak_risk;
                 (prev.multi_ip_pool, prev.multi_ip_sample_count, prev.exit_trace_success_count, prev.ipv6_leak_risk, prev.ipv6_leak_detail)
             } else {
                 (false, 0, 0, false, String::new())
@@ -1950,30 +2113,17 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
         } else {
             (false, 0, 0, false, String::new())
         };
-
-    // 若远程双栈 IPv6 或 claude.ai 分流出口直接落入了禁区（如 IPv4 在 US 但 claude.ai 双栈走 HK），立即升级为硬禁区阻断
     let dual_stack_blocked = ipv6_leak_risk && ipv6_leak_detail.contains("禁区");
     let final_blocked_country = blocked_country || dual_stack_blocked;
     let (final_claude_status, final_claude_label, final_cf_blocked, final_claude_detail) =
         if dual_stack_blocked && !blocked_country {
-            (
-                "blocked".to_string(),
-                "双栈禁区".to_string(),
-                true,
-                ipv6_leak_detail.clone(),
-            )
+            ("blocked".to_string(), "双栈禁区".to_string(), true, ipv6_leak_detail.clone())
         } else {
-            (
-                claude_status,
-                claude_label,
-                cf_blocked,
-                claude_probe_detail,
-            )
+            (claude_status, claude_label, cf_blocked, claude_probe_detail)
         };
-
     let (gemini_status, gemini_label) = agy_probe::apply_country_restriction_to_agy(&country_code, ai_res.gemini_status, ai_res.gemini_label);
-    let consecutive_offline_rounds = record_node_offline_round(node_name, final_claude_status == "offline");
-    let rec = VerifiedNodeRecord {
+    let now_ts = chrono::Utc::now().timestamp();
+    let record = VerifiedNodeRecord {
         country_code, masked_ip, asn_org, asn_purity, risk_level, risk_detail,
         blocked_country: final_blocked_country,
         claude_status: final_claude_status, claude_label: final_claude_label, claude_probe_detail: final_claude_detail,
@@ -1982,17 +2132,23 @@ pub async fn probe_single_node_deep_via_proxy_with_integrity(
         cf_blocked: final_cf_blocked, web_cf_challenge: ai_res.web_cf_challenge,
         claude_delay_ms: effective_rtt, multi_ip_pool, multi_ip_sample_count, exit_trace_success_count,
         ipv6_leak_risk, ipv6_leak_detail,
-        verified_at_unix: chrono::Utc::now().timestamp(),
-        probe_schema_version: if integrity_verified {
-            CURRENT_PROBE_SCHEMA_VERSION
-        } else {
-            2
-        },
-        consecutive_offline_rounds,
+        verified_at_unix: now_ts,
+        ai_probed_at_unix: now_ts,
+        // B3：schema 版本仅表示记录结构，恒写 CURRENT_PROBE_SCHEMA_VERSION，避免单次采样失败致整条记录不可见；不完整度由 exit_trace_success_count 体现并限制评分
+        probe_schema_version: CURRENT_PROBE_SCHEMA_VERSION,
+        consecutive_offline_rounds: 0,
     };
+    StagedDeepNodeProbe { node_name: node_name.to_string(), sample_rtt, geo_commit, record }
+}
 
-    save_verified_node_record(node_name, rec.clone());
-    rec
+/// ND-06 扩展版单节点深度核验：`run_integrity=true` 时（单节点锁定/单行重测）额外执行 2~3 秒多 IP 轮询池与远程 IPv6 逃逸轻验伤
+pub async fn probe_single_node_deep_via_proxy_with_integrity(
+    node_name: &str,
+    mixed_port: u16,
+    run_integrity: bool,
+) -> VerifiedNodeRecord {
+    let staged = probe_single_node_deep_staged(node_name, mixed_port, run_integrity).await;
+    commit_staged_deep_node_probe(staged)
 }
 
 /// 通过 Mihomo 原生 `GET /proxies/{name}/delay` 对任意备选节点发起基础 RTT 延迟测速（仅测延迟，不用于判定 CF 盾或 AGY 限区）
@@ -2529,126 +2685,6 @@ pub fn parse_clash_config_dir_from_cmdlines(lines: &[String]) -> Option<PathBuf>
     parse_all_clash_config_dirs_from_cmdlines(lines).into_iter().next()
 }
 
-/// 判断路径是否为真正的 Clash Verge Rev 用户配置目录（排除服务模式临时运行沙箱 `ProgramData\clash-verge-service\...\runtime`）
-pub fn is_valid_clash_verge_config_dir(dir: &Path) -> bool {
-    let lower = dir.to_string_lossy().to_ascii_lowercase();
-    if lower.contains("clash-verge-service") {
-        return false;
-    }
-    if !dir.is_dir() {
-        return false;
-    }
-    dir.join("clash-verge.yaml").exists()
-        || dir.join("profiles.yaml").exists()
-        || dir.join("verge.yaml").exists()
-}
-
-#[cfg(windows)]
-fn detect_live_clash_verge_config_dir() -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = crate::config::system_command("powershell")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args([
-            "-NoProfile",
-            "-Command",
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name LIKE '%mihomo%' OR Name LIKE '%clash-verge%'\" | ForEach-Object { $_.CommandLine; if ($_.ExecutablePath) { 'EXE::' + $_.ExecutablePath } }",
-        ])
-        .output()
-        .inspect_err(|e| log_throttle::swallow("clash_process_scan_failed", "io_error", e))
-        .ok()?;
-    let text = crate::startup_audit::decode_windows_cmd_output(&out.stdout);
-    let mut cmdlines = Vec::new();
-    let mut exe_paths = Vec::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if let Some(p) = t.strip_prefix("EXE::") {
-            exe_paths.push(PathBuf::from(p.trim()));
-        } else {
-            cmdlines.push(t.to_string());
-        }
-    }
-    // 遍历全部 -d 候选目录，自动跳过 clash-verge-service 服务模式沙箱找到真正的用户配置目录
-    for dir in parse_all_clash_config_dirs_from_cmdlines(&cmdlines) {
-        if is_valid_clash_verge_config_dir(&dir) {
-            return Some(dir);
-        }
-    }
-    // 兼容 Clash Verge Rev 便携版：安装目录旁存在 .config\PORTABLE
-    for exe in exe_paths {
-        if let Some(parent) = exe.parent() {
-            let portable = parent.join(".config").join("PORTABLE");
-            if is_valid_clash_verge_config_dir(&portable) || portable.is_dir() {
-                return Some(portable);
-            }
-        }
-    }
-    None
-}
-
-/// Clash Verge Rev 真实配置目录（自动优先反推运行中进程目录，兼容便携版与跨账号 UAC，回退 `%APPDATA%\io.github.clash-verge-rev.clash-verge-rev`）
-/// P0-1 & P1-13 修复：使用 `Option<Instant>` 彻底消除 Windows 冷开机 60s 内减法 Panic，并支持 `None` 负缓存 30s 防 PowerShell 风暴
-pub fn clash_verge_config_dir() -> Option<PathBuf> {
-    static CACHED_DIR: OnceLock<Mutex<(Option<Instant>, Option<PathBuf>)>> = OnceLock::new();
-    let lock = CACHED_DIR.get_or_init(|| Mutex::new((None, None)));
-
-    if let Ok(guard) = lock.lock() {
-        if let Some(ts) = guard.0 {
-            if ts.elapsed() < Duration::from_secs(30) {
-                match guard.1 {
-                    Some(ref p) if p.exists() => return Some(p.clone()),
-                    None => return None,
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let default_dir = dirs::config_dir().map(|d| d.join("io.github.clash-verge-rev.clash-verge-rev"));
-    #[cfg(windows)]
-    let detected = detect_live_clash_verge_config_dir()
-        .or_else(|| {
-            // 跨账号 UAC 提权兜底：若当前 %APPDATA% 下无 clash-verge.yaml，则优先检查 C:\Users\*\AppData\Roaming\io.github.clash-verge-rev.clash-verge-rev 中最近更新的有效目录
-            if default_dir
-                .as_ref()
-                .is_some_and(|d| d.join("clash-verge.yaml").exists() || d.join("profiles.yaml").exists())
-            {
-                return None;
-            }
-            let users_root = Path::new(r"C:\Users");
-            let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-            if let Ok(rd) = std::fs::read_dir(users_root) {
-                for entry in rd.flatten() {
-                    let cand = entry
-                        .path()
-                        .join("AppData")
-                        .join("Roaming")
-                        .join("io.github.clash-verge-rev.clash-verge-rev");
-                    let probe = cand.join("clash-verge.yaml");
-                    if let Ok(meta) = std::fs::metadata(&probe) {
-                        if let Ok(mod_t) = meta.modified() {
-                            if best.as_ref().is_none_or(|(bt, _)| mod_t > *bt) {
-                                best = Some((mod_t, cand));
-                            }
-                        }
-                    }
-                }
-            }
-            best.map(|(_, p)| p)
-        });
-    #[cfg(not(windows))]
-    let detected: Option<PathBuf> = None;
-
-    let resolved = detected.or(default_dir);
-    if let Ok(mut guard) = lock.lock() {
-        *guard = (Some(Instant::now()), resolved.clone());
-    }
-    resolved
-}
-
 /// 枚举 Windows 命名管道 `\\.\pipe\verge-mihomo-*`
 #[cfg(windows)]
 pub fn discover_mihomo_pipes() -> Vec<String> {
@@ -2709,43 +2745,6 @@ pub fn parse_external_controller_and_secret_yaml(raw: &str) -> (Option<String>, 
         })
         .filter(|s| !s.is_empty());
     (ctrl, secret)
-}
-
-type ClashExtCtrlCache = (std::path::PathBuf, u64, u64, (Option<String>, Option<String>));
-static CLASH_EXT_CTRL_CACHE: OnceLock<std::sync::Mutex<Option<ClashExtCtrlCache>>> = OnceLock::new();
-
-/// 读取 clash-verge.yaml 中的 external-controller 与 secret（按文件 mtime+size 缓存，避免 HTTP 热路径反复同步解析数 MB YAML）
-fn read_clash_external_controller_and_secret() -> (Option<String>, Option<String>) {
-    let Some(dir) = clash_verge_config_dir() else {
-        return (None, None);
-    };
-    let yaml_path = dir.join("clash-verge.yaml");
-    let Ok(meta) = std::fs::metadata(&yaml_path) else {
-        return (None, None);
-    };
-    let len = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let cache = CLASH_EXT_CTRL_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ref p, c_mtime, c_len, ref val)) = *guard {
-            if *p == yaml_path && c_mtime == mtime && c_len == len {
-                return val.clone();
-            }
-        }
-    }
-    let Ok(raw) = std::fs::read_to_string(&yaml_path) else {
-        return (None, None);
-    };
-    let parsed = parse_external_controller_and_secret_yaml(&raw);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((yaml_path, mtime, len, parsed.clone()));
-    }
-    parsed
 }
 
 /// 自动发现可用的 Mihomo 端点（委托 `endpoint_probe::discover_endpoint_detailed_inner` 保留失败原因）
@@ -2809,7 +2808,7 @@ async fn mihomo_request_inner(
                     .header("Content-Type", "application/json")
                     .body(b.to_string());
             }
-            if let (_, Some(sec)) = read_clash_external_controller_and_secret() {
+            if let (_, Some(sec)) = clash_dir::read_clash_external_controller_and_secret_async().await {
                 req = req.header("Authorization", format!("Bearer {sec}"));
             }
             let resp = req.send().await.map_err(|e| format!("请求 Mihomo HTTP 失败: {e}"))?;
@@ -2822,7 +2821,8 @@ async fn mihomo_request_inner(
     }
 }
 
-/// 解析原始 HTTP/1.1 响应字节（支持 chunked 与普通响应体）
+/// 解析原始 HTTP/1.1 响应字节（B12：仅测试基准使用的第二套 HTTP 解析器，收口至 `#[cfg(test)]`）
+#[cfg(test)]
 pub fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
     let split_pos = raw
         .windows(4)
@@ -2860,6 +2860,7 @@ pub fn parse_http_response(raw: &[u8]) -> Result<(u16, String), String> {
     Ok((status, String::from_utf8_lossy(&decoded).to_string()))
 }
 
+#[cfg(test)]
 fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     while !data.is_empty() {
@@ -2991,18 +2992,15 @@ pub fn audit_tun_config_bypass_risks(val: &Value, allow_route_exclude: bool) -> 
     risks
 }
 
-/// 实时查询 Mihomo `/configs` 并检查 TUN 路由旁路风险
+/// 实时查询 Mihomo `/configs` 并检查 TUN 路由旁路风险（失败/非 200/解析失败均返回 Err，禁 Fail-Open）
 pub async fn fetch_tun_bypass_risks(
     endpoint: &MihomoEndpoint,
     allow_route_exclude: bool,
-) -> Vec<String> {
-    let Ok((200, body)) = mihomo_request(endpoint, "GET", "/configs", None).await else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&body) else {
-        return Vec::new();
-    };
-    audit_tun_config_bypass_risks(&val, allow_route_exclude)
+) -> Result<Vec<String>, String> {
+    let (status, body) = mihomo_request(endpoint, "GET", "/configs", None).await?;
+    if status != 200 { return Err(format!("GET /configs 返回 HTTP {status}")); }
+    let val = serde_json::from_str::<Value>(&body).map_err(|e| format!("解析 Mihomo /configs 失败: {e}"))?;
+    Ok(audit_tun_config_bypass_risks(&val, allow_route_exclude))
 }
 
 pub async fn patch_configs_json(endpoint: &MihomoEndpoint, body: &Value) -> Result<(), String> {
@@ -3259,30 +3257,44 @@ async fn resolve_current_node_dual_ai(
             live.gemini_label,
         );
     }
-    let should_persist = force_reprobe || live.gemini_status != "unknown" || live.gpt_status != "unknown";
-    if let Some(old_rec) = cached_rec.filter(|_| should_persist) {
-        if let Some(effective_rec) = gpt_probe::persist_dual_ai_with_monotonic_guard_force(
-            display_current_node,
-            probe_ts,
-            old_rec,
-            &live,
-            None,
-            force_reprobe,
-        ) {
-            return gpt_probe::dual_ai_from_verified_record(&effective_rec);
-        }
-    } else {
-        if let Ok(disk_map) = verified_disk_cache().read() {
-            if let Some(existing) = disk_map.get(display_current_node) {
-                if existing.verified_at_unix > probe_ts {
-                    return gpt_probe::dual_ai_from_verified_record(existing);
-                }
+    let has_any_useful_result = live.claude_status != "unknown"
+        || gpt_probe::is_claude_unknown_with_http_response(&live)
+        || live.gemini_status != "unknown"
+        || live.gpt_status != "unknown";
+    let should_persist = (force_reprobe && has_any_useful_result)
+        || live.gemini_status != "unknown"
+        || live.gpt_status != "unknown"
+        || gpt_probe::is_claude_unknown_with_http_response(&live);
+    match cached_rec {
+        Some(old_rec) if should_persist => {
+            if let Some(effective_rec) = gpt_probe::persist_dual_ai_with_monotonic_guard_force(
+                display_current_node,
+                probe_ts,
+                old_rec,
+                &live,
+                None,
+                force_reprobe,
+            ) {
+                return gpt_probe::dual_ai_from_verified_record(&effective_rec);
             }
         }
-        advance_stability_offline_round_if_fresh(display_current_node, probe_ts, &live.claude_status);
+        Some(old_rec) => {
+            // B1：强制复测全部超时得无响应 unknown 时，直接保留磁盘确定态，绝不覆盖旧结论与时间戳
+            return gpt_probe::dual_ai_from_verified_record(&old_rec);
+        }
+        None => {
+            if let Ok(disk_map) = verified_disk_cache().read() {
+                if let Some(existing) = disk_map.get(display_current_node) {
+                    if existing.effective_ai_probed_at_unix() > probe_ts || !has_any_useful_result {
+                        return gpt_probe::dual_ai_from_verified_record(existing);
+                    }
+                }
+            }
+            advance_stability_offline_round_if_fresh(display_current_node, probe_ts, &live.claude_status);
+        }
     }
-    // P2-4：should_persist == false 时仅当 dual_ai_cache 中该节点尚无确定态时才写入，防止弱结果污染已有确定态
-    if should_persist || !has_definite_dual_ai_cache(display_current_node) {
+    // P2-4 & B1：仅在有实际结果或缓存尚无确定态时写入 dual_ai_cache，防止无响应 unknown 污染确定态
+    if (should_persist && has_any_useful_result) || !has_definite_dual_ai_cache(display_current_node) {
         upsert_dual_ai_cache_monotonic(display_current_node, live.clone());
     }
     live
@@ -5311,6 +5323,7 @@ mod tests {
             ipv6_leak_risk: false,
             ipv6_leak_detail: String::new(),
             verified_at_unix: now - age_secs,
+            ai_probed_at_unix: now - age_secs,
             probe_schema_version: CURRENT_PROBE_SCHEMA_VERSION,
             consecutive_offline_rounds: 0,
         };

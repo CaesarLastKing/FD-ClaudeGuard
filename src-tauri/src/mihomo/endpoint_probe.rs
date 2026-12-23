@@ -4,10 +4,63 @@
 //! 杜绝将探测超时或未知错误折叠为 `None` 后误判为“确认离线”放行直连。
 
 use super::pipe_client::{fetch_version_over_named_pipe_structured, PipeProbeError};
-use super::{mihomo_http_client, read_clash_external_controller_and_secret, MihomoEndpoint};
+use super::{mihomo_http_client, MihomoEndpoint};
 use crate::telemetry::direct_fallback::ControllerProbe;
 use std::error::Error;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// B11：成功端点短时缓存有效期（3 秒），高频调用避免反复枚举管道与新建连接，传输失败时立即失效。
+pub(crate) const DISCOVERED_ENDPOINT_CACHE_TTL: Duration = Duration::from_secs(3);
+
+type EndpointCacheSlot = Option<(MihomoEndpoint, Instant)>;
+
+fn discovered_endpoint_cache() -> &'static Mutex<EndpointCacheSlot> {
+    static CACHE: OnceLock<Mutex<EndpointCacheSlot>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// 纯函数：从端点缓存槽读取未过期的已发现端点。
+pub(crate) fn read_cached_endpoint_from(
+    slot: &Mutex<EndpointCacheSlot>,
+    now: Instant,
+    ttl: Duration,
+) -> Option<MihomoEndpoint> {
+    let guard = match slot.lock() {
+        Ok(g) => g,
+        Err(e) => {
+            super::log_throttle::swallow("endpoint_cache_read_poisoned", "io_error", &e);
+            return None;
+        }
+    };
+    let (ep, ts) = guard.as_ref()?;
+    (now.saturating_duration_since(*ts) < ttl).then(|| ep.clone())
+}
+
+/// 纯函数：写入最近一次成功发现的端点。
+pub(crate) fn write_cached_endpoint_to(
+    slot: &Mutex<EndpointCacheSlot>,
+    ep: MihomoEndpoint,
+    now: Instant,
+) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = Some((ep, now)),
+        Err(e) => super::log_throttle::swallow("endpoint_cache_write_poisoned", "io_error", &e),
+    }
+}
+
+/// 纯函数：立即失效端点缓存（请求失败或连接中断时调用）。
+pub(crate) fn clear_cached_endpoint_in(slot: &Mutex<EndpointCacheSlot>) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = None,
+        Err(e) => super::log_throttle::swallow("endpoint_cache_clear_poisoned", "io_error", &e),
+    }
+}
+
+/// 立即失效全局 Mihomo 端点短时缓存（`mihomo_request` 传输失败或探测异常时调用）。
+pub(crate) fn invalidate_discovered_endpoint_cache() {
+    clear_cached_endpoint_in(discovered_endpoint_cache());
+}
 
 /// 控制端发现三态结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,8 +333,16 @@ fn enumerate_mihomo_pipes_checked() -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 
-/// 真实控制端发现主流程：保留命名管道与 HTTP 候选失败原因，绝不将超时/未知错误折叠为 ConfirmedAbsent
+/// 真实控制端发现主流程：命中 3s 成功缓存直接返回；未命中时保留命名管道与 HTTP 候选失败原因，绝不将超时/未知错误折叠为 ConfirmedAbsent
 pub(super) async fn discover_endpoint_detailed_inner() -> EndpointDiscoveryResult {
+    if let Some(cached) = read_cached_endpoint_from(
+        discovered_endpoint_cache(),
+        Instant::now(),
+        DISCOVERED_ENDPOINT_CACHE_TTL,
+    ) {
+        return EndpointDiscoveryResult::Found(cached);
+    }
+
     let mut outcomes: Vec<CandidateProbeOutcome> = Vec::new();
     let pipe_enum_ok = match enumerate_mihomo_pipes_checked() {
         Ok(pipes) => {
@@ -294,7 +355,14 @@ pub(super) async fn discover_endpoint_detailed_inner() -> EndpointDiscoveryResul
                 {
                     Err(_) => outcomes.push(CandidateProbeOutcome::Indeterminate("pipe_timeout".into())),
                     Ok(res) => match pipe_probe_result_to_outcome(pipe, res) {
-                        CandidateProbeOutcome::Found(ep) => return EndpointDiscoveryResult::Found(ep),
+                        CandidateProbeOutcome::Found(ep) => {
+                            write_cached_endpoint_to(
+                                discovered_endpoint_cache(),
+                                ep.clone(),
+                                Instant::now(),
+                            );
+                            return EndpointDiscoveryResult::Found(ep);
+                        }
                         other => outcomes.push(other),
                     },
                 }
@@ -305,7 +373,7 @@ pub(super) async fn discover_endpoint_detailed_inner() -> EndpointDiscoveryResul
     };
 
     let mut http_candidates: Vec<String> = Vec::new();
-    let (cfg_ctrl, secret) = read_clash_external_controller_and_secret();
+    let (cfg_ctrl, secret) = super::clash_dir::read_clash_external_controller_and_secret_async().await;
     if let Some(ctrl) = cfg_ctrl {
         http_candidates.push(ctrl);
     }
@@ -318,5 +386,14 @@ pub(super) async fn discover_endpoint_detailed_inner() -> EndpointDiscoveryResul
     let http_outcomes =
         discover_http_candidates_with_timeout(http_candidates, secret, Duration::from_millis(350)).await;
     outcomes.extend(http_outcomes);
-    aggregate_controller_discovery(pipe_enum_ok, outcomes)
+    let result = aggregate_controller_discovery(pipe_enum_ok, outcomes);
+    match &result {
+        EndpointDiscoveryResult::Found(ep) => {
+            write_cached_endpoint_to(discovered_endpoint_cache(), ep.clone(), Instant::now());
+        }
+        EndpointDiscoveryResult::ConfirmedAbsent | EndpointDiscoveryResult::Indeterminate(_) => {
+            invalidate_discovered_endpoint_cache();
+        }
+    }
+    result
 }

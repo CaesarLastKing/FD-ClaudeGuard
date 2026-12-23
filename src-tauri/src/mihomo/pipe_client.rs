@@ -501,9 +501,16 @@ async fn open_named_pipe_client_structured(
     Err((probe_err, last_err))
 }
 
-/// 通过命名管道执行结构化 `GET /version` 探测，保留打开期精确 OS 错误码与读写期 `Indeterminate` 边界
+/// 通过命名管道执行结构化 `GET /version` 探测：优先复用连接池中空闲管道，复用失败回退新建管道以完整保留打开期精确 OS 错误码边界
 #[cfg(windows)]
 pub(super) async fn fetch_version_over_named_pipe_structured(pipe_path: &str) -> Result<Value, PipeProbeError> {
+    if let Some(mut pooled) = take_pooled_named_pipe(pipe_path) {
+        if let Ok((val, ka)) = fetch_version_over_stream_structured(&mut pooled).await {
+            NAMED_PIPE_REUSES.fetch_add(1, Ordering::Relaxed);
+            if ka { return_pooled_named_pipe(pipe_path, pooled); }
+            return Ok(val);
+        }
+    }
     let client = open_named_pipe_client_structured(pipe_path, "GET", "/version").await.map_err(|(pe, _)| pe)?;
     NAMED_PIPE_OPENS.fetch_add(1, Ordering::Relaxed);
     let mut reader = tokio::io::BufReader::with_capacity(8192, client);

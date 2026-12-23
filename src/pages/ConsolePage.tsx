@@ -9,9 +9,9 @@ import { evaluateConsolePreflightGate } from "@/lib/preflightGate";
 import {
   asSafeStr,
   formatCleanNodeName,
-  FULL_AUDIT_INTERVAL_MS,
   OFFICIAL_ANTHROPIC_STATUS_URL,
 } from "@/lib/protocol";
+import { AuditCountdownSub, formatAuditCountdownLabel } from "@/pages/console/AuditCountdownSub";
 import {
   buildConsoleGuardStatusPill,
   extractConfirmedConsoleAccount,
@@ -29,6 +29,7 @@ import { useGuardStore } from "@/stores/guardStore";
 import type { PreflightItem } from "@/types/guard";
 
 export {
+  formatAuditCountdownLabel,
   formatEvidenceKeyZh,
   formatEvidenceValueZh,
   isAutoFixableByOneClick,
@@ -36,24 +37,6 @@ export {
   parseEvidenceKv,
   type EvidenceKvRow,
 };
-
-/**
- * 格式化控制台巡检状态倒计时文案，严格区分「复核执行中 / 倒计时等待 / 深检顺延 / 到达截止待触发」
- */
-export function formatAuditCountdownLabel(params: {
-  remainSec: number;
-  refreshing: boolean;
-  deepAuditRunning: boolean;
-}): string {
-  if (params.refreshing) return "复核中...";
-  if (params.remainSec > 0) {
-    const mm = String(Math.floor(params.remainSec / 60)).padStart(2, "0");
-    const ss = String(params.remainSec % 60).padStart(2, "0");
-    return `巡检 ${mm}:${ss}`;
-  }
-  if (params.deepAuditRunning) return "深检中已顺延";
-  return "即将复核";
-}
 
 export function ConsolePage() {
   const preflight = useGuardStore((s) => s.preflight);
@@ -73,6 +56,8 @@ export function ConsolePage() {
   const oneClickFixAll = useGuardStore((s) => s.oneClickFixAll);
   const safeLaunchClaude = useGuardStore((s) => s.safeLaunchClaude);
   const safeExitClaude = useGuardStore((s) => s.safeExitClaude);
+  const releasingKs = useGuardStore((s) => s.releasingKillswitch);
+  const releaseKillswitch = useGuardStore((s) => s.releaseKillswitch);
   const openRiskModal = useGuardStore((s) => s.openRiskModal);
   const openCleanModal = useGuardStore((s) => s.openCleanModal);
   const openSettingsModal = useGuardStore((s) => s.openSettingsModal);
@@ -80,7 +65,6 @@ export function ConsolePage() {
   const pushToast = useGuardStore((s) => s.pushToast);
 
   const [exportingDiag, setExportingDiag] = useState(false);
-  const [releasingKs, setReleasingKs] = useState(false);
   const [resettingDrift, setResettingDrift] = useState(false);
   const [confirmingAcct, setConfirmingAcct] = useState(false);
   const [ackingBanWarn, setAckingBanWarn] = useState(false);
@@ -99,31 +83,6 @@ export function ConsolePage() {
   const setActiveTab = useGuardStore((s) => s.setActiveTab);
   const setNodesSubTab = useGuardStore((s) => s.setNodesSubTab);
   const setNodesQualityFilter = useGuardStore((s) => s.setNodesQualityFilter);
-
-  const [remainSec, setRemainSec] = useState<number>(() =>
-    Math.max(1, Math.round((FULL_AUDIT_INTERVAL_MS * 2) / 1000))
-  );
-
-  useEffect(() => {
-    const syncRemain = () => {
-      const target = snapshot.nextFullAuditEpochMs;
-      if (target > Date.now()) {
-        setRemainSec(Math.max(1, Math.round((target - Date.now()) / 1000)));
-      } else {
-        setRemainSec(0);
-      }
-    };
-    syncRemain();
-    // 直接按 wall-clock 目标时间戳重算剩余秒数，避免电脑休眠或后台节流导致倒计时漂移
-    const timer = window.setInterval(syncRemain, 1000);
-    return () => window.clearInterval(timer);
-  }, [snapshot.nextFullAuditEpochMs]);
-
-  const auditCountdownLabel = formatAuditCountdownLabel({
-    remainSec,
-    refreshing: checking,
-    deepAuditRunning: deepAudit.running,
-  });
 
   const items = preflight.items;
   const gate = evaluateConsolePreflightGate(preflight, snapshot);
@@ -430,20 +389,7 @@ export function ConsolePage() {
       ],
       primaryLabel: "确认解除熔断并复测",
       onPrimary: async () => {
-        setReleasingKs(true);
-        try {
-          await ipc.forceReleaseKillswitch(true);
-          pushToast(
-            "已解除自动熔断与盯防锁",
-            "防火墙阻断规则与事务盯防锁已同步释放，正在重跑真实探针复核。",
-            "ok"
-          );
-          await refreshPreflight(true);
-        } catch (err) {
-          pushToast("解除熔断失败", String(err), "danger");
-        } finally {
-          setReleasingKs(false);
-        }
+        await releaseKillswitch();
       },
     });
   };
@@ -468,11 +414,7 @@ export function ConsolePage() {
       <div className="page-hd">
         <div className="page-hd-left">
           <h1 className="page-title">控制台</h1>
-          <span className="page-sub tabular" data-testid="console-audit-countdown">
-            {snapshot.bgClaudeProcs > 0
-              ? `事件守护 · 30m 漂移复核 · ${auditCountdownLabel}`
-              : "事件守护 · 0 进程待机省流"}
-          </span>
+          <AuditCountdownSub />
           {config.calm24h && (
             <button
               type="button"
@@ -1362,7 +1304,8 @@ export function ConsolePage() {
                                 const nextList = Array.from(
                                   new Set([...(config.ackedExitAdvisoryNodes ?? []), rawNode])
                                 );
-                                await updateConfig({ ackedExitAdvisoryNodes: nextList });
+                                const saved = await updateConfig({ ackedExitAdvisoryNodes: nextList });
+                                if (!saved) return;
                                 await refreshPreflight(true);
                                 pushToast(
                                   "已确认继续使用当前节点",

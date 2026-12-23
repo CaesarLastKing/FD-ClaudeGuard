@@ -951,18 +951,22 @@ pub(super) fn resolve_effective_offline_rounds(
 }
 
 /// 纯函数：单调护栏判定——决定异步返回的 `live` 双平台探测结果是否允许合并回写磁盘缓存
-/// - 若磁盘记录已有更新的时间戳（`existing.verified_at_unix > probe_ts`），拒绝覆写；
+/// - 若磁盘记录（或独立 Claude 探针时间戳 `latest_claude_probe_ts`）已有更新时间戳（`> probe_ts`），拒绝覆写；
 /// - 若本次探测结果为 `offline`，但 `stability_cache` 最新有效离线轮次已为 `0` 且磁盘当前状态为 `ok`，拒绝覆写。
-pub(crate) fn should_accept_dual_ai_disk_merge(
+pub(crate) fn should_accept_dual_ai_disk_merge_with_claude_ts(
     existing: Option<&VerifiedNodeRecord>,
     probe_ts: i64,
     live_claude_status: &str,
     latest_stab_offline_rounds: Option<u8>,
+    latest_claude_probe_ts: Option<i64>,
 ) -> bool {
     let Some(cur) = existing else {
         return true;
     };
-    if cur.verified_at_unix > probe_ts {
+    let latest_ts = cur
+        .effective_ai_probed_at_unix()
+        .max(latest_claude_probe_ts.unwrap_or(0));
+    if latest_ts > probe_ts {
         return false;
     }
     if live_claude_status == "offline"
@@ -972,4 +976,20 @@ pub(crate) fn should_accept_dual_ai_disk_merge(
         return false;
     }
     true
+}
+
+/// 兼容 4 参数入口（委托 `should_accept_dual_ai_disk_merge_with_claude_ts`）。
+pub(crate) fn should_accept_dual_ai_disk_merge(
+    existing: Option<&VerifiedNodeRecord>,
+    probe_ts: i64,
+    live_claude_status: &str,
+    latest_stab_offline_rounds: Option<u8>,
+) -> bool {
+    should_accept_dual_ai_disk_merge_with_claude_ts(
+        existing,
+        probe_ts,
+        live_claude_status,
+        latest_stab_offline_rounds,
+        None,
+    )
 }

@@ -829,6 +829,7 @@ fn p1_3_infer_restricted_is_view_only_never_pins_session_and_cached_branch_guard
     let infer_hit = AgyInferRestrictionRecord {
         node_name: "US-01".into(),
         exit_ip: "38.190.xx.xx".into(),
+        exit_ip_hash: String::new(),
         reason: "AGY 推理接口返回 400（LOCATION_NOT_ELIGIBLE）".into(),
         last_seen_unix: t_hit,
         hit_count: 2,
@@ -875,6 +876,7 @@ fn p2_2_apply_infer_restriction_syncs_exit_ip_when_hit_reports_newer_ip() {
     let hit_with_new_ip = AgyInferRestrictionRecord {
         node_name: "US-01".into(),
         exit_ip: "38.190.xx.xx".into(),
+        exit_ip_hash: String::new(),
         reason: "AGY 推理接口返回 400（LOCATION_NOT_ELIGIBLE）".into(),
         last_seen_unix: 1_790_000_900,
         hit_count: 1,
@@ -1001,6 +1003,7 @@ fn p2_4a_invalidate_infer_verified_clears_target_node_and_same_ip_siblings() {
     let hit = AgyInferRestrictionRecord {
         node_name: "JP-01-Other".into(),
         exit_ip: "45.10.xx.xx".into(),
+        exit_ip_hash: String::new(),
         reason: "400".into(),
         last_seen_unix: 1_800_000_100,
         hit_count: 1,

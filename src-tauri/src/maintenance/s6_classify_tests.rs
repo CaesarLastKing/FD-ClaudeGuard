@@ -16,9 +16,12 @@ fn oversize_session_jsonl_never_breaks_zip_restore_and_cli_project_empty_dirs_ar
 
     let dot_claude = home_base.join(".claude");
     let proj_dir = dot_claude.join("projects").join("C--Users-demo-secret-project");
+    let normal_proj_dir = dot_claude.join("projects").join("C--Users-demo-normal-project");
     fs::create_dir_all(&proj_dir).unwrap();
+    fs::create_dir_all(&normal_proj_dir).unwrap();
     crate::config::atomic_write_text_safe(&dot_claude.join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"tok"}}"#, "test").unwrap();
     crate::config::atomic_write_text_safe(&proj_dir.join("normal-session.jsonl"), r#"{"type":"user"}"#, "test").unwrap();
+    crate::config::atomic_write_text_safe(&normal_proj_dir.join("small-session.jsonl"), r#"{"type":"user"}"#, "test").unwrap();
     let huge_jsonl = proj_dir.join("huge-600mb-session.jsonl");
     {
         let f = File::create(&huge_jsonl).unwrap();
@@ -29,10 +32,18 @@ fn oversize_session_jsonl_never_breaks_zip_restore_and_cli_project_empty_dirs_ar
         discover_claude_data_roots_from(Some(&cfg_base), Some(&local_base), Some(&home_base));
     let snap = backup_and_clean_with_roots_selected(&backups, &roots, None).unwrap();
 
-    assert!(!huge_jsonl.exists(), "超大会话流水必须照常清理不残留");
+    // F3 裁决：超出 ZIP 预算未备份的非鉴权文件默认保留不删，并在结果消息里告知数量与原因；预算内文件与变空的子项目目录壳仍正常清理
+    assert!(huge_jsonl.exists(), "未备份的超大会话流水按 F3 裁决必须默认保留不删");
+    assert!(!proj_dir.join("normal-session.jsonl").exists(), "同目录下已备份的小会话文件必须正常清理");
+    assert_eq!(snap.skipped_budget_files, Some(1));
     assert!(
-        !proj_dir.exists(),
-        "~/.claude/projects 下的项目路径空子目录壳必须被 prune_empty_subdirs 清除"
+        snap.notice.as_deref().is_some_and(|n| n.contains('1') && n.contains("ZIP")),
+        "结果消息应包含未备份保留数量与原因，实得: {:?}",
+        snap.notice
+    );
+    assert!(
+        !normal_proj_dir.exists(),
+        "~/.claude/projects 下已清空的项目路径空子目录壳必须被 prune_empty_subdirs 清除"
     );
 
     let zip_path = Path::new(&snap.full_path);

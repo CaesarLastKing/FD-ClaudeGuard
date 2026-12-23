@@ -287,28 +287,72 @@ pub(crate) fn unknown_dual_ai_result(detail: &str) -> super::DualAiProbeResult {
     }
 }
 
-/// 将实时多平台探针结果同步回写到既有持久化节点记录（写入真实 `probe_ts` 而非落盘延迟时刻；`force_reprobe=true` 时允许覆写/清空旧脏 `agy_country_code`）
+/// 判定单次 Claude 探测是否属于「有 HTTP 响应的未归类 unknown」（例如 B9 未归类 403，此时 `claude_delay_ms.is_some()`）。
+pub(crate) fn is_claude_unknown_with_http_response(live: &super::DualAiProbeResult) -> bool {
+    live.claude_status == "unknown" && live.claude_delay_ms.is_some()
+}
+
+/// 将实时多平台探针结果按平台独立合并回写到既有持久化节点记录，返回是否有任意平台字段实际更新：
+/// - B1：无 HTTP 响应的 `unknown` 绝不改写已有确定结论与时间戳；各平台（Claude / AGY / GPT）字段独立合并；
+/// - B9：有 HTTP 响应的 `unknown`（如未归类 403）可推翻旧的 `ok`/`cf_challenge`/`offline`，但绝不得洗白 `blocked`/`cf_403`；
+/// - `force_reprobe=true` 时仅在 AGY 本次拿到有效非 `unknown` 结论时允许清空旧脏 `agy_country_code`。
 pub(crate) fn apply_live_dual_ai_to_record_with_force(
     rec: &mut super::VerifiedNodeRecord,
     live: &super::DualAiProbeResult,
     probe_ts: i64,
     force_reprobe: bool,
-) {
-    rec.claude_status = live.claude_status.clone();
-    rec.claude_label = live.claude_label.clone();
-    rec.claude_probe_detail = live.claude_probe_detail.clone();
-    rec.gemini_status = live.gemini_status.clone();
-    rec.gemini_label = live.gemini_label.clone();
-    if force_reprobe || !live.agy_country_code.is_empty() {
-        rec.agy_country_code = live.agy_country_code.clone();
+) -> bool {
+    let mut updated_any = false;
+
+    // 1. Claude 平台独立合并
+    let cur_claude_hard_blocked =
+        rec.blocked_country || matches!(rec.claude_status.as_str(), "blocked" | "cf_403");
+    let claude_has_http_unknown = is_claude_unknown_with_http_response(live);
+    let allow_claude_update = if live.claude_status == "unknown" {
+        if claude_has_http_unknown {
+            !cur_claude_hard_blocked
+        } else {
+            rec.claude_status == "unknown" && !live.claude_probe_detail.is_empty()
+        }
+    } else {
+        !(rec.blocked_country && live.claude_status != "blocked")
+    };
+    if allow_claude_update {
+        rec.claude_status = live.claude_status.clone();
+        rec.claude_label = live.claude_label.clone();
+        rec.claude_probe_detail = live.claude_probe_detail.clone();
+        rec.cf_blocked = live.cf_blocked || rec.blocked_country;
+        rec.web_cf_challenge = live.web_cf_challenge;
+        rec.claude_delay_ms = live.claude_delay_ms.or(rec.claude_delay_ms);
+        updated_any = true;
     }
-    rec.gpt_status = live.gpt_status.clone();
-    rec.gpt_label = live.gpt_label.clone();
-    rec.gpt_probe_detail = live.gpt_probe_detail.clone();
-    rec.cf_blocked = live.cf_blocked;
-    rec.web_cf_challenge = live.web_cf_challenge;
-    rec.claude_delay_ms = live.claude_delay_ms;
-    rec.verified_at_unix = probe_ts;
+
+    // 2. AGY / Gemini 平台独立合并（无响应 unknown 不覆盖已有确定结论与国码）
+    if live.gemini_status != "unknown" {
+        rec.gemini_status = live.gemini_status.clone();
+        rec.gemini_label = live.gemini_label.clone();
+        if force_reprobe || !live.agy_country_code.is_empty() {
+            rec.agy_country_code = live.agy_country_code.clone();
+        }
+        updated_any = true;
+    } else if !live.agy_country_code.is_empty() && rec.agy_country_code.is_empty() {
+        rec.agy_country_code = live.agy_country_code.clone();
+        updated_any = true;
+    }
+
+    // 3. GPT 平台独立合并（无响应 unknown 不覆盖已有确定结论）
+    if live.gpt_status != "unknown" {
+        rec.gpt_status = live.gpt_status.clone();
+        rec.gpt_label = live.gpt_label.clone();
+        rec.gpt_probe_detail = live.gpt_probe_detail.clone();
+        updated_any = true;
+    }
+
+    if updated_any {
+        // B4：AI 复测仅更新独立 ai_probed_at_unix，严禁改写深测 verified_at_unix 续期 72h 缓存
+        rec.ai_probed_at_unix = probe_ts;
+    }
+    updated_any
 }
 
 /// 纯状态机核心：在已持有的磁盘缓存与稳定性缓存一致状态内校验单调护栏并合并双平台探测结果。
@@ -331,13 +375,34 @@ pub(crate) fn merge_dual_ai_into_maps_guarded(
         .as_deref()
         .and_then(|m| m.get(node_name))
         .map(|r| super::effective_offline_rounds(r, now_secs));
+    let latest_claude_probe_ts = stab_map
+        .as_deref()
+        .and_then(|m| m.get(node_name))
+        .map(|r| r.claude_verified_at_unix)
+        .filter(|&ts| ts > 0);
     let existing = disk_map.get(node_name);
-    if !super::node_health_policy::should_accept_dual_ai_disk_merge(
+    if !super::node_health_policy::should_accept_dual_ai_disk_merge_with_claude_ts(
         existing,
         probe_ts,
         &live.claude_status,
         latest_stab_offline_rounds,
+        latest_claude_probe_ts,
     ) {
+        return (false, false, existing.cloned());
+    }
+    let mut merged = existing.cloned().unwrap_or(fallback_base);
+    let mut adjusted_live = live.clone();
+    if !merged.country_code.is_empty() {
+        (adjusted_live.gemini_status, adjusted_live.gemini_label) =
+            super::agy_probe::apply_country_restriction_to_agy(
+                &merged.country_code,
+                adjusted_live.gemini_status,
+                adjusted_live.gemini_label,
+            );
+    }
+    let updated_any =
+        apply_live_dual_ai_to_record_with_force(&mut merged, &adjusted_live, probe_ts, force_reprobe);
+    if !updated_any && existing.is_some() {
         return (false, false, existing.cloned());
     }
     let mut stab_dirty = false;
@@ -366,18 +431,6 @@ pub(crate) fn merge_dual_ai_into_maps_guarded(
     } else {
         None
     };
-
-    let mut merged = existing.cloned().unwrap_or(fallback_base);
-    let mut adjusted_live = live.clone();
-    if !merged.country_code.is_empty() {
-        (adjusted_live.gemini_status, adjusted_live.gemini_label) =
-            super::agy_probe::apply_country_restriction_to_agy(
-                &merged.country_code,
-                adjusted_live.gemini_status,
-                adjusted_live.gemini_label,
-            );
-    }
-    apply_live_dual_ai_to_record_with_force(&mut merged, &adjusted_live, probe_ts, force_reprobe);
     // 优先使用稳定性缓存权威最新离线轮次（锁内刚推进的或已有最新值），仅在缺失时回退调用方传入值
     if let Some(rounds) = advanced_rounds
         .or(latest_stab_offline_rounds)
@@ -476,12 +529,13 @@ pub(crate) fn existing_non_claude_ai_fields(
     })
 }
 
-/// 从持久化核验记录构造带 GPT 默认值兼容的 `DualAiProbeResult`
+/// 从持久化核验记录构造带 GPT 默认值兼容的 `DualAiProbeResult`（使用独立 AI 探测时间戳）
 pub(crate) fn dual_ai_from_verified_record(
     rec: &super::VerifiedNodeRecord,
 ) -> super::DualAiProbeResult {
     let (gpt_status, gpt_label) =
         normalize_gpt_status_and_label(rec.gpt_status.clone(), rec.gpt_label.clone());
+    let ai_ts = rec.effective_ai_probed_at_unix();
     super::DualAiProbeResult {
         claude_status: rec.claude_status.clone(),
         claude_label: rec.claude_label.clone(),
@@ -495,8 +549,8 @@ pub(crate) fn dual_ai_from_verified_record(
         cf_blocked: rec.cf_blocked,
         web_cf_challenge: rec.web_cf_challenge,
         claude_delay_ms: rec.claude_delay_ms,
-        verified_at_unix: rec.verified_at_unix,
-        probed_at_ms: rec.verified_at_unix.saturating_mul(1000),
+        verified_at_unix: ai_ts,
+        probed_at_ms: ai_ts.saturating_mul(1000),
         probed_at: Instant::now(),
     }
 }
@@ -779,18 +833,33 @@ mod tests {
             ipv6_leak_risk: false,
             ipv6_leak_detail: String::new(),
             verified_at_unix: 1000,
+            ai_probed_at_unix: 1000,
             probe_schema_version: 3,
             consecutive_offline_rounds: 0,
         };
         let empty_live = unknown_dual_ai_result("");
-        // 非强制补测：live.agy_country_code 为空时保留旧值，且写入真实 probe_ts 而非延迟时刻
-        apply_live_dual_ai_to_record_with_force(&mut rec, &empty_live, 1234, false);
+        // B1：无 HTTP 响应的全 unknown 不改写已有确定结论、跨区国码与时间戳（即使 force_reprobe=true）
+        assert!(!apply_live_dual_ai_to_record_with_force(&mut rec, &empty_live, 1234, false));
         assert_eq!(rec.agy_country_code, "SG");
-        assert_eq!(rec.verified_at_unix, 1234);
-        // 强制重测：允许清空旧脏跨区国码
-        apply_live_dual_ai_to_record_with_force(&mut rec, &empty_live, 1500, true);
+        assert_eq!(rec.verified_at_unix, 1000);
+        assert_eq!(rec.ai_probed_at_unix, 1000);
+        assert!(!apply_live_dual_ai_to_record_with_force(&mut rec, &empty_live, 1500, true));
+        assert_eq!(rec.agy_country_code, "SG");
+        assert_eq!(rec.verified_at_unix, 1000);
+        assert_eq!(rec.ai_probed_at_unix, 1000);
+
+        // B4：AGY 拿到有效响应时仅更新独立 ai_probed_at_unix，深测 verified_at_unix 保持 1000 不续期
+        let mut agy_ok_live = unknown_dual_ai_result("");
+        agy_ok_live.gemini_status = "ok".into();
+        agy_ok_live.gemini_label = "AGY 连通".into();
+        assert!(apply_live_dual_ai_to_record_with_force(&mut rec, &agy_ok_live, 1234, false));
+        assert_eq!(rec.agy_country_code, "SG");
+        assert_eq!(rec.ai_probed_at_unix, 1234);
+        assert_eq!(rec.verified_at_unix, 1000);
+        assert!(apply_live_dual_ai_to_record_with_force(&mut rec, &agy_ok_live, 1500, true));
         assert_eq!(rec.agy_country_code, "");
-        assert_eq!(rec.verified_at_unix, 1500);
+        assert_eq!(rec.ai_probed_at_unix, 1500);
+        assert_eq!(rec.verified_at_unix, 1000);
     }
 
     #[test]
@@ -823,6 +892,7 @@ mod tests {
             ipv6_leak_risk: false,
             ipv6_leak_detail: String::new(),
             verified_at_unix: ts,
+            ai_probed_at_unix: ts,
             probe_schema_version: 3,
             consecutive_offline_rounds: rounds,
         };
@@ -853,8 +923,9 @@ mod tests {
         let ret = effective.expect("护栏拒绝时应返回磁盘最新记录");
         assert_eq!(ret.claude_status, "ok");
         assert_eq!(ret.verified_at_unix, 2000);
+        assert_eq!(ret.ai_probed_at_unix, 2000);
 
-        // 2) 护栏通过但调用方传入过时 updated_offline_rounds=Some(3)，而 stability_cache 最新有效轮次为 0 -> 优先用 0，且保留真实 probe_ts=2100（不以 now_secs=2600 覆写）
+        // 2) 护栏通过但调用方传入过时 updated_offline_rounds=Some(3)，而 stability_cache 最新有效轮次为 0 -> 优先用 0，且 ai_probed_at_unix 写入真实 probe_ts=2100（不以 now_secs=2600 覆写），同时深测 verified_at_unix 保持 2000 不续期
         let mut stab_rec = super::super::NodeStabilityRecord::default();
         super::super::apply_offline_round_to_record(&mut stab_rec, false, 2090);
         stab_map.insert("node-a".into(), stab_rec);
@@ -877,7 +948,8 @@ mod tests {
         assert!(accepted2);
         let ret2 = effective2.expect("写盘通过应返回合并记录");
         assert_eq!(ret2.consecutive_offline_rounds, 0, "必须优先采用 latest_stab_offline_rounds=0 而非过时传参 3");
-        assert_eq!(ret2.verified_at_unix, 2100, "必须写入真实 probe_ts，不得以落盘延迟时刻 now_secs=2600 覆写");
+        assert_eq!(ret2.ai_probed_at_unix, 2100, "必须写入真实 probe_ts，不得以落盘延迟时刻 now_secs=2600 覆写");
+        assert_eq!(ret2.verified_at_unix, 2000, "AI 复测不得改写深测 verified_at_unix");
 
         // 3) P2 #6：stab_map 已有较新 last_offline_round_unix=2200，乱序旧 probe_ts=2150 不得误重置或推进离线轮次
         let mut stale_stab = super::super::NodeStabilityRecord {

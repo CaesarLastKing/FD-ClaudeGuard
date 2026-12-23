@@ -5,7 +5,10 @@ import {
   buildConfigUpdatedToast,
   buildFixItemToast,
   buildInstallUpdateToast,
+  buildKillClaudeToast,
   buildRefreshPreflightToast,
+  buildReleaseKillswitchToast,
+  buildSwitchNodeToast,
   EMPTY_NODES,
   evaluateCurrentNodeRetestOutcome,
   IDLE_DEEP_AUDIT,
@@ -15,6 +18,7 @@ import {
   AckConcurrencyTracker,
   applyOptimisticAckAllSnapshot,
   restoreAckAllSnapshotIfSameRev,
+  ToastTimerRegistry,
   UpdateCheckCoordinator,
 } from "@/stores/ackConcurrency";
 import { resolveNextSnapshotByRev } from "@/stores/snapshotRev";
@@ -25,8 +29,7 @@ import type { AppUpdateInfo } from "@/types/guard";
 
 export type { CleanModalState };
 
-// Toast 定时器注册表：支持手动关闭或挤压淘汰时及时 clearTimeout，彻底避免泄漏
-const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const toastTimers = new ToastTimerRegistry();
 // 深度核验进度触发的节点列表刷新合并防抖（400ms 单飞），避免高频连续 IPC
 let deepAuditNodesRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let nodesRefreshInFlight = false;
@@ -50,6 +53,7 @@ let accountAuditReqSeq = 0;
 let accountAuditInFlightCount = 0;
 let configReqSeq = 0;
 let configEventGen = 0;
+let startupAuditReqSeq = 0;
 let startupAuditEventGen = 0;
 let selectedCheckTouchedGen = 0;
 let riskModalIdSeq = 0;
@@ -74,6 +78,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
   fixingItemId: null,
   launching: false,
   exitingClaude: false,
+  releasingKillswitch: false,
   switchingNodeName: null,
   retestingCurrentNode: false,
   verifyingAgyNode: false,
@@ -108,6 +113,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const seqAudit = ++accountAuditReqSeq;
     const seqCfg = ++configReqSeq;
     const startCfgEventGen = configEventGen;
+    const seqStartup = ++startupAuditReqSeq;
     const startStartupEventGen = startupAuditEventGen;
     const startSelectedGen = selectedCheckTouchedGen;
     const startAckLogSeq = logAckTracker.getSeq();
@@ -146,7 +152,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
             : state.snapshot,
         preflight: preVal && canApplyPre ? preVal : state.preflight,
         startupAudit:
-          startRes.status === "fulfilled" && startupAuditEventGen === startStartupEventGen
+          startRes.status === "fulfilled" &&
+          seqStartup === startupAuditReqSeq &&
+          startupAuditEventGen === startStartupEventGen
             ? startRes.value
             : state.startupAudit,
         nodeReport:
@@ -206,6 +214,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const seq = ++preflightReqSeq;
     const { defer: deferNodes, seq: nodeSeq } = reserveNodeSeqIfIdle(get().verifyingAgyNode || get().retestingCurrentNode);
     const startEventGen = preflightEventGen;
+    const seqStartup = ++startupAuditReqSeq;
     const startStartupEventGen = startupAuditEventGen;
     preflightInFlightCount += 1;
     set({ checking: true });
@@ -227,7 +236,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
           preflight: eventArrivedDuringCall ? state.preflight : preflight,
           snapshot: acceptedSnap,
           startupAudit:
-            startRes.status === "fulfilled" && startupAuditEventGen === startStartupEventGen
+            startRes.status === "fulfilled" &&
+            seqStartup === startupAuditReqSeq &&
+            startupAuditEventGen === startStartupEventGen
               ? startRes.value
               : state.startupAudit,
           nodeReport:
@@ -256,6 +267,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
+    const seqStartup = ++startupAuditReqSeq;
     const startStartupEventGen = startupAuditEventGen;
     const { defer: deferNodes, seq: seqNode } = reserveNodeSeqIfIdle(get().verifyingAgyNode || get().retestingCurrentNode);
     set({ fixing: true, fixingItemId: itemId });
@@ -274,7 +286,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       ]);
       set((state) => ({
         startupAudit:
-          startRes.status === "fulfilled" && startupAuditEventGen === startStartupEventGen
+          startRes.status === "fulfilled" &&
+          seqStartup === startupAuditReqSeq &&
+          startupAuditEventGen === startStartupEventGen
             ? startRes.value
             : state.startupAudit,
         nodeReport:
@@ -299,6 +313,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     if (get().fixing) return;
     const seqPre = ++preflightReqSeq;
     const startPreEventGen = preflightEventGen;
+    const seqStartup = ++startupAuditReqSeq;
     const startStartupEventGen = startupAuditEventGen;
     const { defer: deferNodes, seq: seqNode } = reserveNodeSeqIfIdle(get().verifyingAgyNode || get().retestingCurrentNode);
     set({ fixing: true, fixingItemId: "__all__" });
@@ -318,7 +333,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       ]);
       set((state) => ({
         startupAudit:
-          startRes.status === "fulfilled" && startupAuditEventGen === startStartupEventGen
+          startRes.status === "fulfilled" &&
+          seqStartup === startupAuditReqSeq &&
+          startupAuditEventGen === startStartupEventGen
             ? startRes.value
             : state.startupAudit,
         nodeReport:
@@ -361,12 +378,30 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     set({ exitingClaude: true });
     try {
       const rep = await ipc.killClaudeProcesses(true);
-      get().pushToast("已安全退出 Claude", rep.message, "ok");
+      const toast = buildKillClaudeToast(rep, "已安全退出 Claude");
+      get().pushToast(toast.title, toast.body, toast.type);
       void get().refreshPreflight(true);
     } catch (err) {
       get().pushToast("退出 Claude 失败", String(err), "danger");
     } finally {
       set({ exitingClaude: false });
+    }
+  },
+
+  async releaseKillswitch() {
+    if (get().releasingKillswitch) return false;
+    set({ releasingKillswitch: true });
+    try {
+      const ks = await ipc.forceReleaseKillswitch(true);
+      const toast = buildReleaseKillswitchToast(ks);
+      get().pushToast(toast.title, toast.body, toast.type);
+      await get().refreshPreflight(true);
+      return !ks.active;
+    } catch (err) {
+      get().pushToast("解除熔断失败", String(err), "danger");
+      return false;
+    } finally {
+      set({ releasingKillswitch: false });
     }
   },
 
@@ -529,22 +564,18 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         fixing: false,
         switchingNodeName: null,
       }));
-      const snapNode = (res.snapshot?.currentNode ?? "").trim();
-      const reportVal = nodeRes.status === "fulfilled" ? nodeRes.value : null;
-      const reportNode = (reportVal?.currentNode ?? "").trim();
-      const reportMatches = reportVal !== null && (reportNode === name || (Array.isArray(reportVal.nodes) && reportVal.nodes.some((n) => n.name === name && n.isCurrent)));
-      const warnings = Array.isArray(ext.warnings) ? ext.warnings.filter(Boolean) : [];
-      const hasWarn = ext.configPersisted === false || ext.cleanupFailed === true || warnings.length > 0;
-      if (res.switched === false || (snapNode !== "" && snapNode !== name) || (reportVal !== null && !reportMatches)) {
-        const detail = `期望锁定 ${name}，快照读回 ${snapNode || "空"}，节点列表读回 ${reportVal ? reportNode || "空" : "刷新失败"}${res.message ? `（${res.message}）` : ""}`;
-        get().pushToast("切换未生效或读回不一致", detail, "danger");
-      } else if (!snapNode && nodeRes.status === "rejected") {
-        get().pushToast("切换结果待确认", res.message || `尚未读回 ${name} 的最新状态，请刷新确认。`, "info");
-      } else if (hasWarn) {
-        get().pushToast("节点已切换（存在部分告警）", appendSideRefreshNote(warnings.join("；") || res.message, { nodesFailed: nodeRes.status === "rejected" }), "info");
-      } else {
-        get().pushToast("已切换锁定节点", appendSideRefreshNote(res.message, { nodesFailed: nodeRes.status === "rejected" }), "ok");
-      }
+      const toast = buildSwitchNodeToast({
+        name,
+        switched: res.switched,
+        message: res.message,
+        snapNode: (res.snapshot?.currentNode ?? "").trim(),
+        reportVal: nodeRes.status === "fulfilled" ? nodeRes.value : null,
+        nodesFailed: nodeRes.status === "rejected",
+        configPersisted: ext.configPersisted,
+        cleanupFailed: ext.cleanupFailed,
+        warnings: ext.warnings,
+      });
+      get().pushToast(toast.title, toast.body, toast.type);
       void get().refreshAccountAudit(true);
     } catch (err) {
       set({ fixing: false, switchingNodeName: null });
@@ -556,14 +587,15 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const seq = ++configReqSeq;
     try {
       const updated = await ipc.updateConfig(patch);
-      if (seq !== configReqSeq) return;
+      if (seq !== configReqSeq) return false;
       applyThemeToDom(updated.theme);
-      const needsStartupReaudit =
-        patch.bootStart !== undefined || patch.bootHudOnly !== undefined;
+      const needsStartupReaudit = patch.bootStart !== undefined || patch.bootHudOnly !== undefined;
+      const seqStartup = needsStartupReaudit ? ++startupAuditReqSeq : startupAuditReqSeq;
+      const startStartupEventGen = startupAuditEventGen;
       const startupAudit = needsStartupReaudit
         ? await ipc.auditStartupItems().catch(() => get().startupAudit)
         : get().startupAudit;
-      if (seq !== configReqSeq) return;
+      if (seq !== configReqSeq) return false;
       set((state) => {
         const ids = new Set(state.snapshot.triggeredPlaybookIds);
         if (updated.calm24h) ids.add("pb_24h");
@@ -571,20 +603,23 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         return {
           config: updated,
           configLoaded: true,
-          startupAudit,
-          snapshot: {
-            ...state.snapshot,
-            triggeredPlaybookIds: Array.from(ids),
-          },
+          startupAudit:
+            needsStartupReaudit &&
+            seqStartup === startupAuditReqSeq &&
+            startupAuditEventGen === startStartupEventGen
+              ? startupAudit
+              : state.startupAudit,
+          snapshot: { ...state.snapshot, triggeredPlaybookIds: Array.from(ids) },
         };
       });
-
       if (toastLabel) {
         const t = buildConfigUpdatedToast(patch, updated, toastLabel);
         get().pushToast(t.title, t.body, t.type);
       }
+      return true;
     } catch (err) {
       get().pushToast("保存配置失败", String(err), "danger");
+      return false;
     }
   },
 
@@ -617,40 +652,29 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
       settingsModalTab: tab ?? (state.networkRescueAlert ? "recovery" : state.settingsModalTab),
     }));
   },
-
-  closeSettingsModal() {
-    set({ settingsModalOpen: false });
-  },
-
+  closeSettingsModal() { set({ settingsModalOpen: false }); },
   toggleSettingsModal() {
     set((state) => ({
       settingsModalOpen: !state.settingsModalOpen,
       settingsModalTab: !state.settingsModalOpen && state.networkRescueAlert ? "recovery" : state.settingsModalTab,
     }));
   },
-
-  setSettingsModalTab(tab) {
-    set({ settingsModalTab: tab });
-  },
-
-  setNetworkRescueAlert(alert) {
-    set({ networkRescueAlert: alert });
-  },
-
-  setRollbackOverview(overview) {
-    set({ rollbackOverview: overview });
-  },
-
-  setAuditSubTab(sub) {
-    set({ auditSubTab: sub });
-  },
+  setSettingsModalTab(tab) { set({ settingsModalTab: tab }); },
+  setNetworkRescueAlert(alert) { set({ networkRescueAlert: alert }); },
+  setRollbackOverview(overview) { set({ rollbackOverview: overview }); },
+  setAuditSubTab(sub) { set({ auditSubTab: sub }); },
 
   async refreshStartupAudit() {
+    const seq = ++startupAuditReqSeq;
+    const startEventGen = startupAuditEventGen;
     try {
       const startupAudit = await ipc.auditStartupItems();
+      if (seq !== startupAuditReqSeq || startupAuditEventGen !== startEventGen) return;
       set({ startupAudit });
-    } catch {
-      // 忽略瞬态检测异常
+    } catch (err) {
+      if (seq === startupAuditReqSeq && startupAuditEventGen === startEventGen) {
+        void ipc.logFrontendEvent("WARN", "guardStore", `refreshStartupAudit failed: ${String(err)}`);
+      }
     }
   },
 
@@ -703,18 +727,9 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     set((s) => (s.accountAudit ? { accountAudit: { ...s.accountAudit, quota } } : s));
   },
 
-  setNodesSubTab(sub) {
-    set({ nodesSubTab: sub });
-  },
-
-  setNodesQualityFilter(filter) {
-    set({ nodesQualityFilter: filter });
-  },
-
-  setSelectedCheckId(id) {
-    selectedCheckTouchedGen += 1;
-    set({ selectedCheckId: id });
-  },
+  setNodesSubTab(sub) { set({ nodesSubTab: sub }); },
+  setNodesQualityFilter(filter) { set({ nodesQualityFilter: filter }); },
+  setSelectedCheckId(id) { selectedCheckTouchedGen += 1; set({ selectedCheckId: id }); },
 
   focusFirstUnhealthyCheck() {
     selectedCheckTouchedGen += 1;
@@ -728,21 +743,11 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     }
   },
 
-  setPlaybookOpen(open) {
-    set({ playbookOpen: open });
-  },
-
+  setPlaybookOpen(open) { set({ playbookOpen: open }); },
   openPlaybookFocus(ruleId) {
-    set((state) => ({
-      playbookOpen: true,
-      playbookFocusId: ruleId,
-      playbookFocusSeq: state.playbookFocusSeq + 1,
-    }));
+    set((state) => ({ playbookOpen: true, playbookFocusId: ruleId, playbookFocusSeq: state.playbookFocusSeq + 1 }));
   },
-
-  async ackLogId(id) {
-    return get().ackLogIds([id]);
-  },
+  async ackLogId(id) { return get().ackLogIds([id]); },
 
   async ackLogIds(ids) {
     const uniq = Array.from(new Set(ids.filter(Boolean)));
@@ -827,13 +832,7 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     set((state) => {
       const dropped = state.toasts.length >= 4 ? state.toasts.slice(0, state.toasts.length - 3) : [];
-      for (const d of dropped) {
-        const tm = toastTimers.get(d.id);
-        if (tm) {
-          clearTimeout(tm);
-          toastTimers.delete(d.id);
-        }
-      }
+      toastTimers.clearMany(dropped.map((d) => d.id));
       return {
         toasts: [
           ...state.toasts.slice(-3),
@@ -841,22 +840,12 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
         ],
       };
     });
-    const timer = setTimeout(() => {
-      toastTimers.delete(id);
-      get().dismissToast(id);
-    }, options?.durationMs ?? 4800);
-    toastTimers.set(id, timer);
+    toastTimers.schedule(id, options?.durationMs ?? 4800, () => get().dismissToast(id));
   },
 
   dismissToast(id) {
-    const tm = toastTimers.get(id);
-    if (tm) {
-      clearTimeout(tm);
-      toastTimers.delete(id);
-    }
-    set((state) => ({
-      toasts: state.toasts.filter((t) => t.id !== id),
-    }));
+    toastTimers.clear(id);
+    set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) }));
   },
 
   openRiskModal(modal) {
@@ -875,25 +864,11 @@ export const useGuardStore = create<GuardStore>((set, get) => ({
     return id;
   },
 
-  closeRiskModal() {
-    set({ riskModal: null });
-  },
-
-  closeRiskModalIf(id) {
-    set((state) => (state.riskModal?.id === id ? { riskModal: null } : state));
-  },
-
-  openCleanModal(modal) {
-    set({ cleanModal: { ...(modal ?? {}), open: true } });
-  },
-
-  closeCleanModal() {
-    set({ cleanModal: null });
-  },
-
-  setSnapshot(snap) {
-    set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) }));
-  },
+  closeRiskModal() { set({ riskModal: null }); },
+  closeRiskModalIf(id) { set((state) => (state.riskModal?.id === id ? { riskModal: null } : state)); },
+  openCleanModal(modal) { set({ cleanModal: { ...(modal ?? {}), open: true } }); },
+  closeCleanModal() { set({ cleanModal: null }); },
+  setSnapshot(snap) { set((state) => ({ snapshot: resolveNextSnapshotByRev(state.snapshot, snap) })); },
 
   setPreflightFromEvent(report) {
     // 仅推进事件代际号（不破坏正在进行的 refreshPreflight 的 checking 复位与 Toast）

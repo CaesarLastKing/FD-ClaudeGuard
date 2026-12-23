@@ -13,6 +13,7 @@ import {
   SECURITY_POLICY_OVERVIEW_TITLE,
 } from "@/components/settings/securityPolicies";
 import { ipc } from "@/lib/ipc";
+import { buildKillClaudeToast } from "@/stores/guardHelpers";
 import {
   OFFICIAL_AUTHOR_X_HANDLE,
   OFFICIAL_AUTHOR_X_URL,
@@ -133,6 +134,8 @@ export function SettingsModal() {
   const openCleanModal = useGuardStore((s) => s.openCleanModal);
   const refreshPreflight = useGuardStore((s) => s.refreshPreflight);
   const refreshStartupAudit = useGuardStore((s) => s.refreshStartupAudit);
+  const releasingKillswitch = useGuardStore((s) => s.releasingKillswitch);
+  const releaseKillswitch = useGuardStore((s) => s.releaseKillswitch);
   const pushToast = useGuardStore((s) => s.pushToast);
   const networkRescueAlert = useGuardStore((s) => s.networkRescueAlert);
   const setNetworkRescueAlert = useGuardStore((s) => s.setNetworkRescueAlert);
@@ -303,7 +306,7 @@ export function SettingsModal() {
 
   const busy = busyKey !== null;
   const appVersionLabel =
-    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.5.27";
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? `v${__APP_VERSION__}` : "v0.5.28";
 
   const showPopover = (el: HTMLElement, title: string, body: string) => {
     const rect = el.getBoundingClientRect();
@@ -560,11 +563,7 @@ export function SettingsModal() {
         primaryLabel: "暂不解除，保持保护",
         onPrimary: () => {},
         dangerLabel: "忽略风险，强制解除",
-        onDanger: async () => {
-          const ks = await ipc.forceReleaseKillswitch(true);
-          pushToast("已解除防火墙熔断", ks.reason, "info");
-          void refreshPreflight(true);
-        },
+        onDanger: async () => { await releaseKillswitch(); },
       });
     } else {
       setBusyKey("killswitch");
@@ -684,14 +683,12 @@ export function SettingsModal() {
     setBusyKey("kill");
     try {
       const rep = await ipc.killClaudeProcesses(true);
-      pushToast("已完成应急清理", rep.message, "ok");
+      const toast = buildKillClaudeToast(rep, "已完成应急清理");
+      pushToast(toast.title, toast.body, toast.type);
       void refreshPreflight(true);
       void useGuardStore.getState().refreshAccountAudit(true);
-    } catch (err) {
-      pushToast("强制退出失败", String(err), "danger");
-    } finally {
-      setBusyKey(null);
-    }
+    } catch (err) { pushToast("强制退出失败", String(err), "danger"); }
+    finally { setBusyKey(null); }
   };
 
   const handleManualBackup = async () => {
@@ -1310,11 +1307,11 @@ export function SettingsModal() {
                         <button
                           type="button"
                           data-testid="btn-settings-killswitch"
-                          disabled={busy}
+                          disabled={busy || releasingKillswitch}
                           className={snapshot.killSwitchActive ? "guard-btn guard-btn-flat" : "guard-btn-danger-hero"}
                           onClick={() => void handleToggleKillswitch()}
                         >
-                          {busyKey === "killswitch" && <Loader2 size={12.5} className="guard-spin" />}
+                          {(busyKey === "killswitch" || releasingKillswitch) && <Loader2 size={12.5} className="guard-spin" />}
                           <span>{snapshot.killSwitchActive ? "解除熔断保护" : "手动触发熔断"}</span>
                         </button>
                       </div>

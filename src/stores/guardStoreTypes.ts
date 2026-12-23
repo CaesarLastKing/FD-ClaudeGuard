@@ -42,6 +42,7 @@ export interface GuardStore {
   fixingItemId: string | null;
   launching: boolean;
   exitingClaude: boolean;
+  releasingKillswitch: boolean;
   switchingNodeName: string | null;
   retestingCurrentNode: boolean;
   verifyingAgyNode: boolean;
@@ -80,6 +81,7 @@ export interface GuardStore {
   oneClickFixAll: () => Promise<void>;
   safeLaunchClaude: () => Promise<void>;
   safeExitClaude: () => Promise<void>;
+  releaseKillswitch: () => Promise<boolean>;
   refreshNodes: (force?: boolean) => Promise<boolean>;
   retestCurrentLockedNode: () => Promise<boolean>;
   verifyAgyForCurrentNode: (force?: boolean, silent?: boolean) => Promise<boolean>;
@@ -91,7 +93,7 @@ export interface GuardStore {
   cancelDeepNodeAudit: () => Promise<void>;
   setDeepAuditFromEvent: (progress: DeepAuditProgress) => void;
   switchNode: (name: string, forceIgnoreRisk?: boolean) => Promise<void>;
-  updateConfig: (patch: AppConfigPatch, toastLabel?: string) => Promise<void>;
+  updateConfig: (patch: AppConfigPatch, toastLabel?: string) => Promise<boolean>;
   setActiveTab: (tab: NavTab) => void;
   setAuditSubTab: (sub: AuditSubTab) => void;
   setNodesSubTab: (sub: "quality" | "traffic") => void;

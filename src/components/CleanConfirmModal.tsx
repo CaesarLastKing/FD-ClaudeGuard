@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Check, Loader2, ShieldCheck, User, X } from "lucide-react";
 import { ThinScrollArea } from "@/components/ThinScrollArea";
 import { ipc } from "@/lib/ipc";
+import { buildCleanSuccessToastBody } from "@/stores/guardHelpers";
 import { useGuardStore } from "@/stores/guardStore";
 import type { CleanupPlanPreview } from "@/types/guard";
 
@@ -129,34 +130,25 @@ export function CleanConfirmModal() {
         modal.sourceLabel?.includes("清理恢复") || modal.sourceLabel?.includes("环境维护")
       );
       close();
+      const body = buildCleanSuccessToastBody(info, skipBackup);
       if (skipBackup) {
-        pushToast(
-          "已完成无痕彻底清理",
-          "已按勾选项彻底洗净旧号登录态与设备指纹，未在磁盘保留凭据明文 ZIP 备份。",
-          "ok",
-          { durationMs: 6500 }
-        );
+        pushToast("已完成无痕彻底清理", body, "ok", { durationMs: 6500 });
       } else {
-        pushToast(
-          "已完成原子备份并按勾选项清理",
-          `已归档至 ${info.fileName}（${info.sizeLabel}），未勾选项与受保护项（程序本体 / VM 镜像）保持 100% 完好。`,
-          "ok",
-          {
-            durationMs: 6500,
-            action: fromMaintain
-              ? {
-                  label: "打开所在文件夹",
-                  onClick: () =>
-                    void ipc
-                      .openFileFolder(info.fullPath)
-                      .catch((err) => pushToast("打开文件夹失败", String(err), "danger")),
-                }
-              : {
-                  label: "前往清理恢复查看快照",
-                  onClick: () => openSettingsModal("recovery"),
-                },
-          }
-        );
+        pushToast("已完成原子备份并按勾选项清理", body, "ok", {
+          durationMs: 6500,
+          action: fromMaintain
+            ? {
+                label: "打开所在文件夹",
+                onClick: () =>
+                  void ipc
+                    .openFileFolder(info.fullPath)
+                    .catch((err) => pushToast("打开文件夹失败", String(err), "danger")),
+              }
+            : {
+                label: "前往清理恢复查看快照",
+                onClick: () => openSettingsModal("recovery"),
+              },
+        });
       }
       if (onCompleted) {
         try {

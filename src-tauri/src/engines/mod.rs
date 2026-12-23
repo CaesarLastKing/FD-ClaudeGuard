@@ -1,4 +1,5 @@
 pub mod current_node_probe;
+pub mod domain_c_guards;
 pub mod log_watch;
 pub mod node_lock;
 pub mod single_instance;

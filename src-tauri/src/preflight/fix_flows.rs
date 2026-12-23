@@ -180,8 +180,8 @@ async fn apply_fake_ip_dns_inner(lock_cf_and_stripe: bool, track_as_dns_fix: boo
         return Err("Clash Verge 当前未在线，无法热重载 Fake-IP DNS".into());
     };
 
-    // 2. 落盘前基线捕获与联动快照（profiles/Script.js + profiles.yaml）
-    crate::rollback::capture_clash_rules_baseline_if_needed(&dir);
+    // 2. 落盘前严格基线捕获（A4：基线未存住立即中止）与联动快照（profiles/Script.js + profiles.yaml）
+    crate::rollback::try_capture_clash_rules_baseline_if_needed(&dir)?;
     let saved_cfg = crate::config::load_config(&crate::config::default_config_path());
     let script_snap = FileSnapshot::capture(
         dir.join("profiles").join("Script.js"),
@@ -623,8 +623,10 @@ pub(super) async fn one_click_merged_restart(
             )
             .await;
             ledger.record("node_tun", tun_res.as_ref().is_ok_and(|(_, act_ok)| *act_ok == Some(true)));
-            if tun_res.as_ref().is_ok_and(|(res, _)| res.success) {
-                *current_bundle = run_all_preflight_checks(cfg, bg_claude_procs).await;
+            if let Ok((res, _)) = tun_res {
+                if res.success {
+                    v0528_helpers::apply_fix_result_to_bundle(current_bundle, res);
+                }
             }
         }
     } else if tun_failed {

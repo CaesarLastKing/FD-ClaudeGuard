@@ -4,13 +4,20 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use super::{sanitize_json_value, StructuredLogEntry, DEDUP_WINDOW_SECS, MAX_LOG_FILE_BYTES};
+use super::{
+    sanitize_json_value, StructuredLogEntry, DEDUP_WINDOW_SECS, MAX_LOG_FILE_BYTES, RETENTION_DAYS,
+};
 
 const LOG_CHANNEL_CAPACITY: usize = 2048;
+/// F5：异步日志队列满时的无锁原子丢弃计数，待写线程恢复后补写一条汇总日志
+static ASYNC_QUEUE_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// F6：按目录记录最近一次跨天清理日期的上限（防长期多目录写入导致内存增长）
+const MAX_CLEANUP_DATE_DIRS: usize = 64;
 /// P2-02：单目录最多缓存的待落盘去重汇总条数（有界防 OOM）
 const MAX_PENDING_SUMMARIES_PER_DIR: usize = 128;
 /// P2-02：最多同时维护的待落盘目录桶数量（超出淘汰最老桶，溢出状态仅按原目录隔离保留，严禁跨目录串写）
@@ -58,7 +65,7 @@ pub(super) struct LogRecordPayload {
     pub meta: Option<Value>,
 }
 
-enum LoggerCommand {
+pub(super) enum LoggerCommand {
     /// 异步非阻塞落盘（供生产日志热路径使用，绝不阻塞 tokio 工作线程）
     WriteAsync(LogRecordPayload),
     /// 同步等待落盘并返回结果（供 `write_structured_to_dir` 与单测确定性断言复用同一写线程，零文件竞争）
@@ -81,30 +88,32 @@ struct EvictedDirState {
     last_error: Option<String>,
 }
 
-struct LogWriterState {
+pub(super) struct LogWriterState {
     active: Option<ActiveLogFile>,
     dedup_map: RepeatDedupMap,
     pending_by_dir: HashMap<String, DirPendingSummaries>,
     evicted_by_dir: HashMap<String, EvictedDirState>,
+    last_cleanup_date_by_dir: HashMap<PathBuf, String>,
     dir_order_seq: u64,
     total_evicted_dir_overflow: u64,
     rotate_backoff_until: Option<std::time::Instant>,
 }
 
 impl LogWriterState {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             active: None,
             dedup_map: HashMap::new(),
             pending_by_dir: HashMap::new(),
             evicted_by_dir: HashMap::new(),
+            last_cleanup_date_by_dir: HashMap::new(),
             dir_order_seq: 0,
             total_evicted_dir_overflow: 0,
             rotate_backoff_until: None,
         }
     }
 
-    fn flush_active(&mut self) -> Result<(), String> {
+    pub(super) fn flush_active(&mut self) -> Result<(), String> {
         let flush_err = if let Some(ref mut active) = self.active {
             active.writer.flush().err().map(|e| {
                 (
@@ -166,6 +175,19 @@ impl LogWriterState {
         dir: &Path,
         date_key: &str,
     ) -> Result<&mut ActiveLogFile, String> {
+        self.open_or_rotate_active_at(dir, date_key, chrono::Local::now())
+    }
+
+    fn open_or_rotate_active_at(
+        &mut self,
+        dir: &Path,
+        date_key: &str,
+        now_dt: chrono::DateTime<chrono::Local>,
+    ) -> Result<&mut ActiveLogFile, String> {
+        let crossed_day = self
+            .active
+            .as_ref()
+            .is_some_and(|act| act.dir == dir && act.date_key != date_key);
         let need_reopen = match &self.active {
             Some(act) => act.dir != dir || act.date_key != date_key,
             None => true,
@@ -203,6 +225,26 @@ impl LogWriterState {
         }
 
         fs::create_dir_all(dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
+
+        // F6：长期运行跨天轮转时顺带按保留期清理过期旧日志（同目录每天最多触发一次）
+        let mut retention_removed = 0usize;
+        if crossed_day
+            && self
+                .last_cleanup_date_by_dir
+                .get(dir)
+                .map(String::as_str)
+                != Some(date_key)
+        {
+            retention_removed = super::cleanup_old_logs_in_at(dir, RETENTION_DAYS, now_dt);
+            if self.last_cleanup_date_by_dir.len() >= MAX_CLEANUP_DATE_DIRS
+                && !self.last_cleanup_date_by_dir.contains_key(dir)
+            {
+                self.last_cleanup_date_by_dir.clear();
+            }
+            self.last_cleanup_date_by_dir
+                .insert(dir.to_path_buf(), date_key.to_string());
+        }
+
         let path = dir.join(format!("guard-runtime-{date_key}.jsonl"));
         if let Ok(meta_fs) = fs::metadata(&path) {
             if meta_fs.len() >= MAX_LOG_FILE_BYTES {
@@ -214,12 +256,35 @@ impl LogWriterState {
             .append(true)
             .open(&path)
             .map_err(|e| format!("打开日志文件失败: {e}"))?;
-        let current_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut current_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut writer = BufWriter::with_capacity(8192, file);
+
+        if retention_removed > 0 {
+            let cleanup_entry = StructuredLogEntry {
+                ts: now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
+                level: "INFO".into(),
+                module: "logger".into(),
+                event: "log_retention_cleanup".into(),
+                duration_ms: None,
+                message: format!("跨天轮转自动清理过期历史日志 {retention_removed} 份"),
+                meta: Some(json!({
+                    "removedCount": retention_removed,
+                    "retentionDays": RETENTION_DAYS,
+                })),
+            };
+            if let Ok(mut line) = serde_json::to_string(&cleanup_entry) {
+                line.push('\n');
+                if writer.write_all(line.as_bytes()).is_ok() {
+                    current_bytes = current_bytes.saturating_add(line.len() as u64);
+                }
+            }
+        }
+
         self.active = Some(ActiveLogFile {
             dir: dir.to_path_buf(),
             date_key: date_key.to_string(),
             path,
-            writer: BufWriter::with_capacity(8192, file),
+            writer,
             current_bytes,
         });
         Ok(self.active.as_mut().expect("active log file initialized"))
@@ -565,10 +630,73 @@ impl LogWriterState {
         for dir_str in pending_dirs {
             let _ = self.flush_dir_pending_queue(Path::new(&dir_str), &dir_str, now_dt, &date_key); // swallow-ok: 失败原因已存入该目录 pending_by_dir.last_error 待恢复补写
         }
+        if let Some(target_dir) = only_dir
+            .map(Path::to_path_buf)
+            .or_else(|| self.active.as_ref().map(|a| a.dir.clone()))
+        {
+            self.flush_async_dropped_summary(&target_dir, &date_key, now_dt, &ASYNC_QUEUE_DROPPED);
+        }
+    }
+
+    /// F5：异步队列曾满导致丢弃时，在写线程恢复可写后直接落盘一条汇总日志（不递归调用 logger，写失败归还计数）
+    pub(super) fn flush_async_dropped_summary(
+        &mut self,
+        dir: &Path,
+        date_key: &str,
+        now_dt: chrono::DateTime<chrono::Local>,
+        dropped_counter: &AtomicU64,
+    ) {
+        if dropped_counter.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let dropped = dropped_counter.swap(0, Ordering::AcqRel);
+        if dropped == 0 {
+            return;
+        }
+        let summary = StructuredLogEntry {
+            ts: now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
+            level: "WARN".into(),
+            module: "logger".into(),
+            event: "log_queue_dropped_summary".into(),
+            duration_ms: None,
+            message: format!("异步日志队列满，期间已丢弃 {dropped} 条日志（已恢复写入）"),
+            meta: Some(json!({ "droppedCount": dropped })),
+        };
+        let Ok(mut line) = serde_json::to_string(&summary) else {
+            dropped_counter.fetch_add(dropped, Ordering::Relaxed);
+            return;
+        };
+        line.push('\n');
+        let write_ok = (|| -> Result<(), String> {
+            let active = self.open_or_rotate_active_at(dir, date_key, now_dt)?;
+            active
+                .writer
+                .write_all(line.as_bytes())
+                .map_err(|e| format!("写入队列丢弃汇总失败: {e}"))?;
+            active
+                .writer
+                .flush()
+                .map_err(|e| format!("刷新队列丢弃汇总失败: {e}"))?;
+            active.current_bytes = active.current_bytes.saturating_add(line.len() as u64);
+            Ok(())
+        })();
+        if write_ok.is_err() {
+            // 落盘失败时原子归还计数，待恢复可写后继续补写，绝不丢失或递归写日志
+            dropped_counter.fetch_add(dropped, Ordering::Relaxed);
+            self.active = None;
+        }
     }
 
     fn write_record(&mut self, rec: LogRecordPayload) -> Result<(), String> {
-        let now_dt = chrono::Local::now();
+        self.write_record_with_clock_and_dropped(rec, chrono::Local::now(), &ASYNC_QUEUE_DROPPED)
+    }
+
+    pub(super) fn write_record_with_clock_and_dropped(
+        &mut self,
+        rec: LogRecordPayload,
+        now_dt: chrono::DateTime<chrono::Local>,
+        dropped_counter: &AtomicU64,
+    ) -> Result<(), String> {
         let date_key = now_dt.format("%Y%m%d").to_string();
         let dir_str = rec.dir.to_string_lossy().to_string();
 
@@ -608,6 +736,8 @@ impl LogWriterState {
             return Err(err);
         }
 
+        self.flush_async_dropped_summary(&rec.dir, &date_key, now_dt, dropped_counter);
+
         let entry = StructuredLogEntry {
             ts: now_dt.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
             level: level_up,
@@ -628,7 +758,7 @@ impl LogWriterState {
         line.push('\n');
 
         let first_attempt: Result<(), String> = (|| {
-            let active = self.open_or_rotate_active(&rec.dir, &date_key)?;
+            let active = self.open_or_rotate_active_at(&rec.dir, &date_key, now_dt)?;
             active
                 .writer
                 .write_all(line.as_bytes())
@@ -641,7 +771,7 @@ impl LogWriterState {
             // 若句柄异常（如外部删除/锁定日志文件），释放旧句柄并重新打开写入一次
             self.active = None;
             let retry_res: Result<(), String> = (|| {
-                let active = self.open_or_rotate_active(&rec.dir, &date_key)?;
+                let active = self.open_or_rotate_active_at(&rec.dir, &date_key, now_dt)?;
                 active
                     .writer
                     .write_all(line.as_bytes())
@@ -704,10 +834,25 @@ fn logger_sender() -> &'static SyncSender<LoggerCommand> {
     })
 }
 
+/// F5：非阻塞投递到指定通道；通道满或断开时仅原子累加丢弃计数，绝不阻塞调用方或递归写日志
+pub(super) fn try_send_async_on(
+    tx: &SyncSender<LoggerCommand>,
+    dropped_counter: &AtomicU64,
+    rec: LogRecordPayload,
+) -> bool {
+    match tx.try_send(LoggerCommand::WriteAsync(rec)) {
+        Ok(()) => true,
+        Err(mpsc::TrySendError::Full(_)) | Err(mpsc::TrySendError::Disconnected(_)) => {
+            dropped_counter.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
 /// 非阻塞投递一条日志到专用写线程（供生产热路径使用）
 #[cfg(not(test))]
 pub(super) fn send_async(rec: LogRecordPayload) {
-    let _ = logger_sender().try_send(LoggerCommand::WriteAsync(rec));
+    let _enqueued = try_send_async_on(logger_sender(), &ASYNC_QUEUE_DROPPED, rec);
 }
 
 /// 同步投递并等待落盘结果（供 `write_structured_to_dir` 与单测使用）

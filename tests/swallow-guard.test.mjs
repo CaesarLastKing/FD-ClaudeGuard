@@ -170,3 +170,25 @@ test("updateSwallowBaseline：首次生成；只降不升；--allow-increase 才
     cleanup(dir);
   }
 });
+
+test("E8：swallow-guard 扫描范围覆盖 src-tauri/quota-bridge/src，未登记吞错必须拦截", () => {
+  const { dir, baselinePath } = makeWorkspace(
+    {
+      "src-tauri/src/a.rs": "fn a() {}\n",
+      "src-tauri/quota-bridge/src/main.rs": "fn m() {\n  let _ = do_work();\n  let _ = do_work2();\n}\n",
+    },
+    {
+      "src-tauri/quota-bridge/src/main.rs": 1,
+    }
+  );
+  try {
+    const r = checkSwallowBaseline({ rootDir: dir, baselinePath });
+    assert.equal(r.errors.length, 1);
+    assert.ok(
+      r.errors[0].includes("src-tauri/quota-bridge/src/main.rs") && r.errors[0].includes("超出基线 1"),
+      `quota-bridge 吞错超基线必须拦截，实际=${JSON.stringify(r.errors)}`
+    );
+  } finally {
+    cleanup(dir);
+  }
+});

@@ -401,3 +401,80 @@ fn p1_nd02_grace_recheck_prevents_permanent_blindness_and_clears_on_recovery_or_
         GraceRecheckOutcome::TriggerRecheck { orig_node: US1.to_string() }
     );
 }
+
+#[test]
+fn intentional_switch_covers_fix_tx_and_grace_recheck() {
+    let s = Duration::from_secs;
+    assert!(is_intentional_switch_within_window(s(14), false, None) && !is_intentional_switch_within_window(s(16), false, None));
+    assert!(is_intentional_switch_within_window(s(35), true, None) && is_intentional_switch_within_window(s(35), false, Some(s(11))));
+    assert!(!is_intentional_switch_within_window(s(90), false, Some(s(5))) && !is_intentional_switch_within_window(s(35), false, Some(s(30))));
+}
+
+#[test]
+fn node_geo_switch_tx_tracks_active_without_widening_reload_grace() {
+    let _serial = GLOBAL_SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_temporary_fallback_restore_if("fallback-probe");
+    let prev_rl = FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst);
+    let guard = begin_fix_node_switch_tx_with_reload_grace(false);
+    assert!(FIX_SWITCH_TX_ACTIVE.load(Ordering::SeqCst) >= 1);
+    assert_eq!(FIX_RELOAD_TX_ACTIVE.load(Ordering::SeqCst), prev_rl);
+    drop(guard);
+    assert_eq!(FIX_SWITCH_TX_ACTIVE.load(Ordering::SeqCst), 0);
+    assert!(fix_switch_tx_end_slot().lock().unwrap().is_some());
+}
+
+#[test]
+fn unsafe_terminal_nodes_including_pass_are_not_adoptable() {
+    for bad in ["", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "香港 01"] {
+        assert!(!is_adoptable_node(bad), "不应采纳不安全终端节点: {bad}");
+    }
+    assert!(is_adoptable_node("US-Native-01"));
+}
+
+/// B2：深测/DNS 重载失败后回退原节点，仅登记临时恢复豁免（豁免告警与宽限，绝不置主动切换标志、绝不改写锁定值）
+#[test]
+fn b2_temporary_fallback_restore_exempts_alert_without_adopting_lock() {
+    let _serial = GLOBAL_SLOT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_intentional_node_switch_if(US1);
+    clear_intentional_node_switch_if(US2);
+    clear_temporary_fallback_restore_if(US1);
+
+    // 模拟在修复事务内尝试切回锁定节点 US2 失败，随后临时回退到原节点 US1
+    let _tx = begin_fix_node_switch_tx_with_reload_grace(false);
+    record_intentional_node_switch(US2);
+    clear_intentional_node_switch_if(US2);
+    record_temporary_fallback_restore(US1);
+
+    // 1. 临时恢复豁免告警与漂移窗口
+    assert!(is_recent_temporary_fallback_restore(US1));
+    assert!(is_recent_alert_exempt_node_switch(US1));
+    assert!(is_any_recent_intentional_node_switch());
+    assert!(is_internal_reload_exempt());
+
+    // 2. 绝不标记为主动切换，也绝不进入修复事务切换槽
+    assert!(
+        !is_recent_intentional_node_switch(US1),
+        "临时恢复绝不得被视为用户主动切换"
+    );
+    assert_eq!(
+        current_fix_tx_switched_node(),
+        None,
+        "临时恢复绝不得写入 FIX_TX_NODE_SWITCH"
+    );
+
+    // 3. 对账决策必须保持恢复锁定节点 US2，绝不采纳临时回退节点 US1 改锁
+    let all = group(&[US1, US2]);
+    assert_eq!(
+        decide_node_lock(
+            Some(US2),
+            US1,
+            &all,
+            is_recent_intentional_node_switch(US1),
+            false,
+        ),
+        NodeLockDecision::RestoreLocked(US2.to_string())
+    );
+
+    clear_temporary_fallback_restore_if(US1);
+    assert!(!is_recent_temporary_fallback_restore(US1));
+}

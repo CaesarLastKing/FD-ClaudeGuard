@@ -168,9 +168,10 @@ FunctionEnd
     nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$t = Get-ScheduledTask -TaskName FDClaudeGuard_AutoStart -ErrorAction SilentlyContinue; if ($$t -and $$t.State -eq 'Disabled') { try { $$base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64); $$sub = $$base.CreateSubKey('Software\FD Claude Guard'); $$sub.SetValue('AutoStartOptOut', 1, [Microsoft.Win32.RegistryValueKind]::DWord); $$sub.Close(); $$base.Close() } catch {} }"`
     Pop $0
     Pop $1
-    ; 识别是否由新版安装器触发的「升级前先卸旧」（祖先进程含 FD Claude Guard*setup*.exe）：
-    ; 升级场景下保留用户 Claude Code statusLine 配置且不弹卸载提示，仅真正卸载时执行全量清理
-    nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $$PID); for ($$i = 0; $$i -lt 3 -and $$p; $$i++) { $$ppid = $$p.ParentProcessId; if (-not $$ppid) { break }; $$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $$ppid); if ($$p -and $$p.Name -match '(?i)fd.*claude.*guard.*setup.*\.exe') { exit 1 } } } catch {}; exit 0"`
+    ; 识别是否由跨版本安装器触发的「升级/降级前先卸旧」（祖先进程为不同版本的 FD Claude Guard*setup*.exe）：
+    ; 同版本安装包维护页选择「卸载」时 Tauri 模板不传 /UPDATE 且父进程版本号与当前 ${VERSION} 相同，必须执行全量清理；
+    ; 仅当祖先安装器版本明确与当前已安装版本 ${VERSION} 不同（跨版本先卸旧）时才保留用户 statusLine 并跳过清理
+    nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $$cur = ('${VERSION}' -replace '^v','').Trim(); if ($$cur -match '^(\d+\.\d+\.\d+)\.0$$') { $$cur = $$Matches[1] }; $$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $$PID); for ($$i = 0; $$i -lt 3 -and $$p; $$i++) { $$ppid = $$p.ParentProcessId; if (-not $$ppid) { break }; $$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $$ppid); if ($$p -and $$p.Name -match '(?i)fd.*claude.*guard.*setup.*\.exe' -and $$p.ExecutablePath) { $$vi = (Get-Item -LiteralPath $$p.ExecutablePath -ErrorAction SilentlyContinue).VersionInfo; $$pv = ''; if ($$vi) { if ($$vi.ProductVersion) { $$pv = $$vi.ProductVersion.Trim() } elseif ($$vi.FileVersion) { $$pv = $$vi.FileVersion.Trim() } }; $$pv = ($$pv -replace '^v',''); if ($$pv -match '^(\d+\.\d+\.\d+)\.0$$') { $$pv = $$Matches[1] }; if ($$pv -and $$cur -and ($$pv -ne $$cur)) { exit 1 }; exit 0 } } } catch {}; exit 0"`
     Pop $R9
     Pop $1
     ${If} $R9 <> 1

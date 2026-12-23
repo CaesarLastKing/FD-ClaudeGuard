@@ -10,10 +10,9 @@ use std::time::Instant;
 
 use crate::logger;
 use crate::mihomo::{
-    audit_claude_rules, discover_endpoint, extract_proxy_group, fetch_configs, fetch_proxies_raw,
-    fetch_rules_raw, invalidate_verified_node_record, is_deep_audit_running,
-    is_in_place_probe_running, probe_single_node_deep_via_proxy_with_integrity,
-    try_acquire_in_place_probe_lock,
+    audit_claude_rules, commit_staged_deep_node_probe, discover_endpoint, extract_proxy_group,
+    fetch_configs, fetch_proxies_raw, fetch_rules_raw, is_deep_audit_running,
+    is_in_place_probe_running, probe_single_node_deep_staged, try_acquire_in_place_probe_lock,
 };
 
 /// 原地探测返回的结构化结果摘要
@@ -166,21 +165,33 @@ async fn ensure_live_routing_rules_intact(
     Ok(())
 }
 
+/// 纯函数：复核探测完成后的实时选定节点是否仍与探测目标一致（B5：防探测 A 期间切到 B 时写脏 A 的稳定性与缓存）
+pub(crate) fn ensure_probed_node_still_active(
+    expected_node: &str,
+    after_now: Option<&str>,
+) -> Result<(), String> {
+    if after_now.map(str::trim) != Some(expected_node.trim()) {
+        return Err(format!(
+            "探测期间策略组节点已由「{expected_node}」切换为「{}」，已放弃提交本次探测结果以防串节点污染。",
+            after_now.unwrap_or("未知")
+        ));
+    }
+    Ok(())
+}
+
 async fn verify_node_unchanged_after_probe(
     ep: &crate::mihomo::MihomoEndpoint,
     current_node: &str,
     started: Instant,
 ) -> Result<(), String> {
-    let after_now = fetch_proxies_raw(ep)
-        .await
-        .ok()
-        .and_then(|p| extract_proxy_group(&p, "Claude-Fixed").map(|g| g.now));
-    if after_now.as_deref() != Some(current_node) {
-        invalidate_verified_node_record(current_node);
-        let msg = format!(
-            "探测期间策略组节点已由「{current_node}」切换为「{}」，已撤销本次缓存结果以防串节点污染。",
-            after_now.as_deref().unwrap_or("未知")
-        );
+    let after_now = match fetch_proxies_raw(ep).await {
+        Ok(p) => extract_proxy_group(&p, "Claude-Fixed").map(|g| g.now),
+        Err(e) => {
+            logger::log_swallow("current_node_probe", "post_probe_fetch_proxies_failed", &e);
+            None
+        }
+    };
+    if let Err(msg) = ensure_probed_node_still_active(current_node, after_now.as_deref()) {
         logger::log_failure(
             "current_node_probe",
             "post_probe_node_verify",
@@ -297,10 +308,12 @@ pub async fn probe_current_locked_node_in_place() -> Result<CurrentNodeProbeOutc
 
     ensure_live_routing_rules_intact(&ep, &current_node, started).await?;
 
-    invalidate_verified_node_record(&current_node);
-    let rec = probe_single_node_deep_via_proxy_with_integrity(&current_node, mixed_port, true).await;
+    // B5：先执行无副作用纯探测，复核 Claude-Fixed 节点未切换后再提交稳定性历史与磁盘缓存，彻底避免写脏原节点 A
+    let staged = probe_single_node_deep_staged(&current_node, mixed_port, true).await;
 
     verify_node_unchanged_after_probe(&ep, &current_node, started).await?;
+
+    let rec = commit_staged_deep_node_probe(staged);
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let ok = is_probe_result_healthy(
@@ -464,5 +477,16 @@ mod tests {
         hijacked.extend(full_rules);
         let err_hijack = validate_core_routing_rules_intact(&hijacked).unwrap_err();
         assert_eq!(err_hijack.0, "rules_missing");
+    }
+
+    #[test]
+    fn b5_ensure_probed_node_still_active_blocks_commit_on_node_switch() {
+        assert!(super::ensure_probed_node_still_active("US-Node-A", Some("US-Node-A")).is_ok());
+        assert!(super::ensure_probed_node_still_active("US-Node-A", Some("  US-Node-A  ")).is_ok());
+        let err_switched =
+            super::ensure_probed_node_still_active("US-Node-A", Some("JP-Node-B")).unwrap_err();
+        assert!(err_switched.contains("US-Node-A"));
+        assert!(err_switched.contains("JP-Node-B"));
+        assert!(super::ensure_probed_node_still_active("US-Node-A", None).is_err());
     }
 }

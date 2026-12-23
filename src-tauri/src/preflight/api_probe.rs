@@ -202,10 +202,29 @@ fn classify_http_response(resp: &HttpProbeResponse, attempt: usize) -> (&'static
             },
         );
     }
+    if code == 403 {
+        return (
+            "http_unexpected_status",
+            RoundControl::Finish {
+                value: (false, false, "请求被拒 (HTTP 403)".into()),
+                final_reason: "http_unexpected_status",
+                last_real_error: Some("http_unexpected_status"),
+            },
+        );
+    }
+    if code == 451 {
+        return (
+            "http_unavailable_legal",
+            RoundControl::Finish {
+                value: (false, false, "请求被拒 (HTTP 451)".into()),
+                final_reason: "http_unavailable_legal",
+                last_real_error: Some("http_unavailable_legal"),
+            },
+        );
+    }
     let reason = match code {
         429 => "http_rate_limited",
         407 => "http_proxy_auth",
-        451 => "http_unavailable_legal",
         _ => "http_unexpected_status",
     };
     (

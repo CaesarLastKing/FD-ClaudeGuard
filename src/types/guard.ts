@@ -517,14 +517,14 @@ export interface BackupInfo {
   createdTs?: number;
   sizeBytes: number;
   sizeLabel: string;
+  skippedBudgetFiles?: number;
+  notice?: string;
 }
-
 export interface DiagnosticBundleResult {
   zipPath: string;
   promptMarkdown: string;
   manifestMagic: number;
 }
-
 export interface FeedbackReportResult {
   ticketId: string;
   createdAt: string;

@@ -1,3 +1,6 @@
+mod cowork_guard;
+mod restore_ops;
+
 use crate::config::AppConfig;
 use crate::process::{kill_claude_process_tree, list_claude_processes};
 use crate::protocol::{
@@ -87,6 +90,10 @@ pub struct BackupInfo {
     pub created_ts: i64,
     pub size_bytes: u64,
     pub size_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_budget_files: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,6 +511,8 @@ pub fn list_backups_in(dir: &Path) -> Vec<BackupInfo> {
             created_ts,
             size_bytes,
             size_label: format_size(size_bytes),
+            skipped_budget_files: None,
+            notice: None,
         });
     }
     // 严格按实际创建/修改时间戳降序排列（同毫秒按文件名兜底）
@@ -570,16 +579,6 @@ pub fn clear_all_backups_in(dir: &Path) -> Result<usize, String> {
         Some(serde_json::json!({ "removedCount": removed })),
     );
     Ok(removed)
-}
-
-fn prune_old_backups(dir: &Path, keep: usize) {
-    let list = list_backups_in(dir);
-    if list.len() <= keep {
-        return;
-    }
-    for old in list.iter().skip(keep) {
-        crate::cmd_obs::swallow_io("maintenance", "prune_old_backups", "remove_file", fs::remove_file(&old.full_path));
-    }
 }
 
 fn format_size(bytes: u64) -> String {
@@ -1719,38 +1718,7 @@ pub fn create_snapshot_zip_with_roots(
     create_snapshot_zip_for_categories(bdir, kind, roots, None)
 }
 
-/// 按可选分类集合原子创建 ZIP 快照（仅打包 `will_backup == true` 且非受保护文件，流式写入零 OOM）
-/// RAII 临时文件守卫：未 commit 前提前返回/错误时自动删除残留 `.tmp`
-struct TempFileGuard(Option<PathBuf>);
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
-    }
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            crate::cmd_obs::swallow_io("maintenance", "tempdir_guard_drop", "remove_file", fs::remove_file(p));
-        }
-    }
-}
-
-/// RAII 临时目录守卫：无论解压或写回成功与否，退出作用域均安全清理 `.restore-staging-*`（绝不沿 NTFS Junction 递归删外部文件）
-struct TempDirGuard(PathBuf);
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if let Ok(meta) = fs::symlink_metadata(&self.0) {
-            if crate::config::is_reparse_or_symlink_meta(&meta) {
-                return;
-            }
-        }
-        crate::cmd_obs::swallow("maintenance", "tempdir_guard_drop", "remove_dir_contents_safe", crate::config::remove_dir_contents_safe(&self.0));
-        crate::cmd_obs::swallow_io("maintenance", "tempdir_guard_drop", "remove_dir", fs::remove_dir(&self.0));
-    }
-}
+use restore_ops::{TempDirGuard, TempFileGuard};
 
 static RESTORE_STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -1785,8 +1753,15 @@ fn create_snapshot_zip_for_categories(
     roots: &ClaudeDataRoots,
     selected_categories: Option<&std::collections::HashSet<String>>,
 ) -> Result<BackupInfo, String> {
-    create_snapshot_zip_for_categories_inner(bdir, kind, roots, selected_categories)
-        .map(|(info, _)| info)
+    create_snapshot_zip_for_categories_inner(
+        bdir,
+        kind,
+        roots,
+        selected_categories,
+        &[],
+        restore_ops::ZipArchiveBudget::default(),
+    )
+    .map(|o| o.info)
 }
 
 fn create_snapshot_zip_for_categories_inner(
@@ -1794,7 +1769,9 @@ fn create_snapshot_zip_for_categories_inner(
     kind: &str,
     roots: &ClaudeDataRoots,
     selected_categories: Option<&std::collections::HashSet<String>>,
-) -> Result<(BackupInfo, std::collections::HashSet<PathBuf>), String> {
+    protected_backup_names: &[&str],
+    budget: restore_ops::ZipArchiveBudget,
+) -> Result<restore_ops::SnapshotArchiveOutcome, String> {
     let started = std::time::Instant::now();
     fs::create_dir_all(bdir)
         .map_err(|e| crate::cmd_obs::errm("maintenance", "create_snapshot_zip_for_categories_inner", format!("[{FD_ERR_BACKUP_TX}] 创建备份目录失败: {e}")))?;
@@ -1802,58 +1779,9 @@ fn create_snapshot_zip_for_categories_inner(
     let (entries, protected_reasons) = scan_all_claude_roots(roots);
     let scan_ms = started.elapsed().as_millis() as u64;
 
-    // BAN-02：凡包含登录鉴权/指纹的快照（无论 clean / manual / pre-restore），统一扫描日志尾段（兼容 >4MB 与转义 JSON）并联动检查审计缓存中的封号实证，防止借 manual 备份还原绕过污染拦截
-    let includes_auth_entries = selected_categories
-        .map(|sel| sel.contains(CLEAN_CAT_AUTH) || sel.contains(CLEAN_CAT_CLI_AUTH))
-        .unwrap_or(true);
-    let log_has_ban = entries.iter().any(|e| {
-        if !matches!(e.disposition, FileDisposition::Category(CLEAN_CAT_LOGS, _)) {
-            return false;
-        }
-        let fname_low = e
-            .abs_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        if fname_low.starts_with("mcp") {
-            return false;
-        }
-        crate::account_audit::local_scan::read_tail_shared(&e.abs_path, 2 * 1024 * 1024)
-            .map(|tail| {
-                let unescaped = tail.replace("\\\"", "\"");
-                unescaped
-                    .lines()
-                    .any(crate::account_audit::disambiguate::is_confirmed_ban_log_line)
-            })
-            .unwrap_or(false)
-    });
-    let cache_has_ban = if includes_auth_entries && bdir == backups_dir() {
-        let local_ctx =
-            crate::account_audit::local_scan::ProfileContext::default_local(None, None, None);
-        let local_probe = crate::account_audit::local_scan::scan_local_profile(&local_ctx);
-        let mut active_orgs: Vec<String> = local_probe.desktop.org_id_prefixes.clone();
-        if let Some(ref o) = local_probe.claude_json.org_uuid_prefix8 {
-            if !active_orgs.iter().any(|x| x.eq_ignore_ascii_case(o)) {
-                active_orgs.push(o.clone());
-            }
-        }
-        crate::account_audit::has_cached_ban_evidence_for_orgs(
-            &crate::account_audit::default_audit_cache_path(),
-            &active_orgs,
-        )
-    } else {
-        false
-    };
-    let is_contaminated = includes_auth_entries && (log_has_ban || cache_has_ban);
-    let effective_kind = if is_contaminated {
-        if kind == "clean" {
-            "clean-contaminated".to_string()
-        } else {
-            format!("{kind}-contaminated")
-        }
-    } else {
-        kind.to_string()
-    };
+    // BAN-02：凡包含登录鉴权/指纹的快照（无论 clean / manual / pre-restore），统一扫描日志尾段并联动检查审计缓存中的封号实证
+    let (is_contaminated, effective_kind) =
+        restore_ops::detect_snapshot_contamination(bdir, kind, &entries, selected_categories);
 
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
     let file_name = format!("claude-backup-{effective_kind}-{ts}.zip");
@@ -1872,6 +1800,10 @@ fn create_snapshot_zip_for_categories_inner(
     let mut skipped_budget_files = 0usize;
     let mut archived_uncompressed_bytes = 0u64;
     let mut archived_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut skipped_budget_non_auth_paths: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    let mut skipped_budget_reasons: std::collections::BTreeSet<restore_ops::ZipBudgetExceededReason> =
+        std::collections::BTreeSet::new();
     let mut msix_pkgs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     // 优先保障核心鉴权与个人 MCP 配置 100% 入包可还原，其次日志/遥测，最后大体积会话流水（同优先级按体积从小到大保留更多会话）
@@ -1886,9 +1818,6 @@ fn create_snapshot_zip_for_categories_inner(
         };
         (prio, entries[idx].size_bytes)
     });
-
-    let total_budget_cap =
-        MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES.saturating_sub(ZIP_BUDGET_SAFETY_HEADROOM_BYTES);
 
     for idx in ordered_indices {
         let e = &entries[idx];
@@ -1910,14 +1839,17 @@ fn create_snapshot_zip_for_categories_inner(
                     .map(|m| m.len())
                     .unwrap_or(e.size_bytes);
                 let is_critical_auth = cid == CLEAN_CAT_AUTH || cid == CLEAN_CAT_CLI_AUTH;
-                let exceeds_budget = actual_len > MAX_ZIP_SINGLE_FILE_BYTES
-                    || total_files.saturating_add(2) >= MAX_ZIP_ENTRIES
-                    || archived_uncompressed_bytes.saturating_add(actual_len) > total_budget_cap;
-                if exceeds_budget {
+                if let Some(reason) = restore_ops::check_zip_budget_exceeded(
+                    budget,
+                    actual_len,
+                    total_files,
+                    archived_uncompressed_bytes,
+                ) {
                     skipped_budget_files += 1;
+                    skipped_budget_reasons.insert(reason);
                     if !is_critical_auth {
-                        // 超出 ZIP 安全解压硬预算的非核心历史流水（如数 GB 的 .jsonl 会话记录）跳过入包防造出无法还原的死包，但允许下游按用户勾选正常清理防连坐
-                        archived_paths.insert(e.abs_path.clone());
+                        // F3：超出 ZIP 预算未备份的非鉴权文件默认保留不删，绝不伪造已归档状态
+                        skipped_budget_non_auth_paths.insert(e.abs_path.clone());
                     }
                     continue;
                 }
@@ -1969,7 +1901,10 @@ fn create_snapshot_zip_for_categories_inner(
     )?;
     tmp_guard.disarm();
 
-    prune_old_backups(bdir, MAX_BACKUP_RETENTION);
+    let mut protected_names: Vec<&str> = Vec::with_capacity(protected_backup_names.len() + 1);
+    protected_names.extend_from_slice(protected_backup_names);
+    protected_names.push(file_name.as_str());
+    restore_ops::prune_old_backups_excluding(bdir, MAX_BACKUP_RETENTION, &protected_names);
 
     let now_dt = chrono::Local::now();
     let size_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
@@ -1979,15 +1914,15 @@ fn create_snapshot_zip_for_categories_inner(
         "snapshot_zip_created",
         Some(started.elapsed().as_millis() as u64),
         format!(
-            "快照打包完成 kind={kind} file={file_name} archived={total_files} skipped_cache={skipped_cache_files} skipped_protected={skipped_protected_files} size={} (scan={}ms total={}ms)",
+            "快照打包完成 kind={kind} file={file_name} archived={total_files} skipped_cache={skipped_cache_files} skipped_protected={skipped_protected_files} skipped_budget={skipped_budget_files} size={} (scan={}ms total={}ms)",
             format_size(size_bytes),
             scan_ms,
             started.elapsed().as_millis()
         ),
         None,
     );
-    Ok((
-        BackupInfo {
+    Ok(restore_ops::SnapshotArchiveOutcome {
+        info: BackupInfo {
             kind: effective_kind.to_string(),
             file_name,
             full_path: final_path.to_string_lossy().to_string(),
@@ -1995,9 +1930,13 @@ fn create_snapshot_zip_for_categories_inner(
             created_ts: now_dt.timestamp_millis(),
             size_bytes,
             size_label: format_size(size_bytes),
+            skipped_budget_files: (skipped_budget_files > 0).then_some(skipped_budget_files),
+            notice: None,
         },
         archived_paths,
-    ))
+        skipped_budget_non_auth_paths,
+        skipped_budget_reasons,
+    })
 }
 
 /// 原子创建带唯一时间戳与来源类型（clean / pre-restore / manual）的 ZIP 快照（向后兼容旧签名）
@@ -2136,8 +2075,8 @@ pub fn backup_and_clean_claude_dirs_selected_with_options(
     skip_backup: bool,
 ) -> Result<BackupInfo, String> {
     let started = std::time::Instant::now();
-    // BAN-02：若当前以管理员权限运行，先静默停止 CoworkVMService 释放关联数据句柄
-    let _ = crate::process::stop_cowork_vm_service_if_elevated();
+    // BAN-02 + F2：提权态静默停服释放句柄，并用 RAII 守卫在成功/失败分支按熔断状态决定是否恢复拉起
+    let _cowork_guard = cowork_guard::acquire_for_cleanup();
     // 循环强杀并等待直至 Claude 进程树归 0（最长 3 秒），防止 Electron/MSIX 句柄未释放导致 Cookies/logs 删除失败
     for attempt in 0..10 {
         let _ = kill_claude_process_tree(false);
@@ -2235,6 +2174,22 @@ pub fn backup_and_clean_with_roots_selected_with_options(
     selected_categories: Option<&[String]>,
     skip_backup: bool,
 ) -> Result<BackupInfo, String> {
+    backup_and_clean_with_roots_selected_with_budget(
+        bdir,
+        roots,
+        selected_categories,
+        skip_backup,
+        restore_ops::ZipArchiveBudget::default(),
+    )
+}
+
+fn backup_and_clean_with_roots_selected_with_budget(
+    bdir: &Path,
+    roots: &ClaudeDataRoots,
+    selected_categories: Option<&[String]>,
+    skip_backup: bool,
+    budget: restore_ops::ZipArchiveBudget,
+) -> Result<BackupInfo, String> {
     let selected_set: std::collections::HashSet<String> = match selected_categories {
         Some(list) if !list.is_empty() => list.iter().cloned().collect(),
         Some(_) => {
@@ -2246,36 +2201,57 @@ pub fn backup_and_clean_with_roots_selected_with_options(
             .collect(),
     };
 
-    let (info, archived_paths) = if skip_backup {
-        (
-            BackupInfo {
-                file_name: "无痕清理（未保留凭据明文 ZIP 备份）".into(),
-                full_path: String::new(),
-                created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                created_ts: chrono::Utc::now().timestamp(),
-                size_bytes: 0,
-                size_label: "0 B".into(),
-                kind: "clean_traceless".into(),
-            },
-            std::collections::HashSet::new(),
-        )
-    } else {
-        create_snapshot_zip_for_categories_inner(bdir, "clean", roots, Some(&selected_set))?
-    };
+    let (mut info, archived_paths, skipped_budget_non_auth_paths, skipped_budget_reasons) =
+        if skip_backup {
+            (
+                BackupInfo {
+                    file_name: "无痕清理（未保留凭据明文 ZIP 备份）".into(),
+                    full_path: String::new(),
+                    created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    created_ts: chrono::Utc::now().timestamp(),
+                    size_bytes: 0,
+                    size_label: "0 B".into(),
+                    kind: "clean_traceless".into(),
+                    skipped_budget_files: None,
+                    notice: None,
+                },
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+                std::collections::BTreeSet::new(),
+            )
+        } else {
+            let outcome = create_snapshot_zip_for_categories_inner(
+                bdir,
+                "clean",
+                roots,
+                Some(&selected_set),
+                &[],
+                budget,
+            )?;
+            (
+                outcome.info,
+                outcome.archived_paths,
+                outcome.skipped_budget_non_auth_paths,
+                outcome.skipped_budget_reasons,
+            )
+        };
 
     let (entries, _) = scan_all_claude_roots(roots);
     let mut removed_files = 0usize;
     let mut freed_bytes = 0u64;
+    let mut preserved_budget_non_auth = 0usize;
     let mut locked_auth_failures: Vec<String> = Vec::new();
     for e in entries {
         if let FileDisposition::Category(cid, will_backup) = e.disposition {
             if selected_set.contains(cid) {
                 let is_critical_auth = cid == CLEAN_CAT_AUTH || cid == CLEAN_CAT_CLI_AUTH;
-                // BUG-P1-18 + ACC-P0-1：非无痕模式下要求备份的文件仅当确实已归档进 ZIP 才允许删除；
-                // 若是核心鉴权/指纹文件被占用导致未能归档或未能删除，必须登记报错，绝不静默跳过报成功！
+                // BUG-P1-18 + ACC-P0-1 + F3：非无痕模式下要求备份的文件仅当确实已归档进 ZIP 才允许删除；
+                // 鉴权类文件未能归档必须报错中止；超预算未备份的非鉴权文件默认保留不删并告知用户。
                 if !skip_backup && will_backup && !archived_paths.contains(&e.abs_path) {
                     if is_critical_auth {
-                        locked_auth_failures.push(format!("{} (被进程占用无法归档)", e.display_hint));
+                        locked_auth_failures.push(format!("{} (未能归档，可能被占用或超预算)", e.display_hint));
+                    } else if skipped_budget_non_auth_paths.contains(&e.abs_path) {
+                        preserved_budget_non_auth += 1;
                     }
                     continue;
                 }
@@ -2312,46 +2288,7 @@ pub fn backup_and_clean_with_roots_selected_with_options(
         }
     }
 
-    // 清理变空的子目录（受保护目录与未勾选目录因为内部仍有文件不会被删除）
-    for target in [
-        roots.classic_roaming.as_deref(),
-        roots.classic_local.as_deref(),
-        roots.telemetry.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        prune_empty_subdirs(target);
-    }
-    for m in &roots.msix_roots {
-        prune_empty_subdirs(&m.roaming);
-        prune_empty_subdirs(&m.local);
-    }
-    for extra in &roots.msix_claude_data {
-        if extra.package_dir_name != "__root_files__" {
-            prune_empty_subdirs(&extra.dir);
-        }
-    }
-    if let Some(dot_claude) = roots
-        .cli_credentials
-        .as_deref()
-        .and_then(|p| p.parent())
-        .or_else(|| roots.cli_backups_dir.as_deref().and_then(|p| p.parent()))
-    {
-        for cli_sub in [
-            "projects",
-            "todos",
-            "plans",
-            "shell-snapshots",
-            "ide",
-            "debug",
-            "cache",
-            "statsig",
-            "session-env",
-        ] {
-            prune_empty_subdirs(&dot_claude.join(cli_sub));
-        }
-    }
+    restore_ops::prune_cleaned_empty_subdirs(roots);
 
     if !locked_auth_failures.is_empty() {
         let preview: Vec<&str> = locked_auth_failures.iter().take(4).map(String::as_str).collect();
@@ -2366,10 +2303,27 @@ pub fn backup_and_clean_with_roots_selected_with_options(
         ));
     }
 
+    if preserved_budget_non_auth > 0 {
+        let notice = restore_ops::build_budget_preserved_notice(
+            preserved_budget_non_auth,
+            &skipped_budget_reasons,
+        );
+        info.skipped_budget_files = Some(preserved_budget_non_auth);
+        info.notice = notice.clone();
+        crate::logger::log_event(
+            "WARN",
+            "maintenance",
+            "cleanup_skipped_budget_files_preserved",
+            None,
+            notice.as_deref().unwrap_or("存在超 ZIP 预算未备份的非鉴权文件已保留"),
+            Some(serde_json::json!({ "preservedCount": preserved_budget_non_auth })),
+        );
+    }
+
     crate::logger::log_info(
         "maintenance",
         format!(
-            "分项清理完成: selected={:?} skip_backup={skip_backup} removed_files={removed_files} freed={}",
+            "分项清理完成: selected={:?} skip_backup={skip_backup} removed_files={removed_files} preserved_budget={preserved_budget_non_auth} freed={}",
             selected_set.iter().collect::<Vec<_>>(),
             format_size(freed_bytes)
         ),
@@ -2686,35 +2640,8 @@ pub fn restore_backup_file(file_name: &str) -> Result<String, String> {
     }
 
     let bdir = backups_dir();
-    let zip_path = bdir.join(file_name);
-    crate::config::ensure_no_reparse_point_in_path(&zip_path, "原子还原备份安全校验")?;
-    if !zip_path.exists() {
-        return Err(crate::cmd_obs::errm("maintenance", "restore_backup_file", format!("[{FD_ERR_BACKUP_TX}] 找不到备份文件: {file_name}")));
-    }
-    if is_backup_zip_contaminated(&zip_path) {
-        return Err(format!(
-            "[{FD_ERR_BACKUP_TX}] 已拦截高危还原：备份快照 {file_name} 创建于封号污染环境（contaminated），直接一键还原会将已封禁账号的 Cookie 与设备指纹写回本机导致新号连坐！如确需提取其中个别个人文件，请在备份文件夹手动解压。"
-        ));
-    }
-
-    let (_, uncompressed_bytes) = verify_zip_integrity(&zip_path)?;
-    check_free_disk_space(&bdir, uncompressed_bytes.saturating_mul(2).saturating_add(16 * 1024 * 1024))?;
-
     let roots = discover_claude_data_roots();
-
-    // 还原前强制先创建「还原前安全点 (pre-restore)」，随时支持反悔回滚（覆盖经典 + MSIX）
-    let safety_point = create_snapshot_zip_with_roots(&bdir, "pre-restore", &roots)?;
-
-    let restored = atomic_extract_and_swap_with_roots(
-        &zip_path,
-        &roots,
-        dirs::data_local_dir().as_deref(),
-    )?;
-
-    Ok(format!(
-        "已自动建立还原前安全点 {}，并原子还原 {restored} 个文件自 {file_name}。",
-        safety_point.file_name
-    ))
+    restore_ops::restore_backup_file_in(&bdir, file_name, &roots, dirs::data_local_dir().as_deref())
 }
 
 /// 先解压到临时目录并校验，全部成功后再安全合并写回目标目录（向后兼容旧签名）
@@ -4498,3 +4425,7 @@ mod s6_classify_tests;
 #[cfg(test)]
 #[path = "cleanup_latch_tests.rs"]
 mod cleanup_latch_tests;
+
+#[cfg(test)]
+#[path = "domain_f_tests.rs"]
+mod domain_f_tests;

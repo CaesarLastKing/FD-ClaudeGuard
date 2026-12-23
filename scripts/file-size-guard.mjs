@@ -203,24 +203,33 @@ export function scanRustFunctions(rawSrc) {
   return assignUniqueFnKeys(results);
 }
 
-/** 剥离 TS/TSX/JS 源码中的注释（保留换行以维持行号），利用 TypeScript 官方词法扫描器保证零误判 */
-function stripTsCommentsPreservingLines(rawSrc) {
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.JSX, rawSrc);
+/** 剥离 TS/TSX/JS 源码中的注释（保留换行以维持行号），基于完整 AST 节点提取注释区间，彻底免疫模板字符串插值/JSX/正则导致的状态漂移 */
+function stripTsCommentsPreservingLines(rawSrc, sf) {
+  const ranges = new Map();
+  const collect = (list) => {
+    if (!list) return;
+    for (const r of list) {
+      const prev = ranges.get(r.pos);
+      if (prev === undefined || r.end > prev) ranges.set(r.pos, r.end);
+    }
+  };
+  const visit = (node) => {
+    collect(ts.getLeadingCommentRanges(rawSrc, node.pos));
+    collect(ts.getTrailingCommentRanges(rawSrc, node.end));
+    for (const child of node.getChildren(sf)) {
+      visit(child);
+    }
+  };
+  visit(sf);
+  if (ranges.size === 0) return rawSrc;
+  const sorted = [...ranges.entries()].sort((a, b) => a[0] - b[0]);
   let out = "";
   let pos = 0;
-  let token = scanner.scan();
-  while (token !== ts.SyntaxKind.EndOfFileToken) {
-    const start = scanner.getTokenPos();
-    const end = scanner.getTextPos();
-    if (
-      token === ts.SyntaxKind.SingleLineCommentTrivia ||
-      token === ts.SyntaxKind.MultiLineCommentTrivia
-    ) {
-      out += rawSrc.slice(pos, start);
-      out += rawSrc.slice(start, end).replace(/[^\n]/g, " ");
-      pos = end;
-    }
-    token = scanner.scan();
+  for (const [start, end] of sorted) {
+    if (start < pos) continue;
+    out += rawSrc.slice(pos, start);
+    out += rawSrc.slice(start, end).replace(/[^\n]/g, " ");
+    pos = end;
   }
   out += rawSrc.slice(pos);
   return out;
@@ -235,9 +244,11 @@ export function scanTsJsFunctions(rawSrc, filePath = "file.tsx") {
     ? ts.ScriptKind.TSX
     : filePath.endsWith(".ts")
       ? ts.ScriptKind.TS
-      : ts.ScriptKind.JS;
+      : filePath.endsWith(".jsx")
+        ? ts.ScriptKind.JSX
+        : ts.ScriptKind.JS;
   const sf = ts.createSourceFile(filePath, rawSrc, ts.ScriptTarget.Latest, true, scriptKind);
-  const noComments = stripTsCommentsPreservingLines(rawSrc);
+  const noComments = stripTsCommentsPreservingLines(rawSrc, sf);
   const rawLines = rawSrc.replace(/\r\n/g, "\n").split("\n");
   const results = [];
 
@@ -309,12 +320,14 @@ export function scanTsJsFunctions(rawSrc, filePath = "file.tsx") {
   return assignUniqueFnKeys(results);
 }
 
-/** 扫描当前工作区生产源码并生成基线快照对象（仅记录超过红线的条目） */
+/** 扫描当前工作区生产源码并生成基线快照对象（仅记录超过红线的条目与存量豁免计数） */
 export function buildFileSizeSnapshot(rootDir, limits = FILE_SIZE_LIMITS) {
   const prodFiles = collectProdSourceFiles(rootDir);
   const files = {};
   const functions = {};
+  const exemptions = {};
   let scannedFnCount = 0;
+  let exemptedFnCount = 0;
 
   for (const rel of prodFiles) {
     const raw = fs.readFileSync(path.join(rootDir, rel), "utf8");
@@ -327,10 +340,17 @@ export function buildFileSizeSnapshot(rootDir, limits = FILE_SIZE_LIMITS) {
 
     const fns = isRs ? scanRustFunctions(raw) : scanTsJsFunctions(raw, rel);
     scannedFnCount += fns.length;
+    let fileExemptions = 0;
     for (const fn of fns) {
-      if (!fn.allowed && fn.lines > limits.fnLines) {
+      if (fn.allowed) {
+        fileExemptions++;
+        exemptedFnCount++;
+      } else if (fn.lines > limits.fnLines) {
         functions[`${rel}::${fn.key}`] = fn.lines;
       }
+    }
+    if (fileExemptions > 0) {
+      exemptions[rel] = fileExemptions;
     }
   }
 
@@ -339,12 +359,14 @@ export function buildFileSizeSnapshot(rootDir, limits = FILE_SIZE_LIMITS) {
       limits: { ...limits },
       files,
       functions,
+      exemptions,
     },
     stats: {
       scannedFileCount: prodFiles.length,
       scannedFnCount,
       oversizedFileCount: Object.keys(files).length,
       oversizedFnCount: Object.keys(functions).length,
+      exemptedFnCount,
     },
   };
 }
@@ -352,7 +374,7 @@ export function buildFileSizeSnapshot(rootDir, limits = FILE_SIZE_LIMITS) {
 /**
  * 执行第 16 维文件与函数体积红线校验：
  * - 未登记基线的新文件/新函数不得超过红线；
- * - 已登记基线的存量超标文件/函数严格「只降不升」；
+ * - 已登记基线的存量超标文件/函数与 too_many_lines 豁免数均严格「只降不升」；
  * - 校验基线自身 limits 字段未被人为调高绕过守卫。
  */
 export function checkFileAndFunctionSizes({
@@ -364,7 +386,7 @@ export function checkFileAndFunctionSizes({
   if (!fs.existsSync(baselinePath)) {
     return {
       errors: [`[FileSize] 缺失基线文件: ${path.relative(rootDir, baselinePath).replace(/\\/g, "/")}`],
-      stats: { scannedFileCount: 0, scannedFnCount: 0, oversizedFileCount: 0, oversizedFnCount: 0 },
+      stats: { scannedFileCount: 0, scannedFnCount: 0, oversizedFileCount: 0, oversizedFnCount: 0, exemptedFnCount: 0 },
     };
   }
 
@@ -374,7 +396,7 @@ export function checkFileAndFunctionSizes({
   } catch (err) {
     return {
       errors: [`[FileSize] 基线文件解析失败: ${err.message}`],
-      stats: { scannedFileCount: 0, scannedFnCount: 0, oversizedFileCount: 0, oversizedFnCount: 0 },
+      stats: { scannedFileCount: 0, scannedFnCount: 0, oversizedFileCount: 0, oversizedFnCount: 0, exemptedFnCount: 0 },
     };
   }
 
@@ -392,12 +414,28 @@ export function checkFileAndFunctionSizes({
     );
   }
 
+  const rawExemptions = baseline?.exemptions;
+  let baseExemptions = {};
+  if (rawExemptions !== undefined) {
+    const validObj =
+      rawExemptions !== null &&
+      typeof rawExemptions === "object" &&
+      !Array.isArray(rawExemptions) &&
+      Object.values(rawExemptions).every((v) => Number.isInteger(v) && v >= 0);
+    if (!validObj) {
+      errors.push("[FileSizeExemption] 基线文件中的 exemptions 必须为合法非负整数映射");
+    } else {
+      baseExemptions = rawExemptions;
+    }
+  }
+
   const baseFiles = baseline?.files || {};
   const baseFns = baseline?.functions || {};
   const prodFiles = collectProdSourceFiles(rootDir);
   let scannedFnCount = 0;
   let oversizedFileCount = 0;
   let oversizedFnCount = 0;
+  let exemptedFnCount = 0;
 
   for (const rel of prodFiles) {
     const raw = fs.readFileSync(path.join(rootDir, rel), "utf8");
@@ -421,8 +459,14 @@ export function checkFileAndFunctionSizes({
 
     const fns = isRs ? scanRustFunctions(raw) : scanTsJsFunctions(raw, rel);
     scannedFnCount += fns.length;
+    let fileExemptions = 0;
     for (const fn of fns) {
-      if (fn.allowed || fn.lines <= limits.fnLines) continue;
+      if (fn.allowed) {
+        fileExemptions++;
+        exemptedFnCount++;
+        continue;
+      }
+      if (fn.lines <= limits.fnLines) continue;
       oversizedFnCount++;
       const fnId = `${rel}::${fn.key}`;
       const allowedBase = baseFns[fnId];
@@ -436,6 +480,14 @@ export function checkFileAndFunctionSizes({
         );
       }
     }
+    if (fileExemptions > 0) {
+      const allowedExBase = Number.isInteger(baseExemptions[rel]) ? baseExemptions[rel] : 0;
+      if (fileExemptions > allowedExBase) {
+        errors.push(
+          `[FileSizeExemption] ${rel} 存在 ${fileExemptions} 处 too_many_lines 豁免（基线 ${allowedExBase} 处；只降不升，禁止新增豁免绕过体积红线）`
+        );
+      }
+    }
   }
 
   return {
@@ -445,6 +497,7 @@ export function checkFileAndFunctionSizes({
       scannedFnCount,
       oversizedFileCount,
       oversizedFnCount,
+      exemptedFnCount,
     },
   };
 }

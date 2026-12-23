@@ -287,10 +287,10 @@ async fn http_status_regression_preserves_original_verdicts_and_separates_attrib
         (200, "", "cloudflare", (true, false, "可达 (TLS 正常 · 无认证响应 HTTP 200 · 非 CF 403)"), "ok"),
         (403, "challenge", "nginx", (false, true, "CF 403 已拉黑 (HTTP 403, server=nginx)"), "cf_403"),
         (403, "", "Cloudflare", (false, true, "CF 403 已拉黑 (HTTP 403, server=cloudflare)"), "cf_403"),
-        (403, "", "Envoy", (true, false, "响应 HTTP 403"), "http_unexpected_status"),
+        (403, "", "Envoy", (false, false, "请求被拒 (HTTP 403)"), "http_unexpected_status"),
         (407, "", "squid", (true, false, "响应 HTTP 407"), "http_proxy_auth"),
         (429, "", "cloudflare", (true, false, "响应 HTTP 429"), "http_rate_limited"),
-        (451, "", "cloudflare", (true, false, "响应 HTTP 451"), "http_unavailable_legal"),
+        (451, "", "cloudflare", (false, false, "请求被拒 (HTTP 451)"), "http_unavailable_legal"),
     ];
     for (code, cf_mit, srv, expected_val, expected_reason) in cases {
         let (out, _, _, sent) = run_scripted(0, 0, vec![ScriptedRound::http(120, code, cf_mit, srv)]).await;
@@ -298,6 +298,11 @@ async fn http_status_regression_preserves_original_verdicts_and_separates_attrib
         assert_eq!(out.value, (expected_val.0, expected_val.1, expected_val.2.into()));
         assert_eq!(out.final_reason, expected_reason);
         assert_ne!(out.final_reason, "connect_error");
+        // node_geo 必须项硬底线：未归类 403 与 451 均不得通过，且提示写明请求被拒而非超时
+        if matches!(code, 403 | 451) && !out.value.1 {
+            assert!(!out.value.0, "HTTP {code} 不得判为可达放行 node_geo");
+            assert!(out.value.2.contains("请求被拒") && !out.value.2.contains("超时"));
+        }
     }
 
     // 502 -> 503 两轮服务端错误回归：保持原代码返回语义并标记 http_server_error_passthrough

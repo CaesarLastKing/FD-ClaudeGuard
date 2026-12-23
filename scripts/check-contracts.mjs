@@ -81,81 +81,184 @@ export function findUnboundedRespTextCalls(rawSrc) {
   return hits;
 }
 
-/** 词法剥离 TS/TSX/JS 注释（可选同时遮蔽字符串/模板字面量），保留换行符以维持精确行号 */
-function maskTsTokensPreservingLines(rawSrc, { maskStrings = false } = {}) {
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.JSX, rawSrc);
-  let out = "";
-  let pos = 0;
-  let token = scanner.scan();
-  while (token !== ts.SyntaxKind.EndOfFileToken) {
-    const start = scanner.getTokenPos();
-    const end = scanner.getTextPos();
-    const isComment =
-      token === ts.SyntaxKind.SingleLineCommentTrivia ||
-      token === ts.SyntaxKind.MultiLineCommentTrivia;
-    const isStringLike =
-      maskStrings &&
-      (token === ts.SyntaxKind.StringLiteral ||
-        token === ts.SyntaxKind.NoSubstitutionTemplateLiteral ||
-        token === ts.SyntaxKind.TemplateHead ||
-        token === ts.SyntaxKind.TemplateMiddle ||
-        token === ts.SyntaxKind.TemplateTail);
-    if (isComment || isStringLike) {
-      out += rawSrc.slice(pos, start);
-      out += rawSrc.slice(start, end).replace(/[^\n]/g, " ");
-      pos = end;
-    }
-    token = scanner.scan();
-  }
-  out += rawSrc.slice(pos);
-  return out;
+/** 按文件扩展名选择精确的 TypeScript ScriptKind 并解析 AST */
+function parseTsSourceFile(rawSrc, relPath = "file.tsx") {
+  const lower = String(relPath || "").toLowerCase();
+  const scriptKind = lower.endsWith(".ts")
+    ? ts.ScriptKind.TS
+    : lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")
+      ? ts.ScriptKind.JS
+      : lower.endsWith(".jsx")
+        ? ts.ScriptKind.JSX
+        : ts.ScriptKind.TSX;
+  return ts.createSourceFile(relPath || "file.tsx", rawSrc, ts.ScriptTarget.Latest, true, scriptKind);
 }
 
+/** 提取静态字符串字面量或无插值模板字面量的文本值 */
+function getStaticStringText(node) {
+  if (!node) return null;
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return node.text;
+  }
+  return null;
+}
+
+/** 判断属性名节点是否为指定静态键名 */
+function matchesPropertyName(nameNode, expected) {
+  if (!nameNode) return false;
+  if (ts.isIdentifier(nameNode) || ts.isStringLiteral(nameNode) || ts.isNoSubstitutionTemplateLiteral(nameNode)) {
+    return nameNode.text === expected;
+  }
+  if (ts.isComputedPropertyName(nameNode)) {
+    return getStaticStringText(nameNode.expression) === expected;
+  }
+  return false;
+}
+
+/** 解包括号表达式或逗号表达式（如 `(0, eval)(...)`）获取实际被调用表达式 */
+function unwrapCallableExpression(expr) {
+  let cur = expr;
+  while (cur) {
+    if (ts.isParenthesizedExpression(cur)) {
+      cur = cur.expression;
+      continue;
+    }
+    if (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      cur = cur.right;
+      continue;
+    }
+    break;
+  }
+  return cur;
+}
+
+const GLOBAL_EVAL_OWNERS = new Set(["window", "globalThis", "self"]);
+const ASSIGNMENT_OPERATORS = new Set([
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.PlusEqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandEqualsToken,
+  ts.SyntaxKind.QuestionQuestionEqualsToken,
+]);
+
 /**
- * 第 20 维静态守卫：前端生产目录 `src/` 除 `src/lib/ipc.ts` 外，禁止直接从 `@tauri-apps/api/core` 导入或裸调用 `invoke(`。
+ * 第 20 维静态守卫（AST 判定）：前端生产目录 `src/` 除 `src/lib/ipc.ts` 外，
+ * 禁止直接从 `@tauri-apps/api/core` 导入或裸调用 `invoke(`。
  */
 export function findDirectTauriInvokeInFrontend(rawSrc, relPath = "") {
   const norm = String(relPath || "").replace(/\\/g, "/");
   if (norm === "src/lib/ipc.ts") return [];
-  const noComments = maskTsTokensPreservingLines(rawSrc, { maskStrings: false });
-  const masked = maskTsTokensPreservingLines(rawSrc, { maskStrings: true });
+  const sf = parseTsSourceFile(rawSrc, norm || "file.tsx");
   const hits = [];
+  const lineOf = (node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
 
-  const importRe =
-    /(?:\bimport\b[\s\S]*?\bfrom\s*["']@tauri-apps\/api\/core["']|\b(?:import|require)\s*\(\s*["']@tauri-apps\/api\/core["']\s*\))/g;
-  let m;
-  while ((m = importRe.exec(noComments)) !== null) {
-    const line = noComments.slice(0, m.index).split("\n").length;
-    hits.push({ line, kind: "import_tauri_core", snippet: m[0].trim().slice(0, 80) });
-  }
+  const visit = (node) => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+      if (getStaticStringText(node.moduleSpecifier) === "@tauri-apps/api/core") {
+        hits.push({
+          line: lineOf(node),
+          kind: "import_tauri_core",
+          snippet: node.getText(sf).trim().slice(0, 80),
+        });
+      }
+    } else if (ts.isExternalModuleReference(node)) {
+      if (getStaticStringText(node.expression) === "@tauri-apps/api/core") {
+        hits.push({
+          line: lineOf(node),
+          kind: "import_tauri_core",
+          snippet: node.getText(sf).trim().slice(0, 80),
+        });
+      }
+    } else if (ts.isCallExpression(node)) {
+      const callee = unwrapCallableExpression(node.expression);
+      const isDynImport = callee.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(callee) && callee.text === "require";
+      if ((isDynImport || isRequire) && node.arguments.length > 0) {
+        if (getStaticStringText(node.arguments[0]) === "@tauri-apps/api/core") {
+          hits.push({
+            line: lineOf(node),
+            kind: "import_tauri_core",
+            snippet: node.getText(sf).trim().slice(0, 80),
+          });
+        }
+      } else if (ts.isIdentifier(callee) && callee.text === "invoke") {
+        hits.push({
+          line: lineOf(node),
+          kind: "direct_invoke",
+          snippet: node.getText(sf).trim().slice(0, 80),
+        });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
 
-  const invokeRe = /(?<![A-Za-z0-9_$.])\binvoke\s*(?:<[^>\n]*>)?\s*\(/g;
-  while ((m = invokeRe.exec(masked)) !== null) {
-    const line = masked.slice(0, m.index).split("\n").length;
-    hits.push({ line, kind: "direct_invoke", snippet: m[0].trim() });
-  }
+  visit(sf);
   return hits.sort((a, b) => a.line - b.line);
 }
 
 /**
- * 第 21 维静态守卫：前端生产目录 `src/` 永久禁止 `dangerouslySetInnerHTML`、`.innerHTML =`、`eval(`、`new Function(`。
+ * 第 21 维静态守卫（AST 判定）：前端生产目录 `src/` 永久禁止 `dangerouslySetInnerHTML`、`.innerHTML =`、`eval(`、`new Function(`。
  */
-export function findUnsafeDomOrEvalInFrontend(rawSrc) {
-  const masked = maskTsTokensPreservingLines(rawSrc, { maskStrings: true });
+export function findUnsafeDomOrEvalInFrontend(rawSrc, relPath = "file.tsx") {
+  const sf = parseTsSourceFile(rawSrc, relPath);
   const hits = [];
-  const patterns = [
-    { kind: "dangerouslySetInnerHTML", re: /\bdangerouslySetInnerHTML\b/g },
-    { kind: "innerHTML_assign", re: /\.innerHTML\s*=/g },
-    { kind: "eval_call", re: /(?<![A-Za-z0-9_$.])\beval\s*\(/g },
-    { kind: "new_Function", re: /\bnew\s+Function\s*\(/g },
-  ];
-  for (const { kind, re } of patterns) {
-    let m;
-    while ((m = re.exec(masked)) !== null) {
-      const line = masked.slice(0, m.index).split("\n").length;
-      hits.push({ line, kind, snippet: m[0].trim() });
+  const lineOf = (node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+
+  const visit = (node) => {
+    if (ts.isJsxAttribute(node) && ts.isIdentifier(node.name) && node.name.text === "dangerouslySetInnerHTML") {
+      hits.push({ line: lineOf(node), kind: "dangerouslySetInnerHTML", snippet: "dangerouslySetInnerHTML" });
+    } else if (
+      (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) &&
+      matchesPropertyName(node.name, "dangerouslySetInnerHTML")
+    ) {
+      hits.push({ line: lineOf(node), kind: "dangerouslySetInnerHTML", snippet: "dangerouslySetInnerHTML" });
+    } else if (ts.isBinaryExpression(node) && ASSIGNMENT_OPERATORS.has(node.operatorToken.kind)) {
+      const left = node.left;
+      const isDotInnerHtml = ts.isPropertyAccessExpression(left) && left.name.text === "innerHTML";
+      const isBracketInnerHtml =
+        ts.isElementAccessExpression(left) && getStaticStringText(left.argumentExpression) === "innerHTML";
+      if (isDotInnerHtml || isBracketInnerHtml) {
+        hits.push({
+          line: lineOf(node),
+          kind: "innerHTML_assign",
+          snippet: `${left.getText(sf).trim()} ${node.operatorToken.getText(sf)}`,
+        });
+      }
+    } else if (ts.isCallExpression(node)) {
+      const callee = unwrapCallableExpression(node.expression);
+      const isDirectEval = ts.isIdentifier(callee) && callee.text === "eval";
+      const isGlobalEval =
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        GLOBAL_EVAL_OWNERS.has(callee.expression.text) &&
+        callee.name.text === "eval";
+      if (isDirectEval || isGlobalEval) {
+        hits.push({
+          line: lineOf(node),
+          kind: "eval_call",
+          snippet: node.getText(sf).trim().slice(0, 80),
+        });
+      }
+    } else if (ts.isNewExpression(node)) {
+      const callee = unwrapCallableExpression(node.expression);
+      const isDirectFn = ts.isIdentifier(callee) && callee.text === "Function";
+      const isGlobalFn =
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        GLOBAL_EVAL_OWNERS.has(callee.expression.text) &&
+        callee.name.text === "Function";
+      if (isDirectFn || isGlobalFn) {
+        hits.push({
+          line: lineOf(node),
+          kind: "new_Function",
+          snippet: node.getText(sf).trim().slice(0, 80),
+        });
+      }
     }
-  }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
   return hits.sort((a, b) => a.line - b.line);
 }
 
@@ -995,7 +1098,7 @@ for (const f of tsFiles) {
       `[FrontendIpcBoundaryGuard] ${rel}:${hit.line} 禁止在 src/lib/ipc.ts 之外直接导入 @tauri-apps/api/core 或调用 invoke (${hit.snippet})`
     );
   }
-  for (const hit of findUnsafeDomOrEvalInFrontend(raw)) {
+  for (const hit of findUnsafeDomOrEvalInFrontend(raw, rel)) {
     errors.push(
       `[FrontendUnsafeDomEvalGuard] ${rel}:${hit.line} 禁止使用不安全 DOM/动态执行原语 ${hit.kind} (${hit.snippet})`
     );

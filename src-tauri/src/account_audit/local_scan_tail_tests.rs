@@ -91,10 +91,16 @@ fn r2_p0_4_rfc3339_utc_z_portal_timestamp_not_shifted_by_local_tz() {
         "test",
     )
     .unwrap();
-    let summary2 = scan_desktop_logs(&[DesktopDataRoot {
-        kind: "Test".into(),
-        dir: tmp.path().to_path_buf(),
-    }]);
+    let summary2_now_ms = chrono::DateTime::parse_from_rfc3339("2026-12-07T12:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let summary2 = scan_desktop_logs_at(
+        &[DesktopDataRoot {
+            kind: "Test".into(),
+            dir: tmp.path().to_path_buf(),
+        }],
+        summary2_now_ms,
+    );
     assert_eq!(
         summary2.disconnect_hits, 3,
         "应保留 1006、127.0.0.1:7897 代理重置与单行 PreviewContext 后的无时间戳 ERR_CONNECTION_RESET 共 3 条"
@@ -112,10 +118,16 @@ fn r2_p0_4_rfc3339_utc_z_portal_timestamp_not_shifted_by_local_tz() {
         "test",
     )
     .unwrap();
-    let summary3 = scan_desktop_logs(&[DesktopDataRoot {
-        kind: "Test".into(),
-        dir: tmp.path().to_path_buf(),
-    }]);
+    let summary3_now_ms = chrono::DateTime::parse_from_rfc3339("2026-12-07T12:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let summary3 = scan_desktop_logs_at(
+        &[DesktopDataRoot {
+            kind: "Test".into(),
+            dir: tmp.path().to_path_buf(),
+        }],
+        summary3_now_ms,
+    );
     assert_eq!(
         summary3.disconnect_hits, 1,
         "08:19:28 自愈无 403 的 1006 应自动降级，仅保留 08:25:00 伴随 403 的 1 条"

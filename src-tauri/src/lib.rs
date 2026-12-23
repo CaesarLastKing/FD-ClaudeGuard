@@ -245,47 +245,46 @@ async fn cancel_and_wait_deep_audit_idle() {
     }
 }
 
-/// v0.4.27：构造冷启动检测到残留防火墙阻断规则时的同步熔断态（彻底消除「升级/重启后系统封着网、UI 却显示 12/12 全绿死锁」）
-fn build_residual_firewall_killswitch_state() -> KillSwitchState {
-    KillSwitchState {
-        active: true,
-        rule_name: crate::killswitch::FIREWALL_RULE_NAME.to_string(),
-        target_exe: None,
-        firewall_applied: true,
-        claude_connections_closed: 0,
-        killed_processes: 0,
-        telemetry_cleared_bytes: 0,
-        reason: "检测到上次熔断或升级重启前残留的 Windows 防火墙出站阻断规则仍在生效，已自动同步熔断态；确认网络健康后请点击「解除熔断并放行出站」。".to_string(),
-        updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        firewall_evidence_known: false,
-    }
-}
-
-/// 若系统 Windows Defender 防火墙仍存在本工具永久熔断阻断规则（BlockOut*，严格排除临时 WakeWindow*）但内存熔断态为 false，
-/// 立即同步为熔断态、挂载 Kill-Hold 事务锁并广播至前端
+/// 冷启动防火墙残留自愈与同步：
+/// - 若无进行中唤醒流程且存在残留 `Wake*` 规则，定向清理并复核留痕（清理成功绝不误置永久熔断）；
+/// - 仅当存在永久 `BlockOut*` 规则，或残留 `Wake*` 规则清理失败时，同步熔断态以提供可操作解除入口。
 async fn sync_residual_killswitch_firewall_if_present(app: &AppHandle, state: &AppState) -> bool {
-    let already_active = state
-        .killswitch
-        .read()
-        .map(|k| k.active)
-        .unwrap_or(false);
-    if already_active {
+    if state.killswitch.read().map(|k| k.active).unwrap_or(false) {
         return true;
     }
-    // P1-7：仅检查永久 BlockOut* 规则，排除唤醒临时 WakeWindow* 规则，彻底杜绝冷启动遇 NTP 跳变/唤醒窗口误置永久假熔断死锁
-    let has_residual = tokio::task::spawn_blocking(
-        crate::killswitch::has_active_permanent_block_firewall_rules,
-    )
+    use crate::killswitch::startup_wake_cleanup::{
+        build_residual_firewall_killswitch_state, cleanup_residual_wake_rules_on_startup,
+        StartupWakeCleanupOutcome,
+    };
+    let (wake_outcome, has_permanent) = tokio::task::spawn_blocking(|| {
+        (
+            cleanup_residual_wake_rules_on_startup(),
+            crate::killswitch::has_active_permanent_block_firewall_rules(),
+        )
+    })
     .await
-    .unwrap_or(false);
-    if !has_residual {
+    .unwrap_or_else(|e| {
+        logger::log_failure(
+            "killswitch",
+            "startup_firewall_scan_join_failed",
+            "join_error",
+            None,
+            format!("冷启动防火墙残留扫描线程异常: {e}"),
+            None,
+        );
+        (StartupWakeCleanupOutcome::NoResidualWakeRules, false)
+    });
+    let wake_cleanup_failed = wake_outcome == StartupWakeCleanupOutcome::CleanupFailed;
+    if !has_permanent && !wake_cleanup_failed {
         return false;
     }
-    let ks = build_residual_firewall_killswitch_state();
-    logger::log_warn(
-        "killswitch",
-        "冷启动检测到 Windows 防火墙仍存在残留 FDClaudeGuard_KillSwitch_BlockOut* 阻断规则，已自动拉齐为熔断态以提供「解除熔断并放行出站」入口",
-    );
+    let ks = build_residual_firewall_killswitch_state(wake_cleanup_failed && !has_permanent);
+    if has_permanent {
+        logger::log_warn(
+            "killswitch",
+            "冷启动检测到 Windows 防火墙仍存在残留 FDClaudeGuard_KillSwitch_BlockOut* 阻断规则，已自动拉齐为熔断态以提供「解除熔断并放行出站」入口",
+        );
+    }
     *write_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch") = ks.clone();
     acquire_killswitch_tx_once(app, state, "检测到残留防火墙阻断规则，锁定防复活直到解除熔断");
     let _ = state.snapshot.mutate_and_emit_with_killswitch(app, &ks, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
@@ -1164,10 +1163,11 @@ fn enrich_hud_dock_patch(app: &AppHandle, state: &AppState, patch: &mut AppConfi
     }
 }
 
-async fn update_config_inner_async(
+async fn update_config_core(
     app: AppHandle,
     state: State<'_, AppState>,
     mut patch: AppConfigPatch,
+    caller_tag: &'static str,
 ) -> Result<AppConfig, String> {
     enrich_hud_dock_patch(&app, &state, &mut patch);
     let flags = crate::config::tx::ConfigPostCommitFlags::from_patch(&patch);
@@ -1184,10 +1184,18 @@ async fn update_config_inner_async(
         )
     })
     .await
-    .map_err(|e| crate::cmd_obs::err("update_config_inner_async", format!("配置落盘线程异常: {e}")))?
-    .map_err(|e| crate::cmd_obs::err("update_config_inner_async", e))?;
+    .map_err(|e| crate::cmd_obs::err(caller_tag, format!("配置落盘线程异常: {e}")))?
+    .map_err(|e| crate::cmd_obs::err(caller_tag, e))?;
     apply_committed_config_effects(&app, &state, &updated, flags);
     Ok(updated)
+}
+
+async fn update_config_inner_async(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    patch: AppConfigPatch,
+) -> Result<AppConfig, String> {
+    update_config_core(app, state, patch, "update_config_inner_async").await
 }
 
 /// 唯一窗口级权限隔离守卫：除显式登记的悬浮窗（hud）只读/窗控命令外，
@@ -1204,28 +1212,10 @@ async fn update_config(
     window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, AppState>,
-    mut patch: AppConfigPatch,
+    patch: AppConfigPatch,
 ) -> Result<AppConfig, String> {
     ensure_main_window_caller(&window, "update_config")?;
-    enrich_hud_dock_patch(&app, &state, &mut patch);
-    let flags = crate::config::tx::ConfigPostCommitFlags::from_patch(&patch);
-    let patch_summary = format_config_patch_compact(&patch);
-    let app_for_tx = app.clone();
-    let updated = tokio::task::spawn_blocking(move || {
-        let st = app_for_tx.state::<AppState>();
-        crate::config::tx::commit_config_patch_to_disk(
-            &st.config,
-            &st.config_path,
-            patch,
-            &patch_summary,
-            sync_windows_autostart_task,
-        )
-    })
-    .await
-    .map_err(|e| crate::cmd_obs::err("update_config", format!("配置落盘线程异常: {e}")))?
-    .map_err(|e| crate::cmd_obs::err("update_config", e))?;
-    apply_committed_config_effects(&app, &state, &updated, flags);
-    Ok(updated)
+    update_config_core(app, state, patch, "update_config").await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1637,6 +1627,8 @@ async fn toggle_hud_window(
 
 /// 立即隐藏所有窗口与托盘图标并干净退出进程（若防火墙清理失败则记录告警，绝不静默丢弃错误）
 fn fast_hide_and_exit(app: &AppHandle, should_cleanup_fw: bool, log_msg: &str) {
+    // C1：退出清理前先推进唤醒世代号，中止任何进行中的唤醒预阻断写入，防退出期间补写 WakeWindow* 规则
+    crate::killswitch::bump_wake_rule_generation();
     if should_cleanup_fw {
         if let Err(err) = cleanup_all_guard_firewall_rules() {
             logger::log_event(
@@ -1693,6 +1685,8 @@ fn quit_app(
         if kill_claude_first == Some(true) {
             let _ = kill_claude_process_tree(true); // swallow-ok: 返回 KillReport，已由进程模块自行留痕
         }
+        // C1：清理前先推进唤醒世代号，防止后台唤醒协程在退出清墙期间或之后补写规则
+        crate::killswitch::bump_wake_rule_generation();
         let need_fw_clean = ks_active || has_active_guard_firewall_rules();
         if need_fw_clean {
             if let Err(err) = cleanup_all_guard_firewall_rules() {
@@ -1791,7 +1785,7 @@ async fn run_preflight_checks(
         bundle.detected_landing_sig.as_deref(),
         bundle.detected_org_id.as_deref(),
     );
-    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
+    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot).await;
     let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
     spawn_preflight_resolution_telemetry(&state, &bundle.report, &committed, true);
     apply_post_preflight_runtime_risk(
@@ -1835,7 +1829,7 @@ async fn fix_preflight_item(
     let mut result = exec_res?;
     started_proc_seq.apply_to(&mut result.snapshot);
     crate::engines::node_lock::commit_intentional_lock_if_recent(Some(&app), &state, &result.snapshot.current_node);
-    merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
+    merge_killswitch_and_log_triggers(&state, &mut result.snapshot).await;
     let mut fix_tevs = Vec::new();
     if cfg.telemetry_tool_diag_enabled {
         if let Some(tev) =
@@ -1882,7 +1876,7 @@ async fn one_click_fix_all(
     let mut result = exec_res?;
     started_proc_seq.apply_to(&mut result.snapshot);
     crate::engines::node_lock::commit_intentional_lock_if_recent(Some(&app), &state, &result.snapshot.current_node);
-    merge_killswitch_and_log_triggers(&state, &mut result.snapshot);
+    merge_killswitch_and_log_triggers(&state, &mut result.snapshot).await;
     let mut batch_tevs = Vec::new();
     if cfg.telemetry_tool_diag_enabled {
         if let Some(tev) =
@@ -1951,6 +1945,12 @@ async fn safe_launch_claude(
         logger::log_warn("launch", &msg);
         return Err(crate::cmd_obs::err("safe_launch_claude", msg));
     }
+    let kh_pre = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
+        .snapshot_and_sweep(Instant::now());
+    if let Err(msg) = crate::engines::domain_c_guards::check_safe_launch_tx_lock_guard(&kh_pre) {
+        logger::log_warn("launch", &msg);
+        return Err(crate::cmd_obs::err("safe_launch_claude", msg));
+    }
 
     logger::log_info("launch", "收到安全启动 Claude 请求，正在执行启动前全量二次复核");
     let cfg = state
@@ -1971,7 +1971,7 @@ async fn safe_launch_claude(
         bundle.detected_landing_sig.as_deref(),
         bundle.detected_org_id.as_deref(),
     );
-    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
+    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot).await;
     let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
     spawn_preflight_resolution_telemetry(&state, &bundle.report, &committed, true);
     apply_post_preflight_runtime_risk(
@@ -1983,11 +1983,17 @@ async fn safe_launch_claude(
     )
     .await;
 
-    // 二次复核后再次确认未在复核期间转入熔断
+    // 二次复核后再次确认未在复核期间转入熔断或挂载事务锁
     if state.snapshot.snapshot_clone().kill_switch_active
         || read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active
     {
         let msg = "启动门禁拦截：二次复核期间已触发热熔断，请先排查代理并解除熔断后再启动。".to_string();
+        logger::log_warn("launch", &msg);
+        return Err(crate::cmd_obs::err("safe_launch_claude", msg));
+    }
+    let kh_post = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
+        .snapshot_and_sweep(Instant::now());
+    if let Err(msg) = crate::engines::domain_c_guards::check_safe_launch_tx_lock_guard(&kh_post) {
         logger::log_warn("launch", &msg);
         return Err(crate::cmd_obs::err("safe_launch_claude", msg));
     }
@@ -2337,7 +2343,7 @@ async fn switch_locked_node(
         bundle.detected_landing_sig.as_deref(),
         bundle.detected_org_id.as_deref(),
     );
-    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
+    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot).await;
     let committed = commit_preflight_with_risk_and_telemetry(
         &app,
         &state,
@@ -2836,7 +2842,7 @@ fn spawn_deep_node_audit_task(
                     bundle.detected_landing_sig.as_deref(),
                     bundle.detected_org_id.as_deref(),
                 );
-                merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+                merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot).await;
                 commit_preflight_with_risk_and_telemetry(
                     &app_bg,
                     &st,
@@ -2899,7 +2905,7 @@ async fn retest_current_locked_node(
         bundle.detected_landing_sig.as_deref(),
         bundle.detected_org_id.as_deref(),
     );
-    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
+    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot).await;
     let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, false);
     spawn_preflight_resolution_telemetry(&state, &bundle.report, &committed, true);
     apply_post_preflight_runtime_risk(
@@ -2972,7 +2978,7 @@ async fn reset_node_drift_baseline(
         bundle.detected_landing_sig.as_deref(),
         bundle.detected_org_id.as_deref(),
     );
-    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
+    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot).await;
     let committed = commit_preflight_bundle(&app, &state, &bundle.report, bundle.snapshot, true);
     spawn_preflight_resolution_telemetry(&state, &bundle.report, &committed, true);
     apply_post_preflight_runtime_risk(
@@ -3146,16 +3152,12 @@ fn release_kill_hold_cmd(
     state: State<'_, AppState>,
 ) -> Result<KillHoldSnapshot, String> {
     ensure_main_window_caller(&window, "release_kill_hold_cmd")?;
-    // 熔断激活期间或备份/还原事务锁持有期间，严禁外部单独拆掉盯防锁
+    // 熔断激活期间或备份/还原事务锁持有期间，严禁外部单独拆掉盯防锁（单次加锁返回准确 active / txLocked）
     let ks_active = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch").active;
-    let tx_locked = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
-        .snapshot_and_sweep(Instant::now())
-        .tx_locked;
-    if ks_active || tx_locked {
-        return Ok(
-            write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
-                .snapshot_and_sweep(Instant::now()),
-        );
+    let cur_snap = write_rwlock_recover(&state.kill_hold, "kill_hold", "AppState.kill_hold")
+        .snapshot_and_sweep(Instant::now());
+    if ks_active || cur_snap.tx_locked {
+        return Ok(cur_snap);
     }
     Ok(release_kill_hold_internal(
         &app,
@@ -3268,7 +3270,7 @@ async fn force_release_killswitch(
                 .unwrap_or(0);
             let mut bundle = run_all_preflight_checks(&cfg, cur_procs).await;
             started_proc_seq.apply_to(&mut bundle.snapshot);
-            merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+            merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot).await;
             // 显式豁免 apply_post_preflight_runtime_risk：用户刚二次确认强制解除熔断，异步复检仅刷新快照与恢复回执，禁止当场重锁死循环
             let committed = commit_preflight_bundle(&app_recheck, &st, &bundle.report, bundle.snapshot, false);
             spawn_preflight_resolution_telemetry(&st, &bundle.report, &committed, true);
@@ -3761,7 +3763,7 @@ async fn confirm_primary_org_binding(
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&updated_cfg, bg_procs).await;
     started_proc_seq.apply_to(&mut bundle.snapshot);
-    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
+    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot).await;
     let cfg_emit = updated_cfg.clone();
     crate::cmd_obs::swallow("lib", "confirm_primary_org_binding", "guard://config-changed", app.emit("guard://config-changed", cfg_emit));
     commit_preflight_with_risk_and_telemetry(&app, &state, (&bundle.report, bundle.snapshot, true), crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight, Vec::new()).await;
@@ -3801,7 +3803,7 @@ async fn confirm_current_account(
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
     started_proc_seq.apply_to(&mut bundle.snapshot);
-    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
+    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot).await;
     commit_preflight_with_risk_and_telemetry(&app, &state, (&bundle.report, bundle.snapshot, true), crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight, Vec::new()).await;
     Ok(bundle.report)
 }
@@ -3834,7 +3836,7 @@ async fn acknowledge_ban_warn_session(
         .unwrap_or(0);
     let mut bundle = run_all_preflight_checks(&cfg, bg_procs).await;
     started_proc_seq.apply_to(&mut bundle.snapshot);
-    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot);
+    merge_killswitch_and_log_triggers(&state, &mut bundle.snapshot).await;
     commit_preflight_with_risk_and_telemetry(&app, &state, (&bundle.report, bundle.snapshot, true), crate::telemetry::incidents::ResolutionTriggerSource::ManualPreflight, Vec::new()).await;
     Ok(bundle.report)
 }
@@ -4554,16 +4556,20 @@ async fn sync_quota_and_logs_into_snapshot(
     let _ = state.snapshot.mutate_and_emit(app, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
         apply_quota_to_snapshot(snap, quota);
         overlay_live_killswitch_and_kill_hold(state, snap);
-        snap.unread_log_anomalies = stats.total_anomalies;
-        snap.unread_log_critical = stats.critical_count;
-        snap.unread_log_warnings = stats.warning_count;
-        for ev in events.iter().filter(|e| e.anomaly && !e.acked) {
-            if let Some(ref rid) = ev.rule_id {
-                if !snap.triggered_playbook_ids.iter().any(|x| x == rid) {
-                    snap.triggered_playbook_ids.push(rid.clone());
-                }
-            }
-        }
+        crate::engines::domain_c_guards::apply_log_analysis_to_snapshot(snap, &events, &stats);
+    });
+}
+
+/// 复用已完成的日志扫描结果原地更新快照未读计数与守则高亮，避免同轮重复扫盘
+fn apply_precomputed_logs_into_snapshot_in_place(
+    app: &AppHandle,
+    state: &AppState,
+    events: &[LogEvent],
+    stats: &LogStats,
+) {
+    let _ = state.snapshot.mutate_and_emit(app, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
+        overlay_live_killswitch_and_kill_hold(state, snap);
+        crate::engines::domain_c_guards::apply_log_analysis_to_snapshot(snap, events, stats);
     });
 }
 
@@ -4578,19 +4584,7 @@ async fn sync_logs_into_snapshot_in_place(app: &AppHandle, state: &AppState) {
     else {
         return;
     };
-    let _ = state.snapshot.mutate_and_emit(app, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支，返回值仅为最新快照
-        overlay_live_killswitch_and_kill_hold(state, snap);
-        snap.unread_log_anomalies = stats.total_anomalies;
-        snap.unread_log_critical = stats.critical_count;
-        snap.unread_log_warnings = stats.warning_count;
-        for ev in events.iter().filter(|e| e.anomaly && !e.acked) {
-            if let Some(ref rid) = ev.rule_id {
-                if !snap.triggered_playbook_ids.iter().any(|x| x == rid) {
-                    snap.triggered_playbook_ids.push(rid.clone());
-                }
-            }
-        }
-    });
+    apply_precomputed_logs_into_snapshot_in_place(app, state, &events, &stats);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4667,9 +4661,7 @@ fn commit_preflight_bundle(
     committed
 }
 
-fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot) {
-    // P1-01：额度继承与单调 rev 自增统一由 SnapshotStore::commit_replaced 在写锁临界区内完成，
-    // 禁止在写锁外预拷贝旧额度快照，杜绝后台额度刷新或切号清空被进行中的预检旧值倒退覆盖。
+async fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot) {
     {
         let ks = read_rwlock_recover(&state.killswitch, "killswitch", "AppState.killswitch");
         sync_killswitch_state_to_snapshot(snap, &ks);
@@ -4679,25 +4671,14 @@ fn merge_killswitch_and_log_triggers(state: &AppState, snap: &mut GuardSnapshot)
         let hs = kh.snapshot_and_sweep(Instant::now());
         apply_kill_hold_to_snapshot(snap, &hs);
     }
-    let extra = state
-        .injected_logs
-        .read()
-        .map(|v| v.clone())
-        .unwrap_or_default();
-    let acked_ids = state
-        .config
-        .read()
-        .map(|c| c.acked_log_ids.clone())
-        .unwrap_or_default();
-    let (events, stats) = collect_log_analysis_with_acked(&extra, &acked_ids);
-    snap.unread_log_anomalies = stats.total_anomalies;
-    snap.unread_log_critical = stats.critical_count;
-    snap.unread_log_warnings = stats.warning_count;
-    for ev in events.iter().filter(|e| e.anomaly && !e.acked) {
-        if let Some(ref rid) = ev.rule_id {
-            if !snap.triggered_playbook_ids.iter().any(|x| x == rid) {
-                snap.triggered_playbook_ids.push(rid.clone());
-            }
+    let extra = state.injected_logs.read().map(|v| v.clone()).unwrap_or_default();
+    let acked_ids = state.config.read().map(|c| c.acked_log_ids.clone()).unwrap_or_default();
+    match tokio::task::spawn_blocking(move || collect_log_analysis_with_acked(&extra, &acked_ids)).await {
+        Ok((events, stats)) => {
+            crate::engines::domain_c_guards::apply_log_analysis_to_snapshot(snap, &events, &stats);
+        }
+        Err(e) => {
+            logger::log_failure("watchdog", "merge_log_scan_join_failed", "join_error", None, format!("合并快照日志扫描线程异常: {e}"), None);
         }
     }
     // 唯一事件驱动收口：每次自检/修复/巡检完成且必须项全绿（12/12）时，若尚未送达 start 心跳则常驻触发一次（与诊断日志开关解耦）
@@ -4971,10 +4952,18 @@ async fn apply_nd02_switch_action(
     }
 }
 
-/// 拆离至独立单飞异步任务刷新体检并回写 ND-02 漂移告警，绝不在主雷达循环内同步 `.await` 外网体检阻塞热熔断
+/// 拆离至独立单飞异步任务刷新体检并回写 ND-02 漂移告警：先落盘告警快照再尝试抢锁体检，锁忙时绝不丢弃告警
 fn spawn_radar_preflight_refresh_task(app_pf: AppHandle, skip_baseline_overwrite: bool, nd02_warn_owned: Option<String>) {
     tauri::async_runtime::spawn(async move {
         let Some(st) = app_pf.try_state::<AppState>() else { return };
+        let warn_hhmm = chrono::Local::now().format("%H:%M").to_string();
+        if skip_baseline_overwrite {
+            if let Some(ref warn_msg) = nd02_warn_owned {
+                let _ = st.snapshot.mutate_and_emit(&app_pf, |snap| { // swallow-ok: 快照原子更新并推送事件，无失败分支
+                    crate::engines::domain_c_guards::apply_nd02_warn_to_snapshot(snap, warn_msg, &warn_hhmm);
+                });
+            }
+        }
         if let Ok(_gate) = st.preflight_gate.try_lock() {
             let started_proc_seq = mark_preflight_started(&st);
             let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
@@ -4984,23 +4973,14 @@ fn spawn_radar_preflight_refresh_task(app_pf: AppHandle, skip_baseline_overwrite
             if !skip_baseline_overwrite {
                 persist_baseline_if_needed(&st, &bundle.snapshot.current_node, bundle.detected_landing_sig.as_deref(), bundle.detected_org_id.as_deref());
             } else if let Some(ref warn_msg) = nd02_warn_owned {
-                bundle.snapshot.node_drift_warn = true;
-                if bundle.snapshot.health_level == "ok" {
-                    bundle.snapshot.health_level = "warn".into();
-                    bundle.snapshot.status_label = "节点被外部变更".into();
-                }
-                bundle.snapshot.hud_events.insert(0, HudEventLine {
-                    message: warn_msg.clone(),
-                    time: chrono::Local::now().format("%H:%M").to_string(),
-                    level: "warn".into(),
-                    target_tab: "nodes".into(),
-                });
-                bundle.snapshot.hud_events.truncate(4);
+                crate::engines::domain_c_guards::apply_nd02_warn_to_snapshot(&mut bundle.snapshot, warn_msg, &warn_hhmm);
             }
-            merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+            merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot).await;
             let committed = commit_preflight_bundle(&app_pf, &st, &bundle.report, bundle.snapshot, false);
             spawn_preflight_resolution_telemetry(&st, &bundle.report, &committed, false);
             apply_post_preflight_runtime_risk(&app_pf, &st, &bundle.report, committed.clash_online, committed.bg_claude_procs).await;
+        } else if skip_baseline_overwrite && nd02_warn_owned.is_some() {
+            logger::log_info("radar", "ND-02 告警已先写入快照，当前体检锁忙碌跳过重复体检");
         };
     });
 }
@@ -5775,7 +5755,7 @@ fn spawn_background_engines(app: AppHandle) {
                     .read()
                     .map(|c| c.acked_log_ids.clone())
                     .unwrap_or_default();
-                let (events, _) = tokio::task::spawn_blocking(move || {
+                let (events, stats) = tokio::task::spawn_blocking(move || {
                     collect_log_analysis_with_acked(&extra, &acked_ids)
                 })
                 .await
@@ -5786,8 +5766,9 @@ fn spawn_background_engines(app: AppHandle) {
                     .map(|e| e.id.clone())
                     .collect();
                 let new_anomalies: Vec<LogEvent> = events
-                    .into_iter()
+                    .iter()
                     .filter(|e| e.anomaly && !e.acked && !seen_anomaly_ids.contains(&e.id))
+                    .cloned()
                     .collect();
 
                 if !new_anomalies.is_empty() {
@@ -5818,8 +5799,8 @@ fn spawn_background_engines(app: AppHandle) {
                         None,
                     );
                     if has_critical {
-                        // P1-9：锁外扫盘后仅原地局部更新未读日志字段，绝不整包覆写并发快照，再用单飞排队锁触发异步全量体检
-                        sync_logs_into_snapshot_in_place(&app_radar, &state).await;
+                        // C10：直接复用本轮已扫描的 (events, stats) 原地更新快照，不再二次扫盘
+                        apply_precomputed_logs_into_snapshot_in_place(&app_radar, &state, &events, &stats);
 
                         static LOG_CRIT_RECHECK_QUEUED: std::sync::atomic::AtomicBool =
                             std::sync::atomic::AtomicBool::new(false);
@@ -5853,7 +5834,7 @@ fn spawn_background_engines(app: AppHandle) {
                                     bundle.detected_landing_sig.as_deref(),
                                     bundle.detected_org_id.as_deref(),
                                 );
-                                merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+                                merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot).await;
                                 let committed = commit_preflight_bundle(
                                     &app_crit,
                                     &st,
@@ -5873,8 +5854,8 @@ fn spawn_background_engines(app: AppHandle) {
                             });
                         }
                     } else {
-                        // 普通 warn（如 Free/KYC 403、OAuth v2、529 过载、普通断连）：仅原地局部刷新日志未读计数，绝不整包覆写并发快照
-                        sync_logs_into_snapshot_in_place(&app_radar, &state).await;
+                        // C10：复用本轮已扫描的 (events, stats) 原地刷新未读计数，绝不整包覆写并发快照也不二次扫盘
+                        apply_precomputed_logs_into_snapshot_in_place(&app_radar, &state, &events, &stats);
 
                         // ND-03：日志断连突发驱动即时节点探活（仅在非核验、未熔断且 Claude 运行中才记录突发并触发冷却，避免空闲态消耗 45s 冷却）
                         let disconnect_hits = new_anomalies
@@ -7838,6 +7819,7 @@ async fn rollback_single_item_cmd(
     if window.label() != "main" {
         return Err(crate::cmd_obs::err("rollback_single_item_cmd", "安全拦截：仅主控制台窗口允许执行系统回滚操作"));
     }
+    let _gate = state.preflight_gate.lock().await;
     if matches!(
         item_id.as_str(),
         "clash_rules" | "firewall" | "sys_ipv6" | "sys_env" | "claude_settings"
@@ -7883,6 +7865,7 @@ async fn rollback_all_changes_cmd(
     if window.label() != "main" {
         return Err(crate::cmd_obs::err("rollback_all_changes_cmd", "安全拦截：仅主控制台窗口允许执行全量系统撤回"));
     }
+    let _gate = state.preflight_gate.lock().await;
     tokio::task::spawn_blocking(|| ensure_no_running_claude_for_rollback("全量撤回系统防护"))
         .await
         .map_err(|e| crate::cmd_obs::err("rollback_all_changes_cmd", format!("进程门禁检查异常: {e}")))??;
@@ -7916,6 +7899,13 @@ async fn run_network_emergency_rescue_cmd(
     if window.label() != "main" {
         return Err(crate::cmd_obs::err("run_network_emergency_rescue_cmd", "安全拦截：仅主控制台窗口允许执行一键网络急救"));
     }
+    let _gate = crate::engines::domain_c_guards::acquire_preflight_gate_with_timeout(
+        &state.preflight_gate,
+        crate::engines::domain_c_guards::NETWORK_RESCUE_GATE_TIMEOUT,
+        "一键网络急救",
+    )
+    .await
+    .map_err(|e| crate::cmd_obs::err("run_network_emergency_rescue_cmd", e))?;
     tokio::task::spawn_blocking(|| ensure_no_running_claude_for_rollback("一键网络急救"))
         .await
         .map_err(|e| crate::cmd_obs::err("run_network_emergency_rescue_cmd", format!("进程门禁检查异常: {e}")))??;
@@ -8026,7 +8016,7 @@ async fn run_background_preflight_refresh_with_policy(
         bundle.detected_landing_sig.as_deref(),
         bundle.detected_org_id.as_deref(),
     );
-    merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+    merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot).await;
     let committed = commit_preflight_bundle(app, &st, &bundle.report, bundle.snapshot, true);
     spawn_preflight_resolution_telemetry(&st, &bundle.report, &committed, false);
     apply_post_preflight_runtime_risk(
@@ -9192,7 +9182,7 @@ pub fn run() {
                     );
                     let residual_active =
                         sync_residual_killswitch_firewall_if_present(&bg_handle, &st).await;
-                    merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot);
+                    merge_killswitch_and_log_triggers(&st, &mut bundle.snapshot).await;
                     if residual_active {
                         bundle.snapshot.kill_switch_active = true;
                         bundle.snapshot.kill_switch_firewall_applied = None;
@@ -10116,7 +10106,7 @@ mod window_size_tests {
 
     #[test]
     fn v0427_residual_firewall_killswitch_state_marks_active_and_applied() {
-        let ks = super::build_residual_firewall_killswitch_state();
+        let ks = crate::killswitch::startup_wake_cleanup::build_residual_firewall_killswitch_state(false);
         assert!(ks.active);
         assert!(ks.firewall_applied);
         assert_eq!(ks.rule_name, crate::killswitch::FIREWALL_RULE_NAME);

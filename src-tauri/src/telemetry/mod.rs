@@ -42,6 +42,7 @@ pub const FEEDBACK_SUBMIT_COOLDOWN_SECS: i64 = 60;
 
 pub mod diag_trail;
 pub mod incidents;
+mod batch_ops;
 
 static FEEDBACK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static LAST_FEEDBACK_SUCCESS: OnceLock<Mutex<Option<(i64, String)>>> = OnceLock::new();
@@ -472,6 +473,9 @@ fn filter_events_with_quota(
             rem_fail -= 1;
         }
         selected.push(ev);
+        if selected.len() >= batch_ops::MAX_EVENTS_PER_BATCH {
+            break;
+        }
     }
     selected
 }
@@ -996,60 +1000,21 @@ pub async fn flush_telemetry_events_if_enabled(
     // 统一使用 UTC 日期作为日配额窗口，免疫用户切换 Windows 时区导致跨日重置与重复上报
     let today = chrono::Utc::now().format("%Y%m%d").to_string();
     let now_unix = chrono::Utc::now().timestamp();
-
-    let batch = {
-        let Ok(mut store) = dedup_store_mutex().lock() else {
-            return;
-        };
-        filter_events_with_quota(&mut store, candidates, &today, now_unix)
-    };
-
-    if batch.is_empty() {
-        return;
-    }
-
-    let url = format!("{base}/api/v1/telemetry/batch");
-    let body = json!({
-        "install_id_hash": valid_install_id,
-        "app_version": env!("CARGO_PKG_VERSION"),
-        "events": batch,
-    });
-
-    // TELEM-01：仅 HTTP 2xx 且响应体 ok==true 才落盘去重与同步事故账本；采用三态路由，Unknown / Online 失败绝不直连
-    let started = std::time::Instant::now();
     let route_state = direct_fallback::resolve_effective_proxy_route_state(
         snapshot.proxy_route_state,
         snapshot.proxy_state_observed_at_ms,
         crate::state::now_epoch_ms(),
     );
-    let outcome = direct_fallback::post_json_with_privacy_state(
-        &url,
-        &body,
+    batch_ops::flush_batches_over_http(
+        &base,
+        &valid_install_id,
+        cfg.telemetry_tool_diag_enabled,
         route_state,
-        Duration::from_secs(5),
-        Some(telemetry_http_client()),
-        Duration::from_secs(2),
+        candidates,
+        &today,
+        now_unix,
     )
     .await;
-    direct_fallback::log_l2_batch_outcome(&outcome, batch.len(), started.elapsed().as_millis() as u64);
-    if outcome.accepted {
-        let store_snapshot = if let Ok(mut store) = dedup_store_mutex().lock() {
-            commit_reported_events(&mut store, &batch, &today, now_unix);
-            Some(store.clone())
-        } else {
-            None
-        };
-        let tool_diag_on = cfg.telemetry_tool_diag_enabled;
-        let sent_for_ledger = batch.clone();
-        let path_opt = dedup_store_path();
-        crate::cmd_obs::swallow("telemetry", "flush_telemetry_events_if_enabled", "spawn_blocking", tokio::task::spawn_blocking(move || {
-            if let (Some(snap_store), Some(path)) = (store_snapshot, path_opt) {
-                persist_dedup_store_to(&path, &snap_store);
-            }
-            incidents::sync_ledger_after_batch_2xx(tool_diag_on, &sent_for_ledger, now_unix);
-        })
-        .await);
-    }
 }
 
 /// 当前采样周期各端 Claude 活跃标记（网页端 / 桌面客户端 / CLI）
@@ -2016,3 +1981,7 @@ mod quota_tests;
 #[cfg(test)]
 #[path = "id_normalize_tests.rs"]
 mod id_normalize_tests;
+
+#[cfg(test)]
+#[path = "batch_ops_tests.rs"]
+mod batch_ops_tests;

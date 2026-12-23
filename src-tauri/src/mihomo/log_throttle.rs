@@ -200,13 +200,16 @@ pub async fn mihomo_request(
     let ms = t0.elapsed().as_millis() as u64;
     let scope = path_scope(path);
     match &res {
-        Err(e) => failure(
-            "request_failed",
-            error_reason(e),
-            scope,
-            Some(ms),
-            format!("{method} /{scope} 失败: {e}"),
-        ),
+        Err(e) => {
+            super::endpoint_probe::invalidate_discovered_endpoint_cache();
+            failure(
+                "request_failed",
+                error_reason(e),
+                scope,
+                Some(ms),
+                format!("{method} /{scope} 失败: {e}"),
+            );
+        }
         Ok((status, _)) if !(200..300).contains(status) => failure(
             "request_failed",
             "http_status",

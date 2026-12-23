@@ -158,10 +158,18 @@ pub fn cleanup_old_logs() {
 }
 
 pub fn cleanup_old_logs_in(dir: &Path, retention_days: i64) -> usize {
+    cleanup_old_logs_in_at(dir, retention_days, chrono::Local::now())
+}
+
+pub(super) fn cleanup_old_logs_in_at(
+    dir: &Path,
+    retention_days: i64,
+    now_dt: chrono::DateTime<chrono::Local>,
+) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
-    let cutoff = chrono::Local::now() - chrono::Duration::days(retention_days);
+    let cutoff = now_dt - chrono::Duration::days(retention_days);
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -185,33 +193,58 @@ pub fn cleanup_old_logs_in(dir: &Path, retention_days: i64) -> usize {
     removed
 }
 
-/// 读取当日最近 N 行脱敏 JSONL 运行日志
+/// 读取当日最近 N 行脱敏 JSONL 运行日志（行数不足时按时间倒序续读当日归档文件，受总字节上限约束）
 pub fn read_recent_logs(max_lines: usize) -> Vec<String> {
     flush_logger();
     read_recent_logs_in(&guard_logs_dir(), max_lines)
 }
 
 pub fn read_recent_logs_in(dir: &Path, max_lines: usize) -> Vec<String> {
-    if max_lines == 0 {
-        return Vec::new();
+    let max_total_bytes = ((max_lines as u64).saturating_mul(2048)).clamp(32 * 1024, 512 * 1024);
+    read_recent_logs_in_with_budget(dir, max_lines, max_total_bytes)
+}
+
+/// 解析当日归档日志名后缀 `{HHMMSS}-{mmm}[-{seq}]` 以进行精确时间倒序排序（避免 `"10" < "2"` 词法偏差）
+fn parse_archive_sort_key(file_name: &str, archive_prefix: &str) -> Option<(String, u32)> {
+    let rest = file_name
+        .strip_prefix(archive_prefix)?
+        .strip_suffix(".jsonl")?;
+    let mut parts = rest.split('-');
+    let hms = parts.next()?;
+    let ms = parts.next()?;
+    if hms.len() != 6 || ms.len() != 3 || !hms.bytes().all(|b| b.is_ascii_digit()) || !ms.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    let path = today_log_file_in(dir);
-    let Ok(mut file) = File::open(&path) else {
-        return Vec::new();
+    let seq = match parts.next() {
+        Some(s) => s.parse::<u32>().ok()?,
+        None => 0,
     };
-    let Ok(meta) = file.metadata() else {
-        return Vec::new();
-    };
-    // 仅从文件尾最多 seek 256KB 读取，避免 5MB 运行日志整文件读入内存
-    let max_tail_bytes = ((max_lines as u64).saturating_mul(2048)).clamp(32 * 1024, 256 * 1024);
-    let start_offset = meta.len().saturating_sub(max_tail_bytes);
-    if start_offset > 0 {
-        let _ = file.seek(SeekFrom::Start(start_offset));
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((format!("{hms}-{ms}"), seq))
+}
+
+/// 从单个常规日志文件尾部读取最多 `byte_budget` 字节并解析非空行（返回 `(行列表, 实际读取字节数)`）
+fn read_tail_lines_bounded(path: &Path, byte_budget: u64) -> Option<(Vec<String>, u64)> {
+    if byte_budget == 0 {
+        return None;
+    }
+    let sym_meta = fs::symlink_metadata(path).ok()?;
+    if crate::config::is_reparse_or_symlink_meta(&sym_meta) || !sym_meta.is_file() {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let start_offset = file_len.saturating_sub(byte_budget);
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return None;
     }
     let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() {
-        return Vec::new();
+    if file.take(byte_budget).read_to_end(&mut buf).is_err() {
+        return None;
     }
+    let bytes_read = buf.len() as u64;
     let raw = String::from_utf8_lossy(&buf);
     let mut iter = raw.trim_start_matches('\u{FEFF}').lines();
     if start_offset > 0 {
@@ -220,13 +253,82 @@ pub fn read_recent_logs_in(dir: &Path, max_lines: usize) -> Vec<String> {
     }
     let lines: Vec<String> = iter
         .filter(|l| !l.trim().is_empty())
-        .map(|l| l.to_string())
+        .map(ToString::to_string)
         .collect();
-    if lines.len() > max_lines {
-        lines[lines.len() - max_lines..].to_vec()
-    } else {
-        lines
+    Some((lines, bytes_read))
+}
+
+pub(crate) fn read_recent_logs_in_with_budget(
+    dir: &Path,
+    max_lines: usize,
+    max_total_bytes: u64,
+) -> Vec<String> {
+    if max_lines == 0 || max_total_bytes == 0 {
+        return Vec::new();
     }
+    let date = chrono::Local::now().format("%Y%m%d").to_string();
+    let today_stem = format!("guard-runtime-{date}");
+    let active_path = dir.join(format!("{today_stem}.jsonl"));
+    let archive_prefix = format!("{today_stem}-");
+
+    // 按时间从新到旧排列候选文件：当日活动文件最先，其次当日归档文件按时间戳/序号倒序
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if active_path.exists() {
+        candidates.push(active_path);
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        type ArchiveEntry = (Option<(String, u32)>, Option<std::time::SystemTime>, String, PathBuf);
+        let mut archives: Vec<ArchiveEntry> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if !fname.starts_with(&archive_prefix) || !fname.ends_with(".jsonl") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if crate::config::is_reparse_or_symlink_meta(&meta) || !meta.is_file() {
+                continue;
+            }
+            let parsed_key = parse_archive_sort_key(&fname, &archive_prefix);
+            let mtime = meta.modified().ok();
+            archives.push((parsed_key, mtime, fname, path));
+        }
+        archives.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        candidates.extend(archives.into_iter().map(|(_, _, _, p)| p));
+    }
+
+    let mut remaining_lines = max_lines;
+    let mut remaining_bytes = max_total_bytes;
+    let mut reverse_chunks: Vec<Vec<String>> = Vec::new();
+
+    for path in candidates {
+        if remaining_lines == 0 || remaining_bytes == 0 {
+            break;
+        }
+        let Some((lines, bytes_read)) = read_tail_lines_bounded(&path, remaining_bytes) else {
+            continue;
+        };
+        remaining_bytes = remaining_bytes.saturating_sub(bytes_read);
+        if lines.is_empty() {
+            continue;
+        }
+        let take_slice = if lines.len() > remaining_lines {
+            lines[lines.len() - remaining_lines..].to_vec()
+        } else {
+            lines
+        };
+        remaining_lines = remaining_lines.saturating_sub(take_slice.len());
+        reverse_chunks.push(take_slice);
+    }
+
+    reverse_chunks.reverse();
+    reverse_chunks.into_iter().flatten().collect()
 }
 
 /// 采集最近 N 天（默认 7 天）的脱敏 `guard-runtime-*.jsonl` 文件，供诊断包自动打包
@@ -398,3 +500,7 @@ mod tests {
         assert!(fake_dir.exists(), "同名 .jsonl 目录必须跳过不得误删");
     }
 }
+
+#[cfg(test)]
+#[path = "domain_f_tests.rs"]
+mod domain_f_tests;

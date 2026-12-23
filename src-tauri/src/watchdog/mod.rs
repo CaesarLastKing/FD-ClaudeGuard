@@ -1,4 +1,5 @@
 mod ack_filter;
+pub(crate) mod cross_account_match;
 pub use ack_filter::{
     collect_ack_target_log_ids, is_critical_unread_log_event, is_warning_unread_log_event,
 };
@@ -399,10 +400,8 @@ pub fn parse_log_line_with_fallback_ts(
         return Some(ev);
     }
 
-    // 2. 真正的跨账号混登 / 跨 Org 异步竞态（仅限多号交叉证据，不把单号 auth_error 误判为连坐）
-    if lower.contains("sessionkey names a different account")
-        || (lower.contains("orgid") && lower.contains("404"))
-    {
+    // 2. 真正的跨账号混登 / 跨 Org 异步竞态（仅认 HTTP 404 语义，排除毫秒时间戳与 UUID 片段）
+    if cross_account_match::is_cross_account_org_404_line(&lower) {
         return Some(LogEvent {
             id,
             rule_id: Some("pb_pay".into()),
@@ -944,9 +943,7 @@ pub fn audit_log_text_for_accounts(text: &str, audit: &mut AccountLogAudit) {
             }
         }
 
-        if (lower.contains("sessionkey names a different account")
-            || (lower.contains("orgid") && lower.contains("404")))
-            && audit.cross_account_hits.len() < 5 {
+        if cross_account_match::is_cross_account_org_404_line(&lower) && audit.cross_account_hits.len() < 5 {
                 audit
                     .cross_account_hits
                     .push(sanitize_sensitive_text(line.trim()));
