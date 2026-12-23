@@ -346,6 +346,46 @@ fn read_external_controller_from_dir(dir: &Path) -> (Option<String>, Option<Stri
     parsed
 }
 
+/// 无阻塞读取最近一次已缓存的 `(external-controller, secret)`（供紧急短超时请求在 WMI 单飞重扫期间零等待兜底复用）。
+pub(super) fn peek_cached_external_controller_and_secret() -> (Option<String>, Option<String>) {
+    let Some(cache) = CLASH_EXT_CTRL_CACHE.get() else {
+        return (None, None);
+    };
+    match cache.lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .map(|(_, _, _, val)| val.clone())
+            .unwrap_or((None, None)),
+        Err(e) => {
+            log_throttle::swallow("clash_ext_ctrl_peek_poisoned", "io_error", &e);
+            (None, None)
+        }
+    }
+}
+
+/// 带超时预算与无阻塞缓存兜底的 HTTP 控制端密钥解析：
+/// - 防止无标准目录或 30s 缓存重扫时后台 WMI PowerShell 慢探测（最高 3s）饿死 2s 紧急断流请求；
+/// - 仅在未配置 `external-controller` 或其地址与目标 `base` 同源时附加 `Bearer` 密钥，杜绝跨端口泄露。
+pub(crate) async fn resolve_http_bearer_secret_bounded<Fut>(
+    base: &str,
+    budget: Duration,
+    fetch_fut: Fut,
+    peek_fn: impl FnOnce() -> (Option<String>, Option<String>),
+) -> Option<String>
+where
+    Fut: std::future::Future<Output = (Option<String>, Option<String>)>,
+{
+    let (ctrl_opt, sec_opt) = tokio::time::timeout(budget, fetch_fut)
+        .await
+        .unwrap_or_else(|_| peek_fn());
+    let sec = sec_opt.filter(|s| !s.is_empty())?;
+    let base_norm = base.trim_end_matches('/');
+    ctrl_opt
+        .as_deref()
+        .is_none_or(|c| c.trim_end_matches('/').eq_ignore_ascii_case(base_norm))
+        .then_some(sec)
+}
+
 /// 异步读取 `clash-verge.yaml` 中的 `external-controller` 与 `secret`（全链路 `spawn_blocking`，绝不阻塞 Tokio 工作线程）。
 pub(super) async fn read_clash_external_controller_and_secret_async() -> (Option<String>, Option<String>) {
     let Some(dir) = clash_verge_config_dir_async().await else {

@@ -7,6 +7,28 @@
 
 ---
 
+## [0.5.29] - 2026-12-23
+
+### [重要][安全] 全链路六域深度安全与可靠性加固：撤回同键注册表保护、预检 Fail-Closed、出口完整 IP 哈希、事务锁与外部风险隔离、紧急掐断零饥饿与遥测分批
+- **历史版本注册表提示**：`v0.5.27` 及更早版本在“禁用 IPv6”或提权写浏览器 WebRTC 策略时，会清空同一注册表键下的其他值；本版已改为仅写入/还原目标值并保护同键既有项。
+- **紧急连接掐断防 WMI 慢扫饥饿与鉴权隔离（`mihomo` + `clash_dir` + `killswitch`）**：修复无标准 Clash 目录或 30s 缓存重扫期间，后台 WMI PowerShell 目录探测（最高 3s）可能挤占 `DELETE /connections/<id>` 2s 紧急断流超时预算导致 `v0.5.28` CI 偶发超时失败的问题；为 HTTP 请求内密钥读取增加 `400ms` 预算上限与最近一次已缓存密钥无阻塞兜底（`peek_cached_external_controller_and_secret`），且仅向同源 `external-controller` 附加 `Bearer` 凭证（`v0.5.28` 因上述 CI 单测竞争未产出线上安装包，本 `v0.5.29` 完整交付下方全部加固内容）。
+- **域 A · 撤回中心与配置/注册表精准可逆（`rollback` + `preflight::fix_flows` + `hooks.nsh`）**：
+  - 保护非 UTF-8 `Script.js` 与离线 Clash 基线不因自动覆盖或误读丢失，补齐写入后回读校验（`restore_verify`）与严格 I/O 原语（`io_strict`），确保撤回动作可验证、可回溯。
+  - IPv6 禁用与浏览器 WebRTC 策略写入改为键内单值精准写入与还原，彻底避免覆盖同注册表键下的其他既有项。
+- **域 B · 预检 Fail-Closed 与节点深测防污染（`preflight` + `mihomo`）**：
+  - 预检链路全面收口为 Fail-Closed，非 Cloudflare 来源的 403/451 阻断不再误放行；节点深测缓存 TTL 与 AI 探针时间戳彻底分离，消除跨探针互相续命或误失效。
+  - 出口 IP 关联改为完整 IP 的 SHA-256 哈希，杜绝 `/16` 网段哈希碰撞导致的正常节点连坐封禁。
+- **域 C · Killswitch 冷启动清理与事务锁隔离（`killswitch` + `engines` + `process`）**：
+  - 冷启动阶段自动识别并清理异常残留的 `Wake*` 防火墙规则；重构事务锁引用计数（`tx_lock_count`）隔离并发修复与切点，配合进程树守卫避免竞态误判。
+- **域 D · 账号体检风险保留与 429 冷却保护（`account_audit` + `watchdog`）**：
+  - 外部 `sk` 凭据按机器级风险独立保留，不再被其他正常登录覆盖洗白；云端探测新增 429 限流冷却保护，避免短时高频重试触发风控。
+- **域 E · 前端诚实提示与并发确认保护（`guardStore` + `ConsolePage` + `AccountAuditPage` + `CleanConfirmModal`）**：
+  - 收口前端状态确认并发竞态（`ackConcurrency`）与倒计时拆分，消除静默吞错与失真成功提示。
+- **域 F · 备份还原、CoworkVMService 守卫、日志与遥测（`maintenance` + `logger` + `telemetry`）**：
+  - 备份还原链路保护最旧安全点不被误覆盖/清理；新增 `CoworkVMService` 守卫防止后台服务残留干扰；日志查看器支持跨归档文件连续续读，云端遥测改为每批 15 条分批上报以防超载丢包。
+
+---
+
 ## [0.5.28] - 2026-12-23
 
 ### [重要][安全] 全链路六域深度安全与可靠性加固：撤回基线保护、预检 Fail-Closed、出口完整 IP 哈希、事务锁与外部风险隔离、备份最旧安全点与遥测分批

@@ -2808,7 +2808,14 @@ async fn mihomo_request_inner(
                     .header("Content-Type", "application/json")
                     .body(b.to_string());
             }
-            if let (_, Some(sec)) = clash_dir::read_clash_external_controller_and_secret_async().await {
+            if let Some(sec) = clash_dir::resolve_http_bearer_secret_bounded(
+                base,
+                Duration::from_millis(400),
+                clash_dir::read_clash_external_controller_and_secret_async(),
+                clash_dir::peek_cached_external_controller_and_secret,
+            )
+            .await
+            {
                 req = req.header("Authorization", format!("Bearer {sec}"));
             }
             let resp = req.send().await.map_err(|e| format!("请求 Mihomo HTTP 失败: {e}"))?;
@@ -2820,6 +2827,9 @@ async fn mihomo_request_inner(
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use clash_dir::resolve_http_bearer_secret_bounded;
 
 /// 解析原始 HTTP/1.1 响应字节（B12：仅测试基准使用的第二套 HTTP 解析器，收口至 `#[cfg(test)]`）
 #[cfg(test)]
