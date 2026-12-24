@@ -132,6 +132,24 @@ pub(crate) fn build_fix_item_failed_event(
     Some(tev)
 }
 
+/// 必过项状态表（与 `preflight_must_persistent_fail` 的 `itemStatuses` 同构）
+fn must_item_statuses(report: &PreflightReport) -> Value {
+    report
+        .items
+        .iter()
+        .filter(|i| i.part == CheckPart::Must)
+        .map(|i| {
+            let status = match i.status {
+                CheckStatus::Ok => "ok",
+                CheckStatus::Warn => "warn",
+                CheckStatus::Fail => "fail",
+            };
+            (i.id.clone(), Value::from(status))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
 fn is_eligible_one_click_failed_item(item: &PreflightItem, dns_fix_report: &FrozenDnsFixReport) -> bool {
     item.part == CheckPart::Must
         && item.status != CheckStatus::Ok
@@ -194,6 +212,9 @@ pub(crate) fn build_one_click_failed_event(
             "region": result.snapshot.region_code,
             "failedSummary": sanitize_fix_text(&rem.summary, node, region, 200),
             "failedEvidence": sanitize_fix_text(&ordered_ev, node, region, 320),
+            "attempted": dns_fix_report.one_click_attempted_ids,
+            "actionOk": dns_fix_report.one_click_action_ok_ids,
+            "itemStatuses": must_item_statuses(&result.report),
         },
         "client_event_id": format!("oneclick:{}:{}", rem.id, now_utc.format("%Y%m%d%H%M")),
     });

@@ -11,4 +11,9 @@
 
 ## 2. 当前活跃待修 / 待验收缺陷
 
-当前无未关闭的活跃缺陷（`0` 项）。
+| 编号 | 事项 | 状态 | 下次更新时要做 |
+| :--- | :--- | :---: | :--- |
+| `DIAG-0529-V` | 一键修复补 TUN 路由硬化，代码与离线测试已完成 | 待真机验收 | 配置带公网 `/32` 排除，分别在 TUN 关闭、TUN 已开时各点一次一键修复：`node_tun` 应转绿、节点不变、无 `one_click_fix_auto_failed`。先备份 Clash 配置；过程会热重载，连接可能短断 |
+| `DIAG-0529-M` | 旧节点名只写在日志正文、`meta` 无字段时，仍可能随诊断尾迹上报 | 待开发 | 给 `lib.rs`、`mihomo/mod.rs`、`mihomo/agy_auth_verify.rs`、`engines/node_lock.rs` 中含节点名的日志补 `meta` 节点字段，字段名须在 `diag_trail.rs` 的 `LOG_META_NODE_KEYS` 内；补单测 |
+
+背景与完整验收标准：[`SPEC-DIAG-0529`](../specs/SPEC-DIAG-0529-tun-one-click-hardening.md)。

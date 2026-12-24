@@ -2564,3 +2564,13 @@ test("P2-B: 服务端兜底 IPv4/IPv6 脱敏覆盖反馈与遥测入库，且不
   assert.ok(storedEventJson.includes("<REDACTED:IP>"), "遥测入库必须写入 <REDACTED:IP>");
   assert.ok(storedEventJson.includes("0.5.24") && storedEventJson.includes("127.0.0.1") && storedEventJson.includes("2026-12-21T18:30:00Z"));
 });
+
+test("DIAG-0529: 脱敏保留一键失败事件的 attempted / actionOk / itemStatuses", async () => {
+  const { scrubSensitiveValue } = await import("../diag-worker/src/sanitize.js");
+  const env = {
+    attempted: ["node_tun", "claude_tel"],
+    actionOk: ["claude_tel"],
+    itemStatuses: { node_tun: "fail", claude_acct: "ok", claude_endpoint: "warn", sys_env: "ok" },
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(scrubSensitiveValue(env))), env);
+});

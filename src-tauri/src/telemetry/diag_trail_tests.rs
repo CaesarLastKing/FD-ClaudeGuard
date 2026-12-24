@@ -394,3 +394,58 @@ fn node_geo_clock_rollback_reanchors_first_failed_without_false_trigger_or_stall
         .expect("重锚后持续满 120s 应正常触发，不得因原未来时间戳永久延长");
     assert_eq!(ev["tag"], "node_geo");
 }
+
+#[test]
+fn diag0529_trail_masks_old_current_and_locked_nodes_from_log_meta() {
+    let now: DateTime<Utc> = "2026-12-24T10:05:00Z".parse().unwrap();
+    let line = |ts: &str, message: &str, meta: Value| {
+        serde_json::json!({
+            "ts": ts, "level": "WARN", "module": "agy_infer",
+            "event": "infer_400_scan_skipped", "message": message, "meta": meta,
+        })
+        .to_string()
+    };
+    let lines = vec![
+        // 时间窗外的日志仍须贡献节点名
+        line("2026-12-24T09:00:00Z", "早期记录", serde_json::json!({ "prevLiveNode": "vmess-cf" })),
+        line(
+            "2026-12-24T10:04:50Z",
+            "快照 vmess-cf 与实时 vmess-cf-premium 不一致，锁定 Locked-SG-09，曾用 Relay-HK-7，泛名 XY",
+            serde_json::json!({
+                "reason": "node Old-DE-Frankfurt mismatch",
+                "snapshotNode": "vmess-cf", "liveNode": "vmess-cf-premium",
+                "node": "Relay-HK-7", "prevNode": "Old-DE-Frankfurt", "curNode": "  ", "newNode": "XY",
+            }),
+        ),
+    ];
+    let trail = collect_recent_diag_trail_from_lines_with_locked(
+        &lines,
+        now,
+        "vmess-cf-premium",
+        Some("Locked-SG-09"),
+        "JP",
+    );
+    assert_eq!(trail.len(), 1);
+    let dumped = serde_json::to_string(&trail).unwrap();
+    for raw in ["vmess-cf", "premium", "Locked-SG-09", "Relay-HK-7", "Old-DE"] {
+        assert!(!dumped.contains(raw), "节点原名泄露 {raw}: {dumped}");
+    }
+    assert_eq!(dumped.matches("[NODE:JP#").count(), 1, "仅当前节点可标当前地区: {dumped}");
+    assert!(dumped.contains("[NODE:XX#"), "旧节点地区未知: {dumped}");
+    assert!(dumped.contains("泛名 XY"), "过短 ASCII 名沿用跳过规则，避免污染正文: {dumped}");
+}
+
+#[test]
+fn diag0529_budget_keeps_failed_summary_until_last() {
+    let mut ev = serde_json::json!({
+        "category": "tool_diag",
+        "env": {
+            "failedSummary": "s".repeat(200),
+            "zzUnknownBulk": "z".repeat(4000),
+        },
+    });
+    attach_diag_context_and_enforce_budget(&mut ev, Vec::new(), Value::Null);
+    assert!(serde_json::to_string(&ev).unwrap().len() <= MAX_TELEMETRY_EVENT_JSON_BYTES);
+    assert!(ev["env"]["failedSummary"].is_string(), "超大扩展字段应先于 failedSummary 被剥离: {ev}");
+}
+

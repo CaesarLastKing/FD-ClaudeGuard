@@ -55,15 +55,58 @@ fn is_high_priority_log_record(level: &str, event: &str) -> bool {
         || ev_low.contains("probe")
 }
 
-fn mask_diag_text_nodes(
-    raw: &str,
+/// 日志 `meta` 中承载节点原名的字段（切换前的旧节点只能从这里得知）
+const LOG_META_NODE_KEYS: [&str; 8] = [
+    "node",
+    "snapshotNode",
+    "liveNode",
+    "prevLiveNode",
+    "prevNode",
+    "curNode",
+    "newNode",
+    "currentNode",
+];
+
+/// 汇总待掩码节点名为 `(原名, 标签)`，长名在前。仅当前节点可标注当前地区；
+/// 锁定节点与日志旧节点地区未知，统一标 `XX`。空串/过短名/协议保留词沿用通用掩码的跳过规则。
+fn build_node_mask_table(
+    logs: &[Value],
     current_node: &str,
     locked_node: Option<&str>,
     region_code: &str,
-) -> String {
-    let mut out = redact_proxy_node_name_in_telemetry(raw, current_node, region_code);
-    if let Some(locked) = locked_node.map(str::trim).filter(|s| !s.is_empty()) {
-        out = redact_proxy_node_name_in_telemetry(&out, locked, region_code);
+) -> Vec<(String, String)> {
+    let current = current_node.trim();
+    let from_meta = logs
+        .iter()
+        .filter_map(|obj| obj.get("meta"))
+        .flat_map(|meta| LOG_META_NODE_KEYS.iter().filter_map(|k| meta.get(*k).and_then(Value::as_str)));
+    let mut table: Vec<(String, String)> = Vec::new();
+    for name in [current].into_iter().chain(locked_node).chain(from_meta).map(str::trim) {
+        if name.is_empty() || table.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        let region = if name == current { region_code } else { "XX" };
+        let tag = redact_proxy_node_name_in_telemetry(name, name, region);
+        if tag != name {
+            table.push((name.to_string(), tag));
+        }
+    }
+    table.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    table
+}
+
+/// 单遍最长匹配替换：节点名互为子串时长名优先，且已生成的标签不会被二次替换
+fn mask_diag_text_nodes(raw: &str, table: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(ch) = rest.chars().next() {
+        if let Some((name, tag)) = table.iter().find(|(name, _)| rest.starts_with(name.as_str())) {
+            out.push_str(tag);
+            rest = &rest[name.len()..];
+        } else {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
     }
     out
 }
@@ -123,10 +166,10 @@ pub fn collect_recent_diag_trail_from_lines_with_locked(
     let max_ms = now_ms + 10_000; // 容忍 10s 内微小墙钟抖动
 
     let mut parsed_window: Vec<(usize, bool, Value)> = Vec::new();
-    for (idx, line) in raw_lines.iter().enumerate() {
-        let Ok(obj) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
+    // 非 JSON 行直接丢弃；节点名须从全部已读日志（含时间窗外）收集
+    let logs: Vec<Value> = raw_lines.iter().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let node_table = build_node_mask_table(&logs, current_node, locked_node, region_code);
+    for (idx, obj) in logs.iter().enumerate() {
         let ts_raw = obj.get("ts").and_then(Value::as_str).unwrap_or("").trim();
         let Ok(dt) = DateTime::parse_from_rfc3339(ts_raw) else {
             continue;
@@ -164,12 +207,11 @@ pub fn collect_recent_diag_trail_from_lines_with_locked(
                     .and_then(Value::as_str)
             })
             .unwrap_or("");
-        let reason_masked =
-            mask_diag_text_nodes(reason_raw, current_node, locked_node, region_code);
+        let reason_masked = mask_diag_text_nodes(reason_raw, &node_table);
         let reason: String = sanitize_for_telemetry(&reason_masked).chars().take(40).collect();
         let duration_ms = obj.get("durationMs").and_then(Value::as_u64);
         let msg_raw = obj.get("message").and_then(Value::as_str).unwrap_or("");
-        let msg_masked = mask_diag_text_nodes(msg_raw, current_node, locked_node, region_code);
+        let msg_masked = mask_diag_text_nodes(msg_raw, &node_table);
         let msg: String = sanitize_for_telemetry(&msg_masked).chars().take(120).collect();
 
         let high_prio = is_high_priority_log_record(&level, &event);
@@ -339,11 +381,12 @@ pub fn attach_diag_context_and_enforce_budget(
         }
     }
     if serialized_len(tev) > MAX_TELEMETRY_EVENT_JSON_BYTES {
-        let keys: Vec<String> = tev
+        let mut keys: Vec<String> = tev
             .get("env")
             .and_then(Value::as_object)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
+        keys.sort_by_key(|k| k == "failedSummary"); // failedSummary 是归因主证据，最后才丢
         for k in keys {
             if serialized_len(tev) <= MAX_TELEMETRY_EVENT_JSON_BYTES {
                 break;

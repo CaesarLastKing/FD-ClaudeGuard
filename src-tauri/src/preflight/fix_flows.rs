@@ -9,6 +9,8 @@ use super::*;
 pub(super) struct OneClickAttemptLedger {
     attempted_ids: Vec<String>,
     action_ok_ids: Vec<String>,
+    /// 本轮是否已由嵌套单项 `node_tun` 走过路由硬化，避免第三顺位重复热重载
+    tun_hardening_tried: bool,
 }
 
 impl OneClickAttemptLedger {
@@ -30,6 +32,16 @@ impl OneClickAttemptLedger {
         }
         dns_probe::record_one_click_attempt(item_id, action_ok);
     }
+
+    /// 本轮某条目的动作结果：未尝试为 `None`
+    fn outcome(&self, item_id: &str) -> Option<bool> {
+        self.attempted_ids
+            .iter()
+            .any(|x| x == item_id)
+            .then(|| self.action_ok_ids.iter().any(|x| x == item_id))
+    }
+
+    pub(super) fn mark_tun_hardening_tried(&mut self) { self.tun_hardening_tried = true; }
 
     /// 仅从 `action_ok_ids`（已保序去重）中筛选最终 `after_items` 里 `status == CheckStatus::Ok` 的条目；
     /// 动作失败后即使复测碰巧变绿，或未尝试/纯人工项变绿，均绝不计入 `fixed_ids`。
@@ -484,22 +496,125 @@ pub(super) async fn node_group(item_id: &str, cfg: &AppConfig) -> Result<(String
     Ok((message, requires_manual_step))
 }
 
-/// node_tun：开启 Clash 虚拟网卡。返回 `(message, requires_manual_step)`
-pub(super) async fn node_tun(item_id: &str, cfg: &AppConfig) -> Result<(String, bool), String> {
-    let mut requires_manual_step = false;
-    let message: String;
-    // TUN-01 零重启快路径：借道热重载硬化路由时显式传 track_as_dns_fix = false，绝不污染或占用 DNS 修复窗口
-    let already_tun_online = match discover_endpoint().await {
-        Some(ep) => fetch_configs(&ep).await.map(|c| c.tun_enable).log_default("fix_node_tun_fetch_configs_failed"),
+/// 实时 TUN 状态：Mihomo `tun.enable` 与 Wintun/Mihomo 虚拟网卡是否在线
+struct LiveTun {
+    endpoint: Option<crate::mihomo::MihomoEndpoint>,
+    tun_enable: bool,
+    adapter_up: bool,
+}
+
+async fn inspect_live_tun() -> LiveTun {
+    let endpoint = discover_endpoint().await;
+    let tun_enable = match endpoint.as_ref() {
+        Some(ep) => fetch_configs(ep).await.map(|c| c.tun_enable).log_default("fix_node_tun_fetch_configs_failed"),
         None => false,
-    } && tokio::task::spawn_blocking(inspect_wintun_adapter)
+    };
+    let adapter_up = tokio::task::spawn_blocking(inspect_wintun_adapter)
         .await
         .log_ok("fix_node_tun_adapter_join_failed")
         .flatten()
         .is_some();
+    LiveTun { endpoint, tun_enable, adapter_up }
+}
+
+/// 实时旁路审计（尊重 `allow_tun_route_exclude` 豁免）；审计失败原样返回 `Err`，禁当作无风险
+async fn audit_live_tun_bypass(live: &LiveTun, cfg: &AppConfig) -> Result<Vec<String>, String> {
+    let Some(ep) = live.endpoint.as_ref() else {
+        return Err("Mihomo 端点未就绪".into());
+    };
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::mihomo::fetch_tun_bypass_risks(ep, cfg.allow_tun_route_exclude),
+    )
+    .await
+    .unwrap_or_else(|_| Err("查询 Mihomo /configs 超时(>2s)".into()));
+    if let Err(ref e) = res {
+        obs::fail("fix_node_tun_audit_bypass_failed", obs::classify_reason(e), None, e, None);
+    }
+    res
+}
+
+/// TUN 路由硬化原语：清洗公网 route-exclude-address、锁 strict-route 并热重载（失败回滚、恢复节点）；
+/// `track_as_dns_fix = false`，绝不占用 DNS 修复复测窗口
+async fn harden_tun_routes(cfg: &AppConfig) -> Result<String, String> {
+    apply_fake_ip_dns_and_reload_with_mode(cfg.lock_cf_and_stripe_to_claude, false).await
+}
+
+/// 纯函数：TUN 与虚拟网卡均在线，且实时审计未能确认无旁路风险
+fn tun_needs_route_hardening(tun_enable: bool, adapter_up: bool, audit: &Result<Vec<String>, String>) -> bool {
+    tun_enable && adapter_up && !matches!(audit, Ok(risks) if risks.is_empty())
+}
+
+/// 「TUN 原本关闭」分支重启上线后补做硬化；仅检出风险（或无法审计）时才多一次热重载
+async fn harden_after_tun_start(item_id: &str, cfg: &AppConfig) -> Result<(), String> {
+    let live = inspect_live_tun().await;
+    let audit = audit_live_tun_bypass(&live, cfg).await;
+    if !tun_needs_route_hardening(live.tun_enable, live.adapter_up, &audit) {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let res = harden_tun_routes(cfg).await;
+    let note = res.as_ref().map_or_else(String::as_str, |_| "TUN 路由硬化热重载完成");
+    obs::fix_step(item_id, "post_restart_harden_routes", res.is_ok(), Some(started.elapsed().as_millis() as u64), note);
+    res.map(|_| ())
+}
+
+/// 一键修复中 `node_tun` 的处置
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunStep {
+    Skip,
+    /// 同轮 DNS 修复已含同一硬化：复用其结果，不再重载
+    ReuseDns(bool),
+    Harden,
+}
+
+/// 纯函数：依据账本与实时状态决定一键流是否需要单独硬化 TUN 路由
+fn decide_tun_step(
+    ledger: &OneClickAttemptLedger,
+    tun_enable: bool,
+    adapter_up: bool,
+    audit: &Result<Vec<String>, String>,
+) -> TunStep {
+    if ledger.tun_hardening_tried || !(tun_enable && adapter_up) {
+        TunStep::Skip
+    } else if let Some(dns_ok) = ledger.outcome("node_dns") {
+        TunStep::ReuseDns(dns_ok)
+    } else if tun_needs_route_hardening(tun_enable, adapter_up, audit) {
+        TunStep::Harden
+    } else {
+        TunStep::Skip
+    }
+}
+
+/// 须在 `node_dns` 处理之后调用（`items` 中 `node_tun` 排序可能更靠前）
+async fn one_click_tun_hardening(cfg: &AppConfig, items: &[PreflightItem], ledger: &mut OneClickAttemptLedger) {
+    if !items.iter().any(|i| i.id == "node_tun" && i.part == CheckPart::Must && i.status != CheckStatus::Ok) {
+        return;
+    }
+    let live = inspect_live_tun().await;
+    let audit = audit_live_tun_bypass(&live, cfg).await;
+    let step = decide_tun_step(ledger, live.tun_enable, live.adapter_up, &audit);
+    obs::fix_step("one_click", "tun_route_hardening_plan", true, None, &format!("{step:?}"));
+    match step {
+        TunStep::Skip => {}
+        TunStep::ReuseDns(ok) => ledger.record("node_tun", ok),
+        TunStep::Harden => {
+            let ok = harden_tun_routes(cfg).await.log_ok("one_click_node_tun_harden_failed").is_some();
+            ledger.record("node_tun", ok);
+        }
+    }
+}
+
+/// node_tun：开启 Clash 虚拟网卡。返回 `(message, requires_manual_step)`
+pub(super) async fn node_tun(item_id: &str, cfg: &AppConfig) -> Result<(String, bool), String> {
+    let mut requires_manual_step = false;
+    let message: String;
+    // TUN-01 零重启快路径：TUN 与虚拟网卡已在线时只做热重载硬化
+    let live = inspect_live_tun().await;
+    let already_tun_online = live.tun_enable && live.adapter_up;
     obs::fix_step(item_id, "snapshot_tun_online", already_tun_online, None, "TUN 与虚拟网卡是否已在线（决定走热重载快路径或重启）");
     if already_tun_online {
-        match apply_fake_ip_dns_and_reload_with_mode(cfg.lock_cf_and_stripe_to_claude, false).await {
+        match harden_tun_routes(cfg).await {
             Ok(_) => {
                 message = "已完成 Clash TUN 路由硬化（锁定 strict-route: true、清洗公网 route-exclude-address 并补齐 dns-hijack），Mihomo 已平滑热重载生效。".into();
             }
@@ -527,17 +642,14 @@ pub(super) async fn node_tun(item_id: &str, cfg: &AppConfig) -> Result<(String, 
                 obs::fix_step(item_id, "restart_clash_online", online, Some(t_restart.elapsed().as_millis() as u64), if online { "Clash 已上线" } else { "重启等待超时" });
                 if online {
                     let relock_note = ensure_claude_group_locked_after_restart(prev_node.as_deref()).await;
-                    let tun_live = match discover_endpoint().await {
-                        Some(ep) => fetch_configs(&ep).await.map(|c| c.tun_enable).log_default("fix_node_tun_post_fetch_configs_failed"),
-                        None => false,
-                    };
-                    let adapter_live = tokio::task::spawn_blocking(inspect_wintun_adapter)
-                        .await
-                        .log_ok("fix_node_tun_post_adapter_join_failed")
-                        .flatten()
-                        .is_some();
+                    let live = inspect_live_tun().await;
+                    let (tun_live, adapter_live) = (live.tun_enable, live.adapter_up);
                     obs::fix_step(item_id, "post_restart_tun_state", tun_live && adapter_live, None, &format!("tun_enable={tun_live} adapter_up={adapter_live}"));
-                    if tun_live && adapter_live {
+                    let harden_err = if tun_live && adapter_live { harden_after_tun_start(item_id, cfg).await.err() } else { None };
+                    if let Some(err) = harden_err {
+                        requires_manual_step = true;
+                        message = format!("热重载硬化 Clash TUN 路由配置失败: {err}");
+                    } else if tun_live && adapter_live {
                         let svc_prefix = if svc_installed_now { "已协助安装并启动 Clash TUN 系统服务、" } else { "" };
                         message = format!("{svc_prefix}已自动关闭系统代理并开启 Clash 虚拟网卡 (TUN)，首页开关/内核/网卡三端同步生效{relock_note}。");
                     } else {
@@ -623,6 +735,7 @@ pub(super) async fn one_click_merged_restart(
             )
             .await;
             ledger.record("node_tun", tun_res.as_ref().is_ok_and(|(_, act_ok)| *act_ok == Some(true)));
+            ledger.mark_tun_hardening_tried();
             if let Ok((res, _)) = tun_res {
                 if res.success {
                     v0528_helpers::apply_fix_result_to_bundle(current_bundle, res);
@@ -693,248 +806,9 @@ pub(super) async fn one_click_remaining(
             _ => {}
         }
     }
+    one_click_tun_hardening(cfg, items, ledger).await;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::preflight::dns_probe::{
-        begin_dns_fix_action, mark_dns_action_failed, mark_dns_action_succeeded,
-        probe_core_domains_with, run_in_fix_scope, DnsOutcome, DomainProbe, ProbeClock, CORE_DOMAINS,
-    };
-    use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TestClock { ms: AtomicU64 }
-    impl TestClock {
-        fn new() -> Self { Self { ms: AtomicU64::new(0) } }
-        fn advance(&self, delta: u64) { self.ms.fetch_add(delta, Ordering::Relaxed); }
-    }
-    impl ProbeClock for TestClock {
-        fn elapsed_ms(&self) -> u64 { self.ms.load(Ordering::Relaxed) }
-        fn sleep(&self, dur: Duration) -> impl std::future::Future<Output = ()> + Send {
-            self.advance(dur.as_millis() as u64);
-            std::future::ready(())
-        }
-    }
-
-    fn make_item(id: &str, status: CheckStatus) -> PreflightItem {
-        PreflightItem {
-            id: id.to_string(), part: CheckPart::Must, cat: "node".into(), icon: "shield".into(),
-            mode: "auto".into(), title: id.to_string(), status, summary: String::new(),
-            evidence: String::new(), guide: String::new(), fix_label: None,
-            is_kill_item: false, is_failover: false,
-        }
-    }
-
-    fn fake_ip_ok_three() -> Vec<DomainProbe> {
-        CORE_DOMAINS.iter().enumerate().map(|(idx, &host)| DomainProbe {
-            host, outcome: DnsOutcome::Ok(vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, (idx as u8) + 10))]), ms: 12,
-        }).collect()
-    }
-
-    fn real_ip_fail_three() -> Vec<DomainProbe> {
-        CORE_DOMAINS.iter().map(|&host| DomainProbe {
-            host, outcome: DnsOutcome::RealIp(vec![IpAddr::V4(Ipv4Addr::new(104, 18, 32, 47))]), ms: 15,
-        }).collect()
-    }
-
-    #[test]
-    fn ledger_separates_attempted_action_ok_and_fixed_ids_even_if_recheck_turns_green() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let ((attempted, action_ok, fixed), frozen) = rt.block_on(run_in_fix_scope("one_click_fix_all", async {
-            let mut ledger = OneClickAttemptLedger::new();
-            // ① 动作成功 + 复测 Ok -> 入 attempted, action_ok, fixedIds
-            ledger.record("node_dns", true);
-            // ② 动作成功 + 复测 Fail -> 入 attempted, action_ok，不入 fixedIds
-            ledger.record("sys_env", true);
-            // ③ 动作失败（含先记 true 后覆盖降级为 false）+ 复测碰巧变绿 Ok -> 入 attempted，绝不入 action_ok / fixedIds
-            ledger.record("node_group", true);
-            ledger.record("node_group", false);
-            ledger.record("node_tun", false);
-            // ④ 动作失败 + 复测 Fail -> 入 attempted，不入 action_ok / fixedIds
-            ledger.record("claude_tel", false);
-            // ⑤ 未尝试项 (node_geo Fail) 与纯人工引导项 (claude_ban / claude_acct) -> 不调用 record
-
-            let after_items = vec![
-                make_item("node_dns", CheckStatus::Ok),
-                make_item("sys_env", CheckStatus::Fail),
-                make_item("node_group", CheckStatus::Ok), // 复测碰巧变绿
-                make_item("node_tun", CheckStatus::Ok),   // 复测碰巧变绿
-                make_item("claude_tel", CheckStatus::Fail),
-                make_item("node_geo", CheckStatus::Ok),   // 未尝试但变绿
-                make_item("claude_ban", CheckStatus::Ok), // 人工项变绿
-                make_item("claude_acct", CheckStatus::Fail),
-            ];
-            let fixed = ledger.compute_fixed_ids(&after_items);
-            (ledger.attempted_ids().to_vec(), ledger.action_ok_ids().to_vec(), fixed)
-        }));
-
-        assert_eq!(attempted, vec!["node_dns", "sys_env", "node_group", "node_tun", "claude_tel"]);
-        assert_eq!(action_ok, vec!["node_dns", "sys_env"]);
-        assert_eq!(fixed, vec!["node_dns"]);
-        assert_eq!(frozen.one_click_attempted_ids, attempted);
-        assert_eq!(frozen.one_click_action_ok_ids, action_ok);
-    }
-
-    #[test]
-    fn dns_reload_failure_message_honestly_distinguishes_rollback_ok_and_rollback_failed() {
-        let msg_rb_ok = format_dns_reload_failure("HTTP 500 invalid dns", Ok(()));
-        assert_eq!(msg_rb_ok, "Fake-IP DNS 热重载失败（已自动回滚磁盘 clash-verge.yaml 原文件）：HTTP 500 invalid dns");
-
-        let msg_rb_err = format_dns_reload_failure("HTTP 500 invalid dns", Err("拒绝访问 (os error 5)"));
-        assert!(!msg_rb_err.contains("已自动回滚"), "回滚失败时严禁谎称已自动回滚: {msg_rb_err}");
-        assert_eq!(msg_rb_err, "Fake-IP DNS 热重载失败（且回滚磁盘 clash-verge.yaml 失败: 拒绝访问 (os error 5)）：HTTP 500 invalid dns");
-    }
-
-    #[test]
-    fn dns_apply_ok_message_honestly_reports_flushdns_failure() {
-        let msg_ok = format_dns_apply_ok_message(Ok(()));
-        assert_eq!(msg_ok, "已写入 dns.enhanced-mode: fake-ip 至 Clash 配置与全局脚本、热重载内核并刷新本地 DNS 缓存，正在复测 claude.ai 解析。");
-
-        let msg_flush_err = format_dns_apply_ok_message(Err("exit=1"));
-        assert!(!msg_flush_err.contains("并刷新本地 DNS 缓存"), "flushdns 失败时严禁谎称已刷新缓存: {msg_flush_err}");
-        assert_eq!(msg_flush_err, "已写入 dns.enhanced-mode: fake-ip 至 Clash 配置与全局脚本并热重载内核（本地 DNS 缓存刷新失败: exit=1），正在复测 claude.ai 解析。");
-    }
-
-    #[test]
-    fn non_dns_flow_does_not_arm_window_and_failed_dns_action_never_arms_window() {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            // ① 非 DNS 修复流（如 node_tun 路由硬化 track_as_dns_fix = false）：不置位窗口，复测仅跑 1 轮 single，无 telemetry_dns_probe
-            let mut non_dns_rounds = 0u32;
-            let (observed_timeout, non_dns_rep) = run_in_fix_scope("fix_item", async {
-                let (clock, mut seen_timeout) = (TestClock::new(), 0u64);
-                probe_core_domains_with(&clock, |timeout_ms| {
-                    non_dns_rounds += 1;
-                    seen_timeout = timeout_ms;
-                    clock.advance(50);
-                    std::future::ready(real_ip_fail_three())
-                }).await;
-                seen_timeout
-            }).await;
-            assert_eq!((non_dns_rounds, observed_timeout), (1, 3000));
-            assert!(!non_dns_rep.dns_action_attempted && non_dns_rep.telemetry_dns_probe.is_none());
-            assert_eq!((non_dns_rep.dns_action_ok, non_dns_rep.resolution, non_dns_rep.recheck_rounds), (None, None, 0));
-
-            // ② DNS 动作开始后失败（如热重载失败 mark_dns_action_failed）：即使紧接着复测三域全绿，也只跑 1 轮 single、保持 action_failed 且绝不计入 fixedIds
-            let mut failed_dns_rounds = 0u32;
-            let (fixed_after_fail, failed_dns_rep) = run_in_fix_scope("one_click_fix_all", async {
-                let mut ledger = OneClickAttemptLedger::new();
-                let (_, nested_rep) = run_in_fix_scope("nested_fix_item", async {}).await;
-                assert!(!nested_rep.dns_action_attempted);
-                ledger.record("node_tun", true);
-
-                begin_dns_fix_action();
-                mark_dns_action_failed(&format_dns_reload_failure("reload pipe broken", Ok(())));
-                ledger.record("node_dns", false);
-
-                let clock = TestClock::new();
-                probe_core_domains_with(&clock, |_| {
-                    failed_dns_rounds += 1;
-                    clock.advance(20);
-                    std::future::ready(fake_ip_ok_three())
-                }).await;
-
-                ledger.compute_fixed_ids(&[make_item("node_tun", CheckStatus::Ok), make_item("node_dns", CheckStatus::Ok)])
-            }).await;
-            assert_eq!(failed_dns_rounds, 1, "DNS 动作失败严禁置位重试窗口");
-            assert!(failed_dns_rep.dns_action_attempted && failed_dns_rep.telemetry_dns_probe.is_none());
-            assert_eq!((failed_dns_rep.dns_action_ok, failed_dns_rep.resolution, failed_dns_rep.recheck_rounds), (Some(false), Some("action_failed"), 0));
-            assert_eq!(fixed_after_fail, vec!["node_tun"]);
-
-            // ③ 对照正向锚点：DNS 动作真正成功后置位窗口，首轮失败会进入重试并在次轮三域全绿后产出 recovered
-            let mut ok_dns_rounds = 0u32;
-            let (fixed_after_ok, ok_dns_rep) = run_in_fix_scope("one_click_fix_all", async {
-                let mut ledger = OneClickAttemptLedger::new();
-                begin_dns_fix_action();
-                mark_dns_action_succeeded();
-                ledger.record("node_dns", true);
-
-                let clock = TestClock::new();
-                probe_core_domains_with(&clock, |_| {
-                    ok_dns_rounds += 1;
-                    clock.advance(40);
-                    std::future::ready(if ok_dns_rounds == 1 { real_ip_fail_three() } else { fake_ip_ok_three() })
-                }).await;
-                ledger.compute_fixed_ids(&[make_item("node_dns", CheckStatus::Ok)])
-            }).await;
-            assert_eq!((ok_dns_rounds, ok_dns_rep.recheck_rounds), (2, 2));
-            assert_eq!((ok_dns_rep.dns_action_ok, ok_dns_rep.resolution), (Some(true), Some("recovered")));
-            assert!(ok_dns_rep.telemetry_dns_probe.is_some());
-            assert_eq!(fixed_after_ok, vec!["node_dns"]);
-        });
-    }
-
-    #[test]
-    fn a2_p01_finalize_fix_item_preserves_action_ok_false_when_recheck_passes() {
-        let mut rep = crate::state::build_m1_preflight_report();
-        if let Some(item) = rep.items.iter_mut().find(|i| i.id == "node_dns") {
-            item.status = CheckStatus::Ok;
-        }
-        let mut snap = crate::state::build_initial_snapshot(&AppConfig::default());
-        snap.clash_online = true;
-        let bundle = PreflightBundle {
-            report: rep,
-            snapshot: snap,
-            detected_landing_sig: None,
-            detected_org_id: None,
-            rule_audit: Default::default(),
-            timings: Default::default(),
-        };
-        let res = finalize_fix_item(
-            "node_dns",
-            std::time::Instant::now(),
-            "自动写入 Fake-IP DNS 失败（HTTP 500），但当前实测已符合预期。".into(),
-            true,
-            Some(false),
-            bundle,
-        );
-        assert!(res.success, "复测已通过时保持 success == item_ok == true");
-        assert!(!res.requires_manual_step, "item_ok 为 true 时不走人工指引分支");
-        assert_eq!(res.action_ok, Some(false), "action_ok=Some(false) 必须原样透传给前端避免假归功");
-    }
-
-    #[test]
-    fn file_snapshot_restores_script_and_profiles_yaml_atomically() {
-        let base = std::env::temp_dir().join(format!(
-            "fdtools_script_snap_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&base).unwrap();
-
-        // 1) 原文件存在（profiles.yaml）+ 原文件不存在（Script.js）-> 联动回滚应精准还原并删除新建文件
-        let profiles_path = base.join("profiles.yaml");
-        fs::write(&profiles_path, "current: p1\nitems: []\n").unwrap();
-        let script_path = base.join("NewScript.js");
-        let script_snap =
-            FileSnapshot::capture(script_path.clone(), "Script.js", "rollback_script_js").unwrap();
-        let profiles_snap =
-            FileSnapshot::capture(profiles_path.clone(), "profiles.yaml", "rollback_profiles_yaml").unwrap();
-        assert!(!script_snap.existed && profiles_snap.existed);
-
-        fs::write(&script_path, "newly generated script").unwrap();
-        fs::write(&profiles_path, "current: p1\nchain: [Script]\n").unwrap();
-        rollback_override_snapshots(&script_snap, &profiles_snap).unwrap();
-        assert!(!script_path.exists(), "原不存在的 Script.js 回滚后必须被删除");
-        assert_eq!(
-            fs::read_to_string(&profiles_path).unwrap(),
-            "current: p1\nitems: []\n"
-        );
-
-        // 2) 文案诚实反馈成功与失败
-        assert!(append_override_rollback_note("热重载失败".into(), Ok(()))
-            .contains("已同步回滚 Script.js 与 profiles.yaml"));
-        let fail_note = append_override_rollback_note("热重载失败".into(), Err("权限拒绝"));
-        assert!(!fail_note.contains("已同步回滚 Script.js 与 profiles.yaml"));
-        assert!(fail_note.contains("回滚 Script.js/profiles.yaml 失败: 权限拒绝"));
-
-        if let Err(e) = fs::remove_dir_all(&base) {
-            eprintln!("清理临时测试目录失败: {e}");
-        }
-    }
-}
+#[path = "fix_flows_tests.rs"]
+mod tests;

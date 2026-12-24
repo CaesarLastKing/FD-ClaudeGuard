@@ -492,3 +492,50 @@ async fn end_to_end_synthetic_markers_redacted_across_snapshot_round_log_and_out
     }
     server_task.abort();
 }
+
+#[test]
+fn diag0529_one_click_failed_event_carries_ledger_evidence_within_byte_budget() {
+    let must_ids = [
+        "node_proxy", "node_group", "node_tun", "node_dns", "node_geo",
+        "claude_ban", "claude_acct", "claude_endpoint", "claude_tel", "sys_env", "sys_ipv6", "sys_location",
+    ];
+    let mut items: Vec<PreflightItem> = must_ids
+        .iter()
+        .map(|id| {
+            let status = if *id == "node_tun" { CheckStatus::Fail } else { CheckStatus::Ok };
+            real_item(id, CheckPart::Must, "自动一键", status, &"检出路由旁路隐患".repeat(40), &"证据".repeat(400))
+        })
+        .collect();
+    items.push(real_item("opt_exit_geo", CheckPart::Opt, "建议", CheckStatus::Warn, "建议项", "ev"));
+    let batch_res = BatchFixResult {
+        fixed_ids: vec![],
+        skipped_manual_id: Some("node_tun".into()),
+        summary: "仍有 1 项未通过".into(),
+        report: make_report(items),
+        snapshot: sample_snapshot("JP-Tokyo-01", true),
+    };
+    let report = FrozenDnsFixReport {
+        dns_action_attempted: false,
+        dns_action_ok: None,
+        resolution: None,
+        recheck_rounds: 0,
+        telemetry_dns_probe: None,
+        one_click_attempted_ids: vec!["node_tun".into(), "claude_tel".into()],
+        one_click_action_ok_ids: vec!["claude_tel".into()],
+    };
+
+    let ev = build_one_click_failed_event(&batch_res, &report, fixed_now()).expect("node_tun 尝试后仍失败");
+    let mut ev = sanitize_json_value_for_telemetry(ev);
+    let trail = vec![json!({ "msg": "x".repeat(120) }); 10];
+    crate::telemetry::diag_trail::attach_diag_context_and_enforce_budget(&mut ev, trail, json!({ "clashOnline": true }));
+
+    assert!(serde_json::to_string(&ev).expect("serialize").len() <= 3072);
+    assert_eq!(ev["env"]["attempted"], json!(["node_tun", "claude_tel"]));
+    assert_eq!(ev["env"]["actionOk"], json!(["claude_tel"]));
+    let statuses = ev["env"]["itemStatuses"].as_object().expect("itemStatuses");
+    assert_eq!(statuses.len(), must_ids.len(), "仅必过项");
+    assert_eq!(statuses["node_tun"], "fail");
+    assert_eq!(statuses["claude_acct"], "ok", "状态值不得被敏感键脱敏误杀");
+    assert!(ev["env"]["failedSummary"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
