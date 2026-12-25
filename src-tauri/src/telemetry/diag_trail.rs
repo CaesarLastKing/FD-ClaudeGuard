@@ -95,6 +95,21 @@ fn build_node_mask_table(
     table
 }
 
+/// 历史日志可能只有正文，且节点名可带空格、引号或分隔符。遇到节点槽位
+/// 只保留前缀，不猜测名字终点，避免泄露后续节点、代理链和错误回显。
+fn trim_node_payload(text: &str) -> String {
+    let end = [
+        "node=", "snapshot=", " live=", "chain=", "节点「", "切换离「",
+        "锁定值已跟随更新为「", "Claude-Fixed 从「", "Claude-Fixed 被外部改为「",
+        "Claude-Fixed 当前为「", "Claude-Fixed 终端节点不合规:", "切节点读回核验未通过",
+        "切换策略组 ", "未命中预期节点 ", "实际走 ",
+    ].iter().filter_map(|marker| text.find(marker).map(|i| i + marker.len())).min();
+    match end {
+        Some(i) => format!("{}[NODE]", &text[..i]),
+        None => text.to_owned(),
+    }
+}
+
 /// 单遍最长匹配替换：节点名互为子串时长名优先，且已生成的标签不会被二次替换
 fn mask_diag_text_nodes(raw: &str, table: &[(String, String)]) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -208,11 +223,11 @@ pub fn collect_recent_diag_trail_from_lines_with_locked(
             })
             .unwrap_or("");
         let reason_masked = mask_diag_text_nodes(reason_raw, &node_table);
-        let reason: String = sanitize_for_telemetry(&reason_masked).chars().take(40).collect();
+        let reason: String = sanitize_for_telemetry(&trim_node_payload(&reason_masked)).chars().take(40).collect();
         let duration_ms = obj.get("durationMs").and_then(Value::as_u64);
         let msg_raw = obj.get("message").and_then(Value::as_str).unwrap_or("");
         let msg_masked = mask_diag_text_nodes(msg_raw, &node_table);
-        let msg: String = sanitize_for_telemetry(&msg_masked).chars().take(120).collect();
+        let msg: String = sanitize_for_telemetry(&trim_node_payload(&msg_masked)).chars().take(120).collect();
 
         let high_prio = is_high_priority_log_record(&level, &event);
         let entry = json!({

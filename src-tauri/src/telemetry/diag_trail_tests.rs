@@ -449,3 +449,30 @@ fn diag0529_budget_keeps_failed_summary_until_last() {
     assert!(ev["env"]["failedSummary"].is_string(), "超大扩展字段应先于 failedSummary 被剥离: {ev}");
 }
 
+
+#[test]
+fn diag0529_body_only_node_slots_never_export_private_suffixes() {
+    let now: DateTime<Utc> = "2026-12-24T10:05:00Z".parse().unwrap();
+    let lines: Vec<_> = [
+        "节点「Private A」B」探测失败",
+        "Claude-Fixed 被外部改为「Private A」，已自动切回锁定节点「Private B」",
+        "双平台补测完成但 Claude-Fixed 已切换离「Private C」",
+        "节点实测落盘 (1/2): node=Private D cc=US",
+        "开始逐个节点深度实测: total=4 original_node=Private E",
+        "AGY 实测完成：node=Current status=ok chain=Private F",
+        "reason=live_node_mismatch snapshot=Private G live=Current",
+        "stage=recovered, detail=node=Private H, loc=US",
+        "IPC timeout",
+    ].iter().map(|msg| json!({
+        "ts": "2026-12-24T10:04:59Z", "level": "WARN", "module": "mihomo",
+        "event": "probe", "message": msg, "meta": {"reason":"node=Private I"}
+    }).to_string()).collect();
+    let trail = collect_recent_diag_trail_from_lines_with_locked(
+        &lines, now, "Current", Some("Locked"), "US",
+    );
+    assert_eq!(trail.len(), lines.len());
+    let dump = serde_json::to_string(&trail).unwrap();
+    assert!(!dump.contains("Private"), "{dump}");
+    assert!(dump.contains("IPC timeout"));
+    assert!(dump.contains("stage=recovered"));
+}
