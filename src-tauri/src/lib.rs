@@ -4,6 +4,7 @@ pub mod app_exit;
 pub mod cmd_obs;
 pub mod config;
 pub mod engines;
+mod wake_window;
 mod fix_telemetry;
 pub mod hud_window;
 pub mod killswitch;
@@ -5364,127 +5365,8 @@ fn spawn_background_engines(app: AppHandle) {
                     const WAKE_SAFE_WINDOW: Duration = Duration::from_secs(15);
                     const WAKE_204_PROBE_MAX_MS: u64 = 5000;
                     let setup_firewall_ms = wake_flow_start.elapsed().as_millis() as u64;
-                    let probe_window_start = Instant::now();
-                    let mut recovered = false;
-                    let mut last_stage = WakeProbeStage::MihomoOffline;
-                    let mut last_stage_detail = String::from("尚未完成首轮控制面探测");
-                    for _ in 0..4 {
-                        if crate::killswitch::current_wake_rule_generation() != my_gen {
-                            let superseded_window_ms =
-                                probe_window_start.elapsed().as_millis() as u64;
-                            logger::log_info(
-                                "wake_guard",
-                                format!("旧唤醒恢复协程 (gen={my_gen}) 在沉降期内已被新一轮休眠/唤醒取代，安静退出"),
-                            );
-                            logger::log_event(
-                                "INFO",
-                                "wake_guard",
-                                "wake_preblock_exit",
-                                Some(superseded_window_ms),
-                                format!(
-                                    "预阻断安全窗提前退出（已被新世代取代） | trigger={trigger_source} | stage=superseded | window_ms={superseded_window_ms} | ks=false | killed=0"
-                                ),
-                                Some(serde_json::json!({
-                                    "triggerSource": trigger_source,
-                                    "trigger": trigger_desc,
-                                    "stage": "superseded",
-                                    "windowMs": superseded_window_ms,
-                                    "flowTotalMs": wake_flow_start.elapsed().as_millis() as u64,
-                                    "setupFirewallMs": setup_firewall_ms,
-                                    "killswitchTriggered": false,
-                                    "killedProcesses": 0,
-                                    "recovered": false,
-                                    "released": false,
-                                    "netShiftOnly": effective_net_shift_only,
-                                    "gen": my_gen
-                                })),
-                            );
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-                    while probe_window_start.elapsed() < WAKE_SAFE_WINDOW {
-                        if crate::killswitch::current_wake_rule_generation() != my_gen {
-                            let superseded_window_ms =
-                                probe_window_start.elapsed().as_millis() as u64;
-                            logger::log_info(
-                                "wake_guard",
-                                format!("旧唤醒恢复协程 (gen={my_gen}) 已被新一轮休眠/唤醒取代，安静退出"),
-                            );
-                            logger::log_event(
-                                "INFO",
-                                "wake_guard",
-                                "wake_preblock_exit",
-                                Some(superseded_window_ms),
-                                format!(
-                                    "预阻断安全窗提前退出（已被新世代取代） | trigger={trigger_source} | stage=superseded | window_ms={superseded_window_ms} | ks=false | killed=0"
-                                ),
-                                Some(serde_json::json!({
-                                    "triggerSource": trigger_source,
-                                    "trigger": trigger_desc,
-                                    "stage": "superseded",
-                                    "windowMs": superseded_window_ms,
-                                    "flowTotalMs": wake_flow_start.elapsed().as_millis() as u64,
-                                    "setupFirewallMs": setup_firewall_ms,
-                                    "killswitchTriggered": false,
-                                    "killedProcesses": 0,
-                                    "recovered": false,
-                                    "released": false,
-                                    "netShiftOnly": effective_net_shift_only,
-                                    "gen": my_gen
-                                })),
-                            );
-                            return;
-                        }
-                        let rem = WAKE_SAFE_WINDOW.saturating_sub(probe_window_start.elapsed());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        // R6-P1-2 + 红队 P1-1 修复：整轮控制面与数据面 204 探活统一受剩余墙钟 `rem` 硬截止约束，
-                        // 并通过本轮控制面就绪原子标志确保外层超时时严格 Fail-Closed，绝不沿用上一轮陈旧的 Probe204Timeout 放行已挂死的 Mihomo
-                        let round_control_plane_ok =
-                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        let round_cp_flag = round_control_plane_ok.clone();
-                        let round_res = tokio::time::timeout(
-                            rem,
-                            crate::engines::wake_policy::run_single_wake_probe_round(
-                                probe_window_start,
-                                WAKE_SAFE_WINDOW,
-                                WAKE_204_PROBE_MAX_MS,
-                                round_cp_flag,
-                            ),
-                        )
-                        .await;
-                        match round_res {
-                            Ok((WakeProbeStage::Recovered, detail)) => {
-                                last_stage = WakeProbeStage::Recovered;
-                                last_stage_detail = detail;
-                                recovered = true;
-                                break;
-                            }
-                            Ok((stage, detail)) => {
-                                last_stage = stage;
-                                last_stage_detail = detail;
-                            }
-                            Err(_) => {
-                                // 外层总窗口超时：仅当本轮控制面已实时通过才保留 Probe204Timeout，否则严格 Fail-Closed 覆写为 MihomoOffline
-                                let cp_ok = round_control_plane_ok.load(Ordering::Acquire);
-                                last_stage = resolve_wake_timeout_outer_stage(cp_ok);
-                                if !cp_ok {
-                                    last_stage_detail =
-                                        "安全窗截止前 Mihomo 控制面 IPC 挂起超时".to_string();
-                                }
-                                break;
-                            }
-                        }
-                        let rem = WAKE_SAFE_WINDOW.saturating_sub(probe_window_start.elapsed());
-                        if rem.is_zero() {
-                            break;
-                        }
-                        tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
-                    }
-                    let probe_window_ms = probe_window_start.elapsed().as_millis() as u64;
-                    if crate::killswitch::current_wake_rule_generation() != my_gen {
+                    use wake_window::{Decision, Window};
+                    let superseded = |probe_window_ms: u64| {
                         logger::log_event(
                             "INFO",
                             "wake_guard",
@@ -5508,13 +5390,87 @@ fn spawn_background_engines(app: AppHandle) {
                                 "gen": my_gen
                             })),
                         );
-                        return;
-                    }
-                    let wake_procs = tokio::task::spawn_blocking(|| {
-                        crate::process::list_claude_processes_fresh().len() as u32
-                    })
-                    .await
-                    .unwrap_or(0);
+                    };
+                    let mut retried = false;
+                    let (recovered, last_stage, last_stage_detail, probe_window_ms, wake_procs) = loop {
+                        let window = Window::new();
+                        let probe_window_start = window.start;
+                        let mut recovered = false;
+                        let mut last_stage = WakeProbeStage::MihomoOffline;
+                        let mut last_stage_detail = String::from("尚未完成首轮控制面探测");
+                        for _ in 0..4 {
+                            if crate::killswitch::current_wake_rule_generation() != my_gen { break; }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        while probe_window_start.elapsed() < WAKE_SAFE_WINDOW {
+                            if crate::killswitch::current_wake_rule_generation() != my_gen { break; }
+                            let rem = WAKE_SAFE_WINDOW.saturating_sub(probe_window_start.elapsed());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            // R6-P1-2 + 红队 P1-1 修复：整轮控制面与数据面 204 探活统一受剩余墙钟 `rem` 硬截止约束，
+                            // 并通过本轮控制面就绪原子标志确保外层超时时严格 Fail-Closed，绝不沿用上一轮陈旧的 Probe204Timeout 放行已挂死的 Mihomo
+                            let round_control_plane_ok =
+                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let round_cp_flag = round_control_plane_ok.clone();
+                            let round_res = tokio::time::timeout(
+                                rem,
+                                crate::engines::wake_policy::run_single_wake_probe_round(
+                                    probe_window_start,
+                                    WAKE_SAFE_WINDOW,
+                                    WAKE_204_PROBE_MAX_MS,
+                                    round_cp_flag,
+                                ),
+                            )
+                            .await;
+                            match round_res {
+                                Ok((WakeProbeStage::Recovered, detail)) => {
+                                    last_stage = WakeProbeStage::Recovered;
+                                    last_stage_detail = detail;
+                                    recovered = true;
+                                    break;
+                                }
+                                Ok((stage, detail)) => {
+                                    last_stage = stage;
+                                    last_stage_detail = detail;
+                                }
+                                Err(_) => {
+                                    // 外层总窗口超时：仅当本轮控制面已实时通过才保留 Probe204Timeout，否则严格 Fail-Closed 覆写为 MihomoOffline
+                                    let cp_ok = round_control_plane_ok.load(Ordering::Acquire);
+                                    last_stage = resolve_wake_timeout_outer_stage(cp_ok);
+                                    if !cp_ok {
+                                        last_stage_detail =
+                                            "安全窗截止前 Mihomo 控制面 IPC 挂起超时".to_string();
+                                    }
+                                    break;
+                                }
+                            }
+                            let rem = WAKE_SAFE_WINDOW.saturating_sub(probe_window_start.elapsed());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
+                        }
+                        let ms = probe_window_start.elapsed().as_millis() as u64;
+                        let scan = wake_window::checked_scan(|| window.decision(my_gen, retried), async {
+                            tokio::task::spawn_blocking(|| {
+                                crate::process::list_claude_processes_fresh().len() as u32
+                            }).await.unwrap_or(0)
+                        }).await;
+                        match scan {
+                            Ok(procs) => break (recovered, last_stage, last_stage_detail, ms, procs),
+                            Err(Decision::Superseded) => return superseded(ms),
+                            Err(Decision::Current) => unreachable!("current scan returns a count"),
+                            Err(Decision::Reprobe) => {
+                                retried = true;
+                                logger::log_event("WARN", "wake_guard", "wake_window_interrupted",
+                                    Some(probe_window_start.elapsed().as_millis() as u64),
+                                    "探测或进程扫描跨挂起或长时间停顿，保留预阻断并重新沉降复测",
+                                    Some(serde_json::json!({"reason":"timeout","gen":my_gen,"windowMs":ms})));
+                            }
+                        }
+                    };
+                    let effective_net_shift_only = effective_net_shift_only && !retried;
                     let timeout_action = decide_wake_timeout_action(
                         power_resumed_event,
                         wall_jump_secs,
@@ -5556,6 +5512,9 @@ fn spawn_background_engines(app: AppHandle) {
                                             .map(|k| k.active)
                                             .unwrap_or(false);
                                         if !already {
+                                            if crate::killswitch::current_wake_rule_generation() != my_gen {
+                                                return superseded(probe_window_ms);
+                                            }
                                             acquire_killswitch_tx_once(
                                                 &app_wake,
                                                 &st_wake,
