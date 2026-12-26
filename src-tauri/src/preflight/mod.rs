@@ -36,6 +36,7 @@ pub mod agy_quic_rules;
 pub mod gpt_rules;
 mod clash_ctl;
 mod fix_flows;
+mod group_readback;
 mod obs;
 mod api_probe;
 mod status_and_summary;
@@ -960,17 +961,16 @@ fn probe_group_and_rules(
     lock_cf_and_stripe: bool,
 ) -> (PreflightItem, String, bool, bool, ClaudeRuleAuditReport) {
     // 无论 rule 还是 global 模式，持久化 Script.js 都负责生成 Claude-Fixed（禁区过滤/运营商专线）与防 DNS 死锁，必须统一校验漂移
-    let disk_script = clash_verge_config_dir()
-        .map(|d| d.join("profiles").join("Script.js"))
-        .and_then(|p| fs::read_to_string(p).ok());
-    probe_group_and_rules_with_script(
-        proxies,
-        rules,
-        mihomo_cfg,
-        locked_baseline_node,
-        lock_cf_and_stripe,
-        disk_script.as_deref(),
-    )
+    let dir = clash_verge_config_dir();
+    let disk_script = dir.as_ref().and_then(|d| obs::read_opt("group_script_read_failed", fs::read_to_string(d.join("profiles/Script.js"))));
+    let mut result = probe_group_and_rules_with_script(
+        proxies, rules, mihomo_cfg, locked_baseline_node, lock_cf_and_stripe, disk_script.as_deref(),
+    );
+    if proxies.is_some_and(|p| !p.contains_key("Claude-Fixed")) {
+        let state = group_readback::registration_state(dir.as_deref());
+        result.0.evidence.push_str(&format!("\nGlobal Script UID: {state}"));
+    }
+    result
 }
 
 /// 纯逻辑版本：显式注入持久化 `Script.js` 内容，避免单元测试隐式耦合宿主机 Clash Verge 配置目录。
@@ -1211,7 +1211,7 @@ fn probe_group_and_rules_with_script(
             } else if upgrade_rule_gap || hard_rule_fail {
                 Some("一键升级分流规则并立即生效".into())
             } else {
-                Some("一键直接写入策略组与规则并立即生效".into())
+                Some("写入策略组与规则并复检".into())
             };
 
             let guide = if mode_direct_fail {
@@ -1275,13 +1275,13 @@ fn probe_group_and_rules_with_script(
                     mode: "自动一键".into(),
                     title: "策略组与全家桶规则锁死".into(),
                     status: CheckStatus::Fail,
-                    summary: format!("[{FD_ERR_RULE_DRIFT}] 尚未创建 Claude-Fixed 策略组（点击右侧按钮直接写入并立即生效）"),
+                    summary: format!("[{FD_ERR_RULE_DRIFT}] 当前未检测到 Claude-Fixed 策略组，请写入规则后复检"),
                     evidence: format!(
-                        "Mihomo GET /proxies: 未找到 Claude-Fixed ({FD_ERR_RULE_DRIFT})\nClash Mode: {clash_mode}\nMatched Claude Rules: {rule_count}\nMihomo ipv6: {}\nReference Active Node: {fallback_node}",
-                        if mihomo_ipv6_off { "false" } else { "true" }
+                        "Mihomo GET /proxies: 未找到 Claude-Fixed ({FD_ERR_RULE_DRIFT})\nClash Mode: {clash_mode}\nMatched Claude Rules: {}\nScript.js: {}\nMihomo ipv6: {}",
+                        rules.map_or_else(|| "unknown".into(), |_| rule_count.to_string()), group_readback::script_state(disk_script, audit.script_drift_reason.is_some()), !mihomo_ipv6_off
                     ),
-                    guide: "点击下方按钮即可直接向 Clash 生效配置写入 Claude-Fixed 策略组与 Claude 全家桶规则，并通过 Mihomo API 自动热重载立即生效（同时无损持久化到 profiles\\Script.js 并自动修复可能阻断全局脚本的空订阅脚本）。".into(),
-                    fix_label: Some("一键直接写入策略组与规则并立即生效".into()),
+                    guide: "点击下方按钮写入全局脚本及当前配置。热重载后会复检策略组和分流规则，请以复检结果为准。".into(),
+                    fix_label: Some("写入策略组与规则并复检".into()),
                     is_kill_item: false,
                     is_failover: false,
                 },
@@ -8393,24 +8393,21 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
 
     // 6. 恢复 Claude-Fixed 历史合规节点；若是首次建组，按最佳合规节点算法择优，并同步 Clash 主组与 profiles.yaml selected[0]=Claude-Fixed
     let mut chosen_node_note = String::new();
-    if let Some(proxies_after) = fetch_proxies_raw(endpoint).await.log_ok("apply_rules_fetch_after_failed") {
-        if let Some(g) = extract_proxy_group(&proxies_after, "Claude-Fixed") {
-            let target_node = preferred_node
-                .filter(|p| g.all.iter().any(|n| n == p))
-                .or_else(|| pick_best_compliant_node(&g.all));
-            if let Some(pref) = target_node.as_deref() {
-                if let Ok(synced) = sync_clash_selection_everywhere(endpoint, pref).await {
-                    if g.now != pref {
-                        crate::mihomo::reset_node_drift_history(pref);
-                    }
-                    let sync_hint = if synced.is_empty() {
-                        String::new()
-                    } else {
-                        format!("，已同步 Clash「{}」一致", synced.join(" / "))
-                    };
-                    chosen_node_note = format!("，默认锁定最佳合规节点「{pref}」{sync_hint}");
-                }
+    let g = group_readback::verify_after_reload(endpoint).await?;
+    let target_node = preferred_node
+        .filter(|p| g.all.iter().any(|n| n == p))
+        .or_else(|| pick_best_compliant_node(&g.all));
+    if let Some(pref) = target_node.as_deref() {
+        if let Some(synced) = sync_clash_selection_everywhere(endpoint, pref).await.log_ok("group_selection_sync_failed") {
+            if g.now != pref {
+                crate::mihomo::reset_node_drift_history(pref);
             }
+            let sync_hint = if synced.is_empty() {
+                String::new()
+            } else {
+                format!("，已同步 Clash「{}」一致", synced.join(" / "))
+            };
+            chosen_node_note = format!("，默认锁定最佳合规节点「{pref}」{sync_hint}");
         }
     }
 
