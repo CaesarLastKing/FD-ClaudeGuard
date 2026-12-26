@@ -6046,8 +6046,8 @@ async fn run_clash_and_node_fix_branch(
 ) -> Result<(String, bool, Option<bool>), String> {
     match item_id {
         "node_group" => {
-            let (msg, manual) = obs::fix_end_err(item_id, started, fix_flows::node_group(item_id, cfg).await)?;
-            Ok((msg, manual, Some(!manual)))
+            let action = obs::fix_end_err(item_id, started, fix_flows::node_group(item_id, cfg).await);
+            Ok(fix_flows::group_outcome(action))
         }
         "node_geo" => {
             if let Some(ep) = discover_endpoint().await {

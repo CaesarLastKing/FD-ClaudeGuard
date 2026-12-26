@@ -371,22 +371,16 @@ pub(super) fn finalize_fix_item(
     }
 }
 
-fn build_node_group_reload_fail_guidance(cfg: &AppConfig, err: &str) -> String {
-    let script_path = clash_verge_config_dir()
-        .map(|d| d.join("profiles").join("Script.js").to_string_lossy().to_string())
-        .unwrap_or_else(|| "%APPDATA%\\io.github.clash-verge-rev.clash-verge-rev\\profiles\\Script.js".into());
-    obs::swallow(
-        "fix_node_group_write_script_failed",
-        write_clash_override_script_with_custom(
-            cfg.lock_cf_and_stripe_to_claude,
-            &cfg.custom_claude_domains,
-            &cfg.custom_reject_domains,
+/// 动作失败也要走统一复测与遥测，绝不把写盘失败描述成已持久化。
+pub(super) fn group_outcome(result: Result<(String, bool), String>) -> (String, bool, Option<bool>) {
+    match result {
+        Ok((message, manual)) => (message, manual, Some(!manual)),
+        Err(err) => (
+            format!("策略组自动处理失败（{err}）。请检查 Clash Verge 当前订阅及配置目录，再重新实测。"),
+            true,
+            Some(false),
         ),
-    );
-    let _ = bring_clash_verge_to_front(); // swallow-ok: bool 仅表示是否唤起窗口，失败不影响手动指引文案
-    format!(
-        "已写入全局覆写脚本（{script_path}），但自动热重载失败（{err}）。手动生效步骤：① 打开 Clash Verge → 左侧「订阅」；② 点击当前订阅右侧刷新/重载按钮（或右键当前订阅 → 编辑脚本确认有 return config;）；③ 返回此处点「重新实测」。"
-    )
+    }
 }
 
 /// node_group：策略组与全家桶规则锁死。返回 `(message, requires_manual_step)`
@@ -479,7 +473,7 @@ pub(super) async fn node_group(item_id: &str, cfg: &AppConfig) -> Result<(String
             Err(err) => {
                 obs::fix_step(item_id, "hot_reload_failed", false, None, &err);
                 requires_manual_step = true;
-                message = build_node_group_reload_fail_guidance(cfg, &err);
+                message = format!("策略组写入或生效核验失败（{err}）。请检查 Clash Verge 当前订阅及全局脚本，确认配置后重新实测。");
             }
         }
     } else {
