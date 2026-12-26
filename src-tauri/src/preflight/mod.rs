@@ -7511,30 +7511,17 @@ pub fn merge_clash_override_script_full(
 /// 检查并自动向 profiles.yaml 注册全局 `uid: Script`（解决全新安装 Clash Verge 从未启用过全局脚本导致更新/重导订阅后策略组丢失）
 fn ensure_global_script_registered_in_profiles_yaml(dir: &Path) -> Result<bool, String> {
     let profiles_yaml_path = dir.join("profiles.yaml");
-    if !profiles_yaml_path.exists() {
-        return Ok(false);
-    }
-    let raw = fs::read_to_string(&profiles_yaml_path)
+    let raw = crate::config::read_text_bounded_safe(&profiles_yaml_path, 16 * 1024 * 1024)
         .map_err(|e| format!("读取 profiles.yaml 失败: {e}"))?;
     let mut doc: serde_yaml::Value = serde_yaml::from_str(&raw)
         .map_err(|e| format!("解析 profiles.yaml 失败: {e}"))?;
-    let Some(map) = doc.as_mapping_mut() else {
-        return Ok(false);
-    };
-
+    let map = doc.as_mapping_mut().ok_or("profiles.yaml 根结构异常")?;
     let items_key = serde_yaml::Value::String("items".into());
-    let mut items = map
-        .get(&items_key)
-        .and_then(|v| v.as_sequence())
-        .cloned()
-        .unwrap_or_default();
-
-    let already_has_script = items.iter().any(|it| {
-        it.get("uid").and_then(|v| v.as_str()) == Some("Script")
-            || (it.get("type").and_then(|v| v.as_str()) == Some("script")
-                && it.get("file").and_then(|v| v.as_str()) == Some("Script.js"))
-    });
-    if already_has_script {
+    let mut items = match map.get(&items_key) {
+        None | Some(serde_yaml::Value::Null) => Vec::new(),
+        Some(v) => v.as_sequence().ok_or("profiles.yaml items 不是列表")?.clone(),
+    };
+    if !v0528_helpers::needs_global_registration(&items)? {
         return Ok(false);
     }
 
@@ -7563,7 +7550,8 @@ fn ensure_global_script_registered_in_profiles_yaml(dir: &Path) -> Result<bool, 
     map.insert(items_key, serde_yaml::Value::Sequence(items));
 
     let bak = dir.join("profiles.yaml.fd-bak");
-    obs::swallow("profiles_yaml_backup_failed", crate::config::backup_file_safe(&profiles_yaml_path, &bak, 16 * 1024 * 1024));
+    crate::config::backup_file_safe(&profiles_yaml_path, &bak, 16 * 1024 * 1024)
+        .map_err(|e| format!("注册前备份 profiles.yaml 失败: {e}"))?;
     let serialized = serde_yaml::to_string(&doc)
         .map_err(|e| format!("序列化 profiles.yaml 失败: {e}"))?;
     atomic_write_text(&profiles_yaml_path, &serialized)

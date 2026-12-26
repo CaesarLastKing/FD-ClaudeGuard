@@ -1,7 +1,7 @@
 //! 域 A v0.5.28 修复辅助模块（A1 严格写 `Script.js`、A6 IPv6 未知态、A7 TUN 旁路三态、
 //! A8 启动项未完成态、A10 `settings.json` 剥 BOM 严格检测/清理、A11 一键修复报告复用）。
 
-use super::obs::{self, LogErr};
+use super::obs;
 use super::{
     atomic_write_text, ensure_global_script_registered_in_profiles_yaml, has_valid_geosite_dat,
     is_third_party_base_url, merge_clash_override_script_full, ClashServiceState, FixResult,
@@ -63,7 +63,10 @@ pub(super) fn write_clash_override_script_in_dir(
 
     fs::create_dir_all(&profiles_dir).map_err(|e| format!("创建 profiles 目录失败: {e}"))?;
     let registered_script = ensure_global_script_registered_in_profiles_yaml(dir)
-        .log_default("script_register_profiles_yaml_failed");
+        .map_err(|e| {
+            obs::swallow_err("script_register_profiles_yaml_failed", &e);
+            format!("全局脚本注册失败：{e}")
+        })?;
     let reg_note = if registered_script {
         "，并已自动在 profiles.yaml 中注册激活全局 Script.js"
     } else {
@@ -727,4 +730,50 @@ pub(super) async fn probe_startup_audit_two_phase(boot_start: bool) -> (Prefligh
 pub(super) fn apply_fix_result_to_bundle(bundle: &mut PreflightBundle, res: FixResult) {
     bundle.report = res.report;
     bundle.snapshot = res.snapshot;
+}
+
+/// 订阅脚本引用同名文件不能代替全局 UID。冲突时不覆盖用户已有映射。
+pub(super) fn needs_global_registration(items: &[serde_yaml::Value]) -> Result<bool, String> {
+    let mut global = items.iter().filter(|it| it.get("uid").and_then(|v| v.as_str()) == Some("Script"));
+    let Some(entry) = global.next() else { return Ok(true) };
+    if global.next().is_some()
+        || entry.get("type").and_then(|v| v.as_str()) != Some("script")
+        || entry.get("file").and_then(|v| v.as_str()) != Some("Script.js")
+    {
+        return Err("profiles.yaml 全局 Script 注册重复或指向其他文件，请检查订阅配置".into());
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn missing_global_uid_is_restored_without_removing_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("profiles.yaml");
+        fs::write(&file, "items: [{uid: local, type: script, file: Script.js}]").unwrap();
+        assert!(ensure_global_script_registered_in_profiles_yaml(dir.path()).unwrap());
+        assert!(!ensure_global_script_registered_in_profiles_yaml(dir.path()).unwrap());
+        assert!(fs::read_to_string(file).unwrap().contains("uid: local"));
+        assert!(dir.path().join("profiles.yaml.fd-bak").exists());
+    }
+
+    #[test]
+    fn registration_errors_abort_before_overwriting_script() {
+        for bad in ["items: {}", "items: [", "items: [{uid: Script, file: mine.js, type: script}]",
+            "items: [{uid: Script, type: script, file: Script.js}, {uid: Script}]"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("profiles.yaml");
+            fs::write(&file, bad).unwrap();
+            fs::create_dir(dir.path().join("profiles")).unwrap();
+            let js = dir.path().join("profiles/Script.js");
+            fs::write(&js, "user script").unwrap();
+            let err = write_clash_override_script_in_dir(dir.path(), true, &[], &[], Some(false), false).unwrap_err();
+            assert!(err.contains("全局脚本注册失败"));
+            assert_eq!(fs::read_to_string(file).unwrap(), bad);
+            assert_eq!(fs::read_to_string(js).unwrap(), "user script");
+        }
+    }
 }
