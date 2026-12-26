@@ -280,3 +280,29 @@ fn one_click_tun_step_reuses_dns_result_and_skips_nested_duplicate() {
     ledger.mark_tun_hardening_tried();
     assert_eq!(decide_tun_step(&ledger, true, true, &risk), TunStep::Skip);
 }
+
+#[test]
+fn group_failure_rechecks_and_emits_only_when_still_broken() {
+    for (action, status, should_report) in [
+        (Err("写盘失败".to_owned()), CheckStatus::Fail, true),
+        (Ok(("热重载失败".to_owned(), true)), CheckStatus::Fail, true),
+        (Ok(("已提交".to_owned(), false)), CheckStatus::Fail, true),
+        (Err("动作失败".to_owned()), CheckStatus::Ok, false),
+    ] {
+        let (message, manual, action_ok) = group_outcome(action);
+        let mut report = crate::state::build_m1_preflight_report();
+        let item = report.items.iter_mut().find(|i| i.id == "node_group").unwrap();
+        item.status = status;
+        let bundle = PreflightBundle {
+            report, snapshot: crate::state::build_initial_snapshot(&AppConfig::default()),
+            detected_landing_sig: None, detected_org_id: None,
+            rule_audit: Default::default(), timings: Default::default(),
+        };
+        let result = finalize_fix_item("node_group", std::time::Instant::now(),
+            message, manual, action_ok, bundle);
+        assert_eq!(result.action_ok, Some(!manual));
+        let event = crate::fix_telemetry::build_fix_item_failed_event(
+            &result, &Default::default(), chrono::Utc::now());
+        assert_eq!(event.is_some(), should_report);
+    }
+}
