@@ -60,7 +60,7 @@ fn sanitize_fix_text(raw: &str, current_node: &str, region_code: &str, max_chars
 
 /// 构造单项修复失败的 L2 诊断事件（`fix_item_failed`）。
 ///
-/// - 保留人工引导过滤：`result.success || result.requires_manual_step` 时返回 `None`；
+/// - 纯人工引导不报；策略组自动动作失败后转手动仍须留证；
 /// - `node_dns` 专项资格核验：必须真实尝试且动作成功执行了热重载（`dns_action_attempted && dns_action_ok == Some(true)`）
 ///   但最终复测仍未通过，绝不依赖 `PreflightItem::mode` 中文展示文案；
 /// - `env.dnsProbe` 仅在 `item_id == "node_dns"` 且存在完整三域有效复测快照时挂载。
@@ -69,7 +69,8 @@ pub(crate) fn build_fix_item_failed_event(
     dns_fix_report: &FrozenDnsFixReport,
     now_utc: DateTime<Utc>,
 ) -> Option<Value> {
-    if result.success || result.requires_manual_step {
+    let group_attempt = result.item_id == "node_group" && result.action_ok.is_some();
+    if result.success || (result.requires_manual_step && !group_attempt) {
         return None;
     }
     let item_id = result.item_id.as_str();
@@ -82,7 +83,16 @@ pub(crate) fn build_fix_item_failed_event(
     let (node, region) = (&result.snapshot.current_node, &result.snapshot.region_code);
     let failed_item = result.report.items.iter().find(|i| i.id == item_id);
     let sig_sum = failed_item.map(|i| redact_proxy_node_name_in_telemetry(&i.summary, node, region));
-    let sig_msg = redact_proxy_node_name_in_telemetry(&result.message, node, region);
+    // 手动指引可能携带路径、订阅正文、节点或 API 回显，策略组动作仅上传固定分类。
+    let sig_msg = if group_attempt {
+        match (result.action_ok, result.snapshot.clash_online) {
+            (Some(true), _) => "group_recheck_failed",
+            (_, false) => "group_offline",
+            _ => "group_action_failed",
+        }.to_owned()
+    } else {
+        redact_proxy_node_name_in_telemetry(&result.message, node, region)
+    };
     let signature = build_fix_failed_telemetry_signature(sig_sum.as_deref(), &sig_msg);
 
     let failed_status = failed_item
@@ -121,6 +131,11 @@ pub(crate) fn build_fix_item_failed_event(
         "client_event_id": format!("fix:{}:{}", item_id, now_utc.format("%Y%m%d%H%M")),
     });
 
+    if group_attempt {
+        tev["env"]["actionOk"] = json!(result.action_ok);
+        tev["env"]["requiresManualStep"] = json!(result.requires_manual_step);
+        tev["env"]["stage"] = json!(sig_msg);
+    }
     if item_id == "node_dns" {
         if let (Some(probe), Some(env)) = (
             validated_telemetry_dns_probe(dns_fix_report.telemetry_dns_probe.as_ref()),

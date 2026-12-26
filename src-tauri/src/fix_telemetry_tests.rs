@@ -539,3 +539,30 @@ fn diag0529_one_click_failed_event_carries_ledger_evidence_within_byte_budget() 
     assert!(ev["env"]["failedSummary"].as_str().is_some_and(|s| !s.is_empty()));
 }
 
+
+#[test]
+fn group_auto_failure_survives_manual_handoff_without_exporting_raw_error() {
+    let mut result = FixResult {
+        item_id: "node_group".into(), success: false, requires_manual_step: true,
+        action_ok: Some(false), message: "Private-Subscription Secret-Endpoint".into(),
+        report: make_report(vec![real_item("node_group", CheckPart::Must, "自动一键",
+            CheckStatus::Fail, "未找到 Claude-Fixed", "Script.js: drift")]),
+        snapshot: sample_snapshot("Active", true),
+    };
+    let build = |r: &FixResult| build_fix_item_failed_event(r, &FrozenDnsFixReport::default(), fixed_now());
+    let ev = build(&result).unwrap();
+    assert_eq!(ev["env"]["actionOk"], false);
+    assert_eq!(ev["env"]["requiresManualStep"], true);
+    assert_eq!(ev["env"]["stage"], "group_action_failed");
+    assert!(!ev.to_string().contains("Secret-Endpoint"));
+    assert!(!ev.to_string().contains("Private-Subscription"));
+    result.snapshot.clash_online = false;
+    assert_eq!(build(&result).unwrap()["env"]["stage"], "group_offline");
+    result.action_ok = None;
+    assert!(build(&result).is_none());
+    result.action_ok = Some(true);
+    result.requires_manual_step = false;
+    assert_eq!(build(&result).unwrap()["env"]["stage"], "group_recheck_failed");
+    result.success = true;
+    assert!(build(&result).is_none());
+}
