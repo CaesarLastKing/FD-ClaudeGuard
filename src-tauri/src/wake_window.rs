@@ -42,19 +42,25 @@ pub(super) enum Decision {
     Current,
 }
 
+pub(super) const MAX_WAKE_REPROBES: u32 = 3;
+
 fn classify(
     owner: u64,
     current: u64,
     elapsed: Duration,
     active: Option<Duration>,
-    retried: bool,
+    reprobe_count: u32,
 ) -> Decision {
     if owner != current {
         return Decision::Superseded;
     }
-    // S0 可能继续累计运行时间。对严重停调度只补一次，避免慢机器永远不执行熔断。
+    // 严格封顶重测次数：防虚拟化/节能时钟偏差导致无限重测与预阻断墙滞留不释放。
+    if reprobe_count >= MAX_WAKE_REPROBES {
+        return Decision::Current;
+    }
+    // S0 可能继续累计运行时间。对严重停调度仅在首轮补测一次，避免慢机器永远不执行熔断。
     if active.is_some_and(|d| elapsed.saturating_sub(d) >= Duration::from_secs(1))
-        || (!retried && elapsed >= Duration::from_secs(30))
+        || (reprobe_count == 0 && elapsed >= Duration::from_secs(30))
     {
         return Decision::Reprobe;
     }
@@ -70,7 +76,7 @@ impl Window {
         }
     }
 
-    pub fn decision(&self, owner: u64, retried: bool) -> Decision {
+    pub fn decision(&self, owner: u64, reprobe_count: u32) -> Decision {
         let elapsed = self.start.elapsed();
         let active = self
             .awake
@@ -81,7 +87,7 @@ impl Window {
             crate::killswitch::current_wake_rule_generation(),
             elapsed,
             active,
-            retried,
+            reprobe_count,
         )
     }
 }
@@ -111,25 +117,27 @@ mod tests {
     fn stale_scan_cannot_commit_even_when_resume_already_finished() {
         for ms in [800, 15000, 1961974, 9647109, 13755220] {
             assert_eq!(
-                classify(7, 8, Duration::from_millis(ms), None, false),
+                classify(7, 8, Duration::from_millis(ms), None, 0),
                 Superseded
             );
         }
     }
 
     #[test]
-    fn sleep_discards_success_and_failure_but_normal_timeout_is_final() {
+    fn sleep_discards_success_and_failure_but_reprobes_are_bounded() {
         let secs = Duration::from_secs;
         for ms in [1961974, 9647109, 13755220] {
             let span = Duration::from_millis(ms);
-            assert_eq!(classify(7, 7, span, Some(secs(12)), true), Reprobe);
-            assert_eq!(classify(7, 7, span, Some(span), false), Reprobe);
+            assert_eq!(classify(7, 7, span, Some(secs(12)), 1), Reprobe);
+            assert_eq!(classify(7, 7, span, Some(span), 0), Reprobe);
+            assert_eq!(classify(7, 7, span, Some(secs(12)), MAX_WAKE_REPROBES), Current);
         }
-        assert_eq!(classify(7, 7, secs(15), Some(secs(14)), false), Reprobe);
-        assert_eq!(classify(7, 7, secs(15), Some(secs(15)), false), Current);
-        assert_eq!(classify(7, 7, secs(15), None, false), Current);
-        assert_eq!(classify(7, 7, secs(30), None, false), Reprobe);
-        assert_eq!(classify(7, 7, secs(30), None, true), Current);
+        assert_eq!(classify(7, 7, secs(15), Some(secs(14)), 0), Reprobe);
+        assert_eq!(classify(7, 7, secs(15), Some(secs(14)), MAX_WAKE_REPROBES), Current);
+        assert_eq!(classify(7, 7, secs(15), Some(secs(15)), 0), Current);
+        assert_eq!(classify(7, 7, secs(15), None, 0), Current);
+        assert_eq!(classify(7, 7, secs(30), None, 0), Reprobe);
+        assert_eq!(classify(7, 7, secs(30), None, 1), Current);
     }
 
     #[tokio::test]

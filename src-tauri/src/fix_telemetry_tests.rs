@@ -329,7 +329,7 @@ async fn multi_failure_deterministic_order_and_never_attaches_dns_probe_to_other
     dns_report.one_click_attempted_ids = vec!["node_group".into(), "node_dns".into(), "claude_tel".into()];
     let mut items_group_and_dns = unattempted_items.clone();
     items_group_and_dns.push(real_item("node_dns", CheckPart::Must, "向导 + 实测验收", CheckStatus::Fail, "DNS 失败", "hdr\nReal DNS Probe (claude.ai): timeout"));
-    items_group_and_dns.push(real_item("node_group", CheckPart::Must, "向导 + 实测验收", CheckStatus::Fail, "分流规则缺失", "Group check line 1\nReal DNS Probe (untouched)"));
+    items_group_and_dns.push(real_item("node_group", CheckPart::Must, "向导 + 实测验收", CheckStatus::Fail, "分流规则缺失", "Clash Mode: Rule\nReal DNS Probe (untouched)"));
     items_group_and_dns.push(real_item("claude_tel", CheckPart::Must, "自动一键", CheckStatus::Fail, "遥测未屏蔽", "tel"));
     let batch_both_fail = BatchFixResult {
         fixed_ids: vec![],
@@ -341,7 +341,7 @@ async fn multi_failure_deterministic_order_and_never_attaches_dns_probe_to_other
     let ev_group = build_one_click_failed_event(&batch_both_fail, &dns_report, fixed_now()).expect("选中 node_group");
     assert_eq!(ev_group["tag"], "node_group");
     assert!(ev_group["env"].get("dnsProbe").is_none(), "非 node_dns 事件绝对禁止附带 env.dnsProbe");
-    assert!(ev_group["env"]["failedEvidence"].as_str().expect("ev").starts_with("Group check line 1"));
+    assert_eq!(ev_group["env"]["failedEvidence"].as_str().expect("ev"), "Clash Mode: Rule");
 
     // ③ 当 node_group 已恢复为 Ok，而 node_dns 与 claude_tel 同时失败时，确定性选中 node_dns 并挂载 env.dnsProbe
     let mut items_dns_and_tel = unattempted_items;
@@ -565,4 +565,92 @@ fn group_auto_failure_survives_manual_handoff_without_exporting_raw_error() {
     assert_eq!(build(&result).unwrap()["env"]["stage"], "group_recheck_failed");
     result.success = true;
     assert!(build(&result).is_none());
+}
+
+#[test]
+fn group_failed_events_strip_cross_group_and_drifted_node_names() {
+    let summary = "[FD_ERR_3562] Claude-Fixed 当前落入禁区/直连节点：Secret-Bad-Node！请立即切换";
+    let evidence = concat!(
+        "Clash Mode: GLOBAL 全局模式（已旁路遥测/QUIC拦截 → Secret-Global-Node）\n",
+        "Group: Claude-Fixed (手动固定单节点=true) → Drifted-Private-Node\n",
+        "Node Safe: BLOCKED (FD_ERR_3562) | Claude Rules: 12 | Core/KYC: 缺 1 / 截胡 2 | Exit Probe: 缺 ip-api.com, Evil-Node\n",
+        "Telemetry REJECT: 逃逸 2 项: sentry.io→IEPL, relay-sz.secret-airport.net→tokyo-vip-01, o1158394.ingest.us.sentry.io→DIRECT, datadoghq.com→DIRECT\n",
+        "CF Shield & Stripe: 已同步锁死至 Claude-Fixed (OK) | Cross-Group: claude.ai: MyCustomGroup|0 项(Other-VPS-99) ≠ Claude-Fixed(CF-Private)\n",
+        "Processes: 4/4 OK | find-process-mode: Secret-Custom-Mode (OK) | ipv6: false (OK) | dns.ipv6: false (OK)\n",
+        "Script.js: drift\n",
+        "Global Script UID: conflict"
+    );
+    let result = FixResult {
+        item_id: "node_group".into(),
+        success: false,
+        requires_manual_step: true,
+        action_ok: Some(false),
+        message: "raw Secret-Msg".into(),
+        report: make_report(vec![real_item(
+            "node_group", CheckPart::Must, "自动一键", CheckStatus::Fail, summary, evidence,
+        )]),
+        snapshot: sample_snapshot("Snapshot-Node", true),
+    };
+    let ev = build_fix_item_failed_event(&result, &FrozenDnsFixReport::default(), fixed_now()).unwrap();
+    let dumped = ev.to_string();
+    for secret in [
+        "Secret-Bad-Node", "Secret-Global-Node", "Drifted-Private-Node", "MyCustomGroup",
+        "Other-VPS-99", "CF-Private", "Secret-Msg", "relay-sz.secret-airport.net",
+        "tokyo-vip-01", "Secret-Custom-Mode", "Evil-Node", "o1158394.ingest.us.sentry.io",
+    ] {
+        assert!(!dumped.contains(secret), "fix_item_failed 泄露 {secret}: {dumped}");
+    }
+    assert!(dumped.contains("Clash Mode: GLOBAL"));
+    assert!(dumped.contains("sentry.io→<group>"));
+    assert!(dumped.contains("datadoghq.com→DIRECT"));
+    assert!(dumped.contains("Cross-Group: 1 conflicts"));
+    assert!(dumped.contains("[FD_ERR_3562]"));
+
+    // 独立验证 Processes / find-process-mode 非标原值不透传
+    let mut proc_case = result.clone();
+    proc_case.report.items[0].evidence =
+        "Processes: 4/4 OK | find-process-mode: Secret-Custom-Mode (OK) | ipv6: false (OK) | dns.ipv6: false (OK)".into();
+    let proc_dumped = build_fix_item_failed_event(&proc_case, &FrozenDnsFixReport::default(), fixed_now()).unwrap().to_string();
+    assert!(!proc_dumped.contains("Secret-Custom-Mode"));
+    assert!(proc_dumped.contains("find-process-mode: unknown"));
+
+    // 缺组场景证据应完整保留 Script.js 与 Global Script UID 诊断状态
+    let mut missing = result.clone();
+    missing.report.items[0].evidence = "Clash Mode: rule\nMatched Claude Rules: unknown\nScript.js: drift\nGlobal Script UID: conflict\nMihomo ipv6: false".into();
+    let missing_dumped = build_fix_item_failed_event(&missing, &FrozenDnsFixReport::default(), fixed_now()).unwrap().to_string();
+    assert!(missing_dumped.contains("Script.js: drift"));
+    assert!(missing_dumped.contains("Global Script UID: conflict"));
+    assert!(missing_dumped.contains("Matched Claude Rules: unknown"));
+
+    let mut odd = result.clone();
+    odd.report.items[0].summary = "[FD-VIP-TOKYO-01] 异常".into();
+    odd.report.items[0].evidence = concat!(
+        "Group: MyCustomGroup Secret-Node\n",
+        "Node Safe: BLOCKED (Secret-Inline)\n",
+        "CF Shield & Stripe: MyCustomGroup(Other-VPS-99)\n",
+        "Telemetry REJECT: Secret-No-Colon"
+    ).into();
+    let odd_dumped = build_fix_item_failed_event(&odd, &FrozenDnsFixReport::default(), fixed_now()).unwrap().to_string();
+    for secret in ["FD-VIP-TOKYO-01", "MyCustomGroup", "Secret-Node", "Secret-Inline", "Other-VPS-99", "Secret-No-Colon"] {
+        assert!(!odd_dumped.contains(secret), "异常行不得泄露 {secret}: {odd_dumped}");
+    }
+    assert!(odd_dumped.contains("Telemetry REJECT: <redacted>"));
+
+    let batch = BatchFixResult {
+        fixed_ids: vec![],
+        skipped_manual_id: Some("node_group".into()),
+        summary: "仍有 1 项未通过".into(),
+        report: result.report,
+        snapshot: result.snapshot,
+    };
+    let frozen = FrozenDnsFixReport {
+        one_click_attempted_ids: vec!["node_group".into()],
+        one_click_action_ok_ids: vec![],
+        ..Default::default()
+    };
+    let batch_ev = build_one_click_failed_event(&batch, &frozen, fixed_now()).unwrap();
+    let batch_dumped = batch_ev.to_string();
+    for secret in ["Secret-Bad-Node", "Secret-Global-Node", "Drifted-Private-Node", "MyCustomGroup", "Other-VPS-99", "CF-Private", "relay-sz.secret-airport.net", "Secret-Custom-Mode"] {
+        assert!(!batch_dumped.contains(secret), "one_click_fix_auto_failed 泄露 {secret}: {batch_dumped}");
+    }
 }

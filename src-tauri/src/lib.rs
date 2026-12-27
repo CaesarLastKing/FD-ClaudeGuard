@@ -5366,7 +5366,8 @@ fn spawn_background_engines(app: AppHandle) {
                     const WAKE_204_PROBE_MAX_MS: u64 = 5000;
                     let setup_firewall_ms = wake_flow_start.elapsed().as_millis() as u64;
                     use wake_window::{Decision, Window};
-                    let superseded = |probe_window_ms: u64| {
+                    let superseded = |probe_window_ms: u64, reprobe_count: u32| {
+                        let cur_net_shift_only = effective_net_shift_only && reprobe_count == 0;
                         logger::log_event(
                             "INFO",
                             "wake_guard",
@@ -5382,16 +5383,18 @@ fn spawn_background_engines(app: AppHandle) {
                                 "windowMs": probe_window_ms,
                                 "flowTotalMs": wake_flow_start.elapsed().as_millis() as u64,
                                 "setupFirewallMs": setup_firewall_ms,
+                                "reprobed": reprobe_count > 0,
+                                "reprobeCount": reprobe_count,
                                 "killswitchTriggered": false,
                                 "killedProcesses": 0,
                                 "recovered": false,
                                 "released": false,
-                                "netShiftOnly": effective_net_shift_only,
+                                "netShiftOnly": cur_net_shift_only,
                                 "gen": my_gen
                             })),
                         );
                     };
-                    let mut retried = false;
+                    let mut reprobe_count: u32 = 0;
                     let (recovered, last_stage, last_stage_detail, probe_window_ms, wake_procs) = loop {
                         let window = Window::new();
                         let probe_window_start = window.start;
@@ -5452,25 +5455,25 @@ fn spawn_background_engines(app: AppHandle) {
                             tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
                         }
                         let ms = probe_window_start.elapsed().as_millis() as u64;
-                        let scan = wake_window::checked_scan(|| window.decision(my_gen, retried), async {
+                        let scan = wake_window::checked_scan(|| window.decision(my_gen, reprobe_count), async {
                             tokio::task::spawn_blocking(|| {
                                 crate::process::list_claude_processes_fresh().len() as u32
                             }).await.unwrap_or(0)
                         }).await;
                         match scan {
                             Ok(procs) => break (recovered, last_stage, last_stage_detail, ms, procs),
-                            Err(Decision::Superseded) => return superseded(ms),
+                            Err(Decision::Superseded) => return superseded(ms, reprobe_count),
                             Err(Decision::Current) => unreachable!("current scan returns a count"),
                             Err(Decision::Reprobe) => {
-                                retried = true;
+                                reprobe_count = reprobe_count.saturating_add(1);
                                 logger::log_event("WARN", "wake_guard", "wake_window_interrupted",
                                     Some(probe_window_start.elapsed().as_millis() as u64),
                                     "探测或进程扫描跨挂起或长时间停顿，保留预阻断并重新沉降复测",
-                                    Some(serde_json::json!({"reason":"timeout","gen":my_gen,"windowMs":ms})));
+                                    Some(serde_json::json!({"reason":"timeout","gen":my_gen,"windowMs":ms,"reprobeCount":reprobe_count})));
                             }
                         }
                     };
-                    let effective_net_shift_only = effective_net_shift_only && !retried;
+                    let effective_net_shift_only = effective_net_shift_only && reprobe_count == 0;
                     let timeout_action = decide_wake_timeout_action(
                         power_resumed_event,
                         wall_jump_secs,
@@ -5513,7 +5516,7 @@ fn spawn_background_engines(app: AppHandle) {
                                             .unwrap_or(false);
                                         if !already {
                                             if crate::killswitch::current_wake_rule_generation() != my_gen {
-                                                return superseded(probe_window_ms);
+                                                return superseded(probe_window_ms, reprobe_count);
                                             }
                                             acquire_killswitch_tx_once(
                                                 &app_wake,
@@ -5639,6 +5642,8 @@ fn spawn_background_engines(app: AppHandle) {
                             "windowMs": probe_window_ms,
                             "flowTotalMs": flow_total_ms,
                             "setupFirewallMs": setup_firewall_ms,
+                            "reprobed": reprobe_count > 0,
+                            "reprobeCount": reprobe_count,
                             "recovered": recovered,
                             "killswitchTriggered": killswitch_triggered,
                             "killedProcesses": killed_processes,

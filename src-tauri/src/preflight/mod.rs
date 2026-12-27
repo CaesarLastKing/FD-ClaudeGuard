@@ -7511,9 +7511,14 @@ pub fn merge_clash_override_script_full(
 /// 检查并自动向 profiles.yaml 注册全局 `uid: Script`（解决全新安装 Clash Verge 从未启用过全局脚本导致更新/重导订阅后策略组丢失）
 fn ensure_global_script_registered_in_profiles_yaml(dir: &Path) -> Result<bool, String> {
     let profiles_yaml_path = dir.join("profiles.yaml");
-    let raw = crate::config::read_text_bounded_safe(&profiles_yaml_path, 16 * 1024 * 1024)
-        .map_err(|e| format!("读取 profiles.yaml 失败: {e}"))?;
-    let mut doc: serde_yaml::Value = serde_yaml::from_str(&raw)
+    let Some(raw) = v0528_helpers::read_optional_utf8_strict(
+        &profiles_yaml_path,
+        "script_register_read_failed",
+        "profiles.yaml",
+    )? else {
+        return Ok(false);
+    };
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("解析 profiles.yaml 失败: {e}"))?;
     let map = doc.as_mapping_mut().ok_or("profiles.yaml 根结构异常")?;
     let items_key = serde_yaml::Value::String("items".into());
@@ -7634,13 +7639,40 @@ fn repair_broken_script_text(raw: &str) -> Option<String> {
     }
 }
 
-/// 检查当前激活订阅挂载的局部扩展脚本（option.script），若漏写 return config 则自动备份并修补，并顺便读取历史选中的安全节点
+/// 仅读取当前激活订阅历史记录的 Claude-Fixed 选中节点（纯只读，无磁盘副作用）。
+fn read_saved_profile_node(dir: &Path) -> Option<String> {
+    let profiles_yaml_path = dir.join("profiles.yaml");
+    let raw = fs::read_to_string(&profiles_yaml_path).ok()?; // swallow-ok: 辅助读历史节点，缺失或不可读按 None 处理
+    let doc = serde_yaml::from_str::<serde_yaml::Value>(raw.trim_start_matches('\u{feff}')).ok()?; // swallow-ok: 辅助解析，异常时放弃历史节点
+    let current_uid = doc.get("current").and_then(|v| v.as_str())?;
+    let items = doc.get("items").and_then(|v| v.as_sequence())?;
+    let active = items
+        .iter()
+        .find(|it| it.get("uid").and_then(|v| v.as_str()) == Some(current_uid))?;
+    active
+        .get("selected")
+        .and_then(|v| v.as_sequence())
+        .and_then(|seq| {
+            seq.iter().find_map(|s| {
+                if s.get("name").and_then(|n| n.as_str()) == Some("Claude-Fixed") {
+                    s.get("now")
+                        .and_then(|n| n.as_str())
+                        .filter(|n| !n.is_empty() && !is_blocked_node_name(n))
+                        .map(|n| n.to_string())
+                } else {
+                    None
+                }
+            })
+        })
+}
+
+/// 检查当前激活订阅挂载的局部扩展脚本（option.script），若漏写 return config 则自动备份并修补（在热重载核验通过后调用，避免失败回滚漏还原）。
 fn repair_broken_active_profile_script(dir: &Path) -> (Option<String>, Option<String>) {
     let profiles_yaml_path = dir.join("profiles.yaml");
     let Ok(raw) = fs::read_to_string(&profiles_yaml_path) else {
         return (None, None);
     };
-    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&raw) else {
+    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(raw.trim_start_matches('\u{feff}')) else {
         return (None, None);
     };
     let Some(current_uid) = doc.get("current").and_then(|v| v.as_str()) else {
@@ -8268,132 +8300,79 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
     let dir = clash_verge_config_dir()
         .ok_or_else(|| "无法定位 Clash Verge Rev 配置目录".to_string())?;
 
-    // 1. 持久化全局 Script.js（标记块无损更新，完整保留用户自定义 AGY / Google 扩展段）
-    let script_note = write_clash_override_script_with_custom(
-        lock_cf_and_stripe,
-        custom_claude_domains,
-        custom_reject_domains,
-    )?;
-
-    // 2. 自动排查并修复当前订阅损坏的空扩展脚本（如缺 return config 的脚本会吞掉全局 Script.js）
-    let (repaired_note, saved_profile_node) = repair_broken_active_profile_script(&dir);
-
-    // 3. 优先采用持久化锁定的合规节点（防止后台深测临时切节点时被误抓成主选节点并污染主策略组）；
-    // 其次才保留已存在 Claude-Fixed 的当前合规节点；首次建组绝不盲抄其他策略组节点，统一走最佳合规节点算法
-    let proxies_before = fetch_proxies_raw(endpoint).await.log_ok("apply_rules_fetch_proxies_failed");
-    let locked_candidate = preferred_locked_node
-        .map(str::trim)
-        .filter(|n| !n.is_empty() && !is_blocked_node_name(n))
-        .map(|s| s.to_string());
-    let live_candidate = if crate::mihomo::is_deep_audit_running() {
-        None
-    } else {
-        proxies_before.as_ref().and_then(|pm| {
-            extract_proxy_group(pm, "Claude-Fixed")
-                .map(|g| g.now)
-                .filter(|n| !n.is_empty() && !is_blocked_node_name(n))
-        })
-    };
-    let preferred_node = locked_candidate.or(live_candidate).or(saved_profile_node);
-
-    // 4. 直接读取并合并写入 clash-verge.yaml（事务性热重载：带 GEOSITE 失败自动剥离降级重试，仍失败则无条件回滚原磁盘文件）
     let runtime_yaml = dir.join("clash-verge.yaml");
     if !runtime_yaml.exists() {
         return Err("未找到 clash-verge.yaml 生效配置文件".to_string());
     }
-    let raw_yaml = fs::read_to_string(&runtime_yaml)
-        .map_err(|e| format!("读取 clash-verge.yaml 失败: {e}"))?;
-    let base_doc: serde_yaml::Value =
-        serde_yaml::from_str(raw_yaml.trim_start_matches('\u{feff}'))
-            .map_err(|e| format!("解析 clash-verge.yaml 失败: {e}"))?;
+    let raw_yaml = fs::read_to_string(&runtime_yaml).map_err(|e| format!("读取 clash-verge.yaml 失败: {e}"))?;
+    let base_doc: serde_yaml::Value = serde_yaml::from_str(raw_yaml.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("解析 clash-verge.yaml 失败: {e}"))?;
+    let script_snap = fix_flows::FileSnapshot::capture(dir.join("profiles").join("Script.js"), "Script.js", "rollback_script_js")?;
+    let profiles_snap = fix_flows::FileSnapshot::capture(dir.join("profiles.yaml"), "profiles.yaml", "rollback_profiles_yaml")?;
+    // 1. 持久化全局 Script.js（标记块无损更新，完整保留用户自定义 AGY / Google 扩展段）
+    let script_note = write_clash_override_script_with_custom(lock_cf_and_stripe, custom_claude_domains, custom_reject_domains)?;
+    // 2. 只读读取当前订阅历史安全节点；局部扩展脚本修复推迟到热重载与读回核验全部通过后落盘
+    let saved_profile_node = read_saved_profile_node(&dir);
+    // 3. 优先采用持久化锁定的合规节点，其次保留已有 Claude-Fixed 合规节点
+    let proxies_before = fetch_proxies_raw(endpoint).await.log_ok("apply_rules_fetch_proxies_failed");
+    let locked_candidate = preferred_locked_node.map(str::trim).filter(|n| !n.is_empty() && !is_blocked_node_name(n)).map(str::to_string);
+    let live_candidate = if crate::mihomo::is_deep_audit_running() {
+        None
+    } else {
+        proxies_before.as_ref().and_then(|pm| extract_proxy_group(pm, "Claude-Fixed").map(|g| g.now).filter(|n| !n.is_empty() && !is_blocked_node_name(n)))
+    };
+    let preferred_node = locked_candidate.or(live_candidate).or(saved_profile_node);
+    // 4. 合并写入 clash-verge.yaml（失败同步回滚 Script.js 与 profiles.yaml）
     let mut doc = base_doc.clone();
     let has_geosite_dat = has_valid_geosite_dat(&dir, Some(&base_doc));
-    let provider_zero_compliant = proxies_before
-        .as_ref()
-        .is_some_and(crate::mihomo::has_zero_compliant_runtime_leaf_proxies);
-    let safe_count = inject_claude_fixed_into_yaml_value_full(
-        &mut doc,
-        lock_cf_and_stripe,
-        custom_claude_domains,
-        custom_reject_domains,
-        removed_rules,
-        has_geosite_dat,
-    )?;
+    let provider_zero_compliant = proxies_before.as_ref().is_some_and(crate::mihomo::has_zero_compliant_runtime_leaf_proxies);
+    let safe_count = inject_claude_fixed_into_yaml_value_full(&mut doc, lock_cf_and_stripe, custom_claude_domains, custom_reject_domains, removed_rules, has_geosite_dat)
+        .map_err(|e| fix_flows::append_override_rollback_note(e, fix_flows::rollback_override_snapshots(&script_snap, &profiles_snap).as_ref().map(|_| ()).map_err(String::as_str)))?;
     if provider_zero_compliant && enforce_fail_closed_reject_on_claude_fixed(&mut doc) {
-        crate::logger::log_event(
-            "WARN",
-            "preflight",
-            "provider_zero_compliant_fail_closed",
-            None,
-            "纯 proxy-providers 订阅展开后 0 合规海外节点，已将 Claude-Fixed 回退为 REJECT Fail-Closed",
-            None,
-        );
+        crate::logger::log_event("WARN", "preflight", "provider_zero_compliant_fail_closed", None, "纯 proxy-providers 订阅展开后 0 合规海外节点，已将 Claude-Fixed 回退为 REJECT Fail-Closed", None);
     }
-
     let bak_yaml = dir.join("clash-verge.yaml.fd-bak");
     obs::swallow("apply_rules_backup_yaml_failed", crate::config::backup_file_safe(&runtime_yaml, &bak_yaml, 16 * 1024 * 1024));
     let merged_yaml = serde_yaml::to_string(&doc)
-        .map_err(|e| format!("序列化 clash-verge.yaml 失败: {e}"))?;
+        .map_err(|e| fix_flows::append_override_rollback_note(format!("序列化 clash-verge.yaml 失败: {e}"), fix_flows::rollback_override_snapshots(&script_snap, &profiles_snap).as_ref().map(|_| ()).map_err(String::as_str)))?;
     atomic_write_text(&runtime_yaml, &merged_yaml)
-        .map_err(|e| format!("写入 clash-verge.yaml 失败: {e}"))?;
-
-    // 5. 通过 Mihomo API 直接提交完整 YAML payload 强制热重载生效（失败自动降级去 GEOSITE 重试，最终失败无条件回滚磁盘）
+        .map_err(|e| fix_flows::append_override_rollback_note(format!("写入 clash-verge.yaml 失败: {e}"), fix_flows::rollback_override_snapshots(&script_snap, &profiles_snap).as_ref().map(|_| ()).map_err(String::as_str)))?;
+    // 5. 热重载（带 GEOSITE 失败降级重试，仍失败则回滚全部三文件）
     let mut script_note = script_note;
     if let Err(first_err) = reload_config_via_payload(endpoint, &merged_yaml).await {
         obs::swallow_err("apply_rules_reload_failed", &first_err);
         let mut recovered = false;
         if has_geosite_dat {
             let mut fallback_doc = base_doc;
-            if inject_claude_fixed_into_yaml_value_full(
-                &mut fallback_doc,
-                lock_cf_and_stripe,
-                custom_claude_domains,
-                custom_reject_domains,
-                removed_rules,
-                false,
-            )
-            .is_ok()
-            {
-                if provider_zero_compliant {
-                    enforce_fail_closed_reject_on_claude_fixed(&mut fallback_doc);
-                }
+            if inject_claude_fixed_into_yaml_value_full(&mut fallback_doc, lock_cf_and_stripe, custom_claude_domains, custom_reject_domains, removed_rules, false).is_ok() {
+                if provider_zero_compliant { enforce_fail_closed_reject_on_claude_fixed(&mut fallback_doc); }
                 if let Ok(fallback_yaml) = serde_yaml::to_string(&fallback_doc) {
-                    if atomic_write_text(&runtime_yaml, &fallback_yaml).is_ok()
-                        && reload_config_via_payload(endpoint, &fallback_yaml)
-                            .await
-                            .is_ok()
-                    {
+                    if atomic_write_text(&runtime_yaml, &fallback_yaml).is_ok() && reload_config_via_payload(endpoint, &fallback_yaml).await.is_ok() {
                         recovered = true;
-                        obs::swallow("apply_rules_geosite_script_failed", write_clash_override_script_with_custom_and_geosite(
-                            lock_cf_and_stripe,
-                            custom_claude_domains,
-                            custom_reject_domains,
-                            Some(false),
-                        ));
-                        script_note = format!(
-                            "{script_note}；检测到 geosite.dat 不兼容已自动降级为纯域名规则并热重载成功"
-                        );
+                        obs::swallow("apply_rules_geosite_script_failed", write_clash_override_script_with_custom_and_geosite(lock_cf_and_stripe, custom_claude_domains, custom_reject_domains, Some(false)));
+                        script_note = format!("{script_note}；检测到 geosite.dat 不兼容已自动降级为纯域名规则并热重载成功");
                     }
                 }
             }
         }
         if !recovered {
             obs::swallow("apply_rules_rollback_yaml_failed", atomic_write_text(&runtime_yaml, &raw_yaml));
-            return Err(format!(
-                "Mihomo 热重载拒绝了配置文件（已自动原子回滚磁盘 clash-verge.yaml 原文件）：{first_err}"
-            ));
+            let ov_rb = fix_flows::rollback_override_snapshots(&script_snap, &profiles_snap);
+            return Err(fix_flows::append_override_rollback_note(format!("Mihomo 热重载拒绝了配置文件（已自动原子回滚磁盘 clash-verge.yaml 原文件）：{first_err}"), ov_rb.as_ref().map(|_| ()).map_err(String::as_str)));
         }
     }
-    // 热重载成功后再持久化关闭 config.yaml 顶层 ipv6: false；失败时记录并在提示中如实反馈
-    if let Err(e) = sync_clash_ipv6_to_disk(false) {
-        obs::fail("apply_rules_sync_ipv6_disk_failed", obs::classify_reason(&e), None, &e, None);
-        script_note = format!("{script_note}；磁盘 ipv6:false 持久化失败({e})");
-    }
     tokio::time::sleep(Duration::from_millis(300)).await;
-
-    // 6. 恢复 Claude-Fixed 历史合规节点；若是首次建组，按最佳合规节点算法择优，并同步 Clash 主组与 profiles.yaml selected[0]=Claude-Fixed
+    // 6. 先核验策略组结构与核心规则生效（切节点前不因遗留禁区/DIRECT 选择误杀修复事务）
+    let g = match group_readback::verify_after_reload(endpoint).await {
+        Ok(g) => g,
+        Err(verify_err) => {
+            obs::swallow("apply_rules_readback_rollback_yaml_failed", atomic_write_text(&runtime_yaml, &raw_yaml));
+            obs::swallow("apply_rules_readback_restore_reload_failed", reload_config_via_payload(endpoint, &raw_yaml).await);
+            let ov_rb = fix_flows::rollback_override_snapshots(&script_snap, &profiles_snap);
+            return Err(fix_flows::append_override_rollback_note(format!("{verify_err}（已回滚磁盘 clash-verge.yaml 并尝试恢复旧配置）"), ov_rb.as_ref().map(|_| ()).map_err(String::as_str)));
+        }
+    };
     let mut chosen_node_note = String::new();
-    let g = group_readback::verify_after_reload(endpoint).await?;
     let target_node = preferred_node
         .filter(|p| g.all.iter().any(|n| n == p))
         .or_else(|| pick_best_compliant_node(&g.all));
@@ -8410,6 +8389,19 @@ async fn apply_clash_rules_directly_and_reload_with_custom(
             chosen_node_note = format!("，默认锁定最佳合规节点「{pref}」{sync_hint}");
         }
     }
+    // 7. 切节点后二次读回，确保最终选中节点安全（非纯 REJECT 回退时不得停留在禁区/DIRECT/REJECT）
+    if let Err(verify_err) = group_readback::verify_selection_after_sync(endpoint).await {
+        obs::swallow("apply_rules_selection_rollback_yaml_failed", atomic_write_text(&runtime_yaml, &raw_yaml));
+        obs::swallow("apply_rules_selection_restore_reload_failed", reload_config_via_payload(endpoint, &raw_yaml).await);
+        let ov_rb = fix_flows::rollback_override_snapshots(&script_snap, &profiles_snap);
+        return Err(fix_flows::append_override_rollback_note(format!("{verify_err}（已回滚磁盘 clash-verge.yaml 并尝试恢复旧配置）"), ov_rb.as_ref().map(|_| ()).map_err(String::as_str)));
+    }
+    // 8. 全部核验通过后才持久化 ipv6: false 与修补损坏的订阅局部脚本，确保失败路径零脏写
+    if let Err(e) = sync_clash_ipv6_to_disk(false) {
+        obs::fail("apply_rules_sync_ipv6_disk_failed", obs::classify_reason(&e), None, &e, None);
+        script_note = format!("{script_note}；磁盘 ipv6:false 持久化失败({e})");
+    }
+    let (repaired_note, _) = repair_broken_active_profile_script(&dir);
 
     let extra = repaired_note
         .map(|n| format!("（{n}）"))

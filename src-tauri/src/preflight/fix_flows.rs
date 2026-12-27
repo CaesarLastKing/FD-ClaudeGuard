@@ -97,7 +97,7 @@ pub(super) async fn flush_dns_cache_with_status() -> Result<(), String> {
 
 /// 写前单文件快照：用于 `apply_fake_ip_dns_inner` 任意后续步骤失败时原子恢复磁盘原状（覆盖 `Script.js` 与 `profiles.yaml`）
 #[derive(Debug, Clone)]
-struct FileSnapshot {
+pub(super) struct FileSnapshot {
     label: &'static str,
     step_name: &'static str,
     path: PathBuf,
@@ -106,16 +106,16 @@ struct FileSnapshot {
 }
 
 impl FileSnapshot {
-    fn capture(path: PathBuf, label: &'static str, step_name: &'static str) -> Result<Self, String> {
-        match fs::read_to_string(&path) {
-            Ok(content) => Ok(Self {
+    pub(super) fn capture(path: PathBuf, label: &'static str, step_name: &'static str) -> Result<Self, String> {
+        match super::v0528_helpers::read_optional_utf8_strict(&path, step_name, label) {
+            Ok(Some(content)) => Ok(Self {
                 label,
                 step_name,
                 path,
                 existed: true,
                 original_content: Some(content),
             }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+            Ok(None) => Ok(Self {
                 label,
                 step_name,
                 path,
@@ -126,7 +126,7 @@ impl FileSnapshot {
         }
     }
 
-    fn rollback_with_log(&self) -> Result<(), String> {
+    pub(super) fn rollback_with_log(&self) -> Result<(), String> {
         let t_rb = std::time::Instant::now();
         let res = if self.existed {
             let orig = self.original_content.as_deref().unwrap_or("");
@@ -144,7 +144,7 @@ impl FileSnapshot {
 }
 
 /// 同步原子回滚 `profiles/Script.js` 与 `profiles.yaml`（即使其中一项失败也绝不跳过另一项）
-fn rollback_override_snapshots(
+pub(super) fn rollback_override_snapshots(
     script_snap: &FileSnapshot,
     profiles_snap: &FileSnapshot,
 ) -> Result<(), String> {
@@ -417,6 +417,7 @@ pub(super) async fn node_group(item_id: &str, cfg: &AppConfig) -> Result<(String
         }
         if let Ok(proxies) = fetch_proxies_raw(ep).await {
             let rules = fetch_rules_raw(ep).await.log_ok("fix_node_group_fetch_rules_failed");
+            let rules_missing = rules.is_none();
             let mut audit = rules
                 .as_deref()
                 .map(|r| audit_claude_rules(r, Some(&proxies), m_cfg.as_ref(), cfg.lock_cf_and_stripe_to_claude))
@@ -426,6 +427,9 @@ pub(super) async fn node_group(item_id: &str, cfg: &AppConfig) -> Result<(String
                 .and_then(|p| obs::read_opt("fix_node_group_read_script_failed", fs::read_to_string(p)));
             audit.script_drift_reason = detect_script_js_drift(disk_script.as_deref(), cfg.lock_cf_and_stripe_to_claude);
 
+            if rules_missing {
+                need_full_inject = true;
+            }
             if let Some(g) = extract_proxy_group(&proxies, "Claude-Fixed") {
                 if is_blocked_node_name(&g.now)
                     || g.now.eq_ignore_ascii_case("DIRECT")
@@ -582,10 +586,20 @@ fn decide_tun_step(
 
 /// 须在 `node_dns` 处理之后调用（`items` 中 `node_tun` 排序可能更靠前）
 async fn one_click_tun_hardening(cfg: &AppConfig, items: &[PreflightItem], ledger: &mut OneClickAttemptLedger) {
-    if !items.iter().any(|i| i.id == "node_tun" && i.part == CheckPart::Must && i.status != CheckStatus::Ok) {
+    if ledger.tun_hardening_tried
+        || !items.iter().any(|i| i.id == "node_tun" && i.part == CheckPart::Must && i.status != CheckStatus::Ok)
+    {
         return;
     }
     let live = inspect_live_tun().await;
+    if !(live.tun_enable && live.adapter_up) {
+        return;
+    }
+    if let Some(dns_ok) = ledger.outcome("node_dns") {
+        obs::fix_step("one_click", "tun_route_hardening_plan", true, None, &format!("ReuseDns({dns_ok})"));
+        ledger.record("node_tun", dns_ok);
+        return;
+    }
     let audit = audit_live_tun_bypass(&live, cfg).await;
     let step = decide_tun_step(ledger, live.tun_enable, live.adapter_up, &audit);
     obs::fix_step("one_click", "tun_route_hardening_plan", true, None, &format!("{step:?}"));
@@ -603,18 +617,23 @@ async fn one_click_tun_hardening(cfg: &AppConfig, items: &[PreflightItem], ledge
 pub(super) async fn node_tun(item_id: &str, cfg: &AppConfig) -> Result<(String, bool), String> {
     let mut requires_manual_step = false;
     let message: String;
-    // TUN-01 零重启快路径：TUN 与虚拟网卡已在线时只做热重载硬化
+    // TUN-01 零重启快路径：TUN 与虚拟网卡已在线时先审计旁路风险，仅存在风险或审计失败才热重载硬化
     let live = inspect_live_tun().await;
     let already_tun_online = live.tun_enable && live.adapter_up;
     obs::fix_step(item_id, "snapshot_tun_online", already_tun_online, None, "TUN 与虚拟网卡是否已在线（决定走热重载快路径或重启）");
     if already_tun_online {
-        match harden_tun_routes(cfg).await {
-            Ok(_) => {
-                message = "已完成 Clash TUN 路由硬化（锁定 strict-route: true、清洗公网 route-exclude-address 并补齐 dns-hijack），Mihomo 已平滑热重载生效。".into();
-            }
-            Err(err) => {
-                requires_manual_step = true;
-                message = format!("热重载硬化 Clash TUN 路由配置失败: {err}");
+        let audit = audit_live_tun_bypass(&live, cfg).await;
+        if !tun_needs_route_hardening(live.tun_enable, live.adapter_up, &audit) {
+            message = "Clash 虚拟网卡 (TUN) 已在线且未检出公网旁路风险，无需重复热重载。".into();
+        } else {
+            match harden_tun_routes(cfg).await {
+                Ok(_) => {
+                    message = "已完成 Clash TUN 路由硬化（锁定 strict-route: true、清洗公网 route-exclude-address 并补齐 dns-hijack），Mihomo 已平滑热重载生效。".into();
+                }
+                Err(err) => {
+                    requires_manual_step = true;
+                    message = format!("热重载硬化 Clash TUN 路由配置失败: {err}");
+                }
             }
         }
     } else {

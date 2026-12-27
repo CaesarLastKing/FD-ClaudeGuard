@@ -24,7 +24,7 @@ pub(super) fn registration_state(dir: Option<&std::path::Path>) -> &'static str 
         Ok(None) => return "missing_file",
         Err(_) => return "unreadable",
     };
-    let doc = match serde_yaml::from_str::<serde_yaml::Value>(&raw) {
+    let doc = match serde_yaml::from_str::<serde_yaml::Value>(raw.trim_start_matches('\u{feff}')) {
         Ok(doc) if doc.is_mapping() => doc,
         _ => {
             obs::fail(
@@ -49,44 +49,63 @@ pub(super) fn registration_state(dir: Option<&std::path::Path>) -> &'static str 
     }
 }
 
-async fn read_once(ep: &MihomoEndpoint) -> Result<ProxyGroupInfo, &'static str> {
+fn is_unsafe_selection(group: &ProxyGroupInfo) -> bool {
+    let has_non_reject = group.all.iter().any(|n| {
+        !n.eq_ignore_ascii_case("REJECT") && !n.eq_ignore_ascii_case("REJECT-DROP")
+    });
+    has_non_reject
+        && (group.now.trim().is_empty()
+            || group.now.eq_ignore_ascii_case("DIRECT")
+            || group.now.eq_ignore_ascii_case("REJECT")
+            || group.now.eq_ignore_ascii_case("REJECT-DROP")
+            || crate::mihomo::is_blocked_node_name(&group.now))
+}
+
+async fn read_once(ep: &MihomoEndpoint, check_selection: bool) -> Result<ProxyGroupInfo, (&'static str, &'static str)> {
     let proxies = fetch_proxies_raw(ep).await.map_err(|e| {
         obs::swallow_err("group_read_proxies_failed", &e);
-        "proxies_unavailable"
+        ("proxies_unavailable", "io_error")
     })?;
-    let group = extract_proxy_group(&proxies, "Claude-Fixed").ok_or("group_missing")?;
+    let group = extract_proxy_group(&proxies, "Claude-Fixed")
+        .ok_or(("group_missing", "not_ready"))?;
     if !group.group_type.eq_ignore_ascii_case("Selector") {
-        return Err("group_type");
+        return Err(("group_type", "not_ready"));
+    }
+    if group.all.is_empty() {
+        return Err(("group_empty", "not_ready"));
+    }
+    if check_selection && is_unsafe_selection(&group) {
+        return Err(("group_unsafe_selection", "not_ready"));
     }
     let rules = fetch_rules_raw(ep).await.map_err(|e| {
         obs::swallow_err("group_read_rules_failed", &e);
-        "rules_unavailable"
+        ("rules_unavailable", "io_error")
     })?;
     if !verify_claude_rules(&rules).0 {
-        return Err("rules_missing");
+        return Err(("rules_missing", "not_ready"));
+    }
+    let audit = crate::mihomo::audit_claude_rules(&rules, Some(&proxies), None, false);
+    if !audit.core_domains_missing.is_empty() || !audit.core_domains_hijacked.is_empty() {
+        return Err(("rules_shadowed_or_missing", "not_ready"));
     }
     Ok(group)
 }
 
-pub(super) async fn verify_after_reload(ep: &MihomoEndpoint) -> Result<ProxyGroupInfo, String> {
-    let start = Instant::now();
+async fn verify_readback(ep: &MihomoEndpoint, check_selection: bool) -> Result<ProxyGroupInfo, String> {
     for attempt in 1..=3 {
-        let result = tokio::time::timeout(Duration::from_secs(2), read_once(ep)).await;
-        let stage = match result {
+        let attempt_start = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(2), read_once(ep, check_selection)).await;
+        let (stage, reason_code) = match result {
             Ok(Ok(group)) => return Ok(group),
-            Ok(Err(stage)) => stage,
-            Err(_) => "timeout",
+            Ok(Err((stage, code))) => (stage, code),
+            Err(_) => ("timeout", "timeout"),
         };
         obs::fail(
             "group_reload_readback",
-            if stage == "timeout" {
-                "timeout"
-            } else {
-                "not_ready"
-            },
-            Some(start.elapsed().as_millis() as u64),
+            reason_code,
+            Some(attempt_start.elapsed().as_millis() as u64),
             stage,
-            Some(serde_json::json!({"attempt":attempt, "stage":stage})),
+            Some(serde_json::json!({"attempt":attempt, "stage":stage, "checkSelection":check_selection})),
         );
         if attempt == 3 {
             return Err(format!(
@@ -98,13 +117,35 @@ pub(super) async fn verify_after_reload(ep: &MihomoEndpoint) -> Result<ProxyGrou
     unreachable!()
 }
 
+/// 切节点前仅核验策略组结构/非空与核心规则生效（避免重载前遗留禁区/DIRECT 选择误杀修复事务）。
+pub(super) async fn verify_after_reload(ep: &MihomoEndpoint) -> Result<ProxyGroupInfo, String> {
+    verify_readback(ep, false).await
+}
+
+/// 切节点后二次读回，确认最终选中的节点非空且不在禁区/DIRECT/REJECT。
+pub(super) async fn verify_selection_after_sync(ep: &MihomoEndpoint) -> Result<ProxyGroupInfo, String> {
+    verify_readback(ep, true).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const GROUP: &str =
         r#"{"proxies":{"Claude-Fixed":{"type":"Selector","now":"safe","all":["safe"]}}}"#;
-    const RULES: &str = r#"{"rules":[{"payload":"anthropic.com","proxy":"Claude-Fixed"},{"payload":"claude.ai","proxy":"Claude-Fixed"}]}"#;
+    const RULES: &str = r#"{"rules":[
+        {"type":"DomainSuffix","payload":"anthropic.com","proxy":"Claude-Fixed"},
+        {"type":"DomainSuffix","payload":"anthropic.ai","proxy":"Claude-Fixed"},
+        {"type":"DomainSuffix","payload":"claude.ai","proxy":"Claude-Fixed"},
+        {"type":"DomainSuffix","payload":"claude.com","proxy":"Claude-Fixed"},
+        {"type":"DomainSuffix","payload":"claudeusercontent.com","proxy":"Claude-Fixed"},
+        {"type":"DomainSuffix","payload":"anthropic.org","proxy":"Claude-Fixed"},
+        {"type":"DomainSuffix","payload":"clau.de","proxy":"Claude-Fixed"},
+        {"type":"DomainSuffix","payload":"claude.gg","proxy":"Claude-Fixed"},
+        {"type":"DomainSuffix","payload":"servd-anthropic-website.b-cdn.net","proxy":"Claude-Fixed"},
+        {"type":"DomainSuffix","payload":"withpersona.com","proxy":"Claude-Fixed"},
+        {"type":"DomainSuffix","payload":"persona.co","proxy":"Claude-Fixed"}
+    ]}"#;
     const ABSENT: &str = r#"{"proxies":{}}"#;
 
     #[test]
@@ -120,7 +161,7 @@ mod tests {
                 "conflict",
             ),
             (
-                "items: [{uid: Script, type: script, file: Script.js}]",
+                "\u{feff}items: [{uid: Script, type: script, file: Script.js}]",
                 "registered",
             ),
         ] {
@@ -143,7 +184,7 @@ mod tests {
         assert!(probe(Some(&vec![])).evidence.contains("Rules: 0"));
     }
 
-    async fn simulate(replies: &[&str]) -> Result<ProxyGroupInfo, String> {
+    async fn simulate_mode(replies: &[&str], check_selection: bool) -> Result<ProxyGroupInfo, String> {
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ep = MihomoEndpoint::Http(format!("http://{}", server.local_addr().unwrap()));
         let respond = async {
@@ -162,10 +203,21 @@ mod tests {
             }
         };
         tokio::time::timeout(Duration::from_secs(9), async {
-            tokio::join!(verify_after_reload(&ep), respond).0
+            let fut = async {
+                if check_selection {
+                    verify_selection_after_sync(&ep).await
+                } else {
+                    verify_after_reload(&ep).await
+                }
+            };
+            tokio::join!(fut, respond).0
         })
         .await
         .unwrap()
+    }
+
+    async fn simulate(replies: &[&str]) -> Result<ProxyGroupInfo, String> {
+        simulate_mode(replies, false).await
     }
 
     #[tokio::test]
@@ -186,5 +238,20 @@ mod tests {
             .err()
             .unwrap()
             .contains("rules_missing"));
+        let shadowed = r#"{"rules":[{"type":"DomainSuffix","payload":"claude.ai","proxy":"DIRECT"},{"type":"DomainSuffix","payload":"anthropic.com","proxy":"Claude-Fixed"},{"type":"DomainSuffix","payload":"claude.ai","proxy":"Claude-Fixed"}]}"#;
+        assert!(simulate(&[GROUP, shadowed, GROUP, shadowed, GROUP, shadowed])
+            .await
+            .err()
+            .unwrap()
+            .contains("rules_shadowed_or_missing"));
+        // 切节点前允许遗留 DIRECT 选择进入同步步骤，避免误杀修复事务；同步后核验必须严格拦截
+        let unsafe_group =
+            r#"{"proxies":{"Claude-Fixed":{"type":"Selector","now":"DIRECT","all":["safe","DIRECT"]}}}"#;
+        assert_eq!(simulate_mode(&[unsafe_group, RULES], false).await.unwrap().now, "DIRECT");
+        assert!(simulate_mode(&[unsafe_group; 3], true)
+            .await
+            .err()
+            .unwrap()
+            .contains("group_unsafe_selection"));
     }
 }

@@ -98,12 +98,31 @@ fn build_node_mask_table(
 /// 历史日志可能只有正文，且节点名可带空格、引号或分隔符。遇到节点槽位
 /// 只保留前缀，不猜测名字终点，避免泄露后续节点、代理链和错误回显。
 fn trim_node_payload(text: &str) -> String {
-    let end = [
-        "node=", "snapshot=", " live=", "chain=", "节点「", "切换离「",
+    let markers = [
+        "node=", "snapshot=", "prev=", "chain=", "节点「", "切换离「", "由「", "已从「",
         "锁定值已跟随更新为「", "Claude-Fixed 从「", "Claude-Fixed 被外部改为「",
         "Claude-Fixed 当前为「", "Claude-Fixed 终端节点不合规:", "切节点读回核验未通过",
         "切换策略组 ", "未命中预期节点 ", "实际走 ",
-    ].iter().filter_map(|marker| text.find(marker).map(|i| i + marker.len())).min();
+    ];
+    let mut end = markers
+        .iter()
+        .filter_map(|marker| text.find(marker).map(|i| i + marker.len()))
+        .min();
+    // 词边界匹配 live=（避免误截 alive=true）
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find("live=") {
+        let idx = search_from + rel;
+        let prev_ok = text[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if prev_ok {
+            let candidate = idx + "live=".len();
+            end = Some(end.map_or(candidate, |cur| cur.min(candidate)));
+            break;
+        }
+        search_from = idx + "live=".len();
+    }
     match end {
         Some(i) => format!("{}[NODE]", &text[..i]),
         None => text.to_owned(),
@@ -401,7 +420,13 @@ pub fn attach_diag_context_and_enforce_budget(
             .and_then(Value::as_object)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
-        keys.sort_by_key(|k| k == "failedSummary"); // failedSummary 是归因主证据，最后才丢
+        // 归因核心键最后裁剪：其他元数据 → actionOk → attempted → failedSummary
+        keys.sort_by_key(|k| match k.as_str() {
+            "failedSummary" => 3,
+            "attempted" => 2,
+            "actionOk" => 1,
+            _ => 0,
+        });
         for k in keys {
             if serialized_len(tev) <= MAX_TELEMETRY_EVENT_JSON_BYTES {
                 break;

@@ -476,3 +476,26 @@ fn diag0529_body_only_node_slots_never_export_private_suffixes() {
     assert!(dump.contains("IPC timeout"));
     assert!(dump.contains("stage=recovered"));
 }
+
+#[test]
+fn diag0529_trims_prev_and_chinese_switch_markers_with_live_word_boundary() {
+    let now: DateTime<Utc> = "2026-12-25T10:05:00Z".parse().unwrap();
+    let lines: Vec<_> = [
+        "Mihomo 断联恢复：prev=SecretOld live=Current",
+        "探测期间策略组节点已由「SecretFrom」切换为「SecretTo」",
+        "已从「SecretPrev」切换至最优合规备选节点「SecretNext」",
+        "status=ok,live=SecretEdge",
+        "keep alive=true without truncation",
+    ].iter().map(|msg| json!({
+        "ts": "2026-12-25T10:04:59Z", "level": "WARN", "module": "mihomo",
+        "event": "probe", "message": msg
+    }).to_string()).collect();
+    let trail = collect_recent_diag_trail_from_lines_with_locked(
+        &lines, now, "Current", Some("Locked"), "US",
+    );
+    let dump = serde_json::to_string(&trail).unwrap();
+    for secret in ["SecretOld", "SecretFrom", "SecretTo", "SecretPrev", "SecretNext", "SecretEdge"] {
+        assert!(!dump.contains(secret), "节点原名泄露 {secret}: {dump}");
+    }
+    assert!(dump.contains("keep alive=true without truncation"));
+}

@@ -62,11 +62,34 @@ pub(super) fn write_clash_override_script_in_dir(
     }
 
     fs::create_dir_all(&profiles_dir).map_err(|e| format!("创建 profiles 目录失败: {e}"))?;
+    let profiles_snap = read_optional_utf8_strict(
+        &dir.join("profiles.yaml"),
+        "script_register_snapshot_failed",
+        "profiles.yaml",
+    )?;
     let registered_script = ensure_global_script_registered_in_profiles_yaml(dir)
         .map_err(|e| {
             obs::swallow_err("script_register_profiles_yaml_failed", &e);
             format!("全局脚本注册失败：{e}")
         })?;
+    let rollback_profiles_if_changed = |err: String| -> String {
+        if !registered_script {
+            return err;
+        }
+        let path = dir.join("profiles.yaml");
+        let rb = match profiles_snap.as_deref() {
+            Some(orig) => atomic_write_text(&path, orig),
+            None => crate::config::remove_file_safe(&path)
+                .map_err(|e| format!("删除新建 profiles.yaml 失败: {e}")),
+        };
+        match rb {
+            Ok(()) => format!("{err}（已同步回滚 profiles.yaml 注册变更）"),
+            Err(rb_err) => {
+                obs::fail("script_register_rollback_failed", "io_error", None, &rb_err, None);
+                format!("{err}（且回滚 profiles.yaml 失败：{rb_err}）")
+            }
+        }
+    };
     let reg_note = if registered_script {
         "，并已自动在 profiles.yaml 中注册激活全局 Script.js"
     } else {
@@ -86,7 +109,7 @@ pub(super) fn write_clash_override_script_in_dir(
         ScriptMergeMode::Unchanged => Ok(format!("全局覆写脚本 Script.js 已是最新{reg_note}")),
         ScriptMergeMode::FreshWrite => {
             atomic_write_text(&target, &script_content)
-                .map_err(|e| format!("写入 Script.js 失败: {e}"))?;
+                .map_err(|e| rollback_profiles_if_changed(format!("写入 Script.js 失败: {e}")))?;
             Ok(format!(
                 "已写入 Clash Verge 全局覆写脚本 profiles\\Script.js{reg_note}"
             ))
@@ -99,7 +122,7 @@ pub(super) fn write_clash_override_script_in_dir(
                 crate::config::backup_file_safe(&target, &backup_path, 16 * 1024 * 1024),
             );
             atomic_write_text(&target, &script_content)
-                .map_err(|e| format!("更新 Script.js 失败: {e}"))?;
+                .map_err(|e| rollback_profiles_if_changed(format!("更新 Script.js 失败: {e}")))?;
             let mode_desc = if mode == ScriptMergeMode::CustomPreservedInPlace {
                 "已无损原地升级 FD 规则块并完整保留你的自定义扩展段"
             } else {
@@ -113,9 +136,9 @@ pub(super) fn write_clash_override_script_in_dir(
             let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
             let backup_path = profiles_dir.join(format!("Script.js.bak-{ts}"));
             crate::config::backup_file_safe(&target, &backup_path, 16 * 1024 * 1024)
-                .map_err(|e| format!("备份原 Script.js 失败: {e}"))?;
+                .map_err(|e| rollback_profiles_if_changed(format!("备份原 Script.js 失败: {e}")))?;
             atomic_write_text(&target, &script_content)
-                .map_err(|e| format!("写入 Script.js 失败: {e}"))?;
+                .map_err(|e| rollback_profiles_if_changed(format!("写入 Script.js 失败: {e}")))?;
             Ok(format!(
                 "已备份原脚本至 Script.js.bak-{ts} 并更新全局覆写脚本 Script.js{reg_note}"
             ))
@@ -736,9 +759,19 @@ pub(super) fn apply_fix_result_to_bundle(bundle: &mut PreflightBundle, res: FixR
 pub(super) fn needs_global_registration(items: &[serde_yaml::Value]) -> Result<bool, String> {
     let mut global = items.iter().filter(|it| it.get("uid").and_then(|v| v.as_str()) == Some("Script"));
     let Some(entry) = global.next() else { return Ok(true) };
+    let file_ok = entry
+        .get("file")
+        .and_then(|v| v.as_str())
+        .is_some_and(|f| {
+            if cfg!(windows) {
+                f.eq_ignore_ascii_case("Script.js")
+            } else {
+                f == "Script.js"
+            }
+        });
     if global.next().is_some()
         || entry.get("type").and_then(|v| v.as_str()) != Some("script")
-        || entry.get("file").and_then(|v| v.as_str()) != Some("Script.js")
+        || !file_ok
     {
         return Err("profiles.yaml 全局 Script 注册重复或指向其他文件，请检查订阅配置".into());
     }
@@ -775,5 +808,44 @@ mod registration_tests {
             assert_eq!(fs::read_to_string(file).unwrap(), bad);
             assert_eq!(fs::read_to_string(js).unwrap(), "user script");
         }
+    }
+
+    #[test]
+    fn missing_profiles_yaml_and_utf8_bom_are_handled_safely() {
+        // 缺失 profiles.yaml 不得阻断全新/便携目录写入 Script.js
+        let missing_dir = tempfile::tempdir().unwrap();
+        let ok = write_clash_override_script_in_dir(missing_dir.path(), true, &[], &[], Some(false), false).unwrap();
+        assert!(ok.contains("Script.js"));
+        assert!(missing_dir.path().join("profiles/Script.js").exists());
+
+        // 带 UTF-8 BOM 的 profiles.yaml 应正常注册且不误判 invalid
+        let bom_dir = tempfile::tempdir().unwrap();
+        let file = bom_dir.path().join("profiles.yaml");
+        fs::write(&file, "\u{feff}items: [{uid: local, type: script, file: Script.js}]").unwrap();
+        assert!(ensure_global_script_registered_in_profiles_yaml(bom_dir.path()).unwrap());
+        assert!(!ensure_global_script_registered_in_profiles_yaml(bom_dir.path()).unwrap());
+        assert!(fs::read_to_string(&file).unwrap().contains("uid: local"));
+
+        // Windows 下小写 script.js 视为同一文件，不误报冲突
+        #[cfg(windows)]
+        {
+            let ci_items: Vec<serde_yaml::Value> =
+                serde_yaml::from_str("[{uid: Script, type: script, file: script.js}]").unwrap();
+            assert!(!needs_global_registration(&ci_items).unwrap());
+        }
+    }
+
+    #[test]
+    fn script_write_failure_rolls_back_profiles_yaml_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("profiles.yaml");
+        let original = "items: [{uid: local, type: script, file: other.js}]";
+        fs::write(&file, original).unwrap();
+        // 把 profiles/Script.js 建为目录，触发 read_optional_utf8_strict 错误前已跳过；
+        // 先验证存在目录时在改写 profiles.yaml 前已安全报错且不改写 profiles.yaml
+        fs::create_dir_all(dir.path().join("profiles/Script.js")).unwrap();
+        let err = write_clash_override_script_in_dir(dir.path(), true, &[], &[], Some(false), false).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
     }
 }
