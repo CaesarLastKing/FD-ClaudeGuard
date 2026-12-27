@@ -1,9 +1,9 @@
 {
-  "generatedAt": "2026-12-23T03:09:43.942Z",
+  "generatedAt": "2026-12-27T08:36:00.000Z",
   "productName": "FD Claude Guard",
   "displayName": "FD Claude 安全启动器",
   "license": "GPL-3.0",
-  "fallbackVersion": "0.5.29",
-  "fallbackDate": "2026-12-23",
-  "fallbackFilename": "FD.Claude.Guard_0.5.29_x64-setup.exe"
+  "fallbackVersion": "0.5.30",
+  "fallbackDate": "2026-12-27",
+  "fallbackFilename": "FD.Claude.Guard_0.5.30_x64-setup.exe"
 }

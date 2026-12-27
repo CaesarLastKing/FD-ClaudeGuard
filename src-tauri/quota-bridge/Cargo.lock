@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "fd-quota-bridge"
-version = "0.5.29"
+version = "0.5.30"
 dependencies = [
  "chrono",
  "dirs",

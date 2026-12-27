@@ -7,6 +7,23 @@
 
 ---
 
+## [0.5.30] - 2026-12-27
+
+### [重要][安全] 策略组持久化与热重载读回闭环、一键修复 TUN 路由硬化、跨休眠唤醒世代防误熔断与诊断全白名单脱敏
+- **策略组持久化与热重载真核验（`preflight::group_readback` + `v0528_helpers` + `fix_flows`）**：
+  - 修复全新/迁移环境下全局 `Script.js` 注册异常、同名订阅脚本误替全局 `uid: Script`、含 UTF-8 BOM 或 Windows 大小写 `script.js` 误判冲突，以及写入失败未回滚 `profiles.yaml` 的问题。
+  - 热重载提交后新增双阶段读回核验（先核验策略组结构/非空与核心规则未被前序规则遮蔽，同步锁定合规节点后再二次核验最终选择安全）；任一阶段失败自动原子回滚 `clash-verge.yaml`、`Script.js` 与 `profiles.yaml` 并尝试恢复旧运行态，且仅在全量核验通过后才落盘 `config.yaml` 与订阅局部脚本修补。
+  - 区分运行态规则计数 `0` 与读取失败 `unknown`，补充脚本与磁盘注册诊断状态；策略组动作报错或转手动指引仍执行统一复检并留存失败证据。
+- **一键修复与单项修复 TUN 路由硬化（`preflight::fix_flows`）**：
+  - 补齐一键修复路径及单项 `node_tun` 在 TUN 启动后遗漏公网 `route-exclude-address` 清洗的问题；在已在线快路径或同轮已尝试 `node_dns` 时复用结果，避免无谓重复热重载。
+- **跨休眠唤醒窗口有界复测与世代复核（`wake_window` + `lib.rs`）**：
+  - 引入基于 Windows 清醒时钟（`QueryUnbiasedInterruptTime`）的挂起感知，跨休眠自动丢弃旧探测结果并重新沉降，在进程扫描前后及熔断前双检世代号，杜绝旧任务抢占误杀 Claude 或误撤新世代预阻断防火墙；同时对重测次数设硬上限（`MAX_WAKE_REPROBES = 3`），防止时钟偏差造成预阻断滞留不释放。
+- **诊断遥测精准白名单脱敏与证据增强（`fix_telemetry` + `telemetry::diag_trail`）**：
+  - `node_group` 失败遥测（`fix_item_failed` / `one_click_fix_auto_failed`）全面收口为精确常量/枚举/数字白名单（严禁透传他组自定义策略组名、私有节点原名、非标 `find-process-mode` 或含 `,`/`→` 的节点名）；一键失败事件补充 `attempted` / `actionOk` / `itemStatuses` 并提高核心归因字段在 3072B 硬预算下的保留优先级。
+  - 诊断尾迹 `diagTrail` 补全历史节点 `meta` 掩码与中文切换/词边界 `live=` 节点槽位截断，杜绝历史节点原名外泄。
+
+---
+
 ## [0.5.29] - 2026-12-23
 
 ### [重要][安全] 全链路六域深度安全与可靠性加固：撤回同键注册表保护、预检 Fail-Closed、出口完整 IP 哈希、事务锁与外部风险隔离、紧急掐断零饥饿与遥测分批
