@@ -307,21 +307,8 @@ pub fn is_forced_renewal_revocation_line(lower: &str) -> bool {
 /// - 孤立躺在无关备注/开关字段值中（如 `"note":"disabled"`、`"telemetry":"disabled"`）绝不误判为封号。
 fn has_subject_scoped_status_word(lower: &str, status_word: &str) -> bool {
     const SUBJECTS: &[&str] = &[
-        "account",
-        "accounts",
-        "organization",
-        "organizations",
-        "org",
-        "user",
-        "users",
-        "member",
-        "token",
-        "tokens",
-        "refresh_token",
-        "grant",
-        "credential",
-        "credentials",
-        "session",
+        "account", "accounts", "organization", "organizations", "org", "user", "users", "member",
+        "token", "tokens", "refresh_token", "grant", "credential", "credentials", "session",
     ];
     let bytes = lower.as_bytes();
     let kw_len = status_word.len();
@@ -419,6 +406,8 @@ pub struct SingleLineClassification {
     pub is_organization_disabled: bool,
     /// 命中的身份认证实锤标签（`portal_verification` / `persona_kyc_verification`）
     pub verify_confirmed_tags: Vec<&'static str>,
+    /// 是否仅命中无害 withpersona 静态资源/CDN/SDK 或否定/已完成上下文（弱线索，不计入 portal_verify_hits）
+    pub is_weak_persona_clue: bool,
     /// 是否命中普通 `400 invalid_grant` 会话失效（非封号，降级为 `warn`）
     pub is_plain_invalid_grant_warn: bool,
     /// 是否命中模糊 OAuth 权限边界 / KYC 待核提示（`len=164`/`len=156` 或 `fresh exchange failed`）
@@ -511,7 +500,8 @@ pub fn classify_claude_log_line(raw_line: &str) -> SingleLineClassification {
         || compact_no_space.contains("\"kyc_status\":\"required\"")
         || compact_no_space.contains("\"kyc_status\":\"expired\"")
         || compact_no_space.contains("\"kyc_status\":\"failed\"");
-    let hit_persona = lower.contains("withpersona")
+    let (withpersona_blocking, withpersona_weak) = classify_withpersona_context(&lower);
+    let hit_persona = withpersona_blocking
         || has_affirmative_keyword(&lower, "persona_kyc")
         || has_affirmative_keyword(&lower, "persona_verification")
         || has_affirmative_keyword(&lower, "persona_inquiry")
@@ -522,6 +512,8 @@ pub fn classify_claude_log_line(raw_line: &str) -> SingleLineClassification {
         || hit_kyc_json_blocked;
     if hit_persona {
         out.verify_confirmed_tags.push("persona_kyc_verification");
+    } else if withpersona_weak && out.verify_confirmed_tags.is_empty() {
+        out.is_weak_persona_clue = true;
     }
 
     out.is_plain_invalid_grant_warn =
@@ -531,6 +523,247 @@ pub fn classify_claude_log_line(raw_line: &str) -> SingleLineClassification {
         || (lower.contains("fresh exchange failed") && lower.contains("auth_error"));
 
     out
+}
+
+/// 判断单个含 `withpersona` 的 URL/token 是否为静态资源或 CDN 脚本（兼容 `?query`/`#hash`）
+fn is_static_withpersona_token(tok: &str) -> bool {
+    let authority = tok.split_once("://").map_or(tok, |(_, tail)| tail)
+        .trim_start_matches('/').split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('=').next().unwrap_or_default().split(':').next().unwrap_or_default();
+    if host == "cdn.withpersona.com" {
+        return true;
+    }
+    let path_part = tok.split(['?', '#']).next().unwrap_or(tok);
+    [
+        ".js", ".mjs", ".css", ".svg", ".png", ".webp", ".ico", ".woff", ".woff2", ".map",
+    ]
+    .iter()
+    .any(|ext| path_part.ends_with(ext))
+}
+
+/// 剥离行内 URL（含 `http://`/`https://`/`//`、带端口/路径/查询/fragment 的 `withpersona.com`、
+/// 无引号 KV 相对路径 `path=/...?...` 与 `/path#frag`），杜绝 URL 片段污染完成短语与 KV 判定
+fn strip_http_urls(lower: &str) -> String {
+    let normalized = lower;
+    let mut out = String::with_capacity(normalized.len());
+    let is_delim = |c: char| {
+        c.is_ascii_whitespace()
+            || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '{' | '}')
+    };
+    let is_url_val = |v: &str| -> bool {
+        let wp_with_suffix = v.find("withpersona.com").is_some_and(|p| {
+            let after = &v[p + "withpersona.com".len()..];
+            after.starts_with(['/', '?', '#', ':'])
+        });
+        v.contains("http://")
+            || v.contains("https://")
+            || v.starts_with("//")
+            || wp_with_suffix
+            || (v.starts_with('/') && (v.contains('?') || v.contains('#') || v[1..].contains('/')))
+    };
+    let mut rest = normalized;
+    while let Some(ch) = rest.chars().next() {
+        if is_delim(ch) {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+            continue;
+        }
+        let end = rest.find(is_delim).unwrap_or(rest.len());
+        let tok = &rest[..end];
+        let val_is_url = tok.split_once('=').is_some_and(|(_, v)| is_url_val(v))
+            || tok.split_once(':').is_some_and(|(_, v)| is_url_val(v));
+        if is_url_val(tok) || val_is_url {
+            out.push(' ');
+        } else {
+            out.push_str(tok);
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// 检查原始串/紧凑串中是否命中显式 KYC/Persona 键值清除项：
+/// - 传入已剥离 URL 的串，杜绝 `?inquiry_status=completed` 等查询参数干扰；
+/// - JSON 带引号形式匹配去空白紧凑串；无引号 `key=val` / `key: val` 形式直接在原始串上做词边界匹配。
+fn has_compact_kyc_cleared_kv(lower: &str, compact: &str) -> bool {
+    const STATUS_VALS: &[&str] = &["verified", "approved", "completed", "passed", "cleared"];
+    let bytes = lower.as_bytes();
+    let has_unquoted_kv = |key: &str, val: &str| -> bool {
+        let mut from = 0usize;
+        while let Some(rel) = lower[from..].find(key) {
+            let ks = from + rel;
+            let ke = ks + key.len();
+            from = ke;
+            let prev_ok = ks == 0
+                || (!bytes[ks - 1].is_ascii_alphanumeric()
+                    && bytes[ks - 1] != b'_'
+                    && !matches!(bytes[ks - 1], b'?' | b'&' | b'#'));
+            if !prev_ok {
+                continue;
+            }
+            let after_key = lower[ke..].trim_start_matches([' ', '\t']);
+            let Some(after_sep) = after_key.strip_prefix(['=', ':']) else {
+                continue;
+            };
+            let val_slice = after_sep.trim_start_matches([' ', '\t', '"', '\'']);
+            if let Some(rest) = val_slice.strip_prefix(val) {
+                let next_ok = rest.is_empty()
+                    || (!rest.as_bytes()[0].is_ascii_alphanumeric() && rest.as_bytes()[0] != b'_');
+                if next_ok {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    for key in ["kyc_status", "persona_status", "inquiry_status", "verification_status"] {
+        for val in STATUS_VALS {
+            if compact.contains(&format!("\"{key}\":\"{val}\"")) || has_unquoted_kv(key, val) {
+                return true;
+            }
+        }
+    }
+    for key in ["verification_required", "kyc_required", "persona_kyc"] {
+        if compact.contains(&format!("\"{key}\":false")) || has_unquoted_kv(key, "false") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 只接受明确身份主语，通用结果须来自 Persona 回调。
+fn has_persona_cleared_phrase(clause: &str, callback: bool) -> bool {
+    ["verified", "approved", "completed", "passed", "cleared"].iter().any(|word| {
+        ["persona verification", "kyc verification", "identity verification", "withpersona verification"]
+            .iter().any(|subject| has_affirmative_keyword(clause, &format!("{subject} {word}")))
+            || (callback && ["inquiry ", "event=inquiry.", "status=", "inquiry status="]
+                .iter().any(|label| has_affirmative_keyword(clause, &format!("{label}{word}"))))
+    })
+}
+
+/// 拆分裸 `withpersona` 为「明确阻断/待验证语义」与「无害静态资源/CSP/否定/已完成弱线索」
+/// 优先级：纯 CSP → 精准否定/已通过 → 静态资源/资源提示 → 显式验证入口或明确阻断词。
+fn classify_withpersona_context(lower: &str) -> (bool, bool) {
+    if !lower.contains("withpersona") {
+        return (false, false);
+    }
+    // a) 纯 CSP 放行策略独立判定（不以 !has_explicit_verify_entry 为前提）
+    let normalized = lower.replace("\\/", "/");
+    let lower = normalized.as_str();
+    let stripped = strip_http_urls(lower);
+    let has_csp_directive = [
+        "content-security-policy",
+        "connect-src",
+        "frame-src",
+        "script-src",
+        "default-src",
+        "child-src",
+    ]
+    .iter()
+    .any(|k| stripped.split_ascii_whitespace().any(|token| token.trim_end_matches(':') == *k));
+    let has_csp_action_or_block = [
+        "navigation", "redirect", "blocked", "error", "failed", "required", "pending", "expired",
+    ]
+    .iter()
+    .any(|k| has_affirmative_keyword(lower, k));
+    if has_csp_directive && !has_csp_action_or_block {
+        return (false, true);
+    }
+
+    // b) 精准否定/已通过判定（基于剥离 URL 后的正文，杜绝 `?status=completed` / URL 主机名借壳绕过）
+    let wp_tokens: Vec<&str> = lower
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';')
+        })
+        .filter(|tok| tok.contains("withpersona"))
+        .collect();
+    let has_explicit_verify_entry = wp_tokens.iter().any(|tok| {
+        !is_static_withpersona_token(tok)
+            && (tok.contains("inquiry.withpersona.com") || tok.contains("withpersona.com/verify"))
+    });
+    let stripped_compact: String = stripped.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let clauses: Vec<&str> = stripped.split([',', ';', '|', '{', '}']).collect();
+    let is_not_required_clause = |clause: &str| {
+        let has_non_persona_subj = ["email", "phone", "tls", "ssl", "signature", "cert"]
+            .iter()
+            .any(|k| has_affirmative_keyword(clause, k));
+        !has_non_persona_subj && ["verification not required", "no verification required",
+            "kyc not required", "persona not required", "withpersona not required"]
+            .iter().any(|phrase| has_affirmative_keyword(clause, phrase))
+    };
+    let has_clause_not_required = clauses.iter().any(|c| is_not_required_clause(c));
+    let has_line_hard_block = ["pending", "expired", "failed", "blocked", "challenge"]
+        .iter()
+        .any(|k| has_affirmative_keyword(&stripped, k));
+    let has_clause_affirmative_required = clauses
+        .iter()
+        .any(|c| has_affirmative_keyword(&c.replace("no verification required", ""), "required"));
+    let has_line_explicit_block = has_line_hard_block || has_clause_affirmative_required;
+    let has_line_redirect = [
+        "redirect", "redirected", "redirecting", "redirect_url", "redirecturl",
+    ]
+    .iter()
+    .any(|k| has_affirmative_keyword(&stripped, k));
+    let has_persona_callback_anchor =
+        has_affirmative_keyword(&stripped, "callback") || has_affirmative_keyword(&stripped, "webhook");
+    let allow_generic_status = (has_persona_callback_anchor || !has_explicit_verify_entry)
+        && ["persona", "withpersona", "kyc"].iter().any(|k| has_affirmative_keyword(&stripped, k));
+    let has_clause_cleared = !has_line_explicit_block
+        && !has_line_redirect
+        && clauses
+            .iter()
+            .any(|c| has_persona_cleared_phrase(c, allow_generic_status));
+    let has_persona_json_status_cleared = !has_line_explicit_block
+        && !has_line_redirect
+        && has_persona_callback_anchor && allow_generic_status
+        && ["verified", "approved", "completed", "passed", "cleared"]
+            .iter()
+            .any(|v| stripped_compact.contains(&format!("\"status\":\"{v}\"")));
+    if !has_line_explicit_block
+        && !has_line_redirect
+        && (has_compact_kyc_cleared_kv(&stripped, &stripped_compact)
+            || has_clause_not_required
+            || has_clause_cleared
+            || has_persona_json_status_cleared)
+    {
+        return (false, true);
+    }
+
+    // c) 静态资源与显式资源提示（收紧 preload/prefetch 语境，避免 Electron 日志前缀 `[preload]` 误伤）
+    let all_wp_tokens_static =
+        !wp_tokens.is_empty() && wp_tokens.iter().all(|tok| is_static_withpersona_token(tok));
+    let is_resource_hint = [
+        "rel=\"preload\"",
+        "rel='preload'",
+        "rel=preload",
+        "rel=\"prefetch\"",
+        "rel='prefetch'",
+        "rel=prefetch",
+        "rel=\"preconnect\"",
+        "rel='preconnect'",
+        "link preload",
+        "link prefetch",
+        "as=\"script\"",
+        "as='script'",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if all_wp_tokens_static || (is_resource_hint && !has_explicit_verify_entry && !has_line_explicit_block) {
+        return (false, true);
+    }
+
+    // d) 显式验证入口 URL 或明确阻断词 -> 强阻断；其余降为弱线索
+    let has_blocking_cue = [
+        "required", "pending", "expired", "failed", "blocked", "challenge", "verify", "inquiry",
+        "redirect", "redirected", "redirecting",
+    ]
+    .iter()
+    .any(|k| has_affirmative_keyword(lower, k));
+    if has_explicit_verify_entry || has_blocking_cue {
+        (true, false)
+    } else {
+        (false, true)
+    }
 }
 
 /// 全仓唯一真源（`preflight` 单号锁与 `account_audit` 拓扑/评分 100% 同源）：

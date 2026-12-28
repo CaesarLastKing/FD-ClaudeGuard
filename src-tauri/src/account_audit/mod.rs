@@ -10,6 +10,7 @@
 mod audit_guards;
 pub mod cloud_probe;
 pub mod disambiguate;
+pub mod effective_evidence;
 pub mod local_scan;
 pub mod log_line_classifier;
 mod obs;
@@ -19,6 +20,8 @@ mod scan_helpers;
 pub mod score;
 pub mod statusline_bridge;
 pub mod subscription_label;
+
+pub use effective_evidence::TopologyEvidenceSummary;
 
 use chrono::{DateTime, Utc};
 #[cfg(test)]
@@ -173,18 +176,15 @@ fn mark_cache_unattributed_ban_residue(cache: &mut ProfileCloudCache) {
     }
 }
 
-fn is_cache_ban_latched(cache: Option<&ProfileCloudCache>) -> bool {
+pub(crate) fn is_cache_ban_latched(cache: Option<&ProfileCloudCache>) -> bool {
     cache
         .map(|c| c.profile_id.ends_with(BAN_LATCHED_SUFFIX))
         .unwrap_or(false)
 }
 
-fn is_cache_any_ban_contamination(cache: Option<&ProfileCloudCache>) -> bool {
+pub(crate) fn is_cache_unattributed_ban_residue(cache: Option<&ProfileCloudCache>) -> bool {
     cache
-        .map(|c| {
-            c.profile_id.ends_with(BAN_LATCHED_SUFFIX)
-                || c.profile_id.ends_with(BAN_RESIDUE_ONLY_SUFFIX)
-        })
+        .map(|c| c.profile_id.ends_with(BAN_RESIDUE_ONLY_SUFFIX))
         .unwrap_or(false)
 }
 
@@ -1585,9 +1585,12 @@ pub struct LocalAccountTopology {
     pub session_dir_orphans: Vec<String>,
     /// 只要存在 CLI 登录态 / 缓存 / 凭据 / 历史备份任意一项即为 true，确保用户永远有权清理旧号
     pub has_cli_cleanup_target: bool,
+    /// 结构化有效证据摘要（区分日志封禁 / 历史封禁缓存 / 环境残留 / 待复核与已通过 Portal / 弱线索）
+    #[serde(default)]
+    pub evidence_summary: Option<TopologyEvidenceSummary>,
 }
 
-fn collect_cli_stale_reasons(local: &LocalAccountAudit) -> Vec<String> {
+pub(crate) fn collect_cli_stale_reasons(local: &LocalAccountAudit) -> Vec<String> {
     let cli_org = local.claude_json.org_uuid_prefix8.as_deref();
     let has_cli_cached_usage = local.claude_json.cached_usage.is_some();
     let mut cli_stale_reasons: Vec<String> = Vec::new();
@@ -1626,7 +1629,7 @@ fn collect_cli_stale_reasons(local: &LocalAccountAudit) -> Vec<String> {
     cli_stale_reasons
 }
 
-fn collect_session_dir_orphans(local: &LocalAccountAudit, cli_org: Option<&str>) -> Vec<String> {
+pub(crate) fn collect_session_dir_orphans(local: &LocalAccountAudit, cli_org: Option<&str>) -> Vec<String> {
     let mut active_prefixes: Vec<String> = local
         .desktop
         .org_id_prefixes
@@ -1658,183 +1661,7 @@ pub fn evaluate_account_topology(
     cross_race_hits: usize,
     known_map: &HashMap<String, KnownAccountMeta>,
 ) -> LocalAccountTopology {
-    let fmt = |o: &str| format_org_account_label(o, local, known_map);
-
-    // 1. 桌面端盘点
-    let desktop_accounts: Vec<String> = local.desktop.org_id_prefixes.iter().map(|o| fmt(o)).collect();
-    let desktop_status = match local.desktop.org_id_prefixes.len() {
-        0 => "empty",
-        1 => "single",
-        _ => "multi",
-    }
-    .to_string();
-
-    // 2. CLI 盘点（登录态、失效凭据、同文件跨号交叉缓存、历史旧备份）
-    let cli_org = local.claude_json.org_uuid_prefix8.as_deref();
-    let cli_account = cli_org.map(fmt);
-    let has_cli_cached_usage = local.claude_json.cached_usage.is_some();
-    let has_cli_presence = cli_org.is_some() || local.credentials.exists || has_cli_cached_usage;
-    let has_cli_cleanup_target =
-        has_cli_presence || local.hygiene.backup_file_count > 0;
-    let cli_stale_reasons = collect_cli_stale_reasons(local);
-
-    let cli_status = if !has_cli_presence && cli_stale_reasons.is_empty() {
-        "empty"
-    } else if !cli_stale_reasons.is_empty() {
-        "stale_or_polluted"
-    } else {
-        "active"
-    }
-    .to_string();
-
-    // 3. 桌面端 Claude-Data 会话目录残留提示（排除当前活跃账号自身目录）
-    let session_dir_orphans = collect_session_dir_orphans(local, cli_org);
-
-    // 4. 严格 6 态归类（P1-1：与 preflight 100% 同源豁免单一 accountId 关联多组织场景的多号混登误报）
-    let mut merged_orgs_topo: Vec<String> = local.desktop.org_id_prefixes.clone();
-    if let Some(c) = cli_org {
-        if !merged_orgs_topo.iter().any(|x| x.eq_ignore_ascii_case(c)) {
-            merged_orgs_topo.push(c.to_string());
-        }
-    }
-    let total_cross_race = cross_race_hits + local.desktop.cross_org_404_hits;
-    let has_ban_or_portal =
-        local.desktop.account_banned_hits > 0 || !restricted_orgs.is_empty() || total_cross_race > 0;
-    let same_account_multi_org = log_line_classifier::is_verified_same_account_multi_org(
-        &merged_orgs_topo,
-        &[],
-        local,
-        restricted_orgs,
-        total_cross_race > 0,
-        known_map,
-    );
-    let is_multi_or_cross_mix = !same_account_multi_org
-        && (local.cross_client_org_mismatch || local.desktop.org_id_prefixes.len() > 1);
-
-    let (hygiene_state, headline, detail) = if has_ban_or_portal {
-        let mut reasons = Vec::new();
-        if total_cross_race > 0 {
-            reasons.push(format!("跨组织竞态 {total_cross_race} 次"));
-        }
-        if !restricted_orgs.is_empty() {
-            let r_labels: Vec<String> = restricted_orgs.iter().map(|o| fmt(o)).collect();
-            reasons.push(format!("含已受限/封禁号（{}）", r_labels.join(" / ")));
-        } else if local.desktop.account_banned_hits > 0 {
-            reasons.push(format!("封禁残留 {} 条", local.desktop.account_banned_hits));
-        }
-        (
-            AccountHygieneState::HighRiskBanContamination,
-            format!("高危连坐预警：{}，建议立即双端彻底备份清理", reasons.join("，")),
-            "检测到实锤封禁/待验证记录或跨 orgId 竞态；登录健康新号前请先通过分项清单双端彻底清理残留。".into(),
-        )
-    } else if is_multi_or_cross_mix {
-        let desk_str = if desktop_accounts.is_empty() {
-            "无".into()
-        } else {
-            desktop_accounts.join(" / ")
-        };
-        let cli_str = cli_account.as_deref().unwrap_or("未登录");
-        (
-            AccountHygieneState::CrossSurfaceMix,
-            format!("跨端混登预警：桌面端 [{desk_str}] 与 CLI [{cli_str}] 账号不一致"),
-            "桌面端与 CLI 当前记录属于不同账号；打开分项清理弹窗可默认双端全清，也可取消勾选保留你想留的那一端。".into(),
-        )
-    } else if !cli_stale_reasons.is_empty() {
-        let cli_str = cli_account.as_deref().unwrap_or("CLI 旧残留");
-        let desk_note = if local.desktop.org_id_prefixes.is_empty() {
-            "桌面端已清空"
-        } else {
-            "桌面端已登录"
-        };
-        (
-            AccountHygieneState::SingleSurfaceStaleOrPolluted,
-            format!(
-                "{desk_note}，但 CLI 仍残留失效/跨号旧数据（{cli_str}）：{}",
-                cli_stale_reasons.join("；")
-            ),
-            "若该 CLI 旧号已停用或封禁，继续在本机登录新号极易触发同机连坐！建议立即点击「清理 CLI 凭据与备份」或打开分项清理彻底洗净。".into(),
-        )
-    } else if local.desktop.org_id_prefixes.is_empty() && cli_org.is_none() {
-        if !session_dir_orphans.is_empty() {
-            (
-                AccountHygieneState::SingleSurfaceStaleOrPolluted,
-                format!(
-                    "桌面端与 CLI 登录态已清空，但 Claude-Data 仍残留 {} 个历史账号会话目录（{}）",
-                    session_dir_orphans.len(),
-                    session_dir_orphans.join(" / ")
-                ),
-                "旧账号绑定的本地会话目录仍携带组织标识；登录新主号前建议打开分项清理勾选「账号绑定会话历史」彻底清空防跨号关联。".into(),
-            )
-        } else {
-            (
-                AccountHygieneState::CleanEmpty,
-                "本机桌面端与 CLI 均已清空，无登录态与会话残留，可安全登录新主号".into(),
-                "桌面端与 CLI 均未检测到活跃登录态或污染记录。".into(),
-            )
-        }
-    } else if !local.desktop.org_id_prefixes.is_empty() && cli_org.is_some() {
-        let same_label = desktop_accounts
-            .first()
-            .cloned()
-            .or_else(|| cli_account.clone())
-            .unwrap_or_else(|| "单一主号".into());
-        if same_account_multi_org {
-            (
-                AccountHygieneState::CleanSyncedSingle,
-                format!(
-                    "同一账号关联 {} 个工作空间/组织（{}），单号多空间无跨号混登",
-                    merged_orgs_topo.len(),
-                    desktop_accounts.join(" / ")
-                ),
-                "桌面端与 CLI 实证归属同一 accountId 下的多个关联组织（如个人空间与 Team 组织），并非多账号混登。".into(),
-            )
-        } else {
-            (
-                AccountHygieneState::CleanSyncedSingle,
-                format!("桌面端与 CLI 同号一致（{same_label}），无混登或跨 orgId 竞态"),
-                "双端组织完全一致、无失效凭据与跨号残留。".into(),
-            )
-        }
-    } else if !local.desktop.org_id_prefixes.is_empty() {
-        let d_label = desktop_accounts[0].clone();
-        if same_account_multi_org {
-            (
-                AccountHygieneState::SingleSurfaceClean,
-                format!(
-                    "仅桌面端已登录 · 同一账号关联 {} 个组织（{}），单号多空间无混登",
-                    merged_orgs_topo.len(),
-                    desktop_accounts.join(" / ")
-                ),
-                "当前单一 accountId 下关联多个工作空间/组织（如个人空间与 Team 组织），CLI 已清空，无多账号混登风险。".into(),
-            )
-        } else {
-            (
-                AccountHygieneState::SingleSurfaceClean,
-                format!("仅桌面端已登录（{d_label}）· CLI 已清空，单端环境纯净"),
-                "当前仅桌面端存在单一登录态，CLI 未登录且无残留，无跨端混登风险。".into(),
-            )
-        }
-    } else {
-        let c_label = cli_account.clone().unwrap_or_else(|| "CLI 账号".into());
-        (
-            AccountHygieneState::SingleSurfaceClean,
-            format!("桌面端已清空 · 仅 CLI 保留登录态（{c_label}），如准备换新号请先清理 CLI 旧号"),
-            "桌面端当前无登录态，仅 CLI 仍保留账号记录；若你打算在桌面端登录另一个新号，务必先一键清理 CLI 凭据与旧备份防连坐。".into(),
-        )
-    };
-
-    LocalAccountTopology {
-        hygiene_state,
-        headline,
-        detail,
-        desktop_status,
-        desktop_accounts,
-        cli_status,
-        cli_account,
-        cli_stale_reasons,
-        session_dir_orphans,
-        has_cli_cleanup_target,
-    }
+    effective_evidence::evaluate_topology_local_only(local, restricted_orgs, cross_race_hits, known_map)
 }
 
 /// 读取默认档案已持久化的永久绑定归属地（BUG-P1-16：优先按当前活跃 org 分桶查找，绝不把老号属地张冠李戴给新号）
@@ -2398,26 +2225,7 @@ pub fn build_account_audit_report_with_known(
         ),
     };
 
-    // BUG-P0-13 + AUDIT-03：统一计算单一真源 6 态拓扑，若缓存锁存了本地实锤封禁 org 也一并注入 restricted_orgs 防删 .log 洗白
-    let mut restricted_for_topology = local.desktop.portal_org_prefixes.clone();
-    if is_cache_any_ban_contamination(cache) {
-        if let Some(latched_org) = cache
-            .and_then(|c| c.bound_org_prefix8.clone())
-            .or_else(|| local.desktop.latest_active_org_prefix.clone())
-            .or_else(|| local.desktop.org_id_prefixes.first().cloned())
-            .or_else(|| local.claude_json.org_uuid_prefix8.clone())
-        {
-            if !restricted_for_topology
-                .iter()
-                .any(|x| x.eq_ignore_ascii_case(&latched_org))
-            {
-                restricted_for_topology.push(latched_org);
-            }
-        }
-    }
-    let topology =
-        evaluate_account_topology(&local, &restricted_for_topology, 0, known_map);
-
+    let cli_is_stale = !collect_cli_stale_reasons(&local).is_empty();
     let cli_org = local.claude_json.org_uuid_prefix8.clone();
     // 优先采用本地按最新时间/lastActiveOrg 识别出的当前活跃桌面账号，避免 BTreeSet 字母序把新号排在老号后面
     let desktop_first_org = local
@@ -2532,7 +2340,7 @@ pub fn build_account_audit_report_with_known(
                     .email_masked
                     .clone()
                     .unwrap_or_else(|| format!("CLI 账号 (org {c_org})")),
-                if topology.cli_status == "stale_or_polluted" {
+                if cli_is_stale {
                     "cli_stale".to_string()
                 } else {
                     "cli".to_string()
@@ -2553,7 +2361,7 @@ pub fn build_account_audit_report_with_known(
                 .email_masked
                 .clone()
                 .unwrap_or_else(|| format!("CLI 账号 (org {c_org})")),
-            if topology.cli_status == "stale_or_polluted" {
+            if cli_is_stale {
                 "cli_stale".to_string()
             } else {
                 "cli".to_string()
@@ -3000,7 +2808,7 @@ pub fn build_account_audit_report_with_known(
         }
     }
 
-    // 构造 100 分纯函数评分输入（严禁把 org_level_disabled 算作异常）
+    // 构造 100 分纯函数评分输入与后置拓扑（单一 EffectiveAuditEvidence 真源，彻底消除满分安全与高危点名分裂）
     let confidence_mode = if !cloud_verified {
         ScoreConfidenceMode::LocalOnly
     } else if cloud_stale {
@@ -3009,85 +2817,31 @@ pub fn build_account_audit_report_with_known(
         ScoreConfidenceMode::FullCombined
     };
 
-    let latched_local_ban = is_cache_ban_latched(cache)
-        && (cache.and_then(|c| c.bound_org_prefix8.as_deref()).is_none()
-            || bound_org_matches_primary);
-    let local_ban_for_primary = does_local_ban_apply_to_org(
-        &local.desktop,
+    let final_bound_org_matches_primary = cache
+        .and_then(|p| p.bound_org_prefix8.as_deref())
+        .zip(org_id_prefix8.as_deref())
+        .map(|(bo, cur)| bo.eq_ignore_ascii_case(cur))
+        .unwrap_or(false);
+    let effective = effective_evidence::evaluate_effective_evidence(
+        &local,
+        cache,
+        cloud_snap.as_ref(),
         org_id_prefix8.as_deref(),
-        local.all_observed_org_prefixes.len(),
+        final_bound_org_matches_primary,
+        0,
     );
-    let account_banned = local_ban_for_primary
-        || latched_local_ban
-        || cloud_snap.as_ref().map(|s| s.is_banned).unwrap_or(false);
-    // 精确按 orgId 融合本地 claude.ai-web.log 的 Portal 实锤：
-    // 1) 若日志明确捕获了 portal.anthropic.com/verify?org=<当前主号>，绝不被云端 unknown 盖掉；
-    // 2) 若仅单组织且无行内 org 标识但存在 portal_verify_hits，亦融合提醒。
-    let local_portal_matches_primary = org_id_prefix8
-        .as_deref()
-        .map(|cur| {
-            local
-                .desktop
-                .portal_org_prefixes
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(cur))
-        })
-        .unwrap_or(false)
-        || (local.desktop.portal_verify_hits > 0
-            && local.desktop.portal_org_prefixes.is_empty()
-            && local.all_observed_org_prefixes.len() <= 1);
-    // ACC-P0-3：严格比对本地 Portal 日志时间戳与云端核验 verified_at_ms 先后顺序：
-    // - 仅当云端 `clear` 严格晚于本地 Portal 命中（且本地确实有有效时间戳）时，才判定「已通过 Portal 身份验证」并解锁 +10；
-    // - 若本地 Portal 命中晚于/等于旧云端 `clear` 快照，或无时间戳可证明云端更新，强制判 `portal_hold = true`（硬封顶 <=35），绝不反手加分！
-    let local_portal_ts_ms: Option<i64> = org_id_prefix8
-        .as_deref()
-        .and_then(|cur| {
-            local
-                .desktop
-                .portal_org_latest_at_ms
-                .get(&cur.to_ascii_lowercase())
-                .copied()
-        })
-        .or(if local_portal_matches_primary {
-            local.desktop.portal_latest_at_ms
-        } else {
-            None
-        });
-    let local_portal_has_unparsed_ts = org_id_prefix8
-        .as_deref()
-        .map(|cur| {
-            local
-                .desktop
-                .portal_org_unparsed_ts
-                .iter()
-                .any(|o| o.eq_ignore_ascii_case(cur))
-        })
-        .unwrap_or(false)
-        || (local_portal_matches_primary && local.desktop.portal_has_unparsed_ts);
-    let cloud_clear_strictly_newer_than_portal = !local_portal_has_unparsed_ts
-        && cloud_snap
-            .as_ref()
-            .map(|s| {
-                s.portal_state == "clear"
-                    && !s.portal_hold
-                    && s.chat_available
-                    && s.chat_probe_state != "unknown"
-                    && !s.is_banned
-                    && local_portal_ts_ms
-                        .map(|p_ts| p_ts > 0 && s.verified_at_ms > p_ts)
-                        .unwrap_or(false)
-            })
-            .unwrap_or(false);
-
     let mut cloud_snap = cloud_snap;
-    if local_portal_matches_primary && !cloud_clear_strictly_newer_than_portal {
+    if effective.primary_portal_pending || effective.unattributed_portal_pending {
         if let Some(ref mut snap) = cloud_snap {
-            snap.portal_hold = true;
-            snap.portal_state = "local_hold".into();
+            if !snap.portal_hold {
+                snap.portal_hold = true;
+                snap.portal_state = "local_hold".into();
+            }
         }
     }
-    let portal_hold = cloud_snap.as_ref().map(|s| s.portal_hold).unwrap_or(false)
-        || (local_portal_matches_primary && !cloud_clear_strictly_newer_than_portal);
+    let topology = effective_evidence::build_topology_from_evidence(&local, &effective, known_map);
+    let account_banned = effective.account_banned;
+    let portal_hold = effective.portal_hold;
     // R2-P1-4 + P0-5：排除 portal_hold 及探针波动未知态 (chat_probe_state == "unknown")，仅实锤受限时触发半封号 ≤15 分
     let chat_restricted = cloud_snap
         .as_ref()
@@ -3146,25 +2900,11 @@ pub fn build_account_audit_report_with_known(
     };
 
     // ACC-P0-3：仅当云端 `clear` 严格晚于本机日志中的 Portal 拦截时间戳且对话可用时，才实证已过 Portal 并解锁 +10
-    let portal_verified_passed =
-        local_portal_matches_primary && cloud_clear_strictly_newer_than_portal;
+    let portal_verified_passed = effective.primary_portal_cleared;
 
     let non_official_endpoint = local.hygiene.settings_non_official_endpoint.is_some()
         || !local.hygiene.system_env_endpoint_conflicts.is_empty();
-    // 若当前主号已实证通过 Portal（云端 clear 严格晚于本地 Portal 时间戳且对话可用），且无任何真实封号/跨号竞态/其他受限组织残留，
-    // 则不应把当前号已解封的历史 Portal 日志继续当作「封号污染残留」硬封顶 ≤55
-    let only_primary_cleared_portal = portal_verified_passed
-        && local.desktop.account_banned_hits == 0
-        && local.desktop.cross_org_404_hits == 0
-        && local.desktop.portal_org_prefixes.iter().all(|p| {
-            org_id_prefix8
-                .as_deref()
-                .map(|cur| p.eq_ignore_ascii_case(cur))
-                .unwrap_or(false)
-        });
-    let ban_residue_or_cross_org_404 =
-        topology.hygiene_state == AccountHygieneState::HighRiskBanContamination
-            && !only_primary_cleared_portal;
+    let ban_residue_or_cross_org_404 = effective.has_high_risk_contamination();
     let cross_client_or_multi_org_mix =
         topology.hygiene_state == AccountHygieneState::CrossSurfaceMix;
     let stale_or_polluted_cli_residue =
@@ -3368,7 +3108,7 @@ pub fn build_account_audit_report_with_known(
     }
     if ban_residue_or_cross_org_404 || cross_client_or_multi_org_mix || stale_or_polluted_cli_residue {
         pending_issue_count += 1;
-        if ban_residue_or_cross_org_404 {
+        if effective.has_confirmed_ban_or_race() || effective.has_pending_portal() {
             has_danger_issue = true;
         }
     }
@@ -4979,14 +4719,23 @@ mod tests {
             audit.restricted_org_ids
         );
 
-        // 真正封号/门户核验（len=130 / portal.anthropic.com/verify）仍必须准确捕获
+        // 真正封号/门户核验（len=130 / portal.anthropic.com/verify）：同行带 orgId 必须准确捕获；无行内 orgId 绝不跨行嫁祸
         let log_real_ban = r#"
-2026-11-25 08:00:00 [warn] orgId=deadbeef-1111-2222-3333-444455556666
-2026-11-25 08:00:01 [error] authorize returned 403 <json error=permission_error len=130>
+2026-11-25 08:00:01 [error] orgId=deadbeef-1111-2222-3333-444455556666 authorize returned 403 <json error=permission_error len=130>
 "#;
         let mut audit_ban = crate::watchdog::AccountLogAudit::default();
         crate::watchdog::audit_log_text_for_accounts(log_real_ban, &mut audit_ban);
         assert_eq!(audit_ban.restricted_org_ids, vec!["deadbeef".to_string()]);
+        assert_eq!(audit_ban.banned_org_ids, vec!["deadbeef".to_string()]);
+
+        let log_unattr_ban = r#"
+2026-11-25 08:00:00 [warn] orgId=deadbeef-1111-2222-3333-444455556666
+2026-11-25 08:00:01 [error] authorize returned 403 <json error=permission_error len=130>
+"#;
+        let mut audit_unattr = crate::watchdog::AccountLogAudit::default();
+        crate::watchdog::audit_log_text_for_accounts(log_unattr_ban, &mut audit_unattr);
+        assert!(audit_unattr.restricted_org_ids.is_empty());
+        assert!(audit_unattr.banned_org_ids.is_empty());
     }
 
     #[test]
@@ -7886,3 +7635,7 @@ mod fix03_tests;
 #[cfg(test)]
 #[path = "v0528_review_tests.rs"]
 mod v0528_review_tests;
+
+#[cfg(test)]
+#[path = "effective_evidence_tests.rs"]
+mod effective_evidence_tests;

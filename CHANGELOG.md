@@ -7,6 +7,31 @@
 
 ---
 
+## [0.5.32] - 2026-12-28
+
+### [重要][修复] 身份验证记录与本机卫生预检同步
+
+- 同组织完成更晚的健康核验后，已通过的历史身份验证记录不再单独阻断启动或标记当前节点。
+- 仍保留封禁、其他组织待验证、时间不明及异常核验的保护。
+
+---
+
+## [0.5.31] - 2026-12-27
+
+### [重要][修复] 账户拓扑有效证据单一真源、零计数误点名修复与前后端/单号锁同源对齐
+- **账户有效证据单一真源与拓扑后置（`account_audit::effective_evidence` + `account_audit::mod`）**：
+  - 将账户拓扑计算后置至云端核验有效性判定之后，与 100/110 评分、`pending_issue_count` 及 `has_danger_issue` 共享同一份 `EffectiveAuditEvidence`，彻底修复同组织已通过严格晚于本地 Portal 的健康云端核验后「评分 110/110 但单号卡仍报高危污染点名」的分裂问题。
+  - 彻底隔离无归属封禁残留（`#ban_residue_unattributed` 与无行内 `orgId` 封禁日志）：保留环境残留风险保护（≤55 分）与来源排查提醒，绝不再兜底认领当前健康活跃号点名为封禁号；精确归属封禁（日志与 `#ban_latched`）继续按组织硬锁 ≤15 分且不可被 Portal 通过解除；复合场景逐组织独立消解，绝不整组豁免。
+  - 纯云端实锤封禁（`is_banned`）与云端挂起（`portal_hold`）同步并入拓扑有效证据集合并保留原始云端状态（不再覆写为 `local_hold`）。
+- **Persona/Portal 日志分类弱线索分层（`log_line_classifier` + `scan_helpers` + `watchdog`）**：
+  - 将 `withpersona` CDN/静态资源、纯 CSP 放行策略与精准已通过/否定回调独立归入弱线索（`weak_persona_clue_hits`），不再触发 `portal_verify_hits`、`portal_hold ≤35` 或误点名；真实验证 URL、明确阻断语义与无行内 `orgId` 实锤 Portal 在单/多观测组织下均严格保留拦截并记录观测时间，不凭年龄自动放行。
+- **控制台单号锁持久化缓存对齐（`preflight::mod` + `watchdog::mod`）**：
+  - 拆分 `watchdog` 的 `banned_org_ids` 与 `portal_org_ids` 并去除无行内 `orgId` 跨行强归属；`probe_single_account_lock` 与 `confirm_single_current_account_from_disk` 接入持久化云端缓存，统一拦截 `#ban_latched` / `#ban_residue_unattributed` / 纯云端封禁挂起，同时自动消解已通过严格云端核验的同组织历史 Portal，避免控制台永久死锁。
+- **前端单号卡片分项证据展示与精准操作引导（`HygieneEvidenceSummary` + `AccountAuditPage`）**：
+  - 以按来源拆分的「分项风险证据（跨组织 404 · 日志封禁 · 身份验证 · 历史封禁缓存 · 环境残留/云端封禁/弱线索）」替代笼统两零展示；区分「高危污染」「待身份复核」「环境残留提醒」「双端一致」状态与引导按钮，避免将待验证或无归属残留误导为直接双端彻底清理。
+
+---
+
 ## [0.5.30] - 2026-12-27
 
 ### [重要][安全] 策略组持久化与热重载读回闭环、一键修复 TUN 路由硬化、跨休眠唤醒世代防误熔断与诊断全白名单脱敏

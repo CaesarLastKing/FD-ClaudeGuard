@@ -62,30 +62,12 @@ export interface CustomDomainUpdateResult {
 /** 严格对齐后端 Rust AppConfigPatch（仅允许传入后端实际消费的 23 个配置项，防止误传只读字段被静默丢弃） */
 export type AppConfigPatch = Pick<
   Partial<AppConfig>,
-  | "theme"
-  | "showHud"
-  | "notifyEnabled"
-  | "bootStart"
-  | "bootHudOnly"
-  | "wakePreblockGuard"
-  | "antiNakedGuard"
-  | "autoKillSwitch"
-  | "antiUploadFlush"
-  | "safeExitPrompt"
-  | "calm24h"
-  | "hudPinned"
-  | "hudFolded"
-  | "hudEdgeDocked"
-  | "hudDockSide"
-  | "hudPosition"
-  | "boundPrimaryOrgId"
-  | "killHoldSeconds"
-  | "telemetryToolDiagEnabled"
-  | "telemetryClaudeSummaryEnabled"
-  | "lockCfAndStripeToClaude"
-  | "allowTunRouteExclude"
-  | "ackedExitAdvisoryNodes"
-  | "autoVerifyAgyOnStartup"
+  | "theme" | "showHud" | "notifyEnabled" | "bootStart" | "bootHudOnly"
+  | "wakePreblockGuard" | "antiNakedGuard" | "autoKillSwitch" | "antiUploadFlush" | "safeExitPrompt"
+  | "calm24h" | "hudPinned" | "hudFolded" | "hudEdgeDocked" | "hudDockSide"
+  | "hudPosition" | "boundPrimaryOrgId" | "killHoldSeconds" | "telemetryToolDiagEnabled"
+  | "telemetryClaudeSummaryEnabled" | "lockCfAndStripeToClaude" | "allowTunRouteExclude"
+  | "ackedExitAdvisoryNodes" | "autoVerifyAgyOnStartup"
 >;
 
 export interface PreflightItem {
@@ -761,6 +743,7 @@ export interface DesktopLogsSummary {
   portalOrgPrefixes?: string[];
   accountBannedHits: number;
   portalVerifyHits: number;
+  weakPersonaClueHits?: number;
   crossOrg404Hits: number;
   oauth403Hits: number;
   cookie403Hits: number;
@@ -810,12 +793,26 @@ export interface AuditLogFlowItem {
 }
 
 export type AccountHygieneState =
-  | "clean_empty"
-  | "clean_synced_single"
-  | "single_surface_clean"
-  | "single_surface_stale_or_polluted"
-  | "cross_surface_mix"
-  | "high_risk_ban_contamination";
+  | "clean_empty" | "clean_synced_single" | "single_surface_clean"
+  | "single_surface_stale_or_polluted" | "cross_surface_mix" | "high_risk_ban_contamination";
+
+export interface TopologyEvidenceSummary {
+  crossOrg404Hits: number;
+  logBanHits: number;
+  latchedExactBanOrgs: string[];
+  unscopedLatchedBan?: boolean;
+  cloudConfirmedBan?: boolean;
+  cloudPortalHold?: boolean;
+  unattributedBanResidue: boolean;
+  pendingPortalOrgs: string[];
+  unattributedPortalPending?: boolean;
+  clearedPortalOrgs: string[];
+  portalRawHits: number;
+  portalLatestAtMs?: number | null;
+  weakPersonaClueHits: number;
+  riskKind: "none" | "confirmed_ban_or_race" | "portal_pending" | "env_ban_residue" | "mix_or_stale" | string;
+  actionHint: "none" | "clean_both" | "reverify_portal" | "inspect_residue" | "clean_cli" | string;
+}
 
 export interface LocalAccountTopology {
   hygieneState: AccountHygieneState;
@@ -828,6 +825,7 @@ export interface LocalAccountTopology {
   cliStaleReasons: string[];
   sessionDirOrphans: string[];
   hasCliCleanupTarget: boolean;
+  evidenceSummary?: TopologyEvidenceSummary | null;
 }
 
 export interface DetectedAccountBadge {

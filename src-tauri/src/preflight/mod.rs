@@ -164,6 +164,7 @@ pub fn merge_claude_privacy_settings(existing_json: Option<&str>) -> Result<Stri
 }
 
 /// 精准扫描本地 Claude 日志中的「确认封禁 / 强制吊销 / 地区封锁」污染残留（FIX-03：严格逐行分类，严禁整段跨行拼接；自动排除布尔 false、成功续期、len=1300 与单独 400 invalid_grant）
+#[cfg(test)]
 pub fn scan_text_for_ban_contamination(text: &str) -> Vec<&'static str> {
     let mut hits = Vec::new();
     for line in text.lines() {
@@ -179,6 +180,7 @@ pub fn scan_text_for_ban_contamination(text: &str) -> Vec<&'static str> {
 }
 
 /// 检测本地日志中是否存在「需身份验证(KYC)/无有效订阅权限(len=164/156)」模糊提示记录（逐行判定，严禁跨行拼接）
+#[cfg(test)]
 pub fn scan_text_for_kyc_or_perm_notice(text: &str) -> bool {
     text.lines().any(|line| {
         crate::account_audit::log_line_classifier::classify_claude_log_line(line)
@@ -187,6 +189,7 @@ pub fn scan_text_for_kyc_or_perm_notice(text: &str) -> bool {
 }
 
 /// 检测本地日志中是否存在实锤身份认证（Persona KYC / Verification Portal）遗留特征（逐行判定，排除布尔 false）
+#[cfg(test)]
 pub fn scan_text_for_identity_verify_confirmed(text: &str) -> Vec<&'static str> {
     let mut hits = Vec::new();
     for line in text.lines() {
@@ -206,6 +209,7 @@ pub fn scan_text_for_identity_verify_confirmed(text: &str) -> Vec<&'static str> 
 struct ConsoleGuardSessionState {
     confirmed_current_account_key: Option<String>,
     contaminated_node_name: Option<String>,
+    portal_source: Option<ban_evidence::Origin>,
     /// 本次会话是否从「纯净 0 号未登录态」经本工具安全启动拉起 Claude（用于新登唯一健康单号自动确认，避免刚安全启动登录就被误判待确认）
     launched_clean_empty_in_session: bool,
 }
@@ -250,6 +254,7 @@ pub fn is_current_account_confirmed_in_session(account_key: &str) -> bool {
 pub fn acknowledge_ban_warn_in_session() {
     if let Ok(mut st) = console_guard_session().write() {
         st.contaminated_node_name = None;
+        st.portal_source = None;
     }
 }
 
@@ -257,16 +262,6 @@ pub fn reset_console_session_on_cleanup() {
     if let Ok(mut st) = console_guard_session().write() {
         st.confirmed_current_account_key = None;
         st.launched_clean_empty_in_session = false;
-    }
-}
-
-pub fn record_contaminated_node_in_session(node_name: &str) {
-    let trimmed = node_name.trim();
-    if trimmed.is_empty() || trimmed == "未连接" || trimmed == "正在探测" {
-        return;
-    }
-    if let Ok(mut st) = console_guard_session().write() {
-        st.contaminated_node_name = Some(trimmed.to_string());
     }
 }
 
@@ -279,6 +274,7 @@ pub fn clear_contaminated_node_if_switched(new_node: &str) {
         if let Some(ref old) = st.contaminated_node_name {
             if old != trimmed {
                 st.contaminated_node_name = None;
+                st.portal_source = None;
             }
         }
     }
@@ -4363,31 +4359,23 @@ pub fn evaluate_local_ban_contamination_with_io(
     )
 }
 
+mod ban_evidence;
+
 async fn probe_local_ban_contamination(current_node: &str) -> (PreflightItem, bool) {
-    let (scanned_files, unreadable_files, ban_hits, verify_hits, has_kyc_notice) =
-        tokio::task::spawn_blocking(scan_claude_logs_for_ban)
-            .await
-            .unwrap_or_else(|_| (0, 0, Vec::new(), Vec::new(), false));
-
-    if !ban_hits.is_empty() || !verify_hits.is_empty() {
-        record_contaminated_node_in_session(current_node);
-    } else {
-        clear_contaminated_node_if_switched(current_node);
-    }
-
-    let contaminated_node = match console_guard_session().read() {
-        Ok(st) => st.contaminated_node_name.clone(),
-        Err(_) => None,
+    let scan = tokio::task::spawn_blocking(ban_evidence::scan).await.unwrap_or_else(|err| {
+        obs::swallow_err("claude_ban_scan_join_failed", &err);
+        ban_evidence::Scan { unreadable: 1, ..Default::default() }
+    });
+    let marked = match console_guard_session().write() {
+        Ok(mut state) => scan.update_node(&mut state, current_node),
+        Err(err) => {
+            obs::swallow_err("claude_ban_session_failed", &err.to_string());
+            None
+        }
     };
-
     evaluate_local_ban_contamination_with_io(
-        scanned_files,
-        unreadable_files,
-        &ban_hits,
-        &verify_hits,
-        has_kyc_notice,
-        current_node,
-        contaminated_node.as_deref(),
+        scan.scanned, scan.unreadable, &scan.bans, &scan.verify, scan.notice,
+        current_node, marked.as_deref(),
     )
 }
 
@@ -4401,88 +4389,6 @@ fn read_file_tail_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>>
     let mut buf = Vec::with_capacity(len.min(max_bytes) as usize);
     f.read_to_end(&mut buf)?;
     Ok(buf)
-}
-
-fn scan_claude_logs_for_ban() -> (usize, usize, Vec<String>, Vec<String>, bool) {
-    // 统一复用 watchdog 的目录发现（已覆盖 Classic + MSIX + Claude-Data），并跳过第三方 MCP 插件日志
-    let log_files = crate::watchdog::discover_claude_log_files();
-    let mut scanned = 0usize;
-    let mut unreadable = 0usize;
-    let mut ban_hits: Vec<String> = Vec::new();
-    let mut verify_hits: Vec<String> = Vec::new();
-    let mut has_kyc_notice = false;
-
-    for path in log_files {
-        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if crate::account_audit::log_line_classifier::is_mcp_log_filename(fname) {
-            continue;
-        }
-        // FIX-03：仅在共享只读真实读取成功后再递增 scanned，读取失败计入 unreadable 并留痕
-        match read_file_tail_bytes(&path, 2 * 1024 * 1024) {
-            Ok(bytes) => {
-                scanned += 1;
-                let text = String::from_utf8_lossy(&bytes);
-                if scan_text_for_kyc_or_perm_notice(&text) {
-                    has_kyc_notice = true;
-                }
-                for hit in scan_text_for_ban_contamination(&text) {
-                    if !ban_hits.iter().any(|x| x == hit) {
-                        ban_hits.push(hit.to_string());
-                    }
-                }
-                for hit in scan_text_for_identity_verify_confirmed(&text) {
-                    if !verify_hits.iter().any(|x| x == hit) {
-                        verify_hits.push(hit.to_string());
-                    }
-                }
-            }
-            Err(err) => {
-                unreadable += 1;
-                obs::swallow_err("claude_ban_read_log_failed", &format!("{}: {err}", path.display()));
-            }
-        }
-    }
-
-    // 仅当本机仍存在活跃登录态时，联合检查当前账号云端核验缓存与历史封禁闩锁（消除日志轮转后预检假绿）
-    let ctx = crate::account_audit::local_scan::ProfileContext::default_local(None, None, None);
-    let local_audit = crate::account_audit::local_scan::scan_local_profile(&ctx);
-    let has_active_local_account = !local_audit.desktop.org_id_prefixes.is_empty()
-        || local_audit.claude_json.org_uuid_prefix8.is_some();
-    if has_active_local_account {
-        if let Some(cache) = crate::account_audit::load_profile_cloud_cache_for_local(
-            &crate::account_audit::default_audit_cache_path(),
-            "default",
-            &local_audit,
-        ) {
-            if crate::account_audit::is_profile_cache_ban_latched(Some(&cache))
-                && !ban_hits.iter().any(|x| x == "latched_historical_ban")
-            {
-                ban_hits.push("latched_historical_ban".to_string());
-            }
-            if let Some(ref snap) = cache.last_snapshot {
-                if snap.is_banned && !ban_hits.iter().any(|x| x == "cloud_confirmed_ban") {
-                    ban_hits.push("cloud_confirmed_ban".to_string());
-                }
-                if (snap.portal_hold
-                    || matches!(
-                        snap.portal_state.trim().to_ascii_lowercase().as_str(),
-                        "hold" | "verify" | "required" | "blocked"
-                    ))
-                    && !verify_hits.iter().any(|x| x == "portal_verification")
-                {
-                    verify_hits.push("portal_verification".to_string());
-                }
-                if crate::account_audit::disambiguate::is_kyc_blocked_status(
-                    snap.persona_kyc_status.as_deref(),
-                ) && !verify_hits.iter().any(|x| x == "persona_kyc_verification")
-                {
-                    verify_hits.push("persona_kyc_verification".to_string());
-                }
-            }
-        }
-    }
-
-    (scanned, unreadable, ban_hits, verify_hits, has_kyc_notice)
 }
 
 fn split_console_account_label(raw: &str) -> (String, String) {
@@ -4529,11 +4435,23 @@ fn is_single_account_multi_org(
     {
         return false;
     }
+    let effective_restricted: Vec<String> = match topology.evidence_summary.as_ref() {
+        Some(ev) => {
+            let mut list: Vec<String> = audit.banned_org_ids.clone();
+            for o in ev.latched_exact_ban_orgs.iter().chain(&ev.pending_portal_orgs) {
+                if !list.iter().any(|x| x.eq_ignore_ascii_case(o)) {
+                    list.push(o.clone());
+                }
+            }
+            list
+        }
+        None => audit.restricted_org_ids.clone(),
+    };
     crate::account_audit::log_line_classifier::is_verified_same_account_multi_org(
         merged_orgs,
         &audit.unique_account_ids,
         local_audit,
-        &audit.restricted_org_ids,
+        &effective_restricted,
         has_cross_race,
         known_accounts,
     )
@@ -4575,258 +4493,199 @@ fn build_same_account_multi_org_branch(
     }
 }
 
-fn build_multi_account_fail_branch(
-    merged_short_labels: &[String],
-    desktop_short_labels: &[String],
+/// 构造单号/未登录/旧残余分支的文案与证据行（保持 `evaluate_single_account_lock_with_cache` 短于 150 行）
+fn build_single_account_clean_branch(
+    latest_org: Option<&str>,
+    fmt_console: &dyn Fn(&str) -> String,
     cli_status_text: &str,
-    detected_count: usize,
-    flags: (bool, bool, usize, bool),
+    current_confirmed: bool,
+    has_orphan_residue: bool,
+    has_protected_session_dirs: bool,
 ) -> (CheckStatus, String, String, Option<String>, Vec<String>) {
-    let (has_restricted, has_cross_race, race_count, internal_account_mismatch) = flags;
-    let desc_list = if merged_short_labels.is_empty() {
-        "多个账号记录".to_string()
+    if let Some(cur_org) = latest_org {
+        let (short_id, surface_plan) = split_console_account_label(&fmt_console(cur_org));
+        if current_confirmed {
+            (
+                CheckStatus::Ok,
+                format!("已确认继续使用当前号（{short_id}），单号环境纯净"),
+                "你已确认继续使用当前号，未检出其他账号遗留或混登风险。".into(),
+                None,
+                vec!["状态: 已确认继续使用当前号".into(), format!("当前号: {short_id}"), format!("登录端: {surface_plan}"), format!("CLI: {cli_status_text}")],
+            )
+        } else {
+            (
+                CheckStatus::Warn,
+                format!("已检出当前号（{short_id}），请确认是否继续使用"),
+                "若即将登录的仍是该当前号，点「确认继续使用当前号」即可通过；若准备换号，请先清理登录状态。".into(),
+                Some("确认继续使用当前号".into()),
+                vec!["状态: 待确认当前号".into(), format!("当前号: {short_id}"), format!("登录端: {surface_plan}"), format!("CLI: {cli_status_text}")],
+            )
+        }
+    } else if has_orphan_residue {
+        (
+            CheckStatus::Warn,
+            "存在旧 CLI 凭据或历史备份残留，请清理后继续".into(),
+            "未检出活跃登录号，但本机仍有失效 CLI 凭据或旧备份残留，建议先清理后再使用。".into(),
+            Some("清理登录状态（先备份）".into()),
+            vec!["状态: 存在旧凭据残留".into(), "桌面端: 未登录".into(), format!("CLI: {cli_status_text}")],
+        )
     } else {
-        merged_short_labels.join(" / ")
-    };
-    let sum = if has_restricted {
-        format!("[{FD_ERR_LOG_POLLUTE}] 检出多账号遗留且含受限账号（{desc_list}），请清理登录状态")
-    } else if has_cross_race {
-        format!("[{FD_ERR_LOG_POLLUTE}] 检出跨账号混合请求（{desc_list}），请清理登录状态")
-    } else {
-        format!("[{FD_ERR_LOG_POLLUTE}] 检出 {detected_count} 个账号遗留或混登（{desc_list}），请清理登录状态")
-    };
-    let mut lines = vec![
-        "状态: 检出多账号遗留（需清理）".to_string(),
-        format!("检出账号数: {detected_count} 个"),
-        format!(
-            "桌面端: {}",
-            if desktop_short_labels.is_empty() {
-                "未登录".to_string()
-            } else {
-                desktop_short_labels.join(" / ")
-            }
-        ),
-        format!("CLI: {cli_status_text}"),
-    ];
-    if race_count > 0 {
-        lines.push(format!("跨号冲突: {race_count} 项"));
-    } else if internal_account_mismatch {
-        lines.push("终端交叉残留: 是".to_string());
+        let clean_guide = if has_protected_session_dirs {
+            "桌面端与终端登录态及旧凭据已清空通过。按防误删保护策略，Claude-Data 历史工作会话目录未默认删除（不阻断启动；换新号如需彻底洗白，可在清理弹窗中额外勾选「个人 MCP 配置与本地工作会话」）。".into()
+        } else {
+            "桌面端与终端均无登录态与旧号残留，可放心登录单个健康账号。".into()
+        };
+        (
+            CheckStatus::Ok,
+            "本机暂无已登录账号，单号环境纯净".into(),
+            clean_guide,
+            None,
+            vec!["状态: 未登录（环境纯净）".into(), "桌面端: 未登录".into(), "CLI: 未登录".into()],
+        )
     }
-    (
-        CheckStatus::Fail,
-        sum,
-        "当前仅支持单账号安全登录。本机检出多个账号遗留或混登记录，必须清理登录状态后再仅登录单一健康账号。".to_string(),
-        Some("清理登录状态（先备份）".to_string()),
-        lines,
-    )
 }
 
-/// 评估「单号卫生锁（claude_acct）」纯逻辑（严格区分 1 账号多组织 Warn/Ok 与多账号混登 Fail）
+/// 评估「单号卫生锁（claude_acct）」纯逻辑（兼容无缓存入口，透传 `None`）
 pub fn evaluate_single_account_lock(
     audit: &crate::watchdog::AccountLogAudit,
     local_audit: &crate::account_audit::local_scan::LocalAccountAudit,
     known_accounts: &HashMap<String, crate::account_audit::KnownAccountMeta>,
     confirmed_account_key: Option<&str>,
 ) -> (PreflightItem, bool, Option<String>) {
-    let fmt_console = |o: &str| -> String {
-        crate::account_audit::format_org_account_label_for_console(o, local_audit, known_accounts)
-    };
-    let topology = crate::account_audit::evaluate_account_topology(
-        local_audit,
-        &audit.restricted_org_ids,
-        audit.cross_account_hits.len(),
-        known_accounts,
+    evaluate_single_account_lock_with_cache(audit, local_audit, None, known_accounts, confirmed_account_key)
+}
+
+/// 评估「单号卫生锁（claude_acct）」完整纯逻辑（接入持久化 `ProfileCloudCache`：生效 `#ban_latched`/`#ban_residue_unattributed` 与 C3 Portal 消解）
+pub fn evaluate_single_account_lock_with_cache(
+    audit: &crate::watchdog::AccountLogAudit,
+    local_audit: &crate::account_audit::local_scan::LocalAccountAudit,
+    cache: Option<&crate::account_audit::ProfileCloudCache>,
+    known_accounts: &HashMap<String, crate::account_audit::KnownAccountMeta>,
+    confirmed_account_key: Option<&str>,
+) -> (PreflightItem, bool, Option<String>) {
+    let fmt_console = |o: &str| crate::account_audit::format_org_account_label_for_console(o, local_audit, known_accounts);
+    let topology = crate::account_audit::effective_evidence::evaluate_topology_from_watchdog_audit_with_cache(
+        local_audit, cache, &audit.banned_org_ids, &audit.portal_org_ids, &audit.restricted_org_ids,
+        audit.cross_account_hits.len(), known_accounts,
     );
 
     let mut merged_orgs: Vec<String> = audit.unique_org_ids.clone();
     if let Some(ref cli_org) = local_audit.claude_json.org_uuid_prefix8 {
-        if !merged_orgs.iter().any(|x| x.eq_ignore_ascii_case(cli_org)) {
-            merged_orgs.push(cli_org.clone());
-        }
+        if !merged_orgs.iter().any(|x| x.eq_ignore_ascii_case(cli_org)) { merged_orgs.push(cli_org.clone()); }
     }
     for d_org in &local_audit.desktop.org_id_prefixes {
-        if !merged_orgs.iter().any(|x| x.eq_ignore_ascii_case(d_org)) {
-            merged_orgs.push(d_org.clone());
-        }
+        if !merged_orgs.iter().any(|x| x.eq_ignore_ascii_case(d_org)) { merged_orgs.push(d_org.clone()); }
     }
 
     let cli_org = local_audit.claude_json.org_uuid_prefix8.clone();
-    let latest_org = local_audit
-        .desktop
-        .latest_active_org_prefix
-        .clone()
+    let latest_org = local_audit.desktop.latest_active_org_prefix.clone()
         .or_else(|| local_audit.desktop.org_id_prefixes.first().cloned())
         .or_else(|| cli_org.clone())
         .or_else(|| merged_orgs.last().cloned());
 
-    let has_cross_race =
-        !audit.cross_account_hits.is_empty() || local_audit.desktop.cross_org_404_hits > 0;
+    let has_cross_race = !audit.cross_account_hits.is_empty() || local_audit.desktop.cross_org_404_hits > 0;
     let same_account_multi_org = is_single_account_multi_org(
-        &merged_orgs,
-        audit,
-        local_audit,
-        &topology,
-        known_accounts,
-        has_cross_race,
+        &merged_orgs, audit, local_audit, &topology, known_accounts, has_cross_race,
     );
+    let risk_kind = topology.evidence_summary.as_ref().map(|s| s.risk_kind.as_str()).unwrap_or("none");
+    let is_multi_surface_or_count = !same_account_multi_org && (merged_orgs.len() > 1
+        || audit.unique_account_ids.len() > 1
+        || local_audit.cross_client_org_mismatch
+        || topology.hygiene_state == crate::account_audit::AccountHygieneState::CrossSurfaceMix);
+    let has_shared_risk_branch = is_multi_surface_or_count || has_cross_race
+        || local_audit.claude_json.internal_account_mismatch
+        || topology.hygiene_state == crate::account_audit::AccountHygieneState::HighRiskBanContamination;
     let multi_account_detected = !same_account_multi_org
-        && (merged_orgs.len() > 1
-            || audit.unique_account_ids.len() > 1
-            || has_cross_race
-            || local_audit.cross_client_org_mismatch
-            || local_audit.claude_json.internal_account_mismatch
-            || matches!(
-                topology.hygiene_state,
-                crate::account_audit::AccountHygieneState::CrossSurfaceMix
-                    | crate::account_audit::AccountHygieneState::HighRiskBanContamination
-            ));
+        && (is_multi_surface_or_count || has_cross_race || local_audit.claude_json.internal_account_mismatch || risk_kind == "confirmed_ban_or_race");
 
-    let detected_count = merged_orgs
-        .len()
-        .max(audit.unique_account_ids.len())
-        .max(if latest_org.is_some() { 1 } else { 0 });
-
-    let desktop_short_labels: Vec<String> = local_audit
-        .desktop
-        .org_id_prefixes
-        .iter()
-        .map(|o| split_console_account_label(&fmt_console(o)).0)
-        .collect();
-    let cli_short_label: Option<String> = cli_org
-        .as_deref()
-        .map(|o| split_console_account_label(&fmt_console(o)).0);
-
-    let mut merged_short_labels: Vec<String> = Vec::new();
+    let detected_count = merged_orgs.len().max(audit.unique_account_ids.len()).max(usize::from(latest_org.is_some()));
+    let desktop_short_labels: Vec<String> = local_audit.desktop.org_id_prefixes.iter()
+        .map(|o| split_console_account_label(&fmt_console(o)).0).collect();
+    let cli_short_label = cli_org.as_deref().map(|o| split_console_account_label(&fmt_console(o)).0);
+    let mut merged_short_labels = Vec::new();
     for o in &merged_orgs {
         let short_id = split_console_account_label(&fmt_console(o)).0;
-        if !merged_short_labels.contains(&short_id) {
-            merged_short_labels.push(short_id);
-        }
+        if !merged_short_labels.contains(&short_id) { merged_short_labels.push(short_id); }
     }
-
     let current_confirmed = match (confirmed_account_key, latest_org.as_deref()) {
         (Some(conf), Some(cur)) => !conf.is_empty() && conf.eq_ignore_ascii_case(cur),
         _ => false,
     };
-
-    let has_orphan_residue = !topology.cli_stale_reasons.is_empty();
-    let has_protected_session_dirs = !local_audit.desktop.session_dir_org_prefixes.is_empty();
     let cli_status_text = cli_short_label.as_deref().unwrap_or("未登录");
     let race_count = audit.cross_account_hits.len() + local_audit.desktop.cross_org_404_hits;
 
-    let (status, summary, guide, fix_label, ev_lines) = if multi_account_detected {
-        let has_restricted = !audit.restricted_org_ids.is_empty()
-            || topology.hygiene_state
-                == crate::account_audit::AccountHygieneState::HighRiskBanContamination;
-        build_multi_account_fail_branch(
-            &merged_short_labels,
-            &desktop_short_labels,
-            cli_status_text,
-            detected_count,
-            (
-                has_restricted,
-                has_cross_race,
-                race_count,
-                local_audit.claude_json.internal_account_mismatch,
-            ),
-        )
+    let (status, summary, guide, fix_label, ev_lines) = if has_shared_risk_branch {
+        let mapped = crate::account_audit::effective_evidence::map_preflight_lock_branch(
+            &crate::account_audit::effective_evidence::PreflightLockInput {
+                err_code: FD_ERR_LOG_POLLUTE, topology: &topology, merged_short_labels: &merged_short_labels,
+                desktop_short_labels: &desktop_short_labels, cli_status_text, detected_count,
+                has_cross_race, race_count, internal_account_mismatch: local_audit.claude_json.internal_account_mismatch,
+                is_multi_surface_or_count,
+            },
+        );
+        (if mapped.is_fail { CheckStatus::Fail } else { CheckStatus::Warn }, mapped.summary, mapped.guide, mapped.fix_label, mapped.ev_lines)
     } else if same_account_multi_org {
-        let desc_list = if merged_short_labels.is_empty() {
-            "多个关联组织".to_string()
-        } else {
-            merged_short_labels.join(" / ")
-        };
-        let cur_short = latest_org
-            .as_deref()
-            .map(|o| split_console_account_label(&fmt_console(o)).0)
-            .unwrap_or_else(|| "当前已登录账号".into());
-        build_same_account_multi_org_branch(
-            merged_orgs.len(),
-            &desc_list,
-            &cur_short,
-            cli_status_text,
-            current_confirmed,
-        )
-    } else if let Some(ref cur_org) = latest_org {
-        let (short_id, surface_plan) = split_console_account_label(&fmt_console(cur_org));
-        if current_confirmed {
-            (
-                CheckStatus::Ok,
-                format!("已确认继续使用当前号（{short_id}），单号环境纯净"),
-                "你已确认继续使用当前号，未检出其他账号遗留或混登风险。".to_string(),
-                None,
-                vec![
-                    "状态: 已确认继续使用当前号".to_string(),
-                    format!("当前号: {short_id}"),
-                    format!("登录端: {surface_plan}"),
-                    format!("CLI: {cli_status_text}"),
-                ],
-            )
-        } else {
-            (
-                CheckStatus::Warn,
-                format!("已检出当前号（{short_id}），请确认是否继续使用"),
-                "若即将登录的仍是该当前号，点「确认继续使用当前号」即可通过；若准备换号，请先清理登录状态。".to_string(),
-                Some("确认继续使用当前号".to_string()),
-                vec![
-                    "状态: 待确认当前号".to_string(),
-                    format!("当前号: {short_id}"),
-                    format!("登录端: {surface_plan}"),
-                    format!("CLI: {cli_status_text}"),
-                ],
-            )
-        }
-    } else if has_orphan_residue {
-        (
-            CheckStatus::Warn,
-            "存在旧 CLI 凭据或历史备份残留，请清理后继续".to_string(),
-            "未检出活跃登录号，但本机仍有失效 CLI 凭据或旧备份残留，建议先清理后再使用。".to_string(),
-            Some("清理登录状态（先备份）".to_string()),
-            vec![
-                "状态: 存在旧凭据残留".to_string(),
-                "桌面端: 未登录".to_string(),
-                format!("CLI: {cli_status_text}"),
-            ],
-        )
+        let desc_list = if merged_short_labels.is_empty() { "多个关联组织".into() } else { merged_short_labels.join(" / ") };
+        let cur_short = latest_org.as_deref().map(|o| split_console_account_label(&fmt_console(o)).0).unwrap_or_else(|| "当前已登录账号".into());
+        build_same_account_multi_org_branch(merged_orgs.len(), &desc_list, &cur_short, cli_status_text, current_confirmed)
     } else {
-        let clean_guide = if has_protected_session_dirs {
-            "桌面端与终端登录态及旧凭据已清空通过。按防误删保护策略，Claude-Data 历史工作会话目录未默认删除（不阻断启动；换新号如需彻底洗白，可在清理弹窗中额外勾选「个人 MCP 配置与本地工作会话」）。".to_string()
-        } else {
-            "桌面端与终端均无登录态与旧号残留，可放心登录单个健康账号。".to_string()
-        };
-        (
-            CheckStatus::Ok,
-            "本机暂无已登录账号，单号环境纯净".to_string(),
-            clean_guide,
-            None,
-            vec![
-                "状态: 未登录（环境纯净）".to_string(),
-                "桌面端: 未登录".to_string(),
-                "CLI: 未登录".to_string(),
-            ],
+        build_single_account_clean_branch(
+            latest_org.as_deref(), &fmt_console, cli_status_text, current_confirmed,
+            !topology.cli_stale_reasons.is_empty(), !local_audit.desktop.session_dir_org_prefixes.is_empty(),
         )
     };
 
     (
         PreflightItem {
-            id: "claude_acct".into(),
-            part: CheckPart::Must,
-            cat: "3. Claude 本机卫生（改 Claude）".into(),
-            icon: "userLock".into(),
-            mode: "引导确认".into(),
-            title: "单号卫生锁（防多号混登）".into(),
-            status,
-            summary,
-            evidence: ev_lines.join("\n"),
-            guide,
-            fix_label,
-            is_kill_item: false,
-            is_failover: false,
+            id: "claude_acct".into(), part: CheckPart::Must, cat: "3. Claude 本机卫生（改 Claude）".into(),
+            icon: "userLock".into(), mode: "引导确认".into(), title: "单号卫生锁（防多号混登）".into(),
+            status, summary, evidence: ev_lines.join("\n"), guide, fix_label, is_kill_item: false, is_failover: false,
         },
         multi_account_detected,
         latest_org,
     )
+}
+
+/// 校验当前单号锁评估结果是否允许直接确认或自动确认放行（兼容无缓存入口，透传 `None`）
+pub fn validate_single_account_confirm_allowed(
+    audit: &crate::watchdog::AccountLogAudit,
+    local_audit: &crate::account_audit::local_scan::LocalAccountAudit,
+    known_accounts: &HashMap<String, crate::account_audit::KnownAccountMeta>,
+    item: &PreflightItem,
+    multi_conflict: bool,
+) -> Result<(), String> {
+    validate_single_account_confirm_allowed_with_cache(audit, local_audit, None, known_accounts, item, multi_conflict)
+}
+
+/// 校验当前单号锁评估结果是否允许直接确认或自动确认放行（接入持久化 `cache`，严格拦截 `#ban_latched`/`#ban_residue_unattributed`/`portal_pending` 并放行已消解 C3）
+pub fn validate_single_account_confirm_allowed_with_cache(
+    audit: &crate::watchdog::AccountLogAudit,
+    local_audit: &crate::account_audit::local_scan::LocalAccountAudit,
+    cache: Option<&crate::account_audit::ProfileCloudCache>,
+    known_accounts: &HashMap<String, crate::account_audit::KnownAccountMeta>,
+    item: &PreflightItem,
+    multi_conflict: bool,
+) -> Result<(), String> {
+    if multi_conflict {
+        return Err("检测到多个账号遗留或混登记录，无法直接确认放行，请先清理登录状态。".into());
+    }
+    let topology = crate::account_audit::effective_evidence::evaluate_topology_from_watchdog_audit_with_cache(
+        local_audit, cache, &audit.banned_org_ids, &audit.portal_org_ids, &audit.restricted_org_ids,
+        audit.cross_account_hits.len(), known_accounts,
+    );
+    if topology.hygiene_state == crate::account_audit::AccountHygieneState::HighRiskBanContamination {
+        let rk = topology.evidence_summary.as_ref().map(|s| s.risk_kind.as_str()).unwrap_or("confirmed_ban_or_race");
+        let msg = match rk {
+            "portal_pending" => "检测到身份验证待复核，无法直接确认放行，请先前往「账户审计」核验云端状态或完成验证。",
+            "env_ban_residue" => "检测到环境封禁残留，无法直接确认放行，请先排查残留来源或备份清理登录状态。",
+            _ => "检测到高危封禁或跨号竞态残留，无法直接确认放行，请先清理登录状态。",
+        };
+        return Err(msg.into());
+    }
+    if item.fix_label.as_deref() != Some("确认继续使用当前号") {
+        return Err("当前账号状态不满足直接确认条件，请先按页面引导处理后再试。".into());
+    }
+    Ok(())
 }
 
 /// 扫描当前唯一活跃账号内部键，供控制台点击「确认继续使用当前号」校验、写入会话确认并返回 `(org_key, display_message)` 持久化
@@ -4834,28 +4693,18 @@ pub fn confirm_single_current_account_from_disk() -> Result<(String, String), St
     let audit = crate::watchdog::audit_claude_logs_for_accounts();
     let ctx = crate::account_audit::local_scan::ProfileContext::default_local(None, None, None);
     let local_audit = crate::account_audit::local_scan::scan_local_profile(&ctx);
-    let known = crate::account_audit::load_known_accounts_map(
-        &crate::account_audit::default_audit_cache_path(),
-    );
+    let cache_path = crate::account_audit::default_audit_cache_path();
+    let known = crate::account_audit::load_known_accounts_map(&cache_path);
+    let cached = crate::account_audit::load_profile_cloud_cache_for_local(&cache_path, "default", &local_audit);
     let (item, multi_conflict, latest_org) =
-        evaluate_single_account_lock(&audit, &local_audit, &known, None);
-    if multi_conflict {
-        return Err("检测到多个账号遗留或混登记录，无法直接确认放行，请先清理登录状态。".into());
-    }
+        evaluate_single_account_lock_with_cache(&audit, &local_audit, cached.as_ref(), &known, None);
+    validate_single_account_confirm_allowed_with_cache(&audit, &local_audit, cached.as_ref(), &known, &item, multi_conflict)?;
     let Some(org_key) = latest_org else {
         return Err("当前未检测到已登录账号，无需确认。".into());
     };
     confirm_current_account_in_session(&org_key);
-    let label = crate::account_audit::format_org_account_label_for_console(
-        &org_key,
-        &local_audit,
-        &known,
-    );
-    let _ = item;
-    Ok((
-        org_key.trim().to_ascii_lowercase(),
-        format!("已确认继续使用当前号（{label}）。"),
-    ))
+    let label = crate::account_audit::format_org_account_label_for_console(&org_key, &local_audit, &known);
+    Ok((org_key.trim().to_ascii_lowercase(), format!("已确认继续使用当前号（{label}）。")))
 }
 
 /// 增量 16：单号卫生锁（防多号混登；0 号绿 / 1 号未确认黄需确认 / ≥2 号红需清理）
@@ -4869,54 +4718,36 @@ async fn probe_single_account_lock(
         let acc_audit = crate::account_audit::local_scan::scan_local_profile(&ctx);
         let cache_path = crate::account_audit::default_audit_cache_path();
         let known = crate::account_audit::load_known_accounts_map(&cache_path);
-        let bound_geo = crate::account_audit::load_profile_cloud_cache_for_local(
-            &cache_path,
-            "default",
-            &acc_audit,
-        )
-        .and_then(|c| c.bound_workspace_geo);
-        (acc_audit, known, bound_geo)
+        let cached = crate::account_audit::load_profile_cloud_cache_for_local(&cache_path, "default", &acc_audit);
+        let bound_geo = cached.as_ref().and_then(|c| c.bound_workspace_geo.clone());
+        (acc_audit, known, cached, bound_geo)
     });
 
     let (log_res, profile_res) = tokio::join!(log_audit_fut, profile_fut);
     let audit = log_res.log_default("probe_account_lock_log_join_failed");
-    let (local_audit, known_accounts, bound_geo) = profile_res.log_default("probe_account_lock_profile_join_failed");
+    let (local_audit, known_accounts, cached, bound_geo) = profile_res.log_default("probe_account_lock_profile_join_failed");
     if let Some(tx) = bound_geo_tx {
         let _ = tx.send(bound_geo); // swallow-ok: 接收端已因 4s 超时丢弃，属正常竞态
     }
 
-    let (confirmed_key, launched_clean_empty) = console_guard_session()
-        .read()
-        .ok()
-        .map(|st| {
-            (
-                st.confirmed_current_account_key.clone(),
-                st.launched_clean_empty_in_session,
-            )
-        })
+    let (confirmed_key, launched_clean_empty) = console_guard_session().read().ok()
+        .map(|st| (st.confirmed_current_account_key.clone(), st.launched_clean_empty_in_session))
         .unwrap_or((None, false));
 
-    let (item, multi_conflict, latest_org) = evaluate_single_account_lock(
-        &audit,
-        &local_audit,
-        &known_accounts,
-        confirmed_key.as_deref(),
+    let (item, multi_conflict, latest_org) = evaluate_single_account_lock_with_cache(
+        &audit, &local_audit, cached.as_ref(), &known_accounts, confirmed_key.as_deref(),
     );
 
     // 若本会话系从纯净 0 号状态经本工具安全启动拉起，且现在仅检出唯一 1 个健康无冲突账号，
     // 自动视为用户已确认当前号并写入会话确认，避免安全启动登录后几分钟突然变成 11/12 误导用户清退。
     if launched_clean_empty
-        && !multi_conflict
         && item.status == CheckStatus::Warn
-        && audit.restricted_org_ids.is_empty()
+        && validate_single_account_confirm_allowed_with_cache(&audit, &local_audit, cached.as_ref(), &known_accounts, &item, multi_conflict).is_ok()
     {
         if let Some(ref cur_org) = latest_org {
             confirm_current_account_in_session(cur_org);
-            return evaluate_single_account_lock(
-                &audit,
-                &local_audit,
-                &known_accounts,
-                Some(cur_org.as_str()),
+            return evaluate_single_account_lock_with_cache(
+                &audit, &local_audit, cached.as_ref(), &known_accounts, Some(cur_org.as_str()),
             );
         }
     }

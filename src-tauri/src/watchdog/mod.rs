@@ -140,8 +140,12 @@ pub struct AccountLogAudit {
     pub scanned_files: usize,
     pub unique_org_ids: Vec<String>,
     pub unique_account_ids: Vec<String>,
-    /// 命中过 Verification Portal、account_banned 或高危 403 permission_error 的关联 orgId 前缀
+    /// 命中过 Verification Portal、account_banned 或高危 403 permission_error 的关联 orgId 前缀（兼容并集）
     pub restricted_org_ids: Vec<String>,
+    /// 实锤封禁/停用命中的关联 orgId 前缀
+    pub banned_org_ids: Vec<String>,
+    /// 仅 Verification Portal 命中的关联 orgId 前缀
+    pub portal_org_ids: Vec<String>,
     pub cross_account_hits: Vec<String>,
     pub auth_403_hits: Vec<String>,
     pub account_change_count: usize,
@@ -901,7 +905,6 @@ pub fn audit_log_text_for_accounts(text: &str, audit: &mut AccountLogAudit) {
             .expect("valid accountId regex")
     });
 
-    let mut last_seen_org: Option<String> = None;
     for line in text.lines() {
         let lower = line.to_lowercase();
         let mut line_orgs: Vec<String> = Vec::new();
@@ -911,9 +914,8 @@ pub fn audit_log_text_for_accounts(text: &str, audit: &mut AccountLogAudit) {
                 audit.unique_org_ids.push(prefix.clone());
             }
             if !line_orgs.contains(&prefix) {
-                line_orgs.push(prefix.clone());
+                line_orgs.push(prefix);
             }
-            last_seen_org = Some(prefix);
         }
         for caps in re_acct.captures_iter(line) {
             let prefix = caps[1].chars().take(8).collect::<String>().to_ascii_lowercase();
@@ -922,24 +924,27 @@ pub fn audit_log_text_for_accounts(text: &str, audit: &mut AccountLogAudit) {
             }
         }
 
-        // FIX-03：复用单行词法分类器（排除布尔 false / 成功续期 / len=1300 / 单独 400 invalid_grant），
-        // 且仅在行内带明确 orgId 或当前整段仅单一 org 时才归属受限号，防止旧号封禁嫁祸新登录组织
+        // FIX-03 + P1-3：复用单行词法分类器（覆盖 portal_verification 与 persona_kyc_verification），
+        // 仅在行内明确携带 orgId 时写入 banned/portal/restricted；无行内 orgId 的封禁/Portal 交由
+        // local_audit.desktop.unattributed_* 与 effective_evidence 统一消解，与 account_audit 100% 同源
         let line_cls = crate::account_audit::log_line_classifier::classify_claude_log_line(line);
-        let is_restricted_hit = line_cls.is_confirmed_account_ban
-            || line_cls.verify_confirmed_tags.contains(&"portal_verification");
-        if is_restricted_hit {
-            if !line_orgs.is_empty() {
+        let is_ban_hit = line_cls.is_confirmed_account_ban;
+        let is_portal_hit = !line_cls.verify_confirmed_tags.is_empty();
+        if !line_orgs.is_empty() {
+            let push_line_orgs = |target: &mut Vec<String>| {
                 for o in &line_orgs {
-                    if !audit.restricted_org_ids.contains(o) {
-                        audit.restricted_org_ids.push(o.clone());
+                    if !target.contains(o) {
+                        target.push(o.clone());
                     }
                 }
-            } else if audit.unique_org_ids.len() == 1 {
-                if let Some(ref last) = last_seen_org {
-                    if !audit.restricted_org_ids.contains(last) {
-                        audit.restricted_org_ids.push(last.clone());
-                    }
-                }
+            };
+            if is_ban_hit {
+                push_line_orgs(&mut audit.banned_org_ids);
+                push_line_orgs(&mut audit.restricted_org_ids);
+            }
+            if is_portal_hit {
+                push_line_orgs(&mut audit.portal_org_ids);
+                push_line_orgs(&mut audit.restricted_org_ids);
             }
         }
 

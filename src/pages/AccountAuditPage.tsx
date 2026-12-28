@@ -14,8 +14,11 @@ import {
   RefreshCw,
   Shield,
   Trash2,
-  Users,
 } from "lucide-react";
+import {
+  buildHygieneAuditGroup,
+  formatClearedPortalSubtext,
+} from "@/components/accountAudit/HygieneEvidenceSummary";
 import {
   buildClaudeProcCountsPatch,
   buildOrcaKillHoldModal,
@@ -1085,160 +1088,20 @@ export function AccountAuditPage() {
           allowReverify: !isViewingHistory,
         };
 
-    // 第 4 项：多号混登、设备指纹与旧号残留防连坐（100% 由单一真源 cur.topology 6 态驱动，彻底告别假绿与按钮误置灰）
-    const cliOrg = local.claudeJson.orgUuidPrefix8;
-    const desktopOrgs = local.desktop.orgIdPrefixes;
-    const detectedList = cur.detectedAccounts ?? [];
-    const lookupOrgLabel = (org: string) =>
-      detectedList.find((d) => d.orgPrefix8.toLowerCase() === org.toLowerCase())?.displayLabel ??
-      `org ${org}`;
-    const topo = cur.topology;
-    const hygieneState =
-      topo?.hygieneState ??
-      (local.desktop.accountBannedHits > 0 || local.desktop.crossOrg404Hits > 0
-        ? "high_risk_ban_contamination"
-        : local.crossClientOrgMismatch || desktopOrgs.length > 1
-        ? "cross_surface_mix"
-        : desktopOrgs.length === 0 && !cliOrg
-        ? "clean_empty"
-        : desktopOrgs.length > 0 && cliOrg
-        ? "clean_synced_single"
-        : "single_surface_clean");
-
-    const cliLabel = topo?.cliAccount ?? (cliOrg ? lookupOrgLabel(cliOrg) : "未登录");
-    const desktopLabel =
-      topo && topo.desktopAccounts.length > 0
-        ? topo.desktopAccounts.join(" / ")
-        : desktopOrgs.length > 0
-        ? desktopOrgs.map(lookupOrgLabel).join(" / ")
-        : "桌面端已清空（无登录态）";
-
-    const isHighRiskMix = hygieneState === "high_risk_ban_contamination";
-    const isCrossMix = hygieneState === "cross_surface_mix";
-    const isCliStaleOrPolluted = hygieneState === "single_surface_stale_or_polluted";
-    const mixWarnOrBad = isHighRiskMix || isCrossMix || isCliStaleOrPolluted;
-
-    const backupSummary =
-      local.hygiene.backupAccounts.length > 0
-        ? local.hygiene.backupAccounts
-            .map(
-              (b) =>
-                `${b.backupCount} 份备份：${b.emailMasked ?? b.orgPrefix}${
-                  b.planLabel ? ` (${b.planLabel})` : ""
-                }`
-            )
-            .join(" · ")
-        : "0 份历史旧备份";
-    const cliHasCleanupTarget =
-      topo?.hasCliCleanupTarget ??
-      (local.hygiene.backupFileCount > 0 ||
-        local.credentials.exists ||
-        Boolean(cliOrg) ||
-        Boolean(local.claudeJson.cachedUsage));
-    const cliReasonsText =
-      topo && topo.cliStaleReasons.length > 0 ? `（${topo.cliStaleReasons.join("；")}）` : "";
-    const orphanCount = topo?.sessionDirOrphans.length ?? local.desktop.sessionDirOrgPrefixes?.length ?? 0;
-
-    const gMixStatusText =
-      hygieneState === "high_risk_ban_contamination"
-        ? "高危污染"
-        : hygieneState === "cross_surface_mix"
-        ? "跨端混登"
-        : hygieneState === "single_surface_stale_or_polluted"
-        ? "CLI 残留预警"
-        : hygieneState === "clean_empty"
-        ? "双端已空"
-        : hygieneState === "clean_synced_single"
-        ? "双端一致"
-        : "单端纯净";
-
-    const gMix: AuditGroupView = {
-      part: "tool",
-      id: "g-mix",
-      icon: <Users size={15} strokeWidth={1.45} />,
-      prefix: "官方红线",
-      prefixCls: "redline",
-      title: "单号与设备纯净",
-      status: isHighRiskMix ? "danger" : isCrossMix || isCliStaleOrPolluted ? "warn" : "ok",
-      statusText: gMixStatusText,
-      summary:
-        topo?.headline ??
-        (mixWarnOrBad
-          ? `桌面端 [${desktopLabel}] 与 CLI [${cliLabel}] 存在账号差异或残留。`
-          : `本机单端纯净（桌面端：${desktopLabel} · CLI：${cliLabel}）。`),
-      readonlyMetrics: [
-        {
-          k: "本机设备指纹（换号前后对照）",
-          v: `machineID ${local.claudeJson.machineIdPrefix8 ?? "—"} · userID ${
-            local.claudeJson.userIdPrefix8 ?? "—"
-          }`,
-        },
-        {
-          k: "跨组织 404 / 封禁残留 / 会话目录",
-          v: `${local.desktop.crossOrg404Hits} 次 404 · ${local.desktop.accountBannedHits} 封禁残留${
-            orphanCount > 0 ? ` · ${orphanCount} 个旧会话目录` : ""
-          }`,
-          cls: isHighRiskMix || orphanCount > 0 ? "warn" : "",
-          boxState: isHighRiskMix ? "is-warn" : "",
-        },
-      ],
-      cols: 2,
-      metrics: [
-        {
-          k: "桌面端登录态（Cookies / 日志）",
-          v:
-            desktopOrgs.length === 0
-              ? orphanCount > 0
-                ? `已清空登录态（Claude-Data 尚留 ${orphanCount} 个旧会话目录）`
-                : "已清空（无登录态与组织残留）"
-              : isCrossMix || isHighRiskMix
-              ? desktopLabel
-              : `${desktopLabel}（单端纯净）`,
-          cls: isHighRiskMix ? "danger" : isCrossMix ? "warn" : "ok",
-          boxState: isHighRiskMix ? "is-danger" : isCrossMix ? "is-warn" : "",
-          btn: {
-            label:
-              isHighRiskMix || isCrossMix
-                ? "分项清理（桌面+CLI可选）→"
-                : "打开分项清理清单 →",
-            primary: isHighRiskMix || isCrossMix,
-            onClick: () =>
-              openCleanModal({
-                sourceLabel: "来自账户审计 · 多号与残留分项清理",
-                onCompleted: () => void refreshAccountAudit(true),
-              }),
-          },
-        },
-        {
-          k: "CLI 账号态、失效凭据与历史备份",
-          v: cliHasCleanupTarget
-            ? `${cliLabel}${cliReasonsText} · ${backupSummary}`
-            : "CLI 已彻底清空（0 登录态 · 0 历史备份）",
-          cls: isCliStaleOrPolluted || isCrossMix || local.hygiene.backupAccounts.length > 1 ? "warn" : "ok",
-          boxState:
-            isCliStaleOrPolluted || isCrossMix || local.hygiene.backupAccounts.length > 1
-              ? "is-warn"
-              : "",
-          btn: cliHasCleanupTarget
-            ? {
-                label:
-                  busyKey === "clean_cli"
-                    ? "备份清理中..."
-                    : isCliStaleOrPolluted
-                    ? "立即清理 CLI 残留与备份"
-                    : "清理 CLI 凭据与备份",
-                primary: isCliStaleOrPolluted || local.hygiene.backupAccounts.length > 1,
-                disabled: false,
-                busy: busyKey === "clean_cli",
-                onClick: () => void handleCleanCliWithBackup(),
-              }
-            : { label: "CLI 已纯净", primary: false, disabled: true },
-        },
-      ],
-      advice:
-        topo?.detail ??
-        "打开「分项清理」默认同时勾选桌面端与 CLI 登录态并展示各自脱敏账号，取消勾选即可保留指定端；只要存在 CLI 旧号/备份，随时可点击右侧按钮一键先备份再彻底清除。",
-    };
+    // 第 4 项：多号混登、设备指纹与旧号残留防连坐（委托 HygieneEvidenceSummary 按后端有效证据拆分渲染）
+    const gMix: AuditGroupView = buildHygieneAuditGroup({
+      report: cur,
+      busyKey,
+      isViewingHistory,
+      onOpenCleanModal: () =>
+        openCleanModal({
+          sourceLabel: "来自账户审计 · 多号与残留分项清理",
+          onCompleted: () => void refreshAccountAudit(true),
+        }),
+      onCleanCliWithBackup: () => void handleCleanCliWithBackup(),
+      onFocusCloudVerify: focusCloudVerifyInput,
+      onOpenLogs: () => setSubTab("logs"),
+    });
 
     // 第 5 项：官方 API 端点防反代检测
     const settingsEpBad = Boolean(local.hygiene.settingsNonOfficialEndpoint);
@@ -1928,9 +1791,10 @@ export function AccountAuditPage() {
               待 sk 实证
             </div>
             <div className="audit-pstat-sub">
-              {r.local.desktop.portalVerifyHits > 0
-                ? `本地命中 ${r.local.desktop.portalVerifyHits} 次 · 待 sk 云端复核`
-                : "本地 0 拦截 · 需 sk 查云端挂起"}
+              {formatClearedPortalSubtext(r) ??
+                (r.local.desktop.portalVerifyHits > 0
+                  ? `本地命中 ${r.local.desktop.portalVerifyHits} 次 · 待 sk 云端复核`
+                  : "本地 0 拦截 · 需 sk 查云端挂起")}
             </div>
           </div>
         </div>
@@ -2145,9 +2009,10 @@ export function AccountAuditPage() {
                     ? "风控极高危 · 已限制并需申诉"
                     : isPortalUnknown
                     ? "官方未开放该字段 · 对话正常无拦截"
-                    : stale
-                    ? "风险极高项 · 本地持续 0 拦截"
-                    : "未被风控挂起 · 正常放行"}
+                    : formatClearedPortalSubtext(r) ??
+                      (stale
+                        ? "风险极高项 · 本地持续 0 拦截"
+                        : "未被风控挂起 · 正常放行")}
                 </div>
               </>
             );

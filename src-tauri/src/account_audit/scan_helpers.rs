@@ -321,6 +321,7 @@ struct LogLineCtx<'a> {
     line_no: usize,
     last_ts: &'a str,
     last_ts_ms: Option<i64>,
+    line_ts_ms: Option<i64>,
 }
 
 fn record_ban_and_portal_signals(
@@ -363,6 +364,8 @@ fn record_ban_and_portal_signals(
         push_desktop_sample(&mut state.sample_map, fname, line_no, last_ts, "account_banned", trimmed, false);
     }
     if !line_cls.verify_confirmed_tags.is_empty() {
+        // 云端消解只认可事件本行时间，不借用前序日志。
+        let last_ts_ms = ctx.line_ts_ms;
         state.summary.portal_verify_hits += 1;
         if let Some(ts_ms) = last_ts_ms {
             if state.summary.portal_latest_at_ms.map(|prev| ts_ms > prev).unwrap_or(true) {
@@ -371,10 +374,12 @@ fn record_ban_and_portal_signals(
         } else {
             state.summary.portal_has_unparsed_ts = true;
         }
+        let mut matched_portal_org = false;
         for caps in re_org.captures_iter(trimmed) {
             if let Some(m) = caps.get(1) {
                 let p8_low: String = m.as_str().chars().take(8).collect::<String>().to_ascii_lowercase();
                 if p8_low.len() == 8 {
+                    matched_portal_org = true;
                     if !state.summary.portal_org_prefixes.contains(&p8_low) {
                         state.summary.portal_org_prefixes.push(p8_low.clone());
                     }
@@ -389,7 +394,17 @@ fn record_ban_and_portal_signals(
                 }
             }
         }
+        if !matched_portal_org {
+            state.summary.unattributed_portal_hits += 1;
+            if let Some(ts_ms) = last_ts_ms {
+                if state.summary.unattributed_portal_latest_at_ms.map(|prev| ts_ms > prev).unwrap_or(true) {
+                    state.summary.unattributed_portal_latest_at_ms = Some(ts_ms);
+                }
+            }
+        }
         push_desktop_sample(&mut state.sample_map, fname, line_no, last_ts, "portal_verify", trimmed, false);
+    } else if line_cls.is_weak_persona_clue {
+        state.summary.weak_persona_clue_hits += 1;
     }
     if crate::watchdog::cross_account_match::is_cross_account_org_404_line(lower) {
         state.summary.cross_org_404_hits += 1;
@@ -588,6 +603,7 @@ pub(crate) fn scan_single_desktop_log_file(
             line_no,
             last_ts: &last_ts,
             last_ts_ms,
+            line_ts_ms: if has_line_ts { last_ts_ms } else { None },
         };
         record_ban_and_portal_signals(state, re_org, &line_ctx);
         record_windowed_signals(

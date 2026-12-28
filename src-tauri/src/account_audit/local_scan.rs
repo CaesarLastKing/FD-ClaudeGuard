@@ -421,20 +421,20 @@ pub struct DesktopLogsSummary {
     pub organization_disabled_hits: usize,
     pub portal_verify_hits: usize,
     /// 明确在 `portal.anthropic.com/verify?org=...` 等行中解析出的受限组织 8 位前缀（用于精准按 orgId 联动，绝不张冠李戴）
-    #[serde(default)]
-    pub portal_org_prefixes: Vec<String>,
+    #[serde(default)] pub portal_org_prefixes: Vec<String>,
     /// 本地日志最新一次命中 Portal/Persona 拦截的毫秒时间戳（用于与云端 `verified_at_ms` 严格比对先后顺序）
-    #[serde(default)]
-    pub portal_latest_at_ms: Option<i64>,
+    #[serde(default)] pub portal_latest_at_ms: Option<i64>,
     /// 按组织 8 位前缀记录的最新 Portal 命中毫秒时间戳
-    #[serde(default)]
-    pub portal_org_latest_at_ms: HashMap<String, i64>,
+    #[serde(default)] pub portal_org_latest_at_ms: HashMap<String, i64>,
     /// P0-8：标记是否存在时间戳解析失败的 Portal 命中行（若存在则保守拒绝判为「已过 Portal 恢复」）
-    #[serde(default)]
-    pub portal_has_unparsed_ts: bool,
+    #[serde(default)] pub portal_has_unparsed_ts: bool,
     /// P0-8：按组织 8 位前缀记录存在未解析时间戳 Portal 命中的组织集合
-    #[serde(default)]
-    pub portal_org_unparsed_ts: Vec<String>,
+    #[serde(default)] pub portal_org_unparsed_ts: Vec<String>,
+    /// 行内未携带 `orgId` 的实锤 Portal/Persona 命中数与最新毫秒时间戳
+    #[serde(default)] pub unattributed_portal_hits: usize,
+    #[serde(default)] pub unattributed_portal_latest_at_ms: Option<i64>,
+    /// 仅含 withpersona 静态资源/CDN/SDK 或否定/成功上下文的弱线索命中数（不计入 portal_verify_hits 与高危扣分）
+    #[serde(default)] pub weak_persona_clue_hits: usize,
     pub cross_org_404_hits: usize,
     pub oauth_403_hits: usize,
     pub cookie_403_hits: usize,
